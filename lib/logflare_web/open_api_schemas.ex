@@ -722,6 +722,10 @@ defmodule LogflareWeb.OpenApiSchemas do
     use LogflareWeb.OpenApi, properties: @properties, required: [:name, :type, :config]
   end
 
+  defmodule BackendApiUpdateParams do
+    use LogflareWeb.OpenApi, properties: BackendApiParams.schema().properties, required: []
+  end
+
   defmodule BackendConnectionTestParams do
     @properties %{
       type: %Schema{type: :string},
