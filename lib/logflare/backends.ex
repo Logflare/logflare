@@ -964,10 +964,14 @@ defmodule Logflare.Backends do
   """
   @type log_param :: map()
   @spec ingest_logs([log_param()], Source.t()) ::
-          {:ok, count :: pos_integer()} | {:error, term()}
+          {:ok, count :: non_neg_integer()} | {:error, term()}
   @spec ingest_logs([log_param()], Source.t(), Backend.t() | nil) ::
-          {:ok, count :: pos_integer()} | {:error, term()}
-  def ingest_logs(event_params, source, backend \\ nil) do
+          {:ok, count :: non_neg_integer()} | {:error, term()}
+  def ingest_logs(event_params, source, backend \\ nil)
+
+  def ingest_logs(_params, _source, %Backend{enabled: false}), do: {:ok, 0}
+
+  def ingest_logs(event_params, source, backend) do
     ingest(event_params, source, fn events ->
       source
       |> dispatch_to_backend_path(backend, events)
@@ -1294,6 +1298,8 @@ defmodule Logflare.Backends do
   end
 
   # send to a specific backend
+  defp dispatch_to_backends(_source, %Backend{enabled: false}, _log_events), do: :ok
+
   defp dispatch_to_backends(source, %Backend{consolidated_ingest?: true} = backend, log_events) do
     telemetry_metadata = %{backend_type: backend.type}
 
@@ -1363,6 +1369,8 @@ defmodule Logflare.Backends do
           backend :: Backend.t() | nil,
           log_events :: [LogEvent.t()]
         ) :: any()
+  defp dispatch_to_default_backend(_source, %Backend{enabled: false}, _log_events), do: :ok
+
   defp dispatch_to_default_backend(source, backend, log_events) do
     {queue_key, backend_type} =
       case backend do
