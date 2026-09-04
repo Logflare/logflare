@@ -1813,7 +1813,7 @@ defmodule Logflare.Backends do
 
   @doc """
   Returns true if ANY of a source's ingest queues on this node currently exceeds its limit:
-  the system default queue plus every backend in `list_dispatch_backends/1`, regardless of
+  the system default queue plus every enabled backend in `list_dispatch_backends/1`, regardless of
   `default_ingest?` flags. A consolidated backend is checked through its shared
   `{:consolidated, backend_id}` queues against
   `IngestEventQueue.max_consolidated_queue_size/0`; any other backend through its
@@ -1821,15 +1821,17 @@ defmodule Logflare.Backends do
   `cached_local_pending_buffer_full?/1` (scoped to the system default and `default_ingest?`
   backends for the HTTP 429 gate), this reads live `IngestEventQueue` sizes directly rather
   than a separately-cadenced cache, matching `QueueJanitor`'s own `get_table_size/1`-based
-  overflow check. When the source is not cached, only its explicitly linked backends are
-  checked.
+  overflow check. When the source is not cached, only its enabled, explicitly linked backends
+  are checked. Disabled backend queues can keep draining without blocking new spool work.
   """
   @spec any_ingest_queue_over_limit?(pos_integer()) :: boolean()
   def any_ingest_queue_over_limit?(source_id) when is_pos_integer(source_id) do
     queue_over_limit_for_backend?(source_id, nil) or
       source_id
       |> backends_for_queue_limit()
-      |> Enum.any?(&queue_over_limit_for_backend?(source_id, &1))
+      |> Enum.any?(fn backend ->
+        backend.enabled and queue_over_limit_for_backend?(source_id, backend)
+      end)
   end
 
   defp backends_for_queue_limit(source_id) do
