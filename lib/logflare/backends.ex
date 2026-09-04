@@ -1862,7 +1862,7 @@ defmodule Logflare.Backends do
 
   @doc """
   Returns true if ANY of a source's ingest queues on this node currently exceeds its limit:
-  the system default queue plus every backend in `list_dispatch_backends/1`, regardless of
+  the system default queue plus every enabled backend in `list_dispatch_backends/1`, regardless of
   `default_ingest?` flags. A consolidated backend is checked through its shared
   `{:consolidated, backend_id}` queues against
   `IngestEventQueue.max_consolidated_queue_size/0`; any other backend through its
@@ -1870,8 +1870,8 @@ defmodule Logflare.Backends do
   `cached_local_pending_buffer_full?/1` (scoped to the system default and `default_ingest?`
   backends for the HTTP 429 gate), this reads live `IngestEventQueue` sizes directly rather
   than a separately-cadenced cache, matching `QueueJanitor`'s own `get_table_size/1`-based
-  overflow check. When the source is not cached, only its explicitly linked backends are
-  checked.
+  overflow check. When the source is not cached, only its enabled, explicitly linked backends
+  are checked. Disabled backend queues can keep draining without blocking new spool work.
   """
   @spec any_ingest_queue_over_limit?(pos_integer()) :: boolean()
   def any_ingest_queue_over_limit?(source_id) when is_pos_integer(source_id) do
@@ -1891,7 +1891,9 @@ defmodule Logflare.Backends do
 
   defp cached_source_backlog_queue_keys(%Source{} = source) do
     with {:ok, backends} <- fetch_dispatch_backends(source) do
-      backend_queue_keys = Enum.map(backends, &ingest_queue_key(source, &1))
+      backend_queue_keys =
+        for backend <- backends, backend.enabled, do: ingest_queue_key(source, backend)
+
       {:ok, [system_default_ingest_queue_key(source) | backend_queue_keys]}
     end
   end
@@ -1899,7 +1901,10 @@ defmodule Logflare.Backends do
   defp uncached_source_backlog_queue_keys(source_id) do
     case __MODULE__.Cache.list_backends(source_id: source_id) do
       backends when is_list(backends) ->
-        backend_queue_keys = Enum.map(backends, &ingest_queue_key(%Source{id: source_id}, &1))
+        backend_queue_keys =
+          for backend <- backends,
+              backend.enabled,
+              do: ingest_queue_key(%Source{id: source_id}, backend)
 
         system_queue_keys =
           if SingleTenant.clickhouse_backend?(), do: [], else: [{source_id, nil}]
