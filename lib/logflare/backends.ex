@@ -1369,8 +1369,6 @@ defmodule Logflare.Backends do
 
   defp dispatch_to_backends(_source, _backend, []), do: :ok
 
-  defp dispatch_to_backends(_source, %Backend{enabled: false}, _log_events), do: :ok
-
   defp dispatch_to_backends(source, %Backend{} = backend, log_events) do
     dispatch_to_default_backend(source, backend, log_events)
   end
