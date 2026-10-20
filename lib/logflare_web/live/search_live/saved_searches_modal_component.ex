@@ -23,6 +23,7 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
       socket
       |> assign(source_id: source_id)
       |> assign(user: assigns.user, team_user: assigns[:team_user])
+      |> assign(team: assigns[:team])
 
     {:ok, assign_saved_searches(socket, source_changed?)}
   end
@@ -34,6 +35,7 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
 
     socket =
       with %SavedSearch{} = saved_search <- fetch_saved_search(saved_search_id),
+           true <- saved_search.source_id == source_id and saved_search.saved_by_user,
            true <-
              Sources.get_by_user_access(team_user || user, saved_search.source_id) |> is_struct(),
            {:ok, _response} <- SavedSearches.delete_by_user(saved_search) do
