@@ -1656,10 +1656,11 @@ defmodule Logflare.Endpoints do
 
   @spec get_backend_for_query(EndpointQuery.t()) ::
           {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
-  defp get_backend_for_query(%EndpointQuery{backend_id: backend_id})
+  defp get_backend_for_query(%EndpointQuery{backend_id: backend_id, user_id: user_id})
        when is_integer(backend_id) do
     case QueryContext.get_backend(backend_id) do
-      %Backend{} = backend -> {:ok, backend}
+      %Backend{user_id: ^user_id} = backend -> {:ok, backend}
+      %Backend{} -> get_shared_backend(user_id, backend_id)
       nil -> {:error, "Backend not found"}
       {:error, :database_unavailable} = error -> error
     end
@@ -1668,6 +1669,27 @@ defmodule Logflare.Endpoints do
   defp get_backend_for_query(%EndpointQuery{user_id: user_id, language: language}) do
     backend_type = unassigned_backend_type(language, EndpointQuery.default_language())
     find_backend_by_type_or_default(user_id, backend_type)
+  end
+
+  # A backend owned by someone else is usable only through team membership. This reads
+  # the database, so the common own-backend case above stays on the cache.
+  @spec get_shared_backend(user_id :: pos_integer(), backend_id :: pos_integer()) ::
+          {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
+  defp get_shared_backend(user_id, backend_id) do
+    case QueryContext.get_user(user_id) do
+      %User{} = user -> fetch_backend_by_user_access(user, backend_id)
+      nil -> {:error, "Backend not found"}
+      {:error, :database_unavailable} = error -> error
+    end
+  end
+
+  @spec fetch_backend_by_user_access(User.t(), backend_id :: pos_integer()) ::
+          {:ok, Backend.t()} | {:error, String.t()}
+  defp fetch_backend_by_user_access(user, backend_id) do
+    case Backends.get_backend_by_user_access(user, backend_id) do
+      %Backend{} = backend -> {:ok, backend}
+      nil -> {:error, "Backend not found"}
+    end
   end
 
   @spec unassigned_backend_type(
