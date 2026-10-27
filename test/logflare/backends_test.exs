@@ -2357,6 +2357,36 @@ defmodule Logflare.BackendsTest do
       assert {:ok, []} = IngestEventQueue.fetch_events({source.id, nil}, 10)
     end
 
+    test "the default-only directive keeps flagged events on the shared ClickHouse queue", %{
+      backend: backend,
+      source: source
+    } do
+      source = %{source | labels: "__LF_ONLY_DEFAULT_BACKENDS=default_only"}
+
+      linked =
+        insert(:backend,
+          type: :clickhouse,
+          user_id: source.user_id,
+          sources: [source],
+          config: %{url: "http://localhost", database: "test", port: 8123}
+        )
+
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      IngestEventQueue.upsert_tid({:consolidated, linked.id, nil})
+      IngestEventQueue.upsert_tid({source.id, nil, nil})
+
+      flagged = build(:log_event, source: source, message: "flagged", default_only: true)
+      plain = build(:log_event, source: source, message: "plain")
+
+      assert {:ok, 2} = Backends.ingest_logs([flagged, plain], source)
+
+      assert {:ok, shared} = IngestEventQueue.fetch_events({:consolidated, backend.id}, 10)
+      assert Enum.sort(Enum.map(shared, & &1.id)) == Enum.sort([flagged.id, plain.id])
+      assert {:ok, [linked_event]} = IngestEventQueue.fetch_events({:consolidated, linked.id}, 10)
+      assert linked_event.id == plain.id
+      assert {:ok, []} = IngestEventQueue.fetch_events({source.id, nil}, 10)
+    end
+
     test "checks only shared queue for overflow", %{
       backend: backend,
       source: source
