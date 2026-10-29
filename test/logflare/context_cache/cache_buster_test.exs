@@ -218,7 +218,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     assert KeyValues.Cache.lookup(user.id, "proj") == nil
     assert KeyValues.Cache.lookup(user.id, "proj", KeyValues.prepare_accessor("org")) == nil
 
-    assert Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "other", nil]}) ==
+    assert Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "other"]}) ==
              {:cached, other.value}
   end
 

@@ -44,7 +44,7 @@ defmodule Logflare.KeyValues.Cache do
   """
   @spec lookup(integer(), String.t()) :: map() | nil
   def lookup(user_id, key) do
-    cache_key = {:lookup, [user_id, key, nil]}
+    cache_key = {:lookup, [user_id, key]}
 
     Cachex.execute!(__MODULE__, &get_or_fetch(&1, cache_key, user_id, key))
     |> case do
@@ -58,8 +58,8 @@ defmodule Logflare.KeyValues.Cache do
   def lookup(user_id, key, nil), do: lookup(user_id, key)
 
   def lookup(user_id, key, {raw_path, _prepared} = accessor_path) when is_binary(raw_path) do
-    lookup(user_id, key)
-    |> KeyValues.extract_value(accessor_path)
+    whole_value = lookup(user_id, key)
+    KeyValues.extract_value(whole_value, accessor_path)
   end
 
   def lookup(_user_id, _key, other) do
@@ -72,7 +72,8 @@ defmodule Logflare.KeyValues.Cache do
          true <- KeyFilter.maybe_exists?(user_id, key) do
       Cachex.fetch(worker, cache_key, fn _key ->
         :telemetry.execute([:logflare, :key_values, :cache, :db_lookup], %{count: 1}, %{})
-        {:commit, {:cached, Repo.apply_with_replica(KeyValues, :lookup, [user_id, key])}}
+        whole_value = Repo.apply_with_replica(KeyValues, :lookup, [user_id, key])
+        {:commit, {:cached, whole_value}}
       end)
     end
   end
@@ -94,7 +95,7 @@ defmodule Logflare.KeyValues.Cache do
     __MODULE__
     |> Cachex.stream!(query)
     |> Stream.flat_map(fn
-      {:lookup, [user_id, key, nil]} -> [{user_id, key}]
+      {:lookup, [user_id, key]} -> [{user_id, key}]
       _ -> []
     end)
     |> Stream.chunk_every(@usage_touch_chunk)
@@ -137,7 +138,7 @@ defmodule Logflare.KeyValues.Cache do
     entries = if user_id, do: [{:count, user_id}], else: []
 
     if user_id && key do
-      [{:lookup, [user_id, key, nil]} | entries]
+      [{:lookup, [user_id, key]} | entries]
     else
       entries
     end

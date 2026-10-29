@@ -46,12 +46,12 @@ defmodule Logflare.ContextCache.CacheBusterWalTest do
   end
 
   test "deleting a key_values row through the real WAL stream busts its cached lookups", %{kv: kv} do
-    Cachex.put!(KeyValues.Cache, {:lookup, [kv.user_id, "proj", nil]}, {:cached, kv.value})
+    Cachex.put!(KeyValues.Cache, {:lookup, [kv.user_id, "proj"]}, {:cached, kv.value})
 
     Sandbox.unboxed_run(Repo, fn -> Repo.delete!(kv) end)
 
     TestUtils.retry_assert(fn ->
-      assert Cachex.get!(KeyValues.Cache, {:lookup, [kv.user_id, "proj", nil]}) == nil
+      assert Cachex.get!(KeyValues.Cache, {:lookup, [kv.user_id, "proj"]}) == nil
     end)
   end
 
@@ -78,14 +78,14 @@ defmodule Logflare.ContextCache.CacheBusterWalTest do
     KeyValues.KeyFilter.rebuild(0, fn _filter -> :ok end)
     on_exit(&KeyValues.KeyFilter.clear/0)
     KeyValues.KeyFilter.add(kv.user_id, "proj")
-    Cachex.put!(KeyValues.Cache, {:lookup, [kv.user_id, "proj", nil]}, {:cached, kv.value})
+    Cachex.put!(KeyValues.Cache, {:lookup, [kv.user_id, "proj"]}, {:cached, kv.value})
 
     Sandbox.unboxed_run(Repo, fn ->
       kv |> Ecto.Changeset.change(value: %{"org" => "b"}) |> Repo.update!()
     end)
 
     TestUtils.retry_assert(fn ->
-      assert Cachex.get!(KeyValues.Cache, {:lookup, [kv.user_id, "proj", nil]}) == nil
+      assert Cachex.get!(KeyValues.Cache, {:lookup, [kv.user_id, "proj"]}) == nil
     end)
 
     Sandbox.unboxed_run(Repo, fn ->
