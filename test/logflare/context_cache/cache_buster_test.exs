@@ -202,7 +202,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     on_exit(&KeyValues.KeyFilter.clear/0)
 
     assert KeyValues.Cache.lookup(user.id, "proj") == %{"org" => "a"}
-    assert KeyValues.Cache.lookup(user.id, "proj", "org") == "a"
+    assert KeyValues.Cache.lookup(user.id, "proj", KeyValues.prepare_accessor("org")) == "a"
     assert KeyValues.Cache.lookup(user.id, "other") == %{"org" => "b"}
     Repo.delete!(kv)
 
@@ -216,7 +216,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     })
 
     assert KeyValues.Cache.lookup(user.id, "proj") == nil
-    assert KeyValues.Cache.lookup(user.id, "proj", "org") == nil
+    assert KeyValues.Cache.lookup(user.id, "proj", KeyValues.prepare_accessor("org")) == nil
 
     assert Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "other", nil]}) ==
              {:cached, other.value}

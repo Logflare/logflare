@@ -33,7 +33,7 @@ defmodule Logflare.KeyValues.CacheTest do
     insert(:key_value, user: user, key: "proj1", value: value)
     KeyFilter.add(user.id, "proj1")
 
-    assert "abc" = KeyValues.Cache.lookup(user.id, "proj1", "org.id")
+    assert "abc" = KeyValues.Cache.lookup(user.id, "proj1", KeyValues.prepare_accessor("org.id"))
     cache_key = {:lookup, [user.id, "proj1", "org.id"]}
     assert {:cached, "abc"} = Cachex.get!(KeyValues.Cache, cache_key)
   end
@@ -45,7 +45,7 @@ defmodule Logflare.KeyValues.CacheTest do
     reject(&KeyValues.lookup/3)
 
     assert KeyValues.Cache.lookup(user.id, "proj1") == nil
-    assert KeyValues.Cache.lookup(user.id, "proj1", "org") == nil
+    assert KeyValues.Cache.lookup(user.id, "proj1", KeyValues.prepare_accessor("org")) == nil
     assert Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "proj1", nil]}) == nil
     assert Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "proj1", "org"]}) == nil
   end
@@ -86,7 +86,7 @@ defmodule Logflare.KeyValues.CacheTest do
     assert_received {:db_lookup, %{count: 1}}
 
     assert %{"org" => %{"id" => "abc"}} = KeyValues.Cache.lookup(user.id, "proj1")
-    assert "abc" = KeyValues.Cache.lookup(user.id, "proj1", "org.id")
+    assert "abc" = KeyValues.Cache.lookup(user.id, "proj1", KeyValues.prepare_accessor("org.id"))
     refute_received {:db_lookup, _}
   end
 
@@ -96,10 +96,21 @@ defmodule Logflare.KeyValues.CacheTest do
     KeyFilter.add(user.id, "proj1")
     assert KeyValues.Cache.lookup(user.id, "proj1") == value
 
-    for path <- [{nil, ["org", "id"]}, {123, []}, :org_id, 123, ["org", "id"], %{}] do
+    for key <- ["proj1", "missing"],
+        path <- [
+          "org.id",
+          "$.org.id",
+          "",
+          {nil, ["org", "id"]},
+          {123, []},
+          :org_id,
+          123,
+          ["org", "id"],
+          %{}
+        ] do
       assert_raise ArgumentError,
-                   "expected accessor path to be a string, nil, or a prepared accessor, got: #{inspect(path)}",
-                   fn -> KeyValues.Cache.lookup(user.id, "proj1", path) end
+                   "expected accessor path to be nil or a prepared accessor, got: #{inspect(path)}",
+                   fn -> KeyValues.Cache.lookup(user.id, key, path) end
     end
 
     assert KeyValues.Cache.lookup(user.id, "proj1") == value
@@ -117,7 +128,8 @@ defmodule Logflare.KeyValues.CacheTest do
           {"$.org.name", "Acme"},
           {"org.missing", nil}
         ] do
-      assert KeyValues.Cache.lookup(user.id, "proj1", accessor_path) == expected
+      prepared = KeyValues.prepare_accessor(accessor_path)
+      assert KeyValues.Cache.lookup(user.id, "proj1", prepared) == expected
     end
   end
 
@@ -156,8 +168,11 @@ defmodule Logflare.KeyValues.CacheTest do
     reject(&KeyValues.extract_value/2)
 
     for path <- ["org.id", "$.org.id"] do
-      assert KeyValues.Cache.lookup(user.id, "proj1", path) == "abc"
       assert KeyValues.Cache.lookup(user.id, "proj1", KeyValues.prepare_accessor(path)) == "abc"
+
+      assert_raise ArgumentError,
+                   "expected accessor path to be nil or a prepared accessor, got: #{inspect(path)}",
+                   fn -> KeyValues.Cache.lookup(user.id, "proj1", path) end
     end
 
     assert {:ok, 2} = ContextCache.bust_keys([{KeyValues, user_id: user.id, key: "proj1"}])
@@ -195,15 +210,16 @@ defmodule Logflare.KeyValues.CacheTest do
   test "busting a cached lookup and its accessor variants", %{user: user} do
     kv = insert(:key_value, user: user, key: "proj1", value: %{"org" => %{"id" => "abc"}})
     KeyFilter.add(user.id, "proj1")
+    accessor = KeyValues.prepare_accessor("org.id")
 
-    assert "abc" = KeyValues.Cache.lookup(user.id, "proj1", "org.id")
+    assert "abc" = KeyValues.Cache.lookup(user.id, "proj1", accessor)
     assert %{"org" => %{"id" => "abc"}} = KeyValues.Cache.lookup(user.id, "proj1")
 
     new_value = %{"org" => %{"id" => "xyz"}}
     kv |> Ecto.Changeset.change(value: new_value) |> Repo.update!()
     assert {:ok, _} = ContextCache.bust_keys([{KeyValues, user_id: user.id, key: "proj1"}])
 
-    assert "xyz" = KeyValues.Cache.lookup(user.id, "proj1", "org.id")
+    assert "xyz" = KeyValues.Cache.lookup(user.id, "proj1", accessor)
     assert ^new_value = KeyValues.Cache.lookup(user.id, "proj1")
   end
 
@@ -215,7 +231,7 @@ defmodule Logflare.KeyValues.CacheTest do
     setup %{user: user} do
       kv = insert(:key_value, user: user, key: "proj", value: %{"org" => "a"})
       CacheWarmer.execute(nil)
-      assert "a" = KeyValues.Cache.lookup(user.id, "proj", "org")
+      assert "a" = KeyValues.Cache.lookup(user.id, "proj", KeyValues.prepare_accessor("org"))
       [kv: kv]
     end
 
@@ -225,7 +241,7 @@ defmodule Logflare.KeyValues.CacheTest do
 
       wal_bust(user.id, "new", exists: true)
 
-      assert KeyValues.Cache.lookup(user.id, "new", "org") == "b"
+      assert KeyValues.Cache.lookup(user.id, "new", KeyValues.prepare_accessor("org")) == "b"
     end
 
     test "an update replaces the cached value", %{user: user, kv: kv} do
@@ -233,7 +249,7 @@ defmodule Logflare.KeyValues.CacheTest do
 
       wal_bust(user.id, "proj", exists: true)
 
-      assert KeyValues.Cache.lookup(user.id, "proj", "org") == "b"
+      assert KeyValues.Cache.lookup(user.id, "proj", KeyValues.prepare_accessor("org")) == "b"
       assert KeyValues.Cache.lookup(user.id, "proj") == %{"org" => "b"}
     end
 
@@ -242,7 +258,7 @@ defmodule Logflare.KeyValues.CacheTest do
 
       wal_bust(user.id, "proj", [])
 
-      assert KeyValues.Cache.lookup(user.id, "proj", "org") == nil
+      assert KeyValues.Cache.lookup(user.id, "proj", KeyValues.prepare_accessor("org")) == nil
       assert KeyValues.Cache.lookup(user.id, "proj") == nil
     end
 
@@ -252,7 +268,7 @@ defmodule Logflare.KeyValues.CacheTest do
 
       hourly_warm()
 
-      assert KeyValues.Cache.lookup(user.id, "new", "org") == "b"
+      assert KeyValues.Cache.lookup(user.id, "new", KeyValues.prepare_accessor("org")) == "b"
     end
 
     test "a missed insert is visible after a full re-warm", %{user: user} do
@@ -261,7 +277,7 @@ defmodule Logflare.KeyValues.CacheTest do
       full_rewarm()
 
       assert KeyFilter.maybe_exists?(user.id, "new")
-      assert KeyValues.Cache.lookup(user.id, "new", "org") == "b"
+      assert KeyValues.Cache.lookup(user.id, "new", KeyValues.prepare_accessor("org")) == "b"
     end
 
     test "a missed update serves the old value until the hourly warm", %{user: user, kv: kv} do
@@ -277,7 +293,7 @@ defmodule Logflare.KeyValues.CacheTest do
       Repo.delete!(kv)
       hourly_warm()
       assert KeyValues.Cache.lookup(user.id, "proj") == %{"org" => "a"}
-      assert KeyValues.Cache.lookup(user.id, "proj", "org") == "a"
+      assert KeyValues.Cache.lookup(user.id, "proj", KeyValues.prepare_accessor("org")) == "a"
 
       full_rewarm()
       reject(&KeyValues.lookup/2)
@@ -285,7 +301,7 @@ defmodule Logflare.KeyValues.CacheTest do
 
       refute KeyFilter.maybe_exists?(user.id, "proj")
       assert KeyValues.Cache.lookup(user.id, "proj") == nil
-      assert KeyValues.Cache.lookup(user.id, "proj", "org") == nil
+      assert KeyValues.Cache.lookup(user.id, "proj", KeyValues.prepare_accessor("org")) == nil
     end
 
     test "a missed delete is dropped once its value expires", %{user: user, kv: kv} do
@@ -296,7 +312,7 @@ defmodule Logflare.KeyValues.CacheTest do
       Process.sleep(5)
 
       assert KeyValues.Cache.lookup(user.id, "proj") == nil
-      assert KeyValues.Cache.lookup(user.id, "proj", "org") == nil
+      assert KeyValues.Cache.lookup(user.id, "proj", KeyValues.prepare_accessor("org")) == nil
     end
   end
 

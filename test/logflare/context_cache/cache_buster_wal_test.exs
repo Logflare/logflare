@@ -92,7 +92,7 @@ defmodule Logflare.ContextCache.CacheBusterWalTest do
     end)
 
     Sandbox.unboxed_run(Repo, fn ->
-      assert KeyValues.Cache.lookup(kv.user_id, "proj", "org") == "b"
+      assert KeyValues.Cache.lookup(kv.user_id, "proj", KeyValues.prepare_accessor("org")) == "b"
     end)
   end
 end
