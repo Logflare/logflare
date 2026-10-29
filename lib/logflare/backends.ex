@@ -1813,7 +1813,7 @@ defmodule Logflare.Backends do
   or over the limit for per-source backends.
 
   For sources with `default_ingest_backend_enabled? = true`, returns true if the system
-  default backend buffer is full or the buffer of any `default_ingest?` backend among
+  default backend buffer is full or the buffer of any enabled `default_ingest?` backend among
   `list_dispatch_backends/1` is full. That covers both explicitly linked backends flagged
   `default_ingest?` and the account default ingest backends the source receives without a
   link. A consolidated backend is checked against its shared `{:consolidated, backend_id}`
@@ -1828,8 +1828,10 @@ defmodule Logflare.Backends do
     buffer_full_for_queue?(system_default_ingest_queue_key(source)) or
       source
       |> list_dispatch_backends()
-      |> Enum.filter(& &1.default_ingest?)
-      |> Enum.any?(&buffer_full_for_queue?(ingest_queue_key(source, &1)))
+      |> Enum.any?(fn backend ->
+        backend.enabled && backend.default_ingest? &&
+          buffer_full_for_queue?(ingest_queue_key(source, backend))
+      end)
   end
 
   def cached_local_pending_buffer_full?(%Source{} = source) do
