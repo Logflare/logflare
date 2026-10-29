@@ -518,7 +518,7 @@ defmodule Logflare.Sources.Source do
               %{
                 from_path: String.split(lookup_key, "."),
                 to_path: String.split(dest_key, "."),
-                accessor_path: KeyValues.prepare_accessor(String.trim(accessor_path))
+                accessor_path: accessor_path |> String.trim() |> KeyValues.prepare_accessor()
               }
             ]
 
