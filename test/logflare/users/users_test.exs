@@ -127,7 +127,7 @@ defmodule Logflare.UsersTest do
       source: source,
       backend: backend
     } do
-      expect(Adaptor, :on_backend_deleted, fn %{id: id} ->
+      expect(Adaptor, :on_backend_deleted, fn id ->
         assert id == backend.id
         :ok
       end)
