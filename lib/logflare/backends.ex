@@ -552,10 +552,7 @@ defmodule Logflare.Backends do
 
   @spec invalidate_query_policy(Backend.t()) :: :ok
   defp invalidate_query_policy(%Backend{id: id, user_id: user_id}) do
-    keys = [
-      {__MODULE__, id},
-      {QueryContext, [backend_id: id, owner_id: user_id, keep_backend_type: true]}
-    ]
+    keys = [{QueryContext, [backend_id: id, owner_id: user_id, keep_backend_type: true]}]
 
     Repo.after_commit(fn ->
       Logflare.ContextCache.bust_keys(keys)
