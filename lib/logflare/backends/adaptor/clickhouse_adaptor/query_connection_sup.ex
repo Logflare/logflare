@@ -58,7 +58,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BackendRegistry
   alias Logflare.Cluster
-  alias Logflare.ContextCache
 
   @dynamic_sup_name __MODULE__.DynamicSupervisor
   @recycle_rpc_timeout :timer.seconds(15)
@@ -207,16 +206,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
   end
 
   @doc """
-  Busts the local backend cache and drains each of the backend's read pools on the local
-  node whose connection options differ from the saved backend.
+  Drains each of the backend's read pools on the local node whose connection options
+  differ from the saved backend.
 
   The saved backend is read from the primary database, since a read replica can still
   hold the row from before the change.
   """
   @spec refresh_backend_local(pos_integer()) :: :ok
   def refresh_backend_local(backend_id) when is_pos_integer(backend_id) do
-    ContextCache.bust_keys([{Backends, backend_id}])
-
     case lookup_managers(backend_id) do
       [] ->
         :ok

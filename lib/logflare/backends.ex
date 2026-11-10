@@ -850,9 +850,10 @@ defmodule Logflare.Backends do
   @doc """
   Applies the backend's saved state to its processes on the local node.
 
-  The node's cached entry for the backend is evicted first. Processes are compared
-  with the saved backend, not with a previous version, so applying a change more than
-  once is safe.
+  The backend is read from the primary database and cached on this node, together with
+  the backend lists of each restarted `SourceSup`, so restarted processes don't read an
+  older row from a read replica. Processes are compared with the saved backend, not
+  with a previous version, so applying a change more than once is safe.
 
   - A consolidated backend has its adaptor notified and, after
     `pipeline_swap_delay_ms/0`, its running pipelines replaced through
@@ -903,6 +904,7 @@ defmodule Logflare.Backends do
 
   @spec apply_backend_config_local(Backend.t()) :: :ok
   defp apply_backend_config_local(%Backend{} = backend) do
+    __MODULE__.Cache.put({:get_backend, [backend.id]}, backend)
     sources = Sources.list_sources(backend_id: backend.id)
     Enum.each(sources, &clear_list_backends_cache(&1.id))
     Adaptor.on_backend_config_changed(backend)
@@ -927,7 +929,19 @@ defmodule Logflare.Backends do
   defp apply_ingest_change_local(%Backend{} = backend, sources) do
     sources
     |> Enum.reject(&SourceSup.backend_child_current?(&1, backend))
-    |> Enum.each(&restart_source_sup/1)
+    |> Enum.each(fn source ->
+      cache_source_backends(source)
+      restart_source_sup(source)
+    end)
+  end
+
+  @spec cache_source_backends(Source.t()) :: :ok
+  defp cache_source_backends(%Source{id: source_id}) do
+    for filters <- [[source_id: source_id], [rules_source_id: source_id]] do
+      __MODULE__.Cache.put({:list_backends, [filters]}, list_backends(filters))
+    end
+
+    :ok
   end
 
   @doc """
