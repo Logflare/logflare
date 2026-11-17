@@ -19,9 +19,8 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
   alias Phoenix.LiveView.JS
 
   @spec update(map(), Phoenix.LiveView.Socket.t()) :: {:ok, Phoenix.LiveView.Socket.t()}
-  def update(assigns, socket) do
+  def update(%{user: user} = assigns, socket) do
     source_id = accessible_source_id(assigns, String.to_integer(assigns.params["source-id"]))
-    user = assigns[:team_user] || assigns.user
     initial_edit_id = assigns.params["edit-search-id"]
     context = {source_id, user, initial_edit_id}
 
@@ -63,7 +62,7 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
 
     socket =
       with %SavedSearch{source_id: ^source_id} = saved_search <-
-             fetch_saved_search(saved_search_id),
+             fetch_saved_search(user, saved_search_id),
            true <- Sources.get_by_user_access(team_user || user, source_id) |> is_struct(),
            {:ok, updated} <- SavedSearches.update(saved_search, params) do
         saved_searches = SavedSearches.list_by_sources([source_id])
@@ -290,19 +289,19 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
     """
   end
 
-  @spec fetch_saved_search(term()) :: SavedSearch.t() | nil
-  defp fetch_saved_search(saved_search_id) when is_binary(saved_search_id) do
+  @spec fetch_saved_search(User.t(), term()) :: SavedSearch.t() | nil
+  defp fetch_saved_search(user, saved_search_id) when is_binary(saved_search_id) do
     case Integer.parse(saved_search_id) do
-      {id, ""} when is_db_id(id) -> SavedSearches.get(id)
+      {id, ""} when is_db_id(id) -> SavedSearches.get_by_user(user, id)
       _invalid -> nil
     end
   end
 
-  defp fetch_saved_search(saved_search_id) when is_db_id(saved_search_id) do
-    SavedSearches.get(saved_search_id)
+  defp fetch_saved_search(user, saved_search_id) when is_db_id(saved_search_id) do
+    SavedSearches.get_by_user(user, saved_search_id)
   end
 
-  defp fetch_saved_search(_saved_search_id), do: nil
+  defp fetch_saved_search(_user, _saved_search_id), do: nil
 
   @spec accessible_source_id(map(), integer()) :: integer() | nil
   defp accessible_source_id(%{user: %User{admin: true}}, source_id), do: source_id
