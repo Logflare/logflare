@@ -180,7 +180,19 @@ defmodule LogflareWeb.CoreComponents do
   @doc "button"
   attr :variant, :string,
     default: nil,
-    values: [nil, "primary", "secondary", "success", "danger", "warning", "info", "light", "dark"]
+    values: [
+      nil,
+      "primary",
+      "secondary",
+      "success",
+      "danger",
+      "warning",
+      "info",
+      "light",
+      "dark",
+      "outline-secondary",
+      "outline-danger"
+    ]
 
   attr :class, :string, default: ""
   attr :disabled, :boolean, default: false
