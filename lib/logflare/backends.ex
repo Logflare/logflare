@@ -857,7 +857,8 @@ defmodule Logflare.Backends do
   - A consolidated backend has its adaptor notified and, after
     `pipeline_swap_delay_ms/0`, its running pipelines replaced through
     `Adaptor.replace_pipelines/1`. A default ingest backend with no running pipeline
-    has one started.
+    has one started. Linked sources' children left from a non-consolidated type are
+    stopped.
   - Any other backend has the `SourceSup` of each linked source restarted if it runs on
     this node, unless it already runs the backend with its saved type and config.
   - A deleted backend has its consolidated pipeline stopped and every adaptor notified.
@@ -910,6 +911,10 @@ defmodule Logflare.Backends do
 
   @spec apply_ingest_change_local(Backend.t()) :: :ok
   defp apply_ingest_change_local(%Backend{consolidated_ingest?: true} = backend) do
+    for source <- Sources.list_sources(backend_id: backend.id), source_sup_started?(source) do
+      stop_source_backend_child(source, backend.id)
+    end
+
     cond do
       ConsolidatedSup.pipeline_running?(backend) ->
         _ = replace_pipelines_after_delay(backend.id)
@@ -933,6 +938,13 @@ defmodule Logflare.Backends do
         start_source_sup(source)
       end
     end)
+  end
+
+  @spec stop_source_backend_child(Source.t(), pos_integer()) :: :ok | {:error, :not_found}
+  defp stop_source_backend_child(source, backend_id) do
+    SourceSup.stop_backend_child(source, backend_id)
+  catch
+    :exit, _reason -> {:error, :not_found}
   end
 
   @spec cache_source_backends(Source.t()) :: :ok

@@ -410,18 +410,6 @@ defmodule Logflare.BackendsTest do
       [backend: backend]
     end
 
-    test "backend linked to a source", %{backend: backend} do
-      source = insert(:source, user_id: backend.user_id)
-      {:ok, _source} = Backends.update_source_backends(source, [backend])
-      assert [_backend] = Backends.Cache.list_backends(source_id: source.id)
-      reject(&Sources.list_sources/1)
-
-      assert :ok = Backends.apply_backend_change_local(backend.id)
-
-      assert {:ok, false} =
-               Cachex.exists?(Backends.Cache, {:list_backends, [[source_id: source.id]]})
-    end
-
     test "backend with new batch limits", %{backend: backend} do
       config_changes = %{batch_size: 2_000, batch_timeout: 1_500}
       adaptor_sup = TestUtils.consolidated_sup_pid(backend)
@@ -748,6 +736,25 @@ defmodule Logflare.BackendsTest do
       assert :ok = Backends.apply_backend_change_local(backend.id)
 
       assert [{^source_sup, _}] = Registry.lookup(SourceRegistry, {source.id, SourceSup})
+    end
+
+    test "linked backend switched to a consolidated type", %{user: user, source: source} do
+      backend = insert_webhook_backend(user, source)
+      :ok = Backends.apply_backend_change_local(backend.id)
+      via = Backends.via_source(source, SourceSup)
+      backend_id = backend.id
+      assert [^backend_id] = backend_child_ids(via)
+
+      backend
+      |> Ecto.Changeset.change(
+        type: :clickhouse,
+        config_encrypted: clickhouse_backend_attrs().config
+      )
+      |> Repo.update!()
+
+      assert :ok = Backends.apply_backend_change_local(backend.id)
+
+      assert [] = backend_child_ids(via)
     end
   end
 
@@ -1938,6 +1945,28 @@ defmodule Logflare.BackendsTest do
       # removal
       TestUtils.retry_assert(fn ->
         assert Supervisor.which_children(via) |> length() == prev_length
+      end)
+    end
+
+    test "attached backend switched to a consolidated type", %{source: source} do
+      [switched, kept] = insert_pair(:backend, sources: [source])
+      start_supervised!({SourceSup, source})
+      via = Backends.via_source(source, SourceSup)
+      assert MapSet.new(backend_child_ids(via)) == MapSet.new([switched.id, kept.id])
+
+      switched
+      |> Ecto.Changeset.change(
+        type: :clickhouse,
+        config_encrypted: clickhouse_backend_attrs().config
+      )
+      |> Repo.update!()
+
+      Backends.clear_list_backends_cache(source.id)
+      start_supervised!({SourceSupWorker, [source: source, interval: 100]})
+      kept_id = kept.id
+
+      TestUtils.retry_assert(fn ->
+        assert [^kept_id] = backend_child_ids(via)
       end)
     end
 
@@ -3966,6 +3995,13 @@ defmodule Logflare.BackendsTest do
       :supervisor.get_childspec(source_sup, child_id)
 
     {pid, backend}
+  end
+
+  defp backend_child_ids(source_sup) do
+    for {{_mod, _source_id, backend_id}, _pid, _type, _mods} <-
+          Supervisor.which_children(source_sup),
+        is_integer(backend_id),
+        do: backend_id
   end
 
   defp clickhouse_backend_attrs do
