@@ -1515,9 +1515,10 @@ defmodule LogflareWeb.EndpointsControllerTest do
                  %{"match" => %{"project" => "example=v2"}, "read_cluster" => "api"}
                ])
 
-      expected_pool = ClickHouseAdaptor.connection_pool_via(backend, "api")
+      pid = self()
 
-      expect(Ch, :query, fn ^expected_pool, _statement, _params, _opts ->
+      expect(Ch, :query, fn pool, _statement, _params, _opts ->
+        send(pid, {:queried_pool, pool})
         {:ok, %Ch.Result{rows: [], columns: [], num_rows: 0, headers: []}}
       end)
 
@@ -1528,6 +1529,9 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       assert json_response(conn, 200)
       refute conn.halted
+
+      assert_received {:queried_pool, pool}
+      assert pool == ConnectionManager.get_pool_pid(backend, "api")
     end
 
     test "queries the read cluster named by the header", %{
@@ -1551,7 +1555,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       refute conn.halted
 
       assert_received {:queried_pool, pool}
-      assert pool == ClickHouseAdaptor.connection_pool_via(backend, "api")
+      assert pool == ConnectionManager.get_pool_pid(backend, "api")
       assert ConnectionManager.read_host(backend, "api") == "api-read.local"
     end
 
@@ -1573,7 +1577,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       refute conn.halted
 
       assert_received {:queried_pool, pool}
-      assert pool == ClickHouseAdaptor.connection_pool_via(backend, "dashboard_logs")
+      assert pool == ConnectionManager.get_pool_pid(backend, "dashboard_logs")
       assert ConnectionManager.read_host(backend, "dashboard_logs") == "logs-read.local"
     end
 
@@ -1597,7 +1601,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       assert json_response(conn, 200)
 
       assert_received {:queried_pool, pool}
-      assert pool == ClickHouseAdaptor.connection_pool_via(backend, "dashboard_logs")
+      assert pool == ConnectionManager.get_pool_pid(backend, "dashboard_logs")
     end
   end
 end
