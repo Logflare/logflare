@@ -158,6 +158,23 @@ Use `null` to disable the policy. Supported formats are `iso8601`, `unix_seconds
 and `unix_milliseconds`. This controls ClickHouse's filesystem cache, **not**
 Logflare's endpoint result cache: a result-cache hit does not execute ClickHouse.
 
+## Testing an Endpoint
+
+Use **Test your endpoint** to run the current SQL and parameter values before saving
+changes. For sandboxable endpoints, you can also supply a sandbox SQL or LQL query.
+Test runs bypass Logflare's endpoint result cache.
+
+After a successful PostgreSQL or ClickHouse test, select **Query plan** to load an
+EXPLAIN plan on demand. The plan uses the test query and parameters. ClickHouse
+plans retain the effective read-cluster route and enforce the selected query class,
+endpoint resource limits, and filesystem-cache settings. Loading a plan runs a
+separate EXPLAIN statement; it does not replace the displayed query results.
+
+For BigQuery, select **Execution details** to inspect the completed test job's
+statistics, execution stages, and timeline when available. Details are loaded only
+when you select the tab. If a plan or job-details request fails, the test results
+remain available in **Results**.
+
 ## HTTP Response
 
 The result of the query will be returned on the `result` key of the response payload.

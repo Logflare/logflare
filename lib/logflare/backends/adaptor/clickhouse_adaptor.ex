@@ -276,10 +276,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
          {:ok, %QueryResult{rows: rows}} <-
            execute_query_with_params(
              backend,
-             "EXPLAIN PLAN indexes = 1 " <> limited_query,
+             limited_query,
              declared_params,
              input_params,
-             opts
+             Keyword.put(opts, :explain_query, true)
            ) do
       {:ok, Enum.map_join(rows, "\n", fn %{"explain" => line} -> line end)}
     else
@@ -839,6 +839,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     label = resolve_read_cluster_label(backend, requested)
 
     with {:ok, statement} <- prepare_query_result(backend, statement, opts) do
+      statement =
+        if Keyword.get(opts, :explain_query, false),
+          do: "EXPLAIN PLAN indexes = 1 " <> statement,
+          else: statement
+
       warn_on_unconfigured_read_cluster(backend, requested, label)
       headers = Keyword.get(opts, :headers, [])
 

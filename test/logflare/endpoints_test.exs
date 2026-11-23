@@ -1551,6 +1551,49 @@ defmodule Logflare.EndpointsTest do
   end
 
   describe "query plans" do
+    test "ClickHouse plans retain the effective read-cluster override" do
+      {source, original} = setup_clickhouse_test()
+
+      endpoint =
+        insert(:endpoint,
+          user: source.user,
+          backend: original,
+          language: :ch_sql,
+          query: "SELECT 1 AS value"
+        )
+
+      assert {:ok, backend} =
+               Backends.configure_read_cluster_overrides(source.user, original, [
+                 %{"match" => %{"endpoint_id" => endpoint.id}, "read_cluster" => "quarantine"}
+               ])
+
+      start_supervised!({ClickHouseAdaptor, backend})
+      test_pid = self()
+
+      stub(Ch, :query, fn pool, sql, params, opts ->
+        send(test_pid, {:clickhouse_query, sql})
+        Mimic.call_original(Ch, :query, [pool, sql, params, opts])
+      end)
+
+      assert {:ok, %{rows: [%{"value" => 1}], query_plan_request: request}} =
+               Endpoints.run_query(endpoint, %{},
+                 read_cluster: "default",
+                 prepare_query_plan: true
+               )
+
+      assert request.opts[:read_cluster] == "quarantine"
+      assert_received {:clickhouse_query, query}
+      assert query =~ "max_threads = 2"
+      assert query =~ "priority = 20"
+
+      assert {:ok, plan} = Endpoints.explain_query(request)
+      assert is_binary(plan) and plan != ""
+      assert_received {:clickhouse_query, explain_query}
+      assert String.starts_with?(explain_query, "EXPLAIN PLAN indexes = 1 ")
+      assert explain_query =~ "max_threads = 2"
+      assert explain_query =~ "priority = 20"
+    end
+
     test "ClickHouse plans use endpoint parameters and are not truncated by the row limit" do
       {source, backend} = setup_clickhouse_test()
       start_supervised!({ClickHouseAdaptor, backend})

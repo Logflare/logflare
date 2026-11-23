@@ -8,7 +8,6 @@ defmodule LogflareWeb.EndpointsLiveTest do
 
   alias GoogleApi.BigQuery.V2.Model
   alias Logflare.Backends.Adaptor.QueryResult
-  alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
   alias Logflare.Repo
 
