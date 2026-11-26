@@ -458,7 +458,7 @@ defmodule Logflare.BackendsTest do
                })
 
       TestUtils.retry_assert(fn ->
-        refute ConnectionManager.pool_active?(backend)
+        assert %{nil => 5} == TestUtils.clickhouse_read_pool_sizes(backend)
       end)
 
       Backends.ConsolidatedSup.stop_pipeline(updated)
