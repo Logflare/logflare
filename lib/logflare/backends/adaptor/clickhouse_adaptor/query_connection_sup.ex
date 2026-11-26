@@ -39,8 +39,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
   `recycle_backend/1` triggers an immediate connection recycle of a backend's read pool
   on every node in the cluster. Useful after scaling an upstream ClickHouse service.
 
-  `refresh_backend/1` drains, on every node, a backend's read pools whose connection
-  options changed, so new queries run on pools with the current backend configuration.
+  `refresh_backend/1` replaces, on every node, a backend's read pools whose connection
+  options differ from the saved backend, and drains the replaced ones.
 
   `terminate_backend_local/1` terminates a backend's read `ConnectionManager` on the
   local node, e.g. after a backend is deleted.
@@ -53,7 +53,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
   require Ex2ms
   require Logger
 
-  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BackendRegistry
@@ -187,8 +186,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
   end
 
   @doc """
-  Drains, on every node, the backend's read pools whose connection options differ
-  from the saved backend. Each node starts new pools on its next query.
+  Replaces, on every node, the backend's read pools whose connection options differ
+  from the saved backend.
 
   Returns without waiting for the nodes to finish. See
   `ConnectionManager.refresh_pool/2`.
@@ -206,27 +205,19 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
   end
 
   @doc """
-  Drains each of the backend's read pools on the local node whose connection options
-  differ from the saved backend.
-
-  The saved backend is read from the primary database, since a read replica can still
-  hold the row from before the change.
+  Replaces each of the backend's read pools on the local node whose connection options
+  differ from the saved backend, as `ConnectionManager.refresh_pool/2` does.
   """
   @spec refresh_backend_local(pos_integer()) :: :ok
   def refresh_backend_local(backend_id) when is_pos_integer(backend_id) do
-    case lookup_managers(backend_id) do
-      [] ->
-        :ok
-
-      manager_pids ->
-        backend = Backends.get_backend(backend_id)
-        Enum.each(manager_pids, &safe_refresh(&1, backend))
-    end
+    backend_id
+    |> lookup_managers()
+    |> Enum.each(&safe_refresh/1)
   end
 
-  @spec safe_refresh(pid(), Backend.t() | nil) :: :ok
-  defp safe_refresh(manager_pid, backend) do
-    ConnectionManager.refresh_manager_pool(manager_pid, backend)
+  @spec safe_refresh(pid()) :: :ok
+  defp safe_refresh(manager_pid) do
+    ConnectionManager.refresh_manager_pool(manager_pid)
   catch
     :exit, _reason -> :ok
   end

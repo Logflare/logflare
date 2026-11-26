@@ -545,7 +545,7 @@ defmodule Logflare.BackendsTest do
 
       assert :ok = Backends.apply_backend_change_local(backend.id)
 
-      refute ConnectionManager.pool_active?(backend)
+      assert %{nil => 2} == TestUtils.read_pool_sizes(backend)
     end
 
     test "backend saved with a new read pool size while the read replica lags", %{
@@ -605,7 +605,7 @@ defmodule Logflare.BackendsTest do
     test "update_backend/2 with a new read pool size", %{backend: backend} do
       {:ok, _updated} = Backends.update_backend(backend, %{config: %{read_pool_size: 2}})
 
-      TestUtils.retry_assert(fn -> refute ConnectionManager.pool_active?(backend) end)
+      assert %{nil => 2} == TestUtils.read_pool_sizes(backend)
     end
 
     for {scenario, attrs} <- [
