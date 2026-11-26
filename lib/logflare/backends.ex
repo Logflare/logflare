@@ -240,16 +240,18 @@ defmodule Logflare.Backends do
       |> Backend.changeset(attrs)
       |> Repo.insert()
 
-    with {:ok, updated} <- backend do
-      QueryContext.invalidate_backend(updated)
-      backend = Repo.preload(updated, :sources)
-      Enum.each(backend.sources, &restart_source_sup(&1))
+    with {:ok, created} <- backend do
+      QueryContext.invalidate_backend(created)
 
-      if updated.default_ingest?, do: default_ingest_flag_changed(updated)
+      Repo.after_commit(fn ->
+        :ok = apply_backend_change_local(created.id)
+        created |> typecast_config_string_map_to_atom_map() |> maybe_start_consolidated_pipeline()
+        Cluster.Utils.rpc_multicast_peers(__MODULE__, :apply_backend_change_local, [created.id])
+      end)
 
-      maybe_start_consolidated_pipeline(updated)
+      if created.default_ingest?, do: default_ingest_flag_changed(created)
 
-      {:ok, typecast_config_string_map_to_atom_map(updated)}
+      {:ok, typecast_config_string_map_to_atom_map(created)}
     end
   end
 

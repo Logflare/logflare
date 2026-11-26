@@ -114,10 +114,29 @@ defmodule Logflare.BackendsTest do
         }
       }
 
-      assert {:ok, backend} = Backends.create_backend(user, attrs)
+      test_pid = self()
+      stub(Adaptor, :replace_pipelines, fn backend -> send(test_pid, {:replaced, backend.id}) end)
+
+      assert {:ok, %{id: backend_id} = backend} = Backends.create_backend(user, attrs)
       assert Backends.ConsolidatedSup.pipeline_running?(backend)
+      refute_received {:replaced, ^backend_id}
 
       Backends.ConsolidatedSup.stop_pipeline(backend)
+    end
+
+    test "create_backend/2 with a default ingest backend while the read replica lags", %{
+      user: user
+    } do
+      stub(ContextCache, :apply_fun, &apply_fun_without_new_backends/3)
+      attrs = Map.put(clickhouse_backend_attrs(), :default_ingest?, true)
+
+      assert {:ok, %Backend{id: backend_id} = backend} = Backends.create_backend(user, attrs)
+      on_exit(fn -> Backends.ConsolidatedSup.stop_pipeline(backend_id) end)
+
+      assert %Backend{id: ^backend_id, default_ingest?: true} =
+               Backends.Cache.get_backend(backend_id)
+
+      assert Backends.ConsolidatedSup.pipeline_running?(backend)
     end
 
     test "create_backend/2 does not start pipeline for non-consolidated backend", %{user: user} do
@@ -130,6 +149,20 @@ defmodule Logflare.BackendsTest do
       assert {:ok, backend} = Backends.create_backend(user, attrs)
 
       refute Backends.ConsolidatedSup.pipeline_running?(backend)
+    end
+
+    test "create_backend/2 with other nodes in the cluster", %{user: user} do
+      test_pid = self()
+
+      stub(ClusterUtils, :rpc_multicast_peers, fn mod, fun, args ->
+        send(test_pid, {:multicast_peers, {mod, fun, args}})
+        :ok
+      end)
+
+      attrs = %{type: :webhook, name: "Test Webhook", config: %{url: "https://example.com"}}
+      assert {:ok, %Backend{id: backend_id}} = Backends.create_backend(user, attrs)
+
+      assert_received {:multicast_peers, {Backends, :apply_backend_change_local, [^backend_id]}}
     end
 
     test "delete_backend/1 stops consolidated pipeline", %{user: user} do
@@ -3972,6 +4005,14 @@ defmodule Logflare.BackendsTest do
       _fresh -> Mimic.call_original(ContextCache, :apply_fun, [context, fun, args])
     end
   end
+
+  defp apply_fun_without_new_backends(Backends, fun, [_backend_id] = args)
+       when fun in [:get_backend, {:get_backend, 1}] do
+    ContextCache.cache_name(Backends).fetch({:get_backend, args}, fn -> nil end)
+  end
+
+  defp apply_fun_without_new_backends(context, fun, args),
+    do: Mimic.call_original(ContextCache, :apply_fun, [context, fun, args])
 
   defp fun_name({name, _arity}), do: name
   defp fun_name(name), do: name
