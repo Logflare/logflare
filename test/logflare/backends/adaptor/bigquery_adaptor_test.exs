@@ -5,10 +5,13 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
   import Ecto.Query
 
   alias GoogleApi.BigQuery.V2.Api.Jobs, as: BqJobs
+  alias GoogleApi.BigQuery.V2.Model.GetQueryResultsResponse
   alias Logflare.Backends.Backend
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Backends.Adaptor.PageToken
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
+  alias Logflare.Endpoints.EndpointQuery
 
   # Characters illegal in a BigQuery dataset identifier: SQL delimiters,
   # identifier-quoting characters, whitespace, and shell metacharacters.
@@ -20,6 +23,11 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
             suffix <- string(:alphanumeric) do
       prefix <> <<bad_char>> <> suffix
     end
+  end
+
+  defp get_query_results_response(rows) do
+    response = TestUtils.gen_bq_response(rows)
+    struct(GetQueryResultsResponse, Map.from_struct(response))
   end
 
   describe "validate_config/1" do
@@ -545,6 +553,75 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       )
 
       assert_received {:timeouts, 25_000, 25_000}
+    end
+  end
+
+  describe "execute_query/3 pagination" do
+    setup do
+      insert(:plan, name: "Free", type: "standard")
+      user = insert(:user, bigquery_dataset_id: "test_dataset")
+      backend = %Backend{user_id: user.id, config: %{}}
+
+      [user: user, backend: backend]
+    end
+
+    test "page_size overrides the endpoint max_limit and scopes the token to the endpoint", %{
+      backend: backend
+    } do
+      expect(BqJobs, :bigquery_jobs_query, fn _conn, _proj_id, opts ->
+        assert opts[:body].maxResults == 10
+        {:ok, %{TestUtils.gen_bq_response([%{"a" => "1"}]) | pageToken: "bq-token"}}
+      end)
+
+      assert {:ok, %QueryResult{next_page_token: token}} =
+               BigQueryAdaptor.execute_query(
+                 backend,
+                 {"select 1", [], %{}, %EndpointQuery{id: 1, max_limit: 1_000}},
+                 page_size: 10
+               )
+
+      assert {:ok, %{"page_token" => "bq-token"}} = PageToken.decode({:endpoint, 1}, token)
+      assert {:error, :invalid_page_token} = PageToken.decode({:endpoint, 2}, token)
+    end
+
+    test "fetches the next page from the job without running the query again", %{
+      backend: backend
+    } do
+      pid = self()
+
+      expect(BqJobs, :bigquery_jobs_query, fn _conn, proj_id, opts ->
+        assert %{maxResults: 1, jobCreationMode: "JOB_CREATION_REQUIRED"} = opts[:body]
+        send(pid, {:query, proj_id, opts[:body].location})
+        {:ok, %{TestUtils.gen_bq_response([%{"a" => "1"}]) | pageToken: "bq-token"}}
+      end)
+
+      expect(BqJobs, :bigquery_jobs_get_query_results, fn _conn, proj_id, job_id, params ->
+        send(pid, {:get_query_results, proj_id, job_id, params})
+        {:ok, get_query_results_response([%{"a" => "2"}])}
+      end)
+
+      {:ok, %QueryResult{next_page_token: token}} =
+        BigQueryAdaptor.execute_query(backend, "select 1", page_size: 1)
+
+      reject(BqJobs, :bigquery_jobs_query, 3)
+
+      assert {:ok, %QueryResult{rows: [%{"a" => "2"}], next_page_token: nil}} =
+               BigQueryAdaptor.execute_query(backend, "select 1", page_size: 1, page_token: token)
+
+      assert_received {:query, proj_id, location}
+      assert_received {:get_query_results, ^proj_id, "job_eoaOXgp9U0VFOPiOHbX6fIT3z3KU", params}
+      assert params[:pageToken] == "bq-token"
+      assert params[:maxResults] == 1
+      assert params[:location] == location
+    end
+
+    test "rejects a page_token issued for another resource", %{backend: backend} do
+      token = PageToken.encode({:endpoint, 1}, %{"job_id" => "j", "page_token" => "bq-token"})
+
+      reject(BqJobs, :bigquery_jobs_get_query_results, 4)
+
+      assert {:error, %QueryError{kind: :invalid_query}} =
+               BigQueryAdaptor.execute_query(backend, "select 1", page_size: 1, page_token: token)
     end
   end
 
