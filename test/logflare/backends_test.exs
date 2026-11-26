@@ -7,6 +7,7 @@ defmodule Logflare.BackendsTest do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
@@ -394,6 +395,39 @@ defmodule Logflare.BackendsTest do
 
     test "replace_pipelines_with_latest/1 is a no-op for a deleted backend" do
       assert :ok = Backends.replace_pipelines_with_latest(-1)
+    end
+
+    for {supervisor, restarted} <- [
+          {"adaptor supervisor", ClickHouseAdaptor},
+          {"ingest pipeline supervisor", ClickHousePipeline}
+        ],
+        {database, {batch_size, batch_timeout}} <- [
+          reachable: {3_000, 2_500},
+          unreachable: {2_000, 1_500}
+        ] do
+      @tag :capture_log
+      test "#{supervisor} restarted after a batch limits save, database #{database}", %{
+        user: user
+      } do
+        config =
+          Map.merge(clickhouse_backend_attrs().config, %{batch_size: 2_000, batch_timeout: 1_500})
+
+        assert {:ok, backend} =
+                 Backends.create_backend(user, %{clickhouse_backend_attrs() | config: config})
+
+        on_exit(fn -> Backends.ConsolidatedSup.stop_pipeline(backend.id) end)
+        save_backend_config!(backend, %{batch_size: 3_000, batch_timeout: 2_500})
+        stub_database(unquote(database))
+
+        backend
+        |> Backends.via_backend(unquote(restarted))
+        |> crash_and_await_restart()
+
+        TestUtils.retry_assert(fn ->
+          assert %{batch_size: unquote(batch_size), batch_timeout: unquote(batch_timeout)} =
+                   TestUtils.clickhouse_batcher_state(backend)
+        end)
+      end
     end
 
     test "update_backend/2 restarts the consolidated pipeline when other config changes", %{
@@ -3637,6 +3671,26 @@ defmodule Logflare.BackendsTest do
         call_original(SourceSup, :child_spec, [received_source])
         | start: {Function, :identity, [{:error, :boom}]}
       }
+    end)
+  end
+
+  defp crash_and_await_restart(name) do
+    pid = GenServer.whereis(name)
+    :ok = :sys.terminate(pid, :simulated_crash)
+
+    TestUtils.retry_assert(fn ->
+      assert restarted = GenServer.whereis(name)
+      refute restarted == pid
+    end)
+  end
+
+  defp stub_database(:reachable), do: :ok
+
+  defp stub_database(:unreachable) do
+    stub(Backends.Cache, :get_backend, fn _backend_id -> {:error, :database_unavailable} end)
+
+    stub(Backends, :read_backend_from_primary, fn _backend_id ->
+      {:error, %DBConnection.ConnectionError{message: "connection not available"}}
     end)
   end
 

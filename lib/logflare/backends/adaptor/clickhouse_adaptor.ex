@@ -42,12 +42,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias Logflare.LogEvent.TypeDetection
   alias Logflare.Sources.Source
   alias Logflare.Sql.DialectTransformer.ClickHouse, as: ClickHouseSqlTransformer
+  alias Logflare.Utils.Tasks
   alias Mint.Types, as: MintTypes
 
   @min_pipelines 1
   @resolve_interval 10_000
   @scaling_threshold 15_000
   @pipeline_shutdown_ms 30_000
+  @backend_lookup_timeout_ms 2_000
   @min_batch_size 1_000
   @min_batch_timeout_ms 1_000
   @max_batch_timeout_ms 30_000
@@ -1451,7 +1453,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
             DynamicPipeline,
             name: Backends.via_backend(backend, Pipeline),
             pipeline: Pipeline,
-            pipeline_args: [backend: backend],
+            pipeline_args: fn -> pipeline_args(backend) end,
             min_pipelines: @min_pipelines,
             max_pipelines: 1,
             initial_count: @min_pipelines,
@@ -1466,6 +1468,42 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
         ]
 
     Supervisor.init(children, strategy: :one_for_one)
+  end
+
+  defp pipeline_args(%Backend{id: backend_id} = last_known) do
+    case Tasks.run_within(fn -> lookup_backend(backend_id) end, @backend_lookup_timeout_ms) do
+      {:ok, {:ok, %Backend{} = backend}} ->
+        [backend: backend]
+
+      {:ok, {:ok, nil}} ->
+        nil
+
+      failure ->
+        Logger.error("ClickHouse backend lookup failed, starting with the last known config",
+          backend_id: backend_id,
+          error_string: inspect(failure)
+        )
+
+        [backend: last_known]
+    end
+  end
+
+  defp lookup_backend(backend_id) do
+    Backends.Cache.get_backend(backend_id)
+  catch
+    _kind, _reason -> Backends.read_backend_from_primary(backend_id)
+  else
+    %Backend{} = backend ->
+      {:ok, backend}
+
+    nil ->
+      with {:ok, %Backend{} = backend} <- Backends.read_backend_from_primary(backend_id) do
+        Backends.Cache.update_backend(backend)
+        {:ok, backend}
+      end
+
+    {:error, :database_unavailable} ->
+      Backends.read_backend_from_primary(backend_id)
   end
 
   # produce fewer, larger batches for ClickHouse efficiency
