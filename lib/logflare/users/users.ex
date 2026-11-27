@@ -345,8 +345,6 @@ defmodule Logflare.Users do
   end
 
   def delete_user(user) do
-    Supervisor.delete_all_user_sources(user)
-
     case user |> delete_user_and_backends() |> invalidate_query_context() do
       {:ok, _user} = response ->
         BigQuery.delete_dataset(user)
@@ -361,7 +359,12 @@ defmodule Logflare.Users do
   defp delete_user_and_backends(user) do
     Repo.transact(fn ->
       Backends.delete_user_backends(user)
-      Repo.delete(user)
+      tokens = user |> Ecto.assoc(:sources) |> select([s], s.token) |> Repo.all()
+
+      with {:ok, deleted} <- Repo.delete(user) do
+        Repo.after_commit(fn -> Enum.each(tokens, &Supervisor.stop_source/1) end)
+        {:ok, deleted}
+      end
     end)
   end
 
