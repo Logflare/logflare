@@ -67,7 +67,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
     state = %{
       backend_id: backend_id,
       backend: nil,
-      provisioned: nil,
+      provisioned_hash: nil,
       retry_ms: initial_retry_ms(),
       retry_ref: nil
     }
@@ -80,7 +80,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
   def handle_continue(:load_backend, %{backend_id: backend_id} = state) do
     case Backends.read_backend_from_primary(backend_id) do
       {:ok, %Backend{} = backend} ->
-        maybe_provision(connection_config(backend), backend, state)
+        maybe_provision(connection_hash(backend), backend, state)
 
       {:ok, nil} ->
         {:stop, :normal, state}
@@ -100,7 +100,13 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
   def handle_continue(:provision_tables, %{backend: backend} = state) do
     case ClickHouseAdaptor.provision_ingest_tables(backend) do
       :ok ->
-        state = %{state | provisioned: connection_config(backend), retry_ms: initial_retry_ms()}
+        state = %{
+          state
+          | backend: nil,
+            provisioned_hash: connection_hash(backend),
+            retry_ms: initial_retry_ms()
+        }
+
         {:noreply, state, :hibernate}
 
       {:error, reason} ->
@@ -124,12 +130,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
 
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
 
-  @spec maybe_provision(map(), Backend.t(), map()) ::
+  @spec maybe_provision(integer(), Backend.t(), map()) ::
           {:noreply, map(), :hibernate | {:continue, :test_connection}}
-  defp maybe_provision(provisioned, _backend, %{provisioned: provisioned} = state),
+  defp maybe_provision(hash, _backend, %{provisioned_hash: hash} = state),
     do: {:noreply, state, :hibernate}
 
-  defp maybe_provision(_connection_config, backend, state),
+  defp maybe_provision(_hash, backend, state),
     do: {:noreply, %{state | backend: backend}, {:continue, :test_connection}}
 
   @spec schedule_retry(String.t(), term(), map()) :: {:noreply, map()}
@@ -147,13 +153,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
     {:noreply,
      %{
        state
-       | provisioned: nil,
+       | provisioned_hash: nil,
          retry_ms: min(retry_ms * 2, max_retry_ms()),
          retry_ref: retry_ref
      }}
   end
 
-  defp connection_config(%Backend{config: config}), do: Map.take(config, @connection_config_keys)
+  defp connection_hash(%Backend{config: config}),
+    do: config |> Map.take(@connection_config_keys) |> :erlang.phash2()
 
   @spec config_host(Backend.t() | nil) :: String.t() | nil
   defp config_host(%Backend{config: %{url: url}}) when is_binary(url), do: URI.parse(url).host
