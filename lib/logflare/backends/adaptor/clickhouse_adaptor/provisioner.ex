@@ -23,7 +23,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Backend
-  alias Logflare.Repo
 
   @connection_config_keys [:url, :port, :database, :username, :password]
   @initial_retry_ms :timer.seconds(1)
@@ -79,7 +78,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
   @doc false
   @impl GenServer
   def handle_continue(:load_backend, %{backend_id: backend_id} = state) do
-    case fetch_backend(backend_id) do
+    case Backends.read_backend_from_primary(backend_id) do
       {:ok, %Backend{} = backend} ->
         maybe_provision(connection_config(backend), backend, state)
 
@@ -124,13 +123,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
   def handle_info({:retry, _stale_ref}, state), do: {:noreply, state}
 
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
-
-  @spec fetch_backend(pos_integer()) :: {:ok, Backend.t() | nil} | {:error, Exception.t()}
-  defp fetch_backend(backend_id) do
-    {:ok, Repo.with_primary(fn -> Backends.get_backend(backend_id) end)}
-  rescue
-    error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
-  end
 
   @spec maybe_provision(map(), Backend.t(), map()) ::
           {:noreply, map(), :hibernate | {:continue, :test_connection}}

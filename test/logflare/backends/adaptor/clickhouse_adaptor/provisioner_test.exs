@@ -101,15 +101,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ProvisionerTest do
 
     @tag capture_log: true
     test "a backend lookup failing once", %{backend: backend} do
-      warm_backend_cache(backend)
       failures = :counters.new(1, [])
 
-      stub(Backends, :get_backend, fn backend_id ->
+      stub(Backends, :read_backend_from_primary, fn backend_id ->
         if :counters.get(failures, 1) == 0 do
           :counters.add(failures, 1, 1)
-          raise DBConnection.ConnectionError, "connection not available"
+          {:error, %DBConnection.ConnectionError{message: "connection not available"}}
         else
-          Mimic.call_original(Backends, :get_backend, [backend_id])
+          Mimic.call_original(Backends, :read_backend_from_primary, [backend_id])
         end
       end)
 

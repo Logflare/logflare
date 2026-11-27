@@ -635,6 +635,22 @@ defmodule Logflare.Backends do
   end
 
   @doc """
+  Retrieves a Backend by id from the primary database, so the result reflects every
+  committed change.
+
+  Returns an error instead of raising when the database can't be reached or the query
+  fails.
+  """
+  @spec read_backend_from_primary(integer()) ::
+          {:ok, Backend.t() | nil}
+          | {:error, DBConnection.ConnectionError.t() | Postgrex.Error.t()}
+  def read_backend_from_primary(id) do
+    {:ok, Repo.with_primary(fn -> get_backend(id) end)}
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
+  end
+
+  @doc """
   Retrieves a Backend by id.
   """
   @spec fetch_backend_by(keyword()) :: {:ok, Backend.t()} | {:error, :not_found}
