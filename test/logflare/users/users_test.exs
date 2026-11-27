@@ -8,6 +8,7 @@ defmodule Logflare.UsersTest do
   alias Logflare.Mailer
   alias Logflare.Sources
   alias Logflare.Sources.Source
+  alias Logflare.Sources.Source.Supervisor, as: SourceSupervisor
   alias Logflare.User
   alias Logflare.Users
 
@@ -174,6 +175,33 @@ defmodule Logflare.UsersTest do
 
       assert backend_id == backend.id
       assert source_backend_links(backend.id) == 1
+    end
+  end
+
+  describe "delete_user/1 source supervisors" do
+    setup do
+      stub(
+        GoogleApi.CloudResourceManager.V1.Api.Projects,
+        :cloudresourcemanager_projects_set_iam_policy,
+        fn _, _project_number, [body: _body] -> {:ok, %Tesla.Env{status: 200, body: ""}} end
+      )
+
+      :ok
+    end
+
+    test "stops them once the user is deleted", %{user: user, source: source} do
+      token = source.token
+      expect(SourceSupervisor, :stop_source, fn ^token -> {:ok, token} end)
+
+      assert {:ok, _} = Users.delete_user(user)
+    end
+
+    test "keeps them when the user cannot be deleted", %{user: user} do
+      changeset = Ecto.Changeset.change(user)
+      stub(Logflare.Repo, :delete, fn %User{} -> {:error, changeset} end)
+      reject(&SourceSupervisor.stop_source/1)
+
+      assert {:error, ^changeset} = Users.delete_user(user)
     end
   end
 
