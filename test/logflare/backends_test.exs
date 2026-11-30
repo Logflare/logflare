@@ -1691,6 +1691,11 @@ defmodule Logflare.BackendsTest do
       assert {:ok, disabled_backend} = Backends.update_backend(backend, %{enabled: false})
       assert {:ok, ^source_sup_pid} = Backends.lookup(SourceSup, source)
 
+      assert {:ok, %{enabled: false}} =
+               Backends.update_backend(backend, %{"enabled" => false})
+
+      assert {:ok, ^source_sup_pid} = Backends.lookup(SourceSup, source)
+
       assert {:ok, _enabled_backend} =
                Backends.update_backend(disabled_backend, %{
                  enabled: true,

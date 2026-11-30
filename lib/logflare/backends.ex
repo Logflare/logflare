@@ -464,9 +464,13 @@ defmodule Logflare.Backends do
       |> Backend.changeset(attrs, opts)
       |> maybe_put_backend_alerts(attrs, alerts_modified?)
 
+    unchanged_toggle? =
+      changeset.changes == %{} and Map.has_key?(changeset.params, "enabled") and
+        not Map.has_key?(changeset.params, "config")
+
     enabled_only? =
-      Map.has_key?(changeset.changes, :enabled) and map_size(changeset.changes) == 1 and
-        not Map.has_key?(attrs, :default_ingest?) and not Map.has_key?(attrs, "default_ingest?")
+      (Map.keys(changeset.changes) == [:enabled] or unchanged_toggle?) and
+        not Map.has_key?(changeset.params, "default_ingest?")
 
     with {:ok, updated} <- Repo.update(changeset), do: {:ok, {current, updated, enabled_only?}}
   end

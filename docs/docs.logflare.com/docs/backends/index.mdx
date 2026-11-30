@@ -10,7 +10,9 @@ Logflare's multi-backend capabilities allows 3rd party services and other data s
 Multi-backend support is a private alpha feature. Contact us if you wish to preview these features.
 :::
 
-When there are multiple attached backends, the Logflare service will always insert into the managed BigQuery (or a configured BYOB), as well as any other attached backends to that source.
+When there are multiple attached backends, the Logflare service inserts into managed BigQuery (or a configured BYOB) and the source's enabled attached backends.
+
+Use **Disable** on a backend's page to pause new deliveries after the change propagates. Queued events can still be delivered. Use **Enable** to resume deliveries. In the API, set `enabled` to `false` or `true`. Repeating a request that only sets `enabled` to its current value leaves pipelines running.
 
 As such, a backend can be attached to multiple sources, and the underlying data storage mechanisms will be automatically managed by Logflare. Details for each are further explained in the documentation for each backend.
 
