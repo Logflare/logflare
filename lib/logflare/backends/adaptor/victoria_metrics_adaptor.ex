@@ -182,10 +182,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     headers =
       case Map.fetch(changeset.params, "headers") do
         {:ok, submitted} when is_map(submitted) ->
-          for {key, value} <- submitted,
-              value != @redacted_value,
-              into: %{},
-              do: {Headers.normalize_key(key), value}
+          for {key, value} <- submitted, value != @redacted_value, into: %{} do
+            {Headers.normalize_key(key), value}
+          end
 
         {:ok, nil} ->
           nil
@@ -194,10 +193,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
           stored =
             Map.get(existing_config, :headers) || Map.get(existing_config, "headers") || %{}
 
-          for {key, value} <- stored,
-              not Headers.sensitive?(key),
-              into: %{},
-              do: {Headers.normalize_key(key), value}
+          for {key, value} <- stored, not Headers.sensitive?(key), into: %{} do
+            {Headers.normalize_key(key), value}
+          end
       end
 
     changeset
