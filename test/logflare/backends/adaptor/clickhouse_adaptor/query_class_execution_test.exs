@@ -530,10 +530,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
              }
     end)
 
-    assert {:error, %QueryError{}} =
-             ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1", [],
-               enforced_clickhouse_settings: %{"max_memory_usage" => 20_000_000}
-             )
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert {:error, %QueryError{}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1", [],
+                 enforced_clickhouse_settings: %{"max_memory_usage" => 20_000_000}
+               )
+    end)
 
     assert {:ok, backend} =
              Backends.update_backend(backend, %{config: %{query_user: nil, query_password: nil}})

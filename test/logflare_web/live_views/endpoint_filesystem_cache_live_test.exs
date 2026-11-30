@@ -384,6 +384,7 @@ defmodule LogflareWeb.EndpointFilesystemCacheLiveTest do
     end
   end
 
+  @tag capture_log: true
   test "policy errors remain actionable in the editor and sandbox test panel", context do
     assert {:ok, endpoint} =
              Endpoints.update_query(
@@ -423,6 +424,7 @@ defmodule LogflareWeb.EndpointFilesystemCacheLiveTest do
     refute render(view) =~ "Please verify your query syntax."
   end
 
+  @tag capture_log: true
   test "shared error formatting preserves policy messages and context-specific fallbacks",
        context do
     endpoint =

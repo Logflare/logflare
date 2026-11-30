@@ -181,6 +181,7 @@ defmodule Logflare.BackendsTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
     end
 
+    @tag capture_log: true
     test "delete_user_backends/1 runs every backend's hooks when one raises", %{user: user} do
       [first, second] = insert_pair(:backend, user: user)
       test_pid = self()
