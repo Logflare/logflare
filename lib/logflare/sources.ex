@@ -428,9 +428,8 @@ defmodule Logflare.Sources do
     end
   end
 
-  def delete_source(source) do
-    Repo.delete(source)
-  end
+  @spec delete_source(Source.t()) :: {:ok, Source.t()} | {:error, Ecto.Changeset.t()}
+  def delete_source(%Source{} = source), do: Repo.delete(source)
 
   def node_rate_limiter_failsafe(node_metrics, cluster_size) do
     %{
