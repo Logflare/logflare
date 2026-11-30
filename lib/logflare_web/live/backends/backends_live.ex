@@ -490,6 +490,8 @@ defmodule LogflareWeb.BackendsLive do
     |> assemble_read_clusters()
   end
 
+  # Check the destination before restoring masked form rows. The final cast treats
+  # restored values as explicitly entered credentials.
   @spec existing_headers(Backend.t() | nil, map()) :: map()
   defp existing_headers(
          %Backend{type: :victoria_metrics, config: config},
