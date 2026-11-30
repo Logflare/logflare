@@ -113,7 +113,7 @@ defmodule LogflareWeb.BillingAccountLive.CustomFieldComponent do
           <% end %>
         </ul>
       <% end %>
-      <.form :let={f} for={@custom_fields_form} action="#" phx-change="validate" phx-submit="add" phx-target={@myself}>
+      <.form :let={f} for={@custom_fields_form} id="fields" action="#" phx-change="validate" phx-submit="add" phx-target={@myself}>
         <div class="row">
           <div class="col-sm">
             {label(f, :name, class: "label-padding")}

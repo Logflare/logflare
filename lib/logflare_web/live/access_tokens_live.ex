@@ -89,7 +89,7 @@ defmodule LogflareWeb.AccessTokensLive do
 
   defp create_token_form(assigns) do
     ~H"""
-    <.form :let={f} for={@form} as={:access_token} action="#" phx-change="update-token-form" phx-submit="create-token" class="mt-4 jumbotron jumbotron-fluid tw-p-4">
+    <.form :let={f} for={@form} as={:access_token} id="access_token" action="#" phx-change="update-token-form" phx-submit="create-token" class="mt-4 jumbotron jumbotron-fluid tw-p-4">
       <h5>New Access Token</h5>
       <div class="form-group">
         <label for={f[:description].id}>Description</label>
