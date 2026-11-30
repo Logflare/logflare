@@ -133,14 +133,19 @@ defmodule Logflare.Backends.Backend do
     changing_type? = get_field(changeset, :type) != changeset.data.type
     changing_config? = current != proposed or (current != empty and changing_type?)
 
-    authorized? =
+    {allow_key, message} =
       case key do
-        :query_class_settings -> Keyword.get(opts, :allow_query_class_settings, false)
-        :read_cluster_overrides -> Keyword.get(opts, :allow_read_cluster_overrides, false)
+        :query_class_settings ->
+          {:allow_query_class_settings,
+           "must be configured through the query-class settings editor"}
+
+        :read_cluster_overrides ->
+          {:allow_read_cluster_overrides,
+           "must be configured through the read routing rules editor"}
       end
 
-    if changing_config? and not authorized? do
-      add_error(changeset, :"config.#{key}", "can only be configured by an administrator")
+    if changing_config? and not Keyword.get(opts, allow_key, false) do
+      add_error(changeset, :"config.#{key}", message)
     else
       changeset
     end

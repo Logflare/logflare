@@ -49,6 +49,7 @@ defmodule Logflare.Endpoints do
               | QueryError.t()
               | FilesystemCachePolicy.error()
               | :sandboxing_disabled
+              | :read_cluster_override
               | Cache.policy_error()}
 
   defguardp is_integer_or_string(value) when is_integer(value) or is_non_empty_binary(value)
@@ -330,23 +331,19 @@ defmodule Logflare.Endpoints do
   def update_query(user_or_team_user, %EndpointQuery{} = query, params, origin)
       when is_map(params) do
     Repo.transact(fn ->
-      with {:ok, query} <- authorize_update(user_or_team_user, query, params) do
-        query = lock_endpoint_query(query)
-        version_number = next_endpoint_version_number(query.id)
-        changeset = EndpointQuery.update_by_user_changeset(query, params)
-        opts = paper_trail_opts(changeset, origin, version_number)
-
-        PaperTrail.update(changeset, opts)
+      with {:ok, query} <- authorize_update(user_or_team_user, query, params),
+           query = lock_endpoint_query(query),
+           changeset = EndpointQuery.update_by_user_changeset(query, params),
+           opts = paper_trail_opts(changeset, origin, next_endpoint_version_number(query.id)),
+           {:ok, %{model: updated_query}} <- PaperTrail.update(changeset, opts) do
+        {:ok, {updated_query, changeset.changes}}
       end
     end)
     |> case do
-      {:ok, %{model: updated_query}} ->
-        changeset =
-          query |> Repo.preload(:user) |> EndpointQuery.update_by_user_changeset(params)
-
+      {:ok, {updated_query, changes}} ->
         ContextCache.bust_keys([{__MODULE__, updated_query.id}])
 
-        case maybe_kill_endpoint_caches(updated_query, changeset.changes) do
+        case maybe_kill_endpoint_caches(updated_query, changes) do
           :ok -> {:ok, updated_query}
           {:error, reason} -> {:error, {:saved, updated_query, reason}}
         end
@@ -898,7 +895,9 @@ defmodule Logflare.Endpoints do
   def run_cached_query(%EndpointQuery{} = query, params \\ %{}, opts \\ [])
       when is_map(params) and is_list(opts) do
     with :ok <- validate_query_override(query, params),
-         true <- query.cache_duration_seconds > 0 and not read_cluster_overridden?(query, opts) do
+         true <-
+           is_pos_integer(query.cache_duration_seconds) and
+             not read_cluster_overridden?(put_endpoint_version_label(query), opts) do
       query_results_cache(query, params, opts, 3, node())
     else
       false ->
@@ -912,15 +911,29 @@ defmodule Logflare.Endpoints do
   @spec read_cluster_overridden?(EndpointQuery.t(), keyword()) :: boolean()
   defp read_cluster_overridden?(%EndpointQuery{language: :ch_sql} = query, opts) do
     case get_backend_for_query(query) do
-      {:ok, %Backend{type: :clickhouse, config: config}} ->
-        ReadClusterOverrides.match(config, query, opts[:read_cluster]) != nil
-
-      _ ->
-        false
+      {:ok, backend} -> read_cluster_overridden?(backend, query, opts)
+      _ -> false
     end
   end
 
   defp read_cluster_overridden?(_query, _opts), do: false
+
+  @spec read_cluster_overridden?(Backend.t(), EndpointQuery.t(), keyword()) :: boolean()
+  defp read_cluster_overridden?(%Backend{type: :clickhouse, config: config}, query, opts),
+    do: not is_nil(ReadClusterOverrides.match(config, query, opts[:read_cluster]))
+
+  defp read_cluster_overridden?(_backend, _query, _opts), do: false
+
+  @spec allow_shared_cache_execution(Backend.t(), EndpointQuery.t(), keyword()) ::
+          :ok | {:error, :read_cluster_override}
+  defp allow_shared_cache_execution(backend, query, opts) do
+    if Keyword.get(opts, :shared_results_cache, false) and
+         read_cluster_overridden?(backend, query, opts) do
+      {:error, :read_cluster_override}
+    else
+      :ok
+    end
+  end
 
   @spec query_results_cache(EndpointQuery.t(), map(), keyword(), non_neg_integer(), node()) ::
           run_query_return()
@@ -950,6 +963,9 @@ defmodule Logflare.Endpoints do
         requested_class = Keyword.get(opts, :read_cluster)
 
         case ResultsCache.query(pid) do
+          {:error, :read_cluster_override} ->
+            retry_after_read_cluster_override(query, params, opts, attempts, node(pid))
+
           {:error, :stale_cache} ->
             query_results_cache(query, params, opts, attempts - 1, node(pid))
 
@@ -968,6 +984,22 @@ defmodule Logflare.Endpoints do
     end
   catch
     :error, {:erpc, _reason} -> query_results_cache(query, params, opts, 0, resolver_node)
+  end
+
+  @spec retry_after_read_cluster_override(
+          EndpointQuery.t(),
+          map(),
+          keyword(),
+          pos_integer(),
+          node()
+        ) ::
+          run_query_return()
+  defp retry_after_read_cluster_override(query, params, opts, attempts, resolver_node) do
+    if read_cluster_overridden?(put_endpoint_version_label(query), opts) do
+      run_query(query, params, opts)
+    else
+      query_results_cache(query, params, opts, attempts - 1, resolver_node)
+    end
   end
 
   @spec validate_query_override(EndpointQuery.t(), map()) ::
@@ -1021,6 +1053,8 @@ defmodule Logflare.Endpoints do
 
     sql_param = Map.get(params, "sql")
     lql_param = Map.get(params, "lql")
+
+    endpoint_query = put_endpoint_version_label(endpoint_query)
 
     with {:ok, endpoint_query} <- reload_enforced_settings(endpoint_query),
          {:ok, expanded_query} <- expand_query_subqueries(endpoint_query),
@@ -1227,6 +1261,7 @@ defmodule Logflare.Endpoints do
        when sql_language in @valid_sql_languages and is_binary(transformed_query) and
               is_list(declared_params) and is_map(input_params) and is_list(opts) do
     with {:ok, %Backend{} = backend} <- get_backend_for_query(endpoint_query),
+         :ok <- allow_shared_cache_execution(backend, endpoint_query, opts),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
          {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params) do
       # let the adaptor transform the query if needed

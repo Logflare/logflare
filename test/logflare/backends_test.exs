@@ -142,10 +142,57 @@ defmodule Logflare.BackendsTest do
       }
 
       assert {:ok, backend} = Backends.create_backend(user, attrs)
-      assert Backends.ConsolidatedSup.pipeline_running?(backend)
+      {_, pid} = List.keyfind(Backends.ConsolidatedSup.list_pipelines(), backend.id, 0)
+      ref = Process.monitor(pid)
 
       assert {:ok, _} = Backends.delete_backend(backend)
-      refute Backends.ConsolidatedSup.pipeline_running?(backend.id)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
+    end
+
+    test "delete_user_backends/1 deletes the user's backends and stops their pipelines", %{
+      user: user
+    } do
+      attrs = %{
+        type: :clickhouse,
+        name: "Test ClickHouse",
+        config: %{
+          url: "http://localhost",
+          port: 8123,
+          database: "test_db",
+          username: "user",
+          password: "pass"
+        }
+      }
+
+      assert {:ok, backend} = Backends.create_backend(user, attrs)
+      source = insert(:source, user: user)
+      linked = insert(:backend, user: user, sources: [source])
+      other = insert(:backend, user: insert(:user))
+
+      {_, pid} = List.keyfind(Backends.ConsolidatedSup.list_pipelines(), backend.id, 0)
+      ref = Process.monitor(pid)
+
+      assert {2, _deleted} = Backends.delete_user_backends(user)
+
+      refute Repo.reload(backend)
+      refute Repo.reload(linked)
+      assert Repo.reload(source)
+      assert Repo.reload(other)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
+    end
+
+    test "delete_user_backends/1 runs every backend's hooks when one raises", %{user: user} do
+      [first, second] = insert_pair(:backend, user: user)
+      test_pid = self()
+
+      stub(Adaptor, :on_backend_deleted, fn
+        %{id: id} when id == first.id -> raise "boom"
+        %{id: id} -> send(test_pid, {:deleted, id})
+      end)
+
+      assert {2, _} = Backends.delete_user_backends(user)
+      second_id = second.id
+      assert_receive {:deleted, ^second_id}
     end
 
     test "update_backend/2 keeps consolidated pipeline running", %{user: user} do
@@ -1984,6 +2031,35 @@ defmodule Logflare.BackendsTest do
       # for system default
       assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :dispatch],
                       %{count: ^log_count}, %{backend_type: :bigquery}}
+
+      # for direct dispatch, including the path used by backend-routing rules
+      assert {:ok, ^log_count} = Backends.ingest_logs(events, source, backend)
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :dispatch],
+                      %{count: ^log_count}, %{backend_type: :postgres}}
+    end
+
+    test "emits count telemetry for direct consolidated backend ingestion", %{source: source} do
+      user = Repo.get(User, source.user_id)
+
+      backend =
+        :backend
+        |> insert(user: user, type: :clickhouse)
+        |> Map.merge(%{consolidated_ingest?: true, config: %{max_event_age_hours: 0}})
+
+      queue_key = {:consolidated, backend.id}
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      TestUtils.attach_forwarder([:logflare, :backends, :ingest, :dispatch])
+
+      log_count = 3
+      events = for _n <- 1..log_count, do: build(:log_event, source: source)
+
+      assert {:ok, ^log_count} = Backends.ingest_logs(events, source, backend)
+      assert {:ok, queued_events} = IngestEventQueue.fetch_events(queue_key, log_count + 1)
+      assert Enum.sort(Enum.map(queued_events, & &1.id)) == Enum.sort(Enum.map(events, & &1.id))
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :dispatch],
+                      %{count: ^log_count}, %{backend_type: :clickhouse}}
     end
   end
 

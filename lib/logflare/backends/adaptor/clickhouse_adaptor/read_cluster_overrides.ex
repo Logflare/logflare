@@ -1,6 +1,6 @@
 defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
   @moduledoc """
-  Ordered, administrator-managed routing rules for ClickHouse endpoint queries.
+  Ordered, backend-managed routing rules for ClickHouse endpoint queries.
   """
 
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassSettings
