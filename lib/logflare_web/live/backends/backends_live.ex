@@ -178,8 +178,9 @@ defmodule LogflareWeb.BackendsLive do
   def handle_event(
         "test_connection",
         _params,
-        %{assigns: %{connection_status: %{loading: [_ | _]}}} = socket
-      ) do
+        %{assigns: %{connection_status: %{loading: loading}}} = socket
+      )
+      when not is_nil(loading) do
     {:noreply, socket}
   end
 

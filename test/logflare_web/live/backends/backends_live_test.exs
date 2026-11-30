@@ -201,7 +201,6 @@ defmodule LogflareWeb.BackendsLiveTest do
       backend = insert(:backend, type: :axiom, user: user)
       backend_id = backend.id
       test_pid = self()
-      timeout = to_timeout(second: 1)
 
       expect(AxiomAdaptor, :test_connection, 2, fn %{id: ^backend_id} ->
         send(test_pid, {:connection_test_started, self()})
@@ -215,7 +214,7 @@ defmodule LogflareWeb.BackendsLiveTest do
       button = ~s(button[phx-click="test_connection"])
 
       view |> element(button <> ":not([disabled])") |> render_click()
-      assert_receive {:connection_test_started, first_pid}, timeout
+      assert_receive {:connection_test_started, first_pid}, to_timeout(second: 1)
       assert has_element?(view, button <> "[disabled]")
 
       # Send a click that reached the server before the browser disabled the button.
@@ -223,12 +222,12 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       # The first task must still own the async assign so releasing it completes the test.
       send(first_pid, :finish_connection_test)
-      assert render_async(view, timeout) =~ "fa-check"
+      assert render_async(view, to_timeout(second: 1)) =~ "fa-check"
 
       view |> element(button <> ":not([disabled])") |> render_click()
-      assert_receive {:connection_test_started, retry_pid}, timeout
+      assert_receive {:connection_test_started, retry_pid}, to_timeout(second: 1)
       send(retry_pid, :finish_connection_test)
-      assert render_async(view, timeout) =~ "fa-check"
+      assert render_async(view, to_timeout(second: 1)) =~ "fa-check"
     end
 
     test "render backend details", %{conn: conn, source: source, user: user} do
