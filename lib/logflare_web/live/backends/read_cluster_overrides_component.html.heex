@@ -21,8 +21,14 @@
         </div>
         <div>
           <label for={"#{id}-labels"}>Endpoint label conditions</label>
-          <textarea class="form-control" id={"#{id}-labels"} name={"rules[#{id}][labels]"} rows="2" aria-describedby={"#{id}-labels-help"}>{row["labels"]}</textarea>
-          <small id={"#{id}-labels-help"}>One exact key=value condition per line, using labels allowed by the endpoint.</small>
+          <textarea class="form-control" id={"#{id}-labels"} name={"rules[#{id}][labels]"} rows="2" aria-describedby={"#{id}-labels-help"} readonly={Map.has_key?(row, :locked_labels)}>{row["labels"]}</textarea>
+          <small id={"#{id}-labels-help"}>
+            <%= if Map.has_key?(row, :locked_labels) do %>
+              These conditions cannot be edited as key=value lines. They will be saved unchanged.
+            <% else %>
+              One exact key=value condition per line, using labels allowed by the endpoint.
+            <% end %>
+          </small>
         </div>
       </div>
 

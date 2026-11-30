@@ -155,6 +155,29 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
            ]
   end
 
+  test "preserves conditions that cannot round-trip through the line editor", context do
+    original = %{
+      "match" => %{"project" => "weekly\nregion=west", "scope=team" => "read"},
+      "read_cluster" => "quarantine"
+    }
+
+    assert {:ok, _} =
+             Backends.configure_read_cluster_overrides(context.owner, context.backend, [original])
+
+    {:ok, view, _html} =
+      live_with_redirect(context.conn, ~p"/backends/#{context.backend.id}/edit")
+
+    assert has_element?(view, "#{@form} textarea[readonly]")
+
+    view |> form(@form, row_fields(view, 1, %{"note" => "Updated note"})) |> render_submit()
+
+    assert has_element?(view, "[role=status]", "Read routing rules saved")
+
+    assert Backends.get_backend(context.backend.id).config.read_cluster_overrides == [
+             Map.put(original, "note", "Updated note")
+           ]
+  end
+
   test "saving a class refreshes suggestions without resetting a draft or its save baseline",
        context do
     {:ok, view, _html} =
