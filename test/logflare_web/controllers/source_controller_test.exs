@@ -486,7 +486,7 @@ defmodule LogflareWeb.SourceControllerTest do
       |> fill_in("Source Name", with: "MyApp.Logs")
       |> submit()
       |> assert_path(~p"/sources/*", query_params: %{new: true})
-      |> assert_has("a", href: ~p"/dashboard?t=#{team.id}")
+      |> assert_has(~s(a[href="#{~p"/dashboard?t=#{team.id}"}"]))
     end
 
     test "returns 403 for a user not logged in", %{conn: conn} do
@@ -777,7 +777,7 @@ defmodule LogflareWeb.SourceControllerTest do
       conn
       |> login_user(u1)
       |> visit(~p"/dashboard")
-      |> assert_has("a", href: ~p"/sources/#{s1}", text: s1.name)
+      |> assert_has(~s(a[href^="#{~p"/sources/#{s1}"}"]), text: s1.name)
 
       assert conn
              |> login_user(u1)
@@ -789,7 +789,7 @@ defmodule LogflareWeb.SourceControllerTest do
       conn
       |> login_user(u1)
       |> visit(~p"/dashboard")
-      |> refute_has("a", href: ~p"/sources/#{s1}", text: s1.name)
+      |> refute_has(~s(a[href^="#{~p"/sources/#{s1}"}"]), text: s1.name)
     end
   end
 

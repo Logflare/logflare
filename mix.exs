@@ -96,7 +96,7 @@ defmodule Logflare.Mixfile do
       {:phoenix, "~> 1.8.0"},
       {:phoenix_html, "~> 4.0"},
       {:phoenix_html_helpers, "~> 1.0"},
-      {:phoenix_live_view, "~> 1.0.0"},
+      {:phoenix_live_view, "~> 1.2"},
       {:phoenix_view, "~> 2.0"},
       {:phoenix_pubsub, "~> 2.1"},
       {:phoenix_ecto, "~> 4.4"},
@@ -170,8 +170,8 @@ defmodule Logflare.Mixfile do
 
       # Test
       {:mix_test_watch, "~> 1.0", only: [:dev, :test], runtime: false},
-      {:phoenix_test, "~> 0.9.1", only: :test, runtime: false},
-      {:phoenix_test_playwright, "~> 0.11.1", only: :test, runtime: false},
+      {:phoenix_test, "~> 0.14", only: :test, runtime: false},
+      {:phoenix_test_playwright, "~> 0.19", only: :test, runtime: false},
       {:mimic, "~> 2.0", only: [:dev, :test]},
       {:stream_data, "~> 1.4", only: [:dev, :test]},
 
@@ -216,6 +216,7 @@ defmodule Logflare.Mixfile do
 
       # HTML
       {:floki, "~> 0.38.0", only: [:test]},
+      {:lazy_html, ">= 0.1.0", only: :test},
 
       # Rust NIFs
       {:rustler, "~> 0.37.3", runtime: false, override: true},
