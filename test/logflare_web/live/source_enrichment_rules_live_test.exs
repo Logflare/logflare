@@ -51,6 +51,58 @@ defmodule LogflareWeb.SourceEnrichmentRulesLiveTest do
     assert rule.set_fields == %{"alert" => true, "m.retries" => 3, "team" => "core"}
   end
 
+  test "renders fresh, empty fields after a rule is created so it can't be submitted twice", %{
+    conn: conn,
+    source: source
+  } do
+    {view, html} = render_view(conn, source)
+    assert html =~ ~s(id="enrichment-rule-conditions-0")
+
+    view
+    |> element("#enrichment-rule-form")
+    |> render_submit(%{
+      rule: %{match: "any", conditions: "m.user_id exists", set_fields: "alert=true"}
+    })
+
+    refute has_element?(view, "#enrichment-rule-conditions-0")
+    assert view |> element("#enrichment-rule-conditions-1") |> render() =~ "></textarea>"
+    assert view |> element("#enrichment-rule-set-fields-1") |> render() =~ "></textarea>"
+    assert has_element?(view, ~s(#enrichment-rule-match-1 option[value="all"][selected]))
+  end
+
+  test "keeps the typed fields when a rule is rejected", %{conn: conn, source: source} do
+    {view, _html} = render_view(conn, source)
+
+    html =
+      view
+      |> element("#enrichment-rule-form")
+      |> render_submit(%{rule: %{conditions: "m.user_id bogus", set_fields: "alert=true"}})
+
+    assert html =~ "unknown predicate"
+    assert view |> element("#enrichment-rule-conditions-0") |> render() =~ "m.user_id bogus"
+  end
+
+  test "lists rules under an id distinct from the edit page section", %{
+    conn: conn,
+    source: source
+  } do
+    insert(:enrichment_rule, source: source)
+    {view, _html} = render_view(conn, source)
+
+    assert has_element?(view, "ul#enrichment-rule-list")
+    refute has_element?(view, "#enrichment-rules")
+  end
+
+  test "renders the conditions placeholder on two lines", %{conn: conn, source: source} do
+    {_view, html} = render_view(conn, source)
+
+    assert html
+           |> Floki.parse_document!()
+           |> Floki.attribute("#enrichment-rule-conditions-0", "placeholder") == [
+             "debug_mode equals errors_only\nm.response.status_code less_than 400"
+           ]
+  end
+
   test "parses not_in, case-insensitive predicates and derived fields", %{
     conn: conn,
     source: source

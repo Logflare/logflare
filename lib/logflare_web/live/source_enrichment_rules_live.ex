@@ -11,7 +11,7 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
   def render(assigns) do
     ~H"""
     <div class="my-4">
-      <ul :if={@rules != []} id="enrichment-rules" class="list-unstyled">
+      <ul :if={@rules != []} id="enrichment-rule-list" class="list-unstyled">
         <li :for={rule <- @rules} id={"enrichment-rule-#{rule.id}"} class="tw-flex tw-flex-row tw-items-center tw-gap-4 tw-mb-2">
           <code>{format_conditions(rule)}</code>
           <span>&rarr;</span>
@@ -25,15 +25,15 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
 
       <.form id="enrichment-rule-form" for={%{}} as={:rule} action="#" phx-submit="create">
         <div class="form-group">
-          <label for="enrichment-rule-match">Match</label>
-          <select id="enrichment-rule-match" name="rule[match]" class="form-control form-control-margin">
+          <label for={"enrichment-rule-match-#{@form_version}"}>Match</label>
+          <select id={"enrichment-rule-match-#{@form_version}"} name="rule[match]" class="form-control form-control-margin">
             <option value="all" selected={@match == "all"}>All conditions</option>
             <option value="any" selected={@match == "any"}>Any condition</option>
           </select>
         </div>
         <div class="form-group">
-          <label for="enrichment-rule-conditions">Conditions</label>
-          <textarea id="enrichment-rule-conditions" name="rule[conditions]" class="form-control form-control-margin tw-h-[80px]" placeholder="debug_mode equals errors_only\nm.response.status_code less_than 400">{@conditions}</textarea>
+          <label for={"enrichment-rule-conditions-#{@form_version}"}>Conditions</label>
+          <textarea id={"enrichment-rule-conditions-#{@form_version}"} name="rule[conditions]" class="form-control form-control-margin tw-h-[80px]" placeholder={conditions_placeholder()}>{@conditions}</textarea>
           <small class="form-text text-muted">
             One <code>field predicate value</code>
             per line. Predicates: {Enum.join(EnrichmentRule.predicates(), ", ")}. Separate <code>in</code>
@@ -46,8 +46,8 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
           </small>
         </div>
         <div class="form-group">
-          <label for="enrichment-rule-set-fields">Set fields</label>
-          <textarea id="enrichment-rule-set-fields" name="rule[set_fields]" class="form-control form-control-margin tw-h-[80px]" placeholder="excluded_by_user_config=true">{@set_fields}</textarea>
+          <label for={"enrichment-rule-set-fields-#{@form_version}"}>Set fields</label>
+          <textarea id={"enrichment-rule-set-fields-#{@form_version}"} name="rule[set_fields]" class="form-control form-control-margin tw-h-[80px]" placeholder="excluded_by_user_config=true">{@set_fields}</textarea>
           <small class="form-text text-muted">
             One <code>field=value</code> per line. Use <code>m.</code> as shorthand for <code>metadata.</code>. <code>true</code>, <code>false</code> and numbers are typed; anything else is a string.
           </small>
@@ -62,6 +62,7 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
     socket =
       socket
       |> assign(:source, Sources.get(source_id))
+      |> assign(:form_version, 0)
       |> assign_form("all", "", "")
       |> refresh_rules()
 
@@ -83,6 +84,7 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
                "set_fields" => set_fields
              }) do
         socket
+        |> update(:form_version, &(&1 + 1))
         |> assign_form("all", "", "")
         |> refresh_rules()
         |> put_flash(:info, "Enrichment rule created.")
@@ -116,6 +118,9 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
 
     {:noreply, socket}
   end
+
+  defp conditions_placeholder,
+    do: "debug_mode equals errors_only\nm.response.status_code less_than 400"
 
   defp refresh_rules(%{assigns: %{source: source}} = socket) do
     assign(socket, :rules, EnrichmentRules.list_by_source_id(source.id))

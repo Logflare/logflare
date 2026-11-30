@@ -291,7 +291,7 @@
 
   <%= section_header("Enrichment Rules") %>
   <p>
-    Set fields on events that match an LQL filter. Rules run after ingestion, before routing, so they can match fields added by key-value enrichment. Events routed into this source by a routing rule are not enriched again.
+    Set fields on events that meet a rule's conditions. Rules run after ingestion, before routing, so they can match fields added by key-value enrichment. Events routed into this source by a routing rule are not enriched again.
   </p>
   <%= live_render(@conn, LogflareWeb.SourceEnrichmentRulesLive, session: %{"source_id" => @source.id}, id: "source-enrichment-rules") %>
 
