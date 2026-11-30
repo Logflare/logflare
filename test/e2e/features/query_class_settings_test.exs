@@ -148,8 +148,8 @@ defmodule E2e.Features.QueryClassSettingsTest do
       |> assert_has(".phx-connected #{threads}[value='12']")
       |> fill_in(priority, "Priority", with: "6")
       |> evaluate("new Promise(resolve => window.liveSocket.disconnect(() => resolve(true)))",
-      timeout: 5_000
-    )
+        timeout: 5_000
+      )
 
     unwrap(draft, fn %{context_id: context_id} ->
       assert {:ok, page} = BrowserContext.new_page(context_id, timeout: 5_000)
