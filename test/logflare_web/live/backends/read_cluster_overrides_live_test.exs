@@ -2,10 +2,12 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
   use LogflareWeb.ConnCase
 
   alias Logflare.Backends
+  alias Logflare.Repo
 
   @rule %{"match" => %{"endpoint_id" => 42}, "read_cluster" => "quarantine"}
   @other_rule %{"match" => %{"endpoint_name" => "logs"}, "read_cluster" => "quarantine"}
   @form "#read-routing-rules-form"
+  @out_of_range_id 9_223_372_036_854_775_808
 
   setup %{conn: conn} do
     insert(:plan)
@@ -82,6 +84,75 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     assert has_element?(view, "[id$='-warning']", "will not match: caller_agent.")
     refute has_element?(view, "[id$='-warning']", "project")
     refute has_element?(view, "[id$='-warning']", "endpoint_version")
+  end
+
+  test "rejects an out-of-range endpoint ID before saving", context do
+    {:ok, view, _html} =
+      live_with_redirect(context.conn, ~p"/backends/#{context.backend.id}/edit")
+
+    view |> element("button", "Add rule") |> render_click()
+
+    view
+    |> form(
+      @form,
+      row_fields(view, 1, %{
+        "endpoint_id" => Integer.to_string(@out_of_range_id),
+        "labels" => "project=example",
+        "read_cluster" => "quarantine"
+      })
+    )
+    |> render_submit()
+
+    assert has_element?(view, "#read-routing-rules-error", "positive 64-bit integer")
+    assert Backends.get_backend(context.backend.id).config[:read_cluster_overrides] in [nil, []]
+  end
+
+  test "can load and remove a rule with an invalid persisted endpoint ID", context do
+    backend = Backends.get_backend(context.backend.id)
+
+    rule = %{
+      "match" => %{"endpoint_id" => @out_of_range_id, "project" => "example"},
+      "read_cluster" => "quarantine"
+    }
+
+    backend
+    |> Ecto.Changeset.change(
+      config_encrypted: Map.put(backend.config_encrypted, "read_cluster_overrides", [rule])
+    )
+    |> Repo.update!()
+
+    {:ok, view, _html} = live_with_redirect(context.conn, ~p"/backends/#{backend.id}/edit")
+    assert has_element?(view, "#{@form} input[value='#{@out_of_range_id}']")
+
+    view |> element(~s(button[aria-label="Remove rule 1"])) |> render_click()
+    view |> form(@form) |> render_submit()
+
+    assert has_element?(view, "[role=status]", "Read routing rules saved")
+    assert Backends.get_backend(backend.id).config.read_cluster_overrides == []
+  end
+
+  test "saving an unrelated edit preserves the exact target label", context do
+    assert {:ok, backend} =
+             Backends.update_backend(context.backend, %{
+               config: %{
+                 read_only_urls: %{
+                   "cold" => "http://localhost:8123",
+                   "cold " => "http://localhost:8123"
+                 }
+               }
+             })
+
+    rule = %{@rule | "read_cluster" => "cold "}
+    assert {:ok, _} = Backends.configure_read_cluster_overrides(context.owner, backend, [rule])
+    {:ok, view, _html} = live_with_redirect(context.conn, ~p"/backends/#{backend.id}/edit")
+
+    view |> form(@form, row_fields(view, 1, %{"note" => "Updated note"})) |> render_submit()
+
+    assert has_element?(view, "[role=status]", "Read routing rules saved")
+
+    assert Backends.get_backend(backend.id).config.read_cluster_overrides == [
+             Map.put(rule, "note", "Updated note")
+           ]
   end
 
   test "saving a class refreshes suggestions without resetting a draft or its save baseline",

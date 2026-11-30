@@ -187,7 +187,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
          {:ok, conditions} <- parse_endpoint_id(fields["endpoint_id"], labels) do
       conditions = add_endpoint_conditions(conditions, fields)
 
-      rule = %{"match" => conditions, "read_cluster" => String.trim(fields["read_cluster"])}
+      rule = %{"match" => conditions, "read_cluster" => fields["read_cluster"]}
       {:ok, if(fields["note"] == "", do: rule, else: Map.put(rule, "note", fields["note"]))}
     end
   end
@@ -203,9 +203,11 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   defp parse_endpoint_id("", labels), do: {:ok, labels}
 
   defp parse_endpoint_id(input, labels) do
-    case Integer.parse(String.trim(input)) do
-      {id, ""} when id > 0 -> {:ok, Map.put(labels, "endpoint_id", id)}
-      _ -> {:error, "endpoint ID must be a positive integer"}
+    with {id, ""} <- Integer.parse(String.trim(input)),
+         true <- ReadClusterOverrides.valid_endpoint_id?(id) do
+      {:ok, Map.put(labels, "endpoint_id", id)}
+    else
+      _ -> {:error, "endpoint ID must be a positive 64-bit integer"}
     end
   end
 

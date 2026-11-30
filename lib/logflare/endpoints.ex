@@ -772,6 +772,9 @@ defmodule Logflare.Endpoints do
 
     with [_ | _] <- selectors,
          [_ | _] <- keys,
+         true <-
+           not Keyword.has_key?(selectors, :id) or
+             ReadClusterOverrides.valid_endpoint_id?(selectors[:id]),
          %EndpointQuery{labels: labels} <- get_by([user_id: user_id] ++ selectors) do
       allowed =
         for entry <- String.split(labels || "", ",", trim: true),
