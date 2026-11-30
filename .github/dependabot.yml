@@ -14,9 +14,15 @@ updates:
           - minor
           - patch
     ignore:
-      # Must move together with the crates in native/*/Cargo.toml, which
-      # Dependabot cannot do across ecosystems. Bump by hand.
+      # A minor bump must be made in Hex and in the crates in
+      # native/*/Cargo.toml together, which Dependabot cannot do across
+      # ecosystems, so minor and major bumps are made by hand. Patch bumps
+      # stay enabled. GitHub does not document whether a security fix that
+      # needs a minor bump still gets a PR, so watch the Dependabot alerts.
       - dependency-name: rustler
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-major
 
   - package-ecosystem: cargo
     directory: /
@@ -33,6 +39,9 @@ updates:
     ignore:
       # See the mix entry above.
       - dependency-name: rustler
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-major
 
   - package-ecosystem: npm
     directory: /assets
