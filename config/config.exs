@@ -183,6 +183,13 @@ config :logflare, Logflare.ContextCache.PeerWarmer,
   key_values_max_age: to_timeout(minute: 70),
   await_cache_buster: true
 
+config :logflare, Logflare.ContextCache.RefreshAhead,
+  enabled: true,
+  threshold: 0.05,
+  interval: 1_000,
+  batch_size: 100,
+  max_queue: 10_000
+
 config :logflare, Logflare.KeyValues.CacheWarmer, warm_limit: 500_000
 
 config :open_api_spex, :cache_adapter, OpenApiSpex.Plug.PersistentTermCache
