@@ -3,6 +3,7 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
   use LogflareWeb.ConnCase
   alias Logflare.Backends
   alias Logflare.Backends.IngestEventQueue
+  alias Logflare.ContextCache
   alias Logflare.SystemCache
   alias LogflareWeb.Plugs.BufferLimiter
 
@@ -633,6 +634,44 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
         |> BufferLimiter.call(%{})
 
       refute conn.halted
+    end
+
+    test "ignores a full unlinked default's consolidated queue while the backend is disabled",
+         %{conn: conn, user: user, backend: backend} do
+      stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
+      source = insert(:source, user: user, default_ingest_backend_enabled?: true)
+
+      fill_consolidated_queue(backend, source, 51)
+
+      limited_conn =
+        conn
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      assert limited_conn.halted
+
+      backend = backend |> Ecto.Changeset.change(enabled: false) |> Logflare.Repo.update!()
+      assert {:ok, _} = ContextCache.bust_keys([{Backends, backend.id}])
+
+      allowed_conn =
+        conn
+        |> recycle()
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      refute allowed_conn.halted
+
+      backend |> Ecto.Changeset.change(enabled: true) |> Logflare.Repo.update!()
+      assert {:ok, _} = ContextCache.bust_keys([{Backends, backend.id}])
+
+      limited_conn =
+        conn
+        |> recycle()
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      assert limited_conn.halted
+      assert json_response(limited_conn, 429)
     end
 
     test "checks the default's consolidated queue against the consolidated limit, not the per-source one",

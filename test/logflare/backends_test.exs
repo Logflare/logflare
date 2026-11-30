@@ -2225,6 +2225,45 @@ defmodule Logflare.BackendsTest do
       refute Backends.any_ingest_queue_over_limit?(source.id)
     end
 
+    test "any_ingest_queue_over_limit?/1 ignores a disabled unlinked account default's full consolidated queue",
+         %{source: source} do
+      stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
+      user = Repo.get(User, source.user_id)
+      opted_in = insert(:source, user: user, default_ingest_backend_enabled?: true)
+
+      disabled_backend =
+        insert(:backend,
+          user: user,
+          type: :clickhouse,
+          default_ingest?: true,
+          enabled: false
+        )
+
+      fill_consolidated_queue(disabled_backend, 51)
+
+      assert [%Backend{enabled: false}] = Backends.list_dispatch_backends(opted_in)
+      refute Backends.any_ingest_queue_over_limit?(opted_in.id)
+    end
+
+    test "any_ingest_queue_over_limit?/1 ignores a disabled linked backend when the source is not cached",
+         %{source: source} do
+      disabled_backend =
+        insert(:backend,
+          user_id: source.user_id,
+          sources: [source],
+          type: :webhook,
+          config: %{url: "http://example.com"},
+          enabled: false
+        )
+
+      table_key = {source.id, disabled_backend.id, self()}
+      IngestEventQueue.upsert_tid(table_key)
+      fill_queue_over_limit(table_key)
+      stub(Sources.Cache, :get_by_id, fn _source_id -> nil end)
+
+      refute Backends.any_ingest_queue_over_limit?(source.id)
+    end
+
     test "any_ingest_queue_over_limit?/1 is false when queues exist but are under the limit", %{
       source: source
     } do
@@ -2837,6 +2876,33 @@ defmodule Logflare.BackendsTest do
       assert {:ok, 1} = Backends.ingest_logs(events, source)
 
       assert {:ok, []} = IngestEventQueue.fetch_events({:consolidated, backend.id}, 10)
+    end
+
+    test "source ingestion preserves queued events for a disabled unlinked account default",
+         %{user: user} do
+      source = insert(:source, user: user, default_ingest_backend_enabled?: true)
+      start_supervised!({SourceSup, source})
+
+      disabled_backend =
+        insert(:backend,
+          type: :clickhouse,
+          config: %{url: "http://localhost", database: "test", port: 8123},
+          user: user,
+          default_ingest?: true,
+          enabled: false
+        )
+
+      Backends.refresh_default_ingest_backends_cache(user.id)
+      queue_key = {:consolidated, disabled_backend.id, nil}
+      IngestEventQueue.upsert_tid(queue_key)
+      queued_event = build(:log_event, source: source, message: "already queued")
+      IngestEventQueue.add_to_table(queue_key, [queued_event])
+
+      assert {:ok, 1} =
+               Backends.ingest_logs([%{"event_message" => "new source event"}], source)
+
+      assert {:ok, [%{body: %{"event_message" => "already queued"}}]} =
+               IngestEventQueue.fetch_events({:consolidated, disabled_backend.id}, 10)
     end
 
     test "dispatch_to_backends stops reaching the default backend once the flag is disabled",
