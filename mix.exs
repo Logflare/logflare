@@ -219,7 +219,7 @@ defmodule Logflare.Mixfile do
       {:lazy_html, ">= 0.1.0", only: :test},
 
       # Rust NIFs
-      {:rustler, "~> 0.37.3", runtime: false, override: true},
+      {:rustler, "~> 0.38.0", runtime: false},
 
       # Frontend
       {:phoenix_live_react, "~> 0.6"},
