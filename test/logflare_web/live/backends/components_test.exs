@@ -55,5 +55,20 @@ defmodule LogflareWeb.Backends.ComponentsTest do
       refute html =~ "fa-spinner"
       refute html =~ "fa-times"
     end
+
+    test "renders the accepted REST insert target and escapes the source name" do
+      result =
+        AsyncResult.ok(AsyncResult.loading(), %{
+          source_name: "<strong>source</strong>",
+          destination: "test-project.test_dataset.source_table"
+        })
+
+      html = render_component(&Components.status_indicator/1, %{status: result})
+
+      assert html =~ "REST insert accepted."
+      assert html =~ "&lt;strong&gt;source&lt;/strong&gt;"
+      assert html =~ "test-project.test_dataset.source_table"
+      refute html =~ "<strong>source</strong>"
+    end
   end
 end
