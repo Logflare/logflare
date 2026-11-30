@@ -502,7 +502,7 @@ defmodule LogflareWeb.EndpointsLiveTest do
 
       # link back to list, removed from endpoints list
       {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints?t=#{team.id}")
-      refute has_element?(view, endpoint.name)
+      refute has_element?(view, "*", endpoint.name)
 
       {:ok, view, _html} = live_with_redirect(conn, "/endpoints/#{endpoint.id}")
       assert has_element?(view, "*", "Endpoint Not Found")
