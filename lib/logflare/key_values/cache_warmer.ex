@@ -14,47 +14,77 @@ defmodule Logflare.KeyValues.CacheWarmer do
 
   @pt_key {__MODULE__, :initialized}
   @pt_warmed_at {__MODULE__, :warmed_at}
+  @pt_filter_built_at {__MODULE__, :filter_built_at}
+  @pt_recent_since {__MODULE__, :recent_since}
+  @retry_delay {__MODULE__, :filter_retry_delay}
   @warm_limit Application.compile_env!(:logflare, [__MODULE__, :warm_limit])
-  @full_warm_interval to_timeout(hour: 12)
+  @filter_rebuild_interval to_timeout(hour: 12)
   @filter_page_size 10_000
+  @replica_lag_margin to_timeout(minute: 5)
+  @retry_base_delay to_timeout(second: 1)
+  @retry_max_delay to_timeout(minute: 5)
 
   @impl true
   def execute(_state) do
-    if initialized?() and not full_warm_due?() do
+    if filter_due?(), do: refresh_filter()
+
+    if initialized?() do
       Repo.apply_with_replica(__MODULE__, :warm_recent, [])
     else
-      try do
-        {:ok, :ok} = Repo.apply_with_replica(__MODULE__, :warm_all, [])
-        sweep()
-        :persistent_term.put(@pt_warmed_at, DateTime.utc_now())
-        :persistent_term.put(@pt_key, true)
-      rescue
-        e ->
-          Logger.error("Error performing full KeyValues.Cache warming: #{inspect(e)}")
-      end
+      warm_on_startup()
     end
 
     :ignore
   end
 
-  @doc """
-  Rebuilds the `KeyFilter` from every key, then warms values with `warm_top_n/1`.
-  """
-  @spec warm_all() :: {:ok, :ok} | {:error, term()}
-  def warm_all do
-    {:ok, _count} = rebuild_filter()
-    warm_top_n()
+  defp refresh_filter do
+    {:ok, _count} = Repo.apply_with_replica(__MODULE__, :rebuild_filter, [])
+    sweep()
+    :persistent_term.put(@pt_filter_built_at, DateTime.utc_now())
+    Process.delete(@retry_delay)
+  rescue
+    e ->
+      Logger.error("Error rebuilding the KeyValues filter: #{inspect(e)}")
+      schedule_filter_retry()
+  end
+
+  defp schedule_filter_retry do
+    delay = Process.get(@retry_delay, @retry_base_delay)
+    Process.put(@retry_delay, min(delay * 2, @retry_max_delay))
+
+    Process.send_after(
+      self(),
+      {:cachex_warmer, nil},
+      div(delay, 2) + :rand.uniform(div(delay, 2))
+    )
+  end
+
+  defp warm_on_startup do
+    started_at = DateTime.utc_now()
+    {:ok, :ok} = Repo.apply_with_replica(__MODULE__, :warm_top_n, [])
+    :persistent_term.put(@pt_recent_since, started_at)
+    :persistent_term.put(@pt_warmed_at, DateTime.utc_now())
+    :persistent_term.put(@pt_key, true)
+  rescue
+    e -> Logger.error("Error performing full KeyValues.Cache warming: #{inspect(e)}")
   end
 
   @doc """
-  Rebuilds the `KeyFilter` from every key.
+  Rebuilds the `KeyFilter` from every key, then adds keys changed shortly before the rebuild from
+  the primary, in case the replica has not replayed them yet.
   """
   @spec rebuild_filter() :: {:ok, non_neg_integer()}
   def rebuild_filter do
+    since = DateTime.add(DateTime.utc_now(), -@replica_lag_margin, :millisecond)
+
     count =
       KeyValue
       |> Repo.aggregate(:count)
-      |> KeyFilter.rebuild(&add_keys_after(&1, 0, 0))
+      |> KeyFilter.rebuild(fn filter ->
+        count = add_keys_after(filter, 0, 0)
+        KeyFilter.add_all(filter, Repo.with_primary(fn -> keys_updated_since(since) end))
+        count
+      end)
 
     {:ok, count}
   end
@@ -74,6 +104,13 @@ defmodule Logflare.KeyValues.CacheWarmer do
       nil -> count
       {id, _user_id, _key} -> add_keys_after(filter, id, count + length(rows))
     end
+  end
+
+  defp keys_updated_since(since) do
+    KeyValue
+    |> where([kv], kv.updated_at >= ^since)
+    |> select([kv], {kv.user_id, kv.key})
+    |> Repo.all()
   end
 
   @doc """
@@ -134,14 +171,24 @@ defmodule Logflare.KeyValues.CacheWarmer do
     end)
   end
 
+  @doc """
+  Caches and adds to the `KeyFilter` every key changed since the previous successful run started,
+  less a margin for replica lag. Without a previous run, it looks back one hour.
+  """
+  @spec warm_recent() :: :ok
   def warm_recent do
-    key_values =
-      KeyValue
-      |> where([kv], kv.updated_at >= ago(1, "hour"))
-      |> Repo.all()
+    started_at = DateTime.utc_now()
+
+    since =
+      @pt_recent_since
+      |> :persistent_term.get(DateTime.add(started_at, -1, :hour))
+      |> DateTime.add(-@replica_lag_margin, :millisecond)
+
+    key_values = KeyValue |> where([kv], kv.updated_at >= ^since) |> Repo.all()
 
     Enum.each(key_values, &KeyFilter.add(&1.user_id, &1.key))
     if key_values != [], do: Cachex.put_many(Cache, Enum.map(key_values, &to_cache_entry/1))
+    :persistent_term.put(@pt_recent_since, started_at)
   end
 
   defp to_cache_entry(%KeyValue{} = kv) do
@@ -164,13 +211,13 @@ defmodule Logflare.KeyValues.CacheWarmer do
     :persistent_term.get(@pt_key, false)
   end
 
-  defp full_warm_due? do
-    case warmed_at() do
+  defp filter_due? do
+    case :persistent_term.get(@pt_filter_built_at, nil) do
       nil ->
         true
 
-      warmed_at ->
-        DateTime.diff(DateTime.utc_now(), warmed_at, :millisecond) >= @full_warm_interval
+      built_at ->
+        DateTime.diff(DateTime.utc_now(), built_at, :millisecond) >= @filter_rebuild_interval
     end
   end
 end

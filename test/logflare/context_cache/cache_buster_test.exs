@@ -162,7 +162,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   test "key_values WAL deletes bust every cached lookup for the key", %{user: user} do
     kv = insert(:key_value, user: user, key: "proj", value: %{"org" => "a"})
     other = insert(:key_value, user: user, key: "other", value: %{"org" => "b"})
-    {:ok, _} = KeyValues.CacheWarmer.warm_all()
+    {:ok, _} = KeyValues.CacheWarmer.rebuild_filter()
     on_exit(&KeyValues.KeyFilter.clear/0)
 
     assert KeyValues.Cache.lookup(user.id, "proj") == %{"org" => "a"}

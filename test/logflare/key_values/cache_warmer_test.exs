@@ -4,6 +4,7 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
 
   import ExUnit.CaptureLog
 
+  alias Logflare.KeyValues
   alias Logflare.KeyValues.Cache
   alias Logflare.KeyValues.CacheWarmer
   alias Logflare.KeyValues.KeyFilter
@@ -11,10 +12,15 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
 
   @pt_key {CacheWarmer, :initialized}
   @pt_warmed_at {CacheWarmer, :warmed_at}
+  @pt_filter_built_at {CacheWarmer, :filter_built_at}
+  @pt_recent_since {CacheWarmer, :recent_since}
 
   setup do
-    :persistent_term.erase(@pt_key)
-    :persistent_term.erase(@pt_warmed_at)
+    for key <- [@pt_key, @pt_warmed_at, @pt_filter_built_at, @pt_recent_since] do
+      :persistent_term.erase(key)
+    end
+
+    Process.delete({CacheWarmer, :filter_retry_delay})
     KeyFilter.clear()
     on_exit(&KeyFilter.clear/0)
     user = insert(:user)
@@ -60,7 +66,7 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
     end
 
     test "if cache warmer fails, does not mark itself as initialized" do
-      stub(Logflare.KeyValues.CacheWarmer, :warm_all, fn ->
+      stub(Logflare.KeyValues.CacheWarmer, :warm_top_n, fn ->
         raise RuntimeError, "test"
       end)
 
@@ -131,20 +137,69 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       assert {:cached, 1} == Cachex.get!(Cache, {:count, user.id})
     end
 
-    test "a full warm runs again once 12 hours have passed", %{user: user} do
+    test "the filter is rebuilt every 12 hours without rewriting cached values", %{user: user} do
       CacheWarmer.execute(nil)
       kv = insert(:key_value, user: user, key: "late", updated_at: minutes_ago(120))
       Cachex.put!(Cache, {:lookup, [user.id, "gone", nil]}, {:cached, %{}})
 
       CacheWarmer.execute(nil)
-      assert Cachex.get!(Cache, {:lookup, [user.id, "late", nil]}) == nil
+      refute KeyFilter.maybe_exists?(user.id, "late")
 
-      :persistent_term.put(@pt_warmed_at, DateTime.add(DateTime.utc_now(), -13, :hour))
+      :persistent_term.put(@pt_filter_built_at, DateTime.add(DateTime.utc_now(), -13, :hour))
+      reject(&CacheWarmer.warm_top_n/0)
       CacheWarmer.execute(nil)
 
-      assert {:cached, kv.value} == Cachex.get!(Cache, {:lookup, [user.id, "late", nil]})
-      assert Cachex.get!(Cache, {:lookup, [user.id, "gone", nil]}) == nil
       assert KeyFilter.maybe_exists?(user.id, "late")
+      assert Cachex.get!(Cache, {:lookup, [user.id, "late", nil]}) == nil
+      assert Cachex.get!(Cache, {:lookup, [user.id, "gone", nil]}) == nil
+      assert KeyValues.Cache.lookup(user.id, "late") == kv.value
+    end
+
+    test "a failed filter build is retried with backoff and recovers", %{user: user} do
+      insert(:key_value, user: user, key: "k1")
+      {:ok, attempts} = Agent.start_link(fn -> 0 end)
+
+      stub(CacheWarmer, :rebuild_filter, fn ->
+        if Agent.get_and_update(attempts, &{&1, &1 + 1}) == 0,
+          do: raise(RuntimeError, "boom"),
+          else: call_original(CacheWarmer, :rebuild_filter, [])
+      end)
+
+      log = capture_log([level: :error], fn -> CacheWarmer.execute(nil) end)
+
+      assert log =~ "Error rebuilding the KeyValues filter"
+      assert KeyFilter.info() == nil
+      assert :persistent_term.get(@pt_key, false)
+      assert_receive {:cachex_warmer, nil}, 1_500
+
+      CacheWarmer.execute(nil)
+
+      assert KeyFilter.maybe_exists?(user.id, "k1")
+      assert Process.get({CacheWarmer, :filter_retry_delay}) == nil
+    end
+
+    test "a failed rebuild keeps the previous filter", %{user: user} do
+      insert(:key_value, user: user, key: "k1")
+      CacheWarmer.execute(nil)
+      :persistent_term.put(@pt_filter_built_at, DateTime.add(DateTime.utc_now(), -13, :hour))
+      stub(KeyFilter, :rebuild, fn _count, _fun -> raise RuntimeError, "boom" end)
+
+      capture_log([level: :error], fn -> CacheWarmer.execute(nil) end)
+
+      assert KeyFilter.maybe_exists?(user.id, "k1")
+    end
+
+    test "the rebuild adds recently changed keys from the primary", %{user: user} do
+      insert(:key_value, user: user, key: "lagging")
+
+      Repo
+      |> expect(:all, fn _query -> [] end)
+      |> expect(:all, &call_original(Repo, :all, [&1]))
+      |> expect(:with_primary, &call_original(Repo, :with_primary, [&1]))
+
+      assert {:ok, 0} = CacheWarmer.rebuild_filter()
+
+      assert KeyFilter.maybe_exists?(user.id, "lagging")
     end
   end
 
@@ -162,9 +217,7 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
 
       insert(:key_value, user: user, key: "new_key", value: %{"v" => "new"})
 
-      # Mark as initialized to simulate subsequent warm
-      :persistent_term.put(@pt_key, true)
-      :persistent_term.put(@pt_warmed_at, DateTime.utc_now())
+      mark_warmed()
       KeyFilter.rebuild(0, fn _filter -> :ok end)
 
       CacheWarmer.execute(nil)
@@ -178,10 +231,44 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
     end
 
     test "no-ops when no recent records exist" do
-      :persistent_term.put(@pt_key, true)
-      :persistent_term.put(@pt_warmed_at, DateTime.utc_now())
+      mark_warmed()
 
       assert :ignore = CacheWarmer.execute(nil)
+    end
+
+    test "a delayed run picks up changes since the previous run started", %{user: user} do
+      mark_warmed()
+      :persistent_term.put(@pt_recent_since, minutes_ago(180))
+      KeyFilter.rebuild(0, fn _filter -> :ok end)
+
+      insert(:key_value,
+        user: user,
+        key: "gap",
+        value: %{"v" => "1"},
+        updated_at: minutes_ago(120)
+      )
+
+      before_run = DateTime.utc_now()
+
+      CacheWarmer.execute(nil)
+
+      assert KeyFilter.maybe_exists?(user.id, "gap")
+      assert {:cached, %{"v" => "1"}} == Cachex.get!(Cache, {:lookup, [user.id, "gap", nil]})
+      assert DateTime.compare(:persistent_term.get(@pt_recent_since), before_run) != :lt
+    end
+
+    test "each run looks back to the previous run's start less a replica lag margin",
+         %{user: user} do
+      mark_warmed()
+      :persistent_term.put(@pt_recent_since, minutes_ago(10))
+      KeyFilter.rebuild(0, fn _filter -> :ok end)
+      insert(:key_value, user: user, key: "lagged", updated_at: minutes_ago(14))
+      insert(:key_value, user: user, key: "older", updated_at: minutes_ago(16))
+
+      CacheWarmer.execute(nil)
+
+      assert KeyFilter.maybe_exists?(user.id, "lagged")
+      refute KeyFilter.maybe_exists?(user.id, "older")
     end
   end
 
@@ -194,6 +281,12 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
         insert(:key_value_usage, key_value: kv, last_used_at: minutes_ago(used))
       end
     end
+  end
+
+  defp mark_warmed do
+    :persistent_term.put(@pt_key, true)
+    :persistent_term.put(@pt_warmed_at, DateTime.utc_now())
+    :persistent_term.put(@pt_filter_built_at, DateTime.utc_now())
   end
 
   defp minutes_ago(minutes), do: DateTime.add(DateTime.utc_now(), -minutes, :minute)

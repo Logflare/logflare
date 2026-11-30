@@ -10,6 +10,8 @@ defmodule Logflare.KeyValues.CacheTest do
   setup do
     :persistent_term.erase({CacheWarmer, :initialized})
     :persistent_term.erase({CacheWarmer, :warmed_at})
+    :persistent_term.erase({CacheWarmer, :filter_built_at})
+    :persistent_term.erase({CacheWarmer, :recent_since})
     KeyFilter.rebuild(0, fn _filter -> :ok end)
     on_exit(&KeyFilter.clear/0)
     user = insert(:user)
@@ -143,7 +145,7 @@ defmodule Logflare.KeyValues.CacheTest do
   describe "WAL changes" do
     setup %{user: user} do
       kv = insert(:key_value, user: user, key: "proj", value: %{"org" => "a"})
-      {:ok, _} = CacheWarmer.warm_all()
+      CacheWarmer.execute(nil)
       assert "a" = KeyValues.Cache.lookup(user.id, "proj", "org")
       [kv: kv]
     end
@@ -325,14 +327,14 @@ defmodule Logflare.KeyValues.CacheTest do
 
   defp hourly_warm do
     :persistent_term.put({CacheWarmer, :initialized}, true)
-    :persistent_term.put({CacheWarmer, :warmed_at}, DateTime.utc_now())
+    :persistent_term.put({CacheWarmer, :filter_built_at}, DateTime.utc_now())
     CacheWarmer.execute(nil)
   end
 
   defp full_rewarm do
-    Process.sleep(2)
-    :persistent_term.put({CacheWarmer, :warmed_at}, DateTime.add(DateTime.utc_now(), -13, :hour))
+    built_at = DateTime.add(DateTime.utc_now(), -13, :hour)
+    :persistent_term.put({CacheWarmer, :filter_built_at}, built_at)
     CacheWarmer.execute(nil)
-    assert DateTime.diff(DateTime.utc_now(), CacheWarmer.warmed_at()) < 60
+    refute :persistent_term.get({CacheWarmer, :filter_built_at}) == built_at
   end
 end

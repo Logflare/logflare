@@ -29,12 +29,17 @@ defmodule Logflare.KeyValues.KeyFilter do
   end
 
   @doc """
-  Adds a key to the current filter and to a filter being built.
+  Adds a key to a filter being built and to the current filter.
+
+  The filter being built is read first, so a swap between the two reads cannot leave the key only
+  in the filter it replaced.
   """
   @spec add(integer(), String.t()) :: :ok
   def add(user_id, key) do
-    for filter <- [:persistent_term.get(@current, nil), :persistent_term.get(@pending, nil)],
-        filter != nil do
+    pending = :persistent_term.get(@pending, nil)
+    current = :persistent_term.get(@current, nil)
+
+    for filter <- Enum.uniq([pending, current]), filter != nil do
       add_absent(filter, {user_id, key})
     end
 
