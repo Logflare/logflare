@@ -60,9 +60,15 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     assert Backends.get_backend(backend.id).config.read_cluster_overrides == []
   end
 
-  test "warns without rejecting a rule for a missing endpoint label", context do
+  test "warns about missing labels using the selected historical version", context do
     endpoint =
-      insert(:endpoint, user: context.owner, backend: context.backend, labels: "project=@ref")
+      insert(:endpoint, user: context.owner, backend: context.backend, labels: "caller_agent")
+
+    insert(:endpoint_version,
+      endpoint: endpoint,
+      version_number: 2,
+      snapshot_overrides: %{"labels" => "project=@ref", "name" => "old-logs"}
+    )
 
     {:ok, view, _html} =
       live_with_redirect(context.conn, ~p"/backends/#{context.backend.id}/edit")
@@ -74,6 +80,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
       @form,
       row_fields(view, 1, %{
         "endpoint_id" => to_string(endpoint.id),
+        "endpoint_name" => "old-logs",
         "read_cluster" => "quarantine",
         "labels" => "project=example\ncaller_agent=datadog\nendpoint_version=2"
       })
@@ -84,6 +91,38 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     assert has_element?(view, "[id$='-warning']", "will not match: caller_agent.")
     refute has_element?(view, "[id$='-warning']", "project")
     refute has_element?(view, "[id$='-warning']", "endpoint_version")
+  end
+
+  test "can save and reopen rules whose endpoint name is ambiguous", context do
+    for labels <- ["project", "region"] do
+      insert(:endpoint,
+        user: context.owner,
+        backend: context.backend,
+        name: "logs",
+        labels: labels
+      )
+    end
+
+    edit_path = ~p"/backends/#{context.backend.id}/edit"
+    {:ok, view, _html} = live_with_redirect(context.conn, edit_path)
+    view |> element("button", "Add rule") |> render_click()
+
+    view
+    |> form(
+      @form,
+      row_fields(view, 1, %{
+        "endpoint_name" => "logs",
+        "read_cluster" => "quarantine",
+        "labels" => "project=example"
+      })
+    )
+    |> render_submit()
+
+    assert has_element?(view, "[role=status]", "Read routing rules saved")
+    refute has_element?(view, "[id$='-warning']")
+    {:ok, reopened, _html} = live_with_redirect(context.conn, edit_path)
+    assert has_element?(reopened, "textarea", "project=example")
+    refute has_element?(reopened, "[id$='-warning']")
   end
 
   test "rejects an out-of-range endpoint ID before saving", context do

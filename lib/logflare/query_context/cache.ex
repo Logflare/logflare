@@ -22,7 +22,11 @@ defmodule Logflare.QueryContext.Cache do
   @spec keys_to_bust(keyword()) :: [term()]
   def keys_to_bust(fields) do
     users = Enum.map(Keyword.get_values(fields, :user_id), &{:get_user, [&1]})
-    backends = Enum.map(Keyword.get_values(fields, :backend_id), &{:get_backend, [&1]})
+
+    backends =
+      for id <- Keyword.get_values(fields, :backend_id),
+          fun <- [:get_backend, :get_backend_type],
+          do: {fun, [id]}
 
     owners =
       case Keyword.get_values(fields, :owner_id) do

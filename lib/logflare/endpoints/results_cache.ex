@@ -340,15 +340,15 @@ defmodule Logflare.Endpoints.ResultsCache do
 
   @spec result_key(integer(), tuple(), map(), keyword()) :: tuple()
   defp result_key(query_id, version_key, params, opts) do
-    case {opts[:result_cache_route], opts[:read_cluster]} do
-      {{_backend_id, _label, _redact_pii} = route, _requested} ->
+    case opts[:result_cache_route] do
+      {_backend_id, _label, _redact_pii} = route ->
         digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
         {query_id, version_key, digest, {:routed, route}}
 
-      {nil, "quarantine"} ->
+      :quarantine ->
         {query_id, version_key, :erlang.phash2(params), :quarantine}
 
-      {nil, _requested} ->
+      nil ->
         {query_id, version_key, :erlang.phash2(params)}
     end
   end

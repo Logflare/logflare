@@ -53,6 +53,7 @@ defmodule Logflare.Endpoints do
               | Cache.policy_error()}
 
   @typep query_route :: {:ok, Backend.t(), ReadClusterOverrides.match_result()} | {:error, term()}
+  @typep result_cache_route :: {integer(), String.t(), boolean()} | :quarantine | nil
 
   defguardp is_integer_or_string(value) when is_integer(value) or is_non_empty_binary(value)
 
@@ -763,19 +764,9 @@ defmodule Logflare.Endpoints do
   """
   @spec missing_read_routing_labels(Backend.t(), map()) :: [String.t()]
   def missing_read_routing_labels(%Backend{user_id: user_id}, %{"match" => conditions}) do
-    selectors =
-      for {field, key} <- [id: "endpoint_id", name: "endpoint_name"],
-          Map.has_key?(conditions, key),
-          do: {field, Map.fetch!(conditions, key)}
-
-    keys = ReadClusterOverrides.endpoint_labels(conditions)
-
-    with [_ | _] <- selectors,
-         [_ | _] <- keys,
-         true <-
-           not Keyword.has_key?(selectors, :id) or
-             ReadClusterOverrides.valid_endpoint_id?(selectors[:id]),
-         %EndpointQuery{labels: labels} <- get_by([user_id: user_id] ++ selectors) do
+    with [_ | _] = keys <- ReadClusterOverrides.endpoint_labels(conditions),
+         %EndpointQuery{name: name, labels: labels} <- read_routing_endpoint(user_id, conditions),
+         true <- Map.get(conditions, "endpoint_name", name) == name do
       allowed =
         for entry <- String.split(labels || "", ",", trim: true),
             do: entry |> String.split("=", parts: 2) |> hd()
@@ -783,6 +774,48 @@ defmodule Logflare.Endpoints do
       Enum.sort(keys -- allowed)
     else
       _ -> []
+    end
+  end
+
+  @spec read_routing_endpoint(pos_integer(), map()) :: EndpointQuery.t() | nil
+  defp read_routing_endpoint(user_id, %{"endpoint_id" => id} = conditions) do
+    with true <- ReadClusterOverrides.valid_endpoint_id?(id),
+         %EndpointQuery{} = endpoint <- get_by(id: id, user_id: user_id) do
+      read_routing_endpoint_version(endpoint, conditions["endpoint_version"])
+    else
+      _ -> nil
+    end
+  end
+
+  defp read_routing_endpoint(_user_id, %{"endpoint_version" => _version}), do: nil
+
+  defp read_routing_endpoint(user_id, %{"endpoint_name" => name}) do
+    query =
+      from(endpoint in EndpointQuery,
+        where: endpoint.user_id == ^user_id and endpoint.name == ^name,
+        limit: 2
+      )
+
+    case Repo.all(query) do
+      [endpoint] -> endpoint
+      _ -> nil
+    end
+  end
+
+  defp read_routing_endpoint(_user_id, _conditions), do: nil
+
+  @spec read_routing_endpoint_version(EndpointQuery.t(), String.t() | nil) ::
+          EndpointQuery.t() | nil
+  defp read_routing_endpoint_version(endpoint, nil), do: endpoint
+
+  defp read_routing_endpoint_version(%EndpointQuery{id: id}, version) do
+    with {number, ""} when number > 0 <- Integer.parse(version),
+         true <- Integer.to_string(number) == version,
+         %Version{meta: %{"endpoint_snapshot" => snapshot}} <-
+           get_endpoint_query_version(id, number) do
+      EndpointQuery.from_version_snapshot(snapshot)
+    else
+      _ -> nil
     end
   end
 
@@ -955,6 +988,15 @@ defmodule Logflare.Endpoints do
        when language != :ch_sql,
        do: :not_clickhouse
 
+  defp route_for_cache_lookup(%EndpointQuery{backend_id: id} = query, opts) when is_integer(id) do
+    case QueryContext.get_backend_type(id) do
+      :clickhouse -> query_route(query, opts)
+      nil -> {:error, "Backend not found"}
+      {:error, _reason} = error -> error
+      _type -> :not_clickhouse
+    end
+  end
+
   defp route_for_cache_lookup(query, opts), do: query_route(query, opts)
 
   @spec query_route(EndpointQuery.t(), keyword()) :: query_route()
@@ -972,9 +1014,13 @@ defmodule Logflare.Endpoints do
   end
 
   @spec result_cache_route(query_route() | :not_clickhouse, EndpointQuery.t(), keyword()) ::
-          {integer(), String.t(), boolean()} | nil
+          result_cache_route()
   defp result_cache_route({:ok, %Backend{id: id}, {label, _index}}, query, opts),
     do: {id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}
+
+  defp result_cache_route({:ok, %Backend{type: :clickhouse}, nil}, _query, opts) do
+    if opts[:read_cluster] == "quarantine", do: :quarantine
+  end
 
   defp result_cache_route(_route, _query, _opts), do: nil
 
@@ -1000,7 +1046,7 @@ defmodule Logflare.Endpoints do
         requested_class =
           case opts[:result_cache_route] do
             {_id, label, _redact_pii} -> label
-            nil -> opts[:read_cluster]
+            _route -> opts[:read_cluster]
           end
 
         case ResultsCache.query(pid) do
