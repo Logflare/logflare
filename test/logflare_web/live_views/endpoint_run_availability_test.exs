@@ -82,6 +82,52 @@ defmodule LogflareWeb.EndpointRunAvailabilityTest do
     assert json_response(conn, 200)
   end
 
+  test "sandbox execution and SQL preview use fixed and parameter-backed endpoint labels",
+       context do
+    endpoint =
+      insert(:endpoint,
+        user: context.user,
+        backend: context.backend,
+        language: :ch_sql,
+        query: "WITH src AS (SELECT 1 AS n) SELECT n FROM src",
+        sandboxable: true,
+        labels: "region=eu,project=@ref"
+      )
+
+    assert {:ok, _} =
+             Backends.configure_read_cluster_overrides(context.user, context.backend, [
+               %{
+                 "match" => %{"region" => "eu", "project" => "example"},
+                 "read_cluster" => "quarantine"
+               }
+             ])
+
+    {:ok, view, _html} =
+      build_conn()
+      |> login_user(context.user)
+      |> live_with_redirect(~p"/endpoints/#{endpoint.id}")
+
+    for {ref, expected_class} <- [{"example", "quarantine"}, {"ordinary", nil}] do
+      expect(ClickHouseAdaptor, :execute_query, fn _, _, opts ->
+        assert opts[:read_cluster] == expected_class
+        {:ok, QueryResult.new([%{"n" => 1}], %{total_bytes_processed: 0})}
+      end)
+
+      html =
+        render_hook(view, "run-query", %{
+          "run" => %{
+            "sandbox_query" => "SELECT n FROM src",
+            "params" => %{"ref" => ref},
+            "show_transformed" => "true"
+          }
+        })
+
+      assert html =~ "Ran sandbox query successfully"
+      assert has_element?(view, "h5", "Sandbox Query Results")
+      assert html =~ "max_threads = 2" == (expected_class == "quarantine")
+    end
+  end
+
   test "unexpected atom errors use a safe generic message", context do
     expect(Endpoints, :run_query_string, fn _, _, _ -> {:error, :unexpected_internal_state} end)
     html = run_query(context.view)

@@ -768,7 +768,7 @@ defmodule Logflare.Endpoints do
           Map.has_key?(conditions, key),
           do: {field, Map.fetch!(conditions, key)}
 
-    keys = ReadClusterOverrides.endpoint_labels(conditions) -- [@endpoint_version_label]
+    keys = ReadClusterOverrides.endpoint_labels(conditions)
 
     with [_ | _] <- selectors,
          [_ | _] <- keys,
@@ -940,8 +940,6 @@ defmodule Logflare.Endpoints do
   def run_cached_query(%EndpointQuery{} = query, params, opts, attempts) do
     with :ok <- validate_query_override(query, params),
          true <- is_pos_integer(query.cache_duration_seconds) do
-      query = put_endpoint_version_label(query)
-
       case route_for_cache_lookup(query, opts) do
         {:ok, _backend, {_label, _index}} = route -> run_query(query, params, opts, route)
         {:error, _reason} = error -> error
@@ -1086,8 +1084,6 @@ defmodule Logflare.Endpoints do
 
     sql_param = Map.get(params, "sql")
     lql_param = Map.get(params, "lql")
-
-    endpoint_query = put_endpoint_version_label(endpoint_query)
 
     with {:ok, endpoint_query} <- reload_enforced_settings(endpoint_query),
          {:ok, expanded_query} <- expand_query_subqueries(endpoint_query),
