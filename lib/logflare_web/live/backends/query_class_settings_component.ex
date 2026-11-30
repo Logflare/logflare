@@ -94,6 +94,7 @@ defmodule LogflareWeb.Backends.QueryClassSettingsComponent do
          ) do
       {:ok, backend} ->
         policy = backend.config.query_class_settings
+        send(self(), {:query_class_settings_saved, backend.id, policy})
 
         {message, input_revisions} =
           if policy == %{} do

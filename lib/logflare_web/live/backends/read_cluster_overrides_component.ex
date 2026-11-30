@@ -2,7 +2,8 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   use LogflareWeb, :live_component
 
   alias Logflare.Backends
-  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassSettings
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
+  alias Logflare.Endpoints
 
   @fields ~w(endpoint_id endpoint_name label labels read_cluster note)
   @conditions ~w(endpoint_id endpoint_name label)
@@ -16,6 +17,9 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
      |> assign(assigns)
      |> assign_new(:saved_rules, fn -> assigns.backend.config[:read_cluster_overrides] || [] end)
      |> assign_new(:rows, fn %{saved_rules: rules} -> Enum.map(rules, &to_row/1) end)
+     |> assign_new(:warnings, fn %{rows: rows, saved_rules: rules} ->
+       label_warnings(assigns.backend, rows, rules)
+     end)
      |> assign_new(:error, fn -> nil end)
      |> assign_new(:message, fn -> nil end)
      |> assign(:targets, targets(assigns.backend.config))}
@@ -24,8 +28,11 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   @impl true
   def handle_event("edit", payload, socket) do
     case form_rows(socket.assigns.rows, payload) do
-      {:ok, rows} -> {:noreply, assign(socket, rows: rows, error: nil, message: nil)}
-      :error -> invalid_form(socket)
+      {:ok, rows} ->
+        {:noreply, assign(socket, rows: rows, warnings: %{}, error: nil, message: nil)}
+
+      :error ->
+        invalid_form(socket)
     end
   end
 
@@ -66,6 +73,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
          backend: updated,
          targets: targets(updated.config),
          saved_rules: persisted_rules,
+         warnings: label_warnings(updated, rows, persisted_rules),
          error: nil,
          message: "Read routing rules saved"
        )}
@@ -90,12 +98,20 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
 
   @spec targets(map()) :: [String.t()]
   defp targets(config) do
-    clusters = Map.keys(config[:read_only_urls] || %{})
-    classes = Map.keys(config[:query_class_settings] || %{})
+    ReadClusterOverrides.targets(
+      config[:read_only_urls] || %{},
+      config[:query_class_settings] || %{}
+    )
+  end
 
-    (["quarantine" | clusters] ++ Enum.filter(classes, &QueryClassSettings.class_label?/1))
-    |> Enum.uniq()
-    |> Enum.sort()
+  @spec label_warnings(Logflare.Backends.Backend.t(), list(), [map()]) :: %{
+          String.t() => [String.t()]
+        }
+  defp label_warnings(backend, rows, rules) do
+    for {{id, _fields}, rule} <- Enum.zip(rows, rules),
+        [_ | _] = labels <- [Endpoints.missing_read_routing_labels(backend, rule)],
+        into: %{},
+        do: {id, labels}
   end
 
   @spec move(list(), String.t(), String.t()) :: list()

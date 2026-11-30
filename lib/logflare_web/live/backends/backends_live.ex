@@ -68,6 +68,16 @@ defmodule LogflareWeb.BackendsLive do
     {:noreply, socket}
   end
 
+  def handle_info(
+        {:query_class_settings_saved, id, policy},
+        %{assigns: %{backend: %Backend{id: id} = backend}} = socket
+      ) do
+    backend = %{backend | config: Map.put(backend.config, :query_class_settings, policy)}
+    {:noreply, assign(socket, :backend, backend)}
+  end
+
+  def handle_info({:query_class_settings_saved, _id, _policy}, socket), do: {:noreply, socket}
+
   defp verify_resource_access(%{assigns: %{user: user, backend: backend}}) when backend != nil do
     if backend.user_id != user.id do
       raise LogflareWeb.ErrorsLive.InvalidResourceError

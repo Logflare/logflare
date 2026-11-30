@@ -58,6 +58,70 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     assert Backends.get_backend(backend.id).config.read_cluster_overrides == []
   end
 
+  test "warns without rejecting a rule for a missing endpoint label", context do
+    endpoint =
+      insert(:endpoint, user: context.owner, backend: context.backend, labels: "project=@ref")
+
+    {:ok, view, _html} =
+      live_with_redirect(context.conn, ~p"/backends/#{context.backend.id}/edit")
+
+    view |> element("button", "Add rule") |> render_click()
+
+    view
+    |> form(
+      @form,
+      row_fields(view, 1, %{
+        "endpoint_id" => to_string(endpoint.id),
+        "read_cluster" => "quarantine",
+        "labels" => "project=example\ncaller_agent=datadog\nendpoint_version=2"
+      })
+    )
+    |> render_submit()
+
+    assert has_element?(view, "[role=status]", "Read routing rules saved")
+    assert has_element?(view, "[id$='-warning']", "will not match: caller_agent.")
+    refute has_element?(view, "[id$='-warning']", "project")
+    refute has_element?(view, "[id$='-warning']", "endpoint_version")
+  end
+
+  test "saving a class refreshes suggestions without resetting a draft or its save baseline",
+       context do
+    {:ok, view, _html} =
+      live_with_redirect(context.conn, ~p"/backends/#{context.backend.id}/edit")
+
+    refute has_element?(view, "datalist option[value='api_paid']")
+    view |> element("button", "Add rule") |> render_click()
+
+    view
+    |> form(
+      @form,
+      row_fields(view, 1, %{"endpoint_name" => "draft", "read_cluster" => "api_paid"})
+    )
+    |> render_change()
+
+    assert {:ok, _} =
+             Backends.configure_read_cluster_overrides(context.owner, context.backend, [@rule])
+
+    view
+    |> form("#query-class-settings-form",
+      query_class_settings: %{
+        "default" => %{"priority" => "5"},
+        "api_paid" => %{"priority" => "10"}
+      }
+    )
+    |> render_submit()
+
+    TestUtils.retry_assert(fn ->
+      assert has_element?(view, "datalist option[value='api_paid']")
+    end)
+
+    assert has_element?(view, "#{@form} input[value='draft']")
+
+    view |> form(@form) |> render_submit()
+    assert has_element?(view, "#read-routing-rules-error", "Reload this page")
+    assert Backends.get_backend(context.backend.id).config.read_cluster_overrides == [@rule]
+  end
+
   test "a stale browser draft cannot overwrite another save", %{
     conn: conn,
     backend: backend,

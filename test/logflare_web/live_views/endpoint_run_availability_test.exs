@@ -1,6 +1,8 @@
 defmodule LogflareWeb.EndpointRunAvailabilityTest do
   use LogflareWeb.ConnCase
 
+  alias Logflare.Backends
+  alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
   alias Logflare.Endpoints.Cache
@@ -23,6 +25,7 @@ defmodule LogflareWeb.EndpointRunAvailabilityTest do
         backend: backend,
         language: :ch_sql,
         query: "SELECT 1",
+        enable_auth: false,
         sandboxable: false
       )
 
@@ -30,7 +33,7 @@ defmodule LogflareWeb.EndpointRunAvailabilityTest do
       conn |> login_user(user) |> live_with_redirect(~p"/endpoints/#{endpoint.id}/edit")
 
     :ok = Cache.invalidate_endpoint_policy(endpoint.id)
-    %{view: view, endpoint: endpoint}
+    %{view: view, endpoint: endpoint, user: user, backend: backend}
   end
 
   test "Run reports a primary database blip without crashing", context do
@@ -57,6 +60,26 @@ defmodule LogflareWeb.EndpointRunAvailabilityTest do
     html = run_query(context.view)
     assert html =~ "Endpoint policy is temporarily unavailable. Retry the query."
     assert Process.alive?(context.view.pid)
+  end
+
+  test "Run and the endpoint API both apply endpoint-name routing rules", context do
+    assert {:ok, _} =
+             Backends.configure_read_cluster_overrides(context.user, context.backend, [
+               %{
+                 "match" => %{"endpoint_name" => context.endpoint.name},
+                 "read_cluster" => "quarantine"
+               }
+             ])
+
+    expect(ClickHouseAdaptor, :execute_query, 2, fn _, _, opts ->
+      assert opts[:read_cluster] == "quarantine"
+      {:ok, QueryResult.new([%{"n" => 1}], %{total_bytes_processed: 0})}
+    end)
+
+    assert run_query(context.view) =~ "Ran query successfully"
+
+    conn = get(build_conn(), ~p"/endpoints/query/#{context.endpoint.token}")
+    assert json_response(conn, 200)
   end
 
   test "unexpected atom errors use a safe generic message", context do

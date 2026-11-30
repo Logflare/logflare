@@ -7,21 +7,37 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
   alias Logflare.Endpoints.EndpointQuery
 
   @rule_keys ~w(match read_cluster note)
+  @selector_keys ~w(endpoint_id endpoint_name label)
+
+  @type match_result :: {String.t(), pos_integer()} | nil
+
+  @spec targets(map(), map()) :: [String.t()]
+  def targets(urls, policies) do
+    clusters = Map.keys(urls)
+    classes = Enum.filter(Map.keys(policies), &QueryClassSettings.class_label?/1)
+
+    Enum.sort(Enum.uniq(["quarantine" | clusters ++ classes]))
+  end
+
+  @spec endpoint_labels(map()) :: [String.t()]
+  def endpoint_labels(conditions), do: Map.keys(conditions) -- @selector_keys
 
   @spec validate([map()], map(), map()) :: :ok | {:error, String.t()}
   def validate(rules, urls, policies) do
+    targets = MapSet.new(targets(urls, policies))
+
     rules
     |> Enum.with_index(1)
     |> Enum.reduce_while(:ok, fn {rule, index}, :ok ->
-      case validate_rule(rule, urls, policies) do
+      case validate_rule(rule, targets) do
         :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, "Rule #{index}: #{reason}"}}
       end
     end)
   end
 
-  @spec validate_rule(map(), map(), map()) :: :ok | {:error, String.t()}
-  defp validate_rule(%{"match" => match, "read_cluster" => target} = rule, urls, policies)
+  @spec validate_rule(map(), MapSet.t(String.t())) :: :ok | {:error, String.t()}
+  defp validate_rule(%{"match" => match, "read_cluster" => target} = rule, targets)
        when is_map(match) and map_size(match) > 0 and is_binary(target) and target != "" do
     cond do
       Map.keys(rule) -- @rule_keys != [] ->
@@ -33,7 +49,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
       not Enum.all?(match, &valid_condition?/1) ->
         {:error, "invalid match condition"}
 
-      target?(target, urls, policies) ->
+      MapSet.member?(targets, target) ->
         :ok
 
       true ->
@@ -41,7 +57,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
     end
   end
 
-  defp validate_rule(_rule, _urls, _policies),
+  defp validate_rule(_rule, _targets),
     do: {:error, "expected a nonempty match map and a read_cluster"}
 
   @spec valid_condition?({term(), term()}) :: boolean()
@@ -50,16 +66,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
   defp valid_condition?({key, value}),
     do: is_binary(key) and key != "" and is_binary(value) and value != ""
 
-  @spec target?(String.t(), map(), map()) :: boolean()
-  defp target?("quarantine", _urls, _policies), do: true
-
-  defp target?(target, urls, policies),
-    do:
-      Map.has_key?(urls, target) or
-        (QueryClassSettings.class_label?(target) and Map.has_key?(policies, target))
-
-  @spec match(map(), EndpointQuery.t() | nil, String.t() | nil) ::
-          {String.t(), pos_integer()} | nil
+  @spec match(map(), EndpointQuery.t() | nil, String.t() | nil) :: match_result()
   def match(%{read_cluster_overrides: [_ | _] = rules}, %EndpointQuery{} = endpoint, requested) do
     rules
     |> Enum.with_index(1)

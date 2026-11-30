@@ -154,7 +154,7 @@ Logflare.Backends.configure_read_cluster_overrides(admin, backend, [
 ])
 ```
 
-The first matching rule wins. `endpoint_id` (positive integer), `endpoint_name`, and `label` (the incoming routing header) are optional conditions. Other keys match exact string values from the endpoint's parsed, allowlisted labels. A rule must specify at least one condition, and every condition must match.
+The first matching rule wins. `endpoint_id` (positive integer), `endpoint_name`, and `label` (the incoming routing header) are optional conditions. Other keys match exact string values from the endpoint's parsed, allowlisted labels. A rule must specify at least one condition, and every condition must match. The system also provides `endpoint_version` for requests that explicitly select an endpoint version. For a rule scoped to a known endpoint, the editor warns if the endpoint does not allow one of the specified labels.
 
 The target must have its own read URL, a saved query-class policy, or be the built-in `quarantine` class. The target label selects the query-class policy even if the query runs on the default read cluster. Requests that match an override bypass the shared endpoint result cache. An existing cache worker stops if its next query would match an override, without publishing a routed result to the shared cache. The rule's one-based position and requested and final labels appear in the `[:logflare, :clickhouse, :read_cluster_override]` event and debug logs; notes and match values are not emitted.
 
@@ -174,11 +174,11 @@ curl "https://api.logflare.app/api/endpoints/query/my-endpoint" \
 
 Logflare picks the cluster for each query as follows:
 
-1. If the header matches a configured label, the query runs on that cluster.
-2. Otherwise, the query runs on the default read cluster.
-3. If no default read cluster is set, the query runs on the primary `url`, the same cluster that receives ingestion.
+1. The first matching override selects the effective label. If no rule matches, the request header supplies the label.
+2. If the effective label has a configured read cluster, the query runs on that cluster. Otherwise it runs on the default read cluster.
+3. If neither cluster is configured, the query runs on the primary `url`, the same cluster that receives ingestion.
 
-Logflare logs a warning when a request sends a label that is not configured, unless the label is one of the query classes. The header also selects the [query-class policy](../../self-hosting/clickhouse-query-policy.md) when one is configured, even if the label has no read cluster of its own.
+Logflare logs a warning when the effective label is not configured, unless the label is one of the query classes. The effective label also selects the [query-class policy](../../self-hosting/clickhouse-query-policy.md), even if it has no read cluster of its own or the query fails over to the default cluster.
 
 ### Failover
 
