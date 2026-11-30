@@ -839,7 +839,7 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert html =~ "some description"
     end
 
-    test "victoria_metrics mixed header edits require token reentry for a new write origin", %{
+    test "victoria_metrics header masks are placeholders and values must be re-entered", %{
       conn: conn,
       source: source,
       user: user
@@ -855,11 +855,25 @@ defmodule LogflareWeb.BackendsLiveTest do
           }
         )
 
-      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+      {:ok, view, html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
       url = "https://example.org/api/v1/write"
 
+      refute html =~ "write-token"
+      refute has_element?(view, "input[name='backend[config][header1_stored_key]']")
+
+      assert has_element?(
+               view,
+               "input[name='backend[config][header1_value]'][placeholder='REDACTED']"
+             )
+
+      assert view
+             |> form("form", %{backend: %{config: %{url: url, header2_value: "updated"}}})
+             |> render_submit() =~ "re-enter header values"
+
       view
-      |> form("form", %{backend: %{config: %{url: url, header2_value: "updated"}}})
+      |> form("form", %{
+        backend: %{config: %{url: url, header1_key: "", header2_value: "updated"}}
+      })
       |> render_submit()
 
       updated = Backends.get_backend(backend.id)

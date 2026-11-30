@@ -17,7 +17,7 @@ The backend can be configured with the following options:
 - `headers` (`map`, optional) - Extra headers attached to each request. Credential headers such as `authorization` are redacted when the backend is read back.
 - `labels` (`map`, optional) - Static labels added to every time series. These take precedence over event attributes with the same name. Labels can be set through the management API.
 
-Changing the scheme, host, or port of the URL clears the password and credential headers, so they need to be entered again. Changing only a URL's path preserves credentials.
+When an update includes `url`, also supply the Basic auth credentials and headers to use with it. Omitting these fields removes them from that configuration. The edit form submits the URL, so re-enter the password and header values when saving it. Clear a header's key to remove that header.
 
 ### Implementation Details
 

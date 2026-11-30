@@ -525,9 +525,15 @@
             </small>
           </div>
         <% "victoria_metrics" -> %>
+          <% url = input_value(f_config, :url) %>
+          <% redacted_url = Logflare.Backends.Adaptor.VictoriaMetricsAdaptor.redact_config(%{url: url}).url %>
           <div class="form-group">
             {label(f_config, :url, "Remote Write URL (Required)")}
-            {text_input(f_config, :url, class: "form-control")}
+            {text_input(f_config, :url,
+              class: "form-control",
+              value: if(url == redacted_url, do: url, else: ""),
+              placeholder: if(url != redacted_url, do: redacted_url)
+            )}
             <small class="form-text text-muted">
               The Prometheus remote write endpoint, e.g. <code>https://victoriametrics.example.com/api/v1/write</code>. Only metric events are sent
             </small>
@@ -539,13 +545,14 @@
             {text_input(f_config, :password,
               class: "form-control",
               type: "password",
-              value: Logflare.Backends.Adaptor.HttpBased.Headers.mask_value(input_value(f_config, :password))
+              value: "",
+              placeholder: Logflare.Backends.Adaptor.HttpBased.Headers.mask_value(input_value(f_config, :password))
             )}
             <small class="form-text text-muted">
-              For basic auth, both username and password must be provided. Changing the URL scheme, host, or port requires entering the password again.
+              Enter both a username and password for Basic auth. Re-enter the password and header values when saving this form. Clear a header key to remove that header.
             </small>
           </div>
-          <.header_inputs form={f_config} />
+          <.header_inputs form={f_config} restore_values={false} />
         <% "google_secops" -> %>
           <div class="form-group">
             {label(f_config, :region, "Region")}

@@ -65,7 +65,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              }).valid?
     end
 
-    test "keeps stored credentials submitted back in redacted form" do
+    test "rejects display masks submitted as credential values" do
       existing = %{
         url: "https://user:secret@vm.example.com/api/v1/write",
         username: "user",
@@ -73,68 +73,16 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         headers: %{"authorization" => "Bearer token", "x-tenant" => "acme"}
       }
 
-      params =
-        existing
-        |> @subject.redact_config()
-        |> Map.put(:headers, %{"Authorization" => "REDACTED", "x-tenant" => "acme"})
+      changeset =
+        Adaptor.cast_and_validate_config(@subject, @subject.redact_config(existing), existing)
 
-      changeset = Adaptor.cast_and_validate_config(@subject, params, existing)
-
-      assert changeset.valid?
-      config = Ecto.Changeset.apply_changes(changeset)
-      assert config.url == existing.url
-      assert config.password == "pass"
-      assert config.headers == %{"authorization" => "Bearer token", "x-tenant" => "acme"}
+      refute changeset.valid?
+      assert Keyword.has_key?(changeset.errors, :url)
+      assert Keyword.has_key?(changeset.errors, :password)
+      assert Keyword.has_key?(changeset.errors, :headers)
     end
 
-    test "does not carry stored credentials to a different host" do
-      existing = %{
-        url: "https://vm.example.com/api/v1/write",
-        username: "user",
-        password: "pass",
-        headers: %{"authorization" => "Bearer token", "x-tenant" => "acme"}
-      }
-
-      redacted = @subject.redact_config(existing)
-
-      moved =
-        Adaptor.cast_and_validate_config(
-          @subject,
-          %{redacted | url: "https://other.example.com/api/v1/write"},
-          existing
-        )
-
-      refute moved.valid?
-      assert {_msg, _opts} = moved.errors[:password]
-      config = Ecto.Changeset.apply_changes(moved)
-      assert config.password == nil
-      assert config.headers == %{"x-tenant" => "acme"}
-
-      url_only =
-        Adaptor.cast_and_validate_config(
-          @subject,
-          %{url: "https://other.example.com/api/v1/write"},
-          existing
-        )
-
-      config = Ecto.Changeset.apply_changes(url_only)
-      assert config.password == nil
-      assert config.headers == %{"x-tenant" => "acme"}
-
-      reentered =
-        Adaptor.cast_and_validate_config(
-          @subject,
-          %{existing | url: "https://other.example.com/api/v1/write"},
-          existing
-        )
-
-      assert reentered.valid?
-      config = Ecto.Changeset.apply_changes(reentered)
-      assert config.password == existing.password
-      assert config.headers == existing.headers
-    end
-
-    test "keeps credentials across a stored round trip through the backend API" do
+    test "an endpoint update uses only the credentials submitted with it" do
       user = insert(:user)
 
       {:ok, backend} =
@@ -150,14 +98,21 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
           }
         })
 
-      loaded = Backends.get_backend(backend.id)
-      assert %{password: "pass", labels: %{"env" => "prod"}} = loaded.config
+      credentials = %{
+        username: "user",
+        password: "pass",
+        headers: %{"authorization" => "Bearer token"}
+      }
 
-      {:ok, _updated} =
-        Backends.update_backend(loaded, %{config: @subject.redact_config(loaded.config)})
+      url = "https://example.org/api/v1/write"
 
-      assert %{password: "pass", headers: %{"authorization" => "Bearer token"}} =
-               Backends.get_backend(backend.id).config
+      assert {:ok, updated} = Backends.update_backend(backend, %{config: %{url: url}})
+      assert updated.config == %{url: url, labels: %{"env" => "prod"}}
+
+      assert {:ok, _updated} =
+               Backends.update_backend(updated, %{config: Map.put(credentials, :url, url)})
+
+      assert Backends.get_backend(backend.id).config == Map.merge(updated.config, credentials)
     end
   end
 
