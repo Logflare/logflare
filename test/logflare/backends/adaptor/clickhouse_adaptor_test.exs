@@ -86,6 +86,32 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       assert is_integer(bytes)
     end
 
+    test "pages results with a next_page_token", %{backend: backend} do
+      query = {"SELECT number FROM numbers(5) ORDER BY number", [], %{}}
+
+      assert {:ok,
+              %QueryResult{rows: [%{"number" => 0}, %{"number" => 1}], next_page_token: token}} =
+               ClickHouseAdaptor.execute_query(backend, query, page_size: 2)
+
+      assert {:ok,
+              %QueryResult{rows: [%{"number" => 2}, %{"number" => 3}], next_page_token: token}} =
+               ClickHouseAdaptor.execute_query(backend, query, page_size: 2, page_token: token)
+
+      assert {:ok, %QueryResult{rows: [%{"number" => 4}], next_page_token: nil}} =
+               ClickHouseAdaptor.execute_query(backend, query, page_size: 2, page_token: token)
+    end
+
+    test "pages within the endpoint max_limit", %{backend: backend} do
+      query =
+        {"SELECT number FROM numbers(5) ORDER BY number", [], %{}, %EndpointQuery{max_limit: 3}}
+
+      assert {:ok, %QueryResult{rows: [_, _], next_page_token: token}} =
+               ClickHouseAdaptor.execute_query(backend, query, page_size: 2)
+
+      assert {:ok, %QueryResult{rows: [%{"number" => 2}], next_page_token: nil}} =
+               ClickHouseAdaptor.execute_query(backend, query, page_size: 2, page_token: token)
+    end
+
     test "handles query errors", %{backend: backend} do
       result =
         ClickHouseAdaptor.execute_ch_query(backend, "INVALID SQL QUERY")
