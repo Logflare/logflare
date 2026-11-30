@@ -103,7 +103,7 @@ defmodule Logflare.Mixfile do
       {:phoenix_live_reload, "~> 1.4", only: :dev},
       {:bandit, "~> 1.8"},
       {:plug_crypto, "~> 2.2"},
-      {:cors_plug, "~> 2.0"},
+      {:cors_plug, "~> 3.0"},
       {:plug_caisson, "~> 0.2.1"},
 
       # Oauth
@@ -212,7 +212,7 @@ defmodule Logflare.Mixfile do
       {:telemetry_poller, "~> 1.1"},
       {:logflare_logger_backend, "~> 0.11.7"},
       {:logger_backends, "~> 1.0"},
-      {:logger_json, "~> 5.1"},
+      {:logger_json, "~> 7.0"},
 
       # HTML
       {:floki, "~> 0.38.0", only: [:test]},
@@ -239,7 +239,7 @@ defmodule Logflare.Mixfile do
 
       # Code quality
       {:credo, "~> 1.6", only: [:dev, :test], runtime: false},
-      {:sobelow, "~> 0.14.1", only: [:dev, :test], runtime: false},
+      {:sobelow, "~> 0.19", only: [:dev, :test], runtime: false},
       {:ex_slop, "~> 0.4", only: [:dev, :test], runtime: false},
       {:ex_dna, "~> 1.5", only: [:dev, :test], runtime: false},
       {:reach, "~> 2.8", only: [:dev, :test], runtime: false},
