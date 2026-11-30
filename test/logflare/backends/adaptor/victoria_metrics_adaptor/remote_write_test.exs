@@ -56,10 +56,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor.RemoteWriteTest do
         for {labels, samples} <- series do
           %Prometheus.TimeSeries{
             labels:
-              for(
-                {name, value} <- Enum.sort(labels),
-                do: %Prometheus.Label{name: name, value: value}
-              ),
+              for {name, value} <- Enum.sort(labels) do
+                %Prometheus.Label{name: name, value: value}
+              end,
             samples:
               for(
                 {value, timestamp} <- samples,
