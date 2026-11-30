@@ -134,6 +134,12 @@ defmodule Logflare.Endpoints.ResultsCache do
         do: nil,
         else: schedule_refresh(query.proactive_requerying_seconds)
 
+    opts =
+      case opts[:result_cache_route] do
+        {:quarantine, redact_pii} -> Keyword.put(opts, :redact_pii, redact_pii)
+        _route -> opts
+      end
+
     state =
       %__MODULE__{
         cache_name: cache_name,
@@ -324,7 +330,7 @@ defmodule Logflare.Endpoints.ResultsCache do
 
     key =
       case opts[:result_cache_route] do
-        :quarantine -> {query_id, version_key, param_hash, :quarantine}
+        {:quarantine, _redact_pii} = route -> {query_id, version_key, param_hash, route}
         nil -> {query_id, version_key, param_hash}
       end
 

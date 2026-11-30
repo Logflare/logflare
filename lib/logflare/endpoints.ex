@@ -915,12 +915,12 @@ defmodule Logflare.Endpoints do
   end
 
   @spec quarantine_cache_route(EndpointQuery.t(), keyword()) ::
-          {:ok, :quarantine | nil} | {:error, term()}
+          {:ok, {:quarantine, boolean()} | nil} | {:error, term()}
   defp quarantine_cache_route(%EndpointQuery{} = query, opts) do
     case opts[:read_cluster] do
       "quarantine" ->
         case cache_backend_type(query) do
-          :clickhouse -> {:ok, :quarantine}
+          :clickhouse -> {:ok, {:quarantine, Keyword.get(opts, :redact_pii, query.redact_pii)}}
           {:error, _reason} = error -> error
           _type -> {:ok, nil}
         end
