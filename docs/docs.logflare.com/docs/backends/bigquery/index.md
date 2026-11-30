@@ -27,6 +27,8 @@ Logflare first chooses a source that has this backend attached. If there are non
 
 The event's `event_message` is `Logflare BigQuery connection test. No action required.` It remains in the table under the normal retention policy.
 
+The result identifies the source and the exact `project.dataset.table` tested. If BigQuery cannot find the destination, verify that all three exist in the backend's configured project. If BigQuery denies the insert, check the service account's write permissions and the project's billing and quotas.
+
 The test uses REST streaming inserts, including for sources configured to use the Storage Write API. Success confirms that BigQuery accepted this REST insert; it does not validate the full ingestion pipeline, querying, or resource provisioning.
 
 ### Partitioning and Retention

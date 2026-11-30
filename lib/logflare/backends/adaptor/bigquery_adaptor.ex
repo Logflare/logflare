@@ -51,13 +51,19 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   @connection_test_message "Logflare BigQuery connection test. No action required."
 
   @type connection_test_error ::
-          :connection_error
+          :access_denied
+          | :authentication_failed
+          | :connection_error
+          | :destination_not_found
           | :http_client_error
           | :http_server_error
           | :insert_error
           | :invalid_config
+          | :rate_limited
           | :source_required
           | :unknown_error
+
+  @type connection_test_target :: %{source_name: String.t(), destination: String.t()}
 
   @impl Logflare.Backends.Adaptor
   def start_link({source, backend} = source_backend) do
@@ -181,7 +187,19 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   """
   @impl Logflare.Backends.Adaptor
   @spec test_connection(Backend.t()) :: :ok | {:error, connection_test_error()}
-  def test_connection(
+  def test_connection(%Backend{} = backend) do
+    case test_connection_with_details(backend) do
+      {:ok, _target} -> :ok
+      {:error, {reason, _target}} -> {:error, reason}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @spec test_connection_with_details(Backend.t()) ::
+          {:ok, connection_test_target()}
+          | {:error, {connection_test_error(), connection_test_target()}}
+          | {:error, connection_test_error()}
+  def test_connection_with_details(
         %Backend{
           id: backend_id,
           user_id: user_id,
@@ -190,7 +208,12 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
       )
       when is_integer(backend_id) and is_integer(user_id) and is_non_empty_binary(project_id) and
              is_non_empty_binary(dataset_id) do
-    with {:ok, %Source{token: source_token}} <- connection_test_source(backend) do
+    with {:ok, %Source{token: source_token} = source} <- connection_test_source(backend) do
+      target = %{
+        source_name: source.name,
+        destination: "#{project_id}.#{dataset_id}.#{format_table_name(source_token)}"
+      }
+
       Google.BigQuery.stream_batch!(
         %{
           bigquery_project_id: project_id,
@@ -200,10 +223,14 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
         [connection_test_row()]
       )
       |> handle_connection_test_response(backend, source_token)
+      |> case do
+        :ok -> {:ok, target}
+        {:error, reason} -> {:error, {reason, target}}
+      end
     end
   end
 
-  def test_connection(%Backend{}), do: {:error, :invalid_config}
+  def test_connection_with_details(%Backend{}), do: {:error, :invalid_config}
 
   @spec connection_test_source(Backend.t()) :: {:ok, Source.t()} | {:error, :source_required}
   defp connection_test_source(%Backend{id: backend_id, user_id: user_id}) do
@@ -277,32 +304,11 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
          {:error, %Tesla.Env{status: status, body: body}},
          backend,
          source_token
-       )
-       when status in 400..499 do
-    connection_test_failed(backend, source_token, :http_client_error, %{
-      status: status,
-      body: body
-    })
-  end
-
-  defp handle_connection_test_response(
-         {:error, %Tesla.Env{status: status, body: body}},
-         backend,
-         source_token
-       )
-       when status in 500..599 do
-    connection_test_failed(backend, source_token, :http_server_error, %{
-      status: status,
-      body: body
-    })
-  end
-
-  defp handle_connection_test_response(
-         {:error, %Tesla.Env{status: status, body: body}},
-         backend,
-         source_token
        ) do
-    connection_test_failed(backend, source_token, :unknown_error, %{status: status, body: body})
+    connection_test_failed(backend, source_token, connection_test_http_error(status), %{
+      status: status,
+      body: body
+    })
   end
 
   defp handle_connection_test_response({:error, error}, backend, source_token)
@@ -317,6 +323,15 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   defp handle_connection_test_response(response, backend, source_token) do
     connection_test_failed(backend, source_token, :unknown_error, response)
   end
+
+  @spec connection_test_http_error(non_neg_integer() | nil) :: connection_test_error()
+  defp connection_test_http_error(401), do: :authentication_failed
+  defp connection_test_http_error(403), do: :access_denied
+  defp connection_test_http_error(404), do: :destination_not_found
+  defp connection_test_http_error(429), do: :rate_limited
+  defp connection_test_http_error(status) when status in 400..499, do: :http_client_error
+  defp connection_test_http_error(status) when status in 500..599, do: :http_server_error
+  defp connection_test_http_error(_status), do: :unknown_error
 
   @spec connection_test_failed(
           Backend.t(),

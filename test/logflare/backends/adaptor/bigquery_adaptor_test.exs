@@ -85,10 +85,13 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       [backend: Backends.get_backend(backend.id), source: source, user: user]
     end
 
-    test "writes one labeled event to the attached source table through REST", %{
+    test "returns the exact destination of the labeled REST test event", %{
       backend: backend,
       source: source
     } do
+      table_name = source.token |> Atom.to_string() |> String.replace("-", "_")
+      destination = "test-project.test_dataset.#{table_name}"
+
       Mimic.reject(BqTables, :bigquery_tables_get, 4)
       Mimic.reject(Google.BigQuery, :create_table, 4)
       Mimic.reject(GoogleApiClient, :append_rows, 3)
@@ -97,11 +100,12 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       |> expect(:bigquery_tabledata_insert_all, fn _conn,
                                                    project_id,
                                                    dataset_id,
-                                                   table_name,
+                                                   requested_table,
                                                    opts ->
         assert project_id == "test-project"
         assert dataset_id == "test_dataset"
-        assert table_name == BigQueryAdaptor.format_table_name(source.token)
+        assert requested_table == table_name
+        assert "#{project_id}.#{dataset_id}.#{requested_table}" == destination
 
         assert %Model.TableDataInsertAllRequest{
                  ignoreUnknownValues: true,
@@ -117,7 +121,8 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
         {:ok, %Model.TableDataInsertAllResponse{insertErrors: nil}}
       end)
 
-      assert :ok = BigQueryAdaptor.test_connection(backend)
+      assert {:ok, %{source_name: source.name, destination: destination}} ==
+               BigQueryAdaptor.test_connection_with_details(backend)
     end
 
     test "uses a rule source when no source is attached directly", %{user: user} do
@@ -143,7 +148,13 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
         {:ok, %Model.TableDataInsertAllResponse{insertErrors: nil}}
       end)
 
-      assert :ok = BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
+      table_name = source.token |> Atom.to_string() |> String.replace("-", "_")
+
+      assert {:ok,
+              %{
+                source_name: source.name,
+                destination: "rule-project.rule_dataset.#{table_name}"
+              }} == BigQueryAdaptor.test_connection_with_details(Backends.get_backend(backend.id))
     end
 
     test "prefers a direct source over an older rule source", %{user: user} do
@@ -204,8 +215,12 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       Mimic.reject(Google.BigQuery, :create_table, 4)
       Mimic.reject(Google.BigQuery, :stream_batch!, 2)
 
+      backend = Backends.get_backend(backend.id)
+
+      assert {:error, :source_required} = BigQueryAdaptor.test_connection_with_details(backend)
+
       assert {:error, :source_required} =
-               BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
+               BigQueryAdaptor.test_connection(backend)
     end
 
     test "ignores source associations owned by another user", %{user: user} do
@@ -225,29 +240,70 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
 
       Mimic.reject(Google.BigQuery, :stream_batch!, 2)
 
+      backend = Backends.get_backend(backend.id)
+
+      assert {:error, :source_required} = BigQueryAdaptor.test_connection_with_details(backend)
+
       assert {:error, :source_required} =
-               BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
+               BigQueryAdaptor.test_connection(backend)
     end
 
-    test "normalizes REST insert responses to atom reasons", %{backend: backend} do
+    test "retains the selected target while the callback returns only atom reasons", %{
+      backend: backend,
+      source: source
+    } do
+      table_name = source.token |> Atom.to_string() |> String.replace("-", "_")
+
+      target = %{
+        source_name: source.name,
+        destination: "test-project.test_dataset.#{table_name}"
+      }
+
       responses = [
+        {{:ok, %Model.TableDataInsertAllResponse{insertErrors: nil}}, :ok},
         {{:ok, %Model.TableDataInsertAllResponse{insertErrors: []}}, :ok},
         {{:ok, %Model.TableDataInsertAllResponse{insertErrors: [%{index: 0}]}}, :insert_error},
-        {{:error, %Tesla.Env{status: 404, body: %{"error" => "not found"}}}, :http_client_error},
-        {{:error, %Tesla.Env{status: 403, body: %{"error" => "forbidden"}}}, :http_client_error},
+        {{:error, %Tesla.Env{status: 401, body: %{"error" => "unauthenticated"}}},
+         :authentication_failed},
+        {{:error, %Tesla.Env{status: 403, body: %{"error" => "forbidden"}}}, :access_denied},
+        {{:error, %Tesla.Env{status: 404, body: %{"error" => "not found"}}},
+         :destination_not_found},
+        {{:error, %Tesla.Env{status: 429, body: %{"error" => "quota exceeded"}}}, :rate_limited},
+        {{:error, %Tesla.Env{status: 400, body: %{"error" => "invalid request"}}},
+         :http_client_error},
         {{:error, %Tesla.Env{status: 503, body: %{"error" => "unavailable"}}},
          :http_server_error},
+        {{:error, %Tesla.Env{status: 302, body: "unexpected redirect"}}, :unknown_error},
         {{:error, :timeout}, :connection_error},
+        {{:error, :closed}, :connection_error},
+        {{:error, :emfile}, :connection_error},
         {{:error, :unexpected}, :unknown_error},
         {{:ok, :unexpected}, :unknown_error}
       ]
 
       for {response, expected_reason} <- responses do
         Google.BigQuery
-        |> expect(:stream_batch!, fn _context, [_row] -> response end)
+        |> expect(:stream_batch!, 2, fn context, [_row] ->
+          assert context == %{
+                   bigquery_project_id: "test-project",
+                   bigquery_dataset_id: "test_dataset",
+                   source_token: source.token
+                 }
 
-        expected = if expected_reason == :ok, do: :ok, else: {:error, expected_reason}
-        assert BigQueryAdaptor.test_connection(backend) == expected
+          response
+        end)
+
+        case expected_reason do
+          :ok ->
+            assert {:ok, ^target} = BigQueryAdaptor.test_connection_with_details(backend)
+            assert :ok = BigQueryAdaptor.test_connection(backend)
+
+          reason ->
+            assert {:error, {^reason, ^target}} =
+                     BigQueryAdaptor.test_connection_with_details(backend)
+
+            assert {:error, ^reason} = BigQueryAdaptor.test_connection(backend)
+        end
       end
     end
 
@@ -261,6 +317,9 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
             %{project_id: "", dataset_id: "test_dataset"},
             %{project_id: "test-project", dataset_id: nil}
           ] do
+        assert {:error, :invalid_config} =
+                 BigQueryAdaptor.test_connection_with_details(%{backend | config: config})
+
         assert {:error, :invalid_config} =
                  BigQueryAdaptor.test_connection(%{backend | config: config})
       end

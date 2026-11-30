@@ -3,7 +3,10 @@ defmodule LogflareWeb.Backends.Components do
 
   import PhoenixHTMLHelpers.Form
   import Phoenix.HTML.Form
+
   alias Logflare.Backends.Adaptor.HttpBased.Headers
+  alias Logflare.Backends.QueryError
+  alias Phoenix.LiveView.AsyncResult
 
   # TODO: Extract common components (e.g. inputs) from backend_form
 
@@ -38,9 +41,11 @@ defmodule LogflareWeb.Backends.Components do
     """
   end
 
-  attr :status, :atom, values: [:ok, :error, :loading]
+  attr :status, AsyncResult, required: true
 
   def status_indicator(assigns) do
+    assigns = assign(assigns, :target, connection_test_target(assigns.status))
+
     ~H"""
     <.async_result :let={_ok} assign={@status}>
       <:loading><.indicator icon="spinner" color="tw-text-white" animation="tw-animate-spin" )} /></:loading>
@@ -51,9 +56,23 @@ defmodule LogflareWeb.Backends.Components do
         </span>
       </:failed>
       <.indicator icon="check" color="tw-text-green-500" )} />
+      <span :if={@target}>REST insert accepted.</span>
     </.async_result>
+    <div :if={@target} class="text-muted tw-mt-2 tw-text-sm">
+      Source <strong>{@target.source_name}</strong> · Destination <code>{@target.destination}</code>
+    </div>
     """
   end
+
+  @spec connection_test_target(%AsyncResult{}) :: map() | nil
+  defp connection_test_target(%AsyncResult{result: %{destination: _} = target}), do: target
+
+  defp connection_test_target(%AsyncResult{
+         failed: {:error, {_reason, %{destination: _} = target}}
+       }),
+       do: target
+
+  defp connection_test_target(%AsyncResult{}), do: nil
 
   defp indicator(assigns) do
     animation = if assigns[:animation], do: assigns.animation, else: ""
@@ -64,8 +83,13 @@ defmodule LogflareWeb.Backends.Components do
     """
   end
 
-  defp status_error_message({:error, %Logflare.Backends.QueryError{} = query_error}) do
+  @spec status_error_message(term()) :: String.t()
+  defp status_error_message({:error, %QueryError{} = query_error}) do
     LogflareWeb.QueryErrorHelpers.query_error_message(query_error)
+  end
+
+  defp status_error_message({:error, {reason, %{destination: _}}}) do
+    bigquery_test_error_message(reason)
   end
 
   defp status_error_message(reason)
@@ -73,7 +97,36 @@ defmodule LogflareWeb.Backends.Components do
     "Attach a source or add a drain rule before testing this connection."
   end
 
+  defp status_error_message({:error, :invalid_config}) do
+    "Set a BigQuery project and dataset in the backend configuration."
+  end
+
   defp status_error_message(_reason) do
     LogflareWeb.QueryErrorHelpers.generic_query_error_message()
+  end
+
+  @spec bigquery_test_error_message(atom()) :: String.t()
+  defp bigquery_test_error_message(:authentication_failed) do
+    "BigQuery could not authenticate the REST insert. Retry or contact support if this continues."
+  end
+
+  defp bigquery_test_error_message(:access_denied) do
+    "BigQuery denied the REST insert. Check write permissions, billing, and quotas."
+  end
+
+  defp bigquery_test_error_message(:destination_not_found) do
+    "BigQuery could not find the destination. Check that the project, dataset, and source table exist."
+  end
+
+  defp bigquery_test_error_message(:insert_error) do
+    "BigQuery rejected the test event. Check the source table schema."
+  end
+
+  defp bigquery_test_error_message(:rate_limited) do
+    "BigQuery rate limited the REST insert. Check the project's quotas and try again shortly."
+  end
+
+  defp bigquery_test_error_message(_reason) do
+    "The BigQuery REST insert failed. Retry or contact support if this continues."
   end
 end
