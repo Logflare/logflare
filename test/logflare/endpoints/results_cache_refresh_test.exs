@@ -207,7 +207,6 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
              Backends.configure_read_cluster_overrides(context.user, context.backend, rules)
 
     expect(ClickHouseAdaptor, :execute_query, 2, fn _, _, opts ->
-      assert opts[:shared_results_cache]
       n = if opts[:read_cluster] == "quarantine", do: 2, else: 1
       {:ok, QueryResult.new([%{"n" => n}], %{total_bytes_processed: 0})}
     end)
@@ -267,7 +266,6 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
 
       expect(ClickHouseAdaptor, :execute_query, fn _, _, opts ->
         assert opts[:read_cluster] == context.expected
-        assert opts[:shared_results_cache]
         {:ok, QueryResult.new([%{"n" => 2}], %{total_bytes_processed: 0})}
       end)
 
@@ -291,7 +289,7 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     end)
 
     assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(version)
-    assert [_cache] = Resolver.list_caches(version)
+    assert [ordinary_cache] = Resolver.list_caches(version)
 
     rules = [%{"match" => %{"endpoint_version" => "1"}, "read_cluster" => "quarantine"}]
 
@@ -300,12 +298,12 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
 
     expect(ClickHouseAdaptor, :execute_query, fn _, {_, _, _, query}, opts ->
       assert query.parsed_labels["endpoint_version"] == "1"
-      assert opts[:shared_results_cache]
       assert opts[:read_cluster] == "quarantine"
       {:ok, QueryResult.new([%{"n" => 2}], %{total_bytes_processed: 0})}
     end)
 
     assert {:ok, %{rows: [%{"n" => 2}]}} = Endpoints.run_cached_query(version)
+    assert [_routed_cache] = Resolver.list_caches(version) -- [ordinary_cache]
     assert {:ok, preview} = Endpoints.get_transformed_query(version)
     assert preview =~ "max_threads = 2"
 
@@ -313,7 +311,6 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     latest = %{endpoint | parsed_labels: labels}
 
     expect(ClickHouseAdaptor, :execute_query, fn _, _, opts ->
-      assert opts[:shared_results_cache]
       refute opts[:read_cluster]
       {:ok, QueryResult.new([%{"n" => 3}], %{total_bytes_processed: 0})}
     end)

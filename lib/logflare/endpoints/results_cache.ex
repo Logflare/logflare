@@ -305,7 +305,7 @@ defmodule Logflare.Endpoints.ResultsCache do
       Logflare.Endpoints.run_query(
         query,
         state.params,
-        Keyword.put(state.opts, :shared_results_cache, true)
+        Keyword.put_new(state.opts, :result_cache_route, nil)
       )
       |> Utils.append_to_tuple(query)
     else
