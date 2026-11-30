@@ -47,6 +47,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
       not is_binary(Map.get(rule, "note", "")) ->
         {:error, "note must be a string"}
 
+      is_map_key(match, "endpoint_version") and
+          not valid_endpoint_version?(match["endpoint_version"]) ->
+        {:error, "endpoint_version must be a canonical positive integer string (for example, 1)"}
+
       not Enum.all?(match, &valid_condition?/1) ->
         {:error, "invalid match condition"}
 
@@ -63,6 +67,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
 
   @spec valid_endpoint_id?(term()) :: boolean()
   def valid_endpoint_id?(id), do: is_integer(id) and id > 0 and id <= @max_endpoint_id
+
+  @spec valid_endpoint_version?(term()) :: boolean()
+  defp valid_endpoint_version?(version),
+    do: is_binary(version) and Regex.match?(~r/\A[1-9][0-9]*\z/, version)
 
   @spec valid_condition?({term(), term()}) :: boolean()
   defp valid_condition?({"endpoint_id", id}), do: valid_endpoint_id?(id)

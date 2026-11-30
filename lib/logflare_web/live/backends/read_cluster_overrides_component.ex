@@ -164,10 +164,16 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   defp form_rows(_rows, _payload), do: :error
 
   @spec update_fields(map(), map()) :: map()
-  defp update_fields(%{"labels" => labels}, submitted) when is_map(labels),
-    do: submitted |> Map.take(@fields) |> Map.put("labels", labels)
+  defp update_fields(fields, submitted) do
+    Map.new(@fields, fn key ->
+      value = fields[key]
+      {key, if(locked_field?(key, value), do: value, else: submitted[key])}
+    end)
+  end
 
-  defp update_fields(_fields, submitted), do: Map.take(submitted, @fields)
+  @spec locked_field?(String.t(), String.t() | map()) :: boolean()
+  defp locked_field?("labels", value), do: is_map(value)
+  defp locked_field?(_key, value), do: String.contains?(value, ["\r", "\n"])
 
   @spec valid_fields?(term()) :: boolean()
   defp valid_fields?(fields) when is_map(fields),

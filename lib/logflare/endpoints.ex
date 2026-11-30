@@ -53,7 +53,7 @@ defmodule Logflare.Endpoints do
               | Cache.policy_error()}
 
   @typep query_route :: {:ok, Backend.t(), ReadClusterOverrides.match_result()} | {:error, term()}
-  @typep result_cache_route :: {integer(), String.t(), boolean()} | :quarantine | nil
+  @typep result_cache_route :: {integer(), String.t(), boolean()} | {:quarantine, boolean()} | nil
 
   defguardp is_integer_or_string(value) when is_integer(value) or is_non_empty_binary(value)
 
@@ -1031,8 +1031,9 @@ defmodule Logflare.Endpoints do
   defp result_cache_route({:ok, %Backend{id: id}, {label, _index}}, query, opts),
     do: {id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}
 
-  defp result_cache_route({:ok, %Backend{type: :clickhouse}, nil}, _query, opts) do
-    if opts[:read_cluster] == "quarantine", do: :quarantine
+  defp result_cache_route({:ok, %Backend{type: :clickhouse}, nil}, query, opts) do
+    if opts[:read_cluster] == "quarantine",
+      do: {:quarantine, Keyword.get(opts, :redact_pii, query.redact_pii)}
   end
 
   defp result_cache_route(_route, _query, _opts), do: nil

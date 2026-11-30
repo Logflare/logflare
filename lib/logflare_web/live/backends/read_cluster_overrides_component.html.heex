@@ -16,8 +16,19 @@
 
       <div class="tw-grid tw-gap-3 md:tw-grid-cols-2">
         <div :for={{key, label} <- [{"endpoint_id", "Endpoint ID"}, {"endpoint_name", "Endpoint name"}, {"label", "Incoming routing label"}, {"read_cluster", "Target read cluster or query class"}, {"note", "Note"}]}>
+          <% locked? = locked_field?(key, row[key]) %>
           <label for={"#{id}-#{key}"}>{label}</label>
-          <input class="form-control" id={"#{id}-#{key}"} name={"rules[#{id}][#{key}]"} value={row[key]} list={if key == "read_cluster", do: "#{@id}-targets"} inputmode={if key == "endpoint_id", do: "numeric"} />
+          <input
+            class="form-control"
+            id={"#{id}-#{key}"}
+            name={"rules[#{id}][#{key}]"}
+            value={if locked?, do: Jason.encode!(row[key]), else: row[key]}
+            readonly={locked?}
+            aria-describedby={if locked?, do: "#{id}-#{key}-help"}
+            list={if key == "read_cluster", do: "#{@id}-targets"}
+            inputmode={if key == "endpoint_id", do: "numeric"}
+          />
+          <small :if={locked?} id={"#{id}-#{key}-help"}>This value contains line breaks and will be saved unchanged.</small>
         </div>
         <div>
           <label for={"#{id}-labels"}>Endpoint label conditions</label>

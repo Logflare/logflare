@@ -238,6 +238,30 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
            ]
   end
 
+  test "preserves single-line fields that a browser cannot round-trip", context do
+    original = %{@rule | "match" => %{"endpoint_name" => "daily\r\nlogs", "label" => "api\npaid"}}
+
+    assert {:ok, _} =
+             Backends.configure_read_cluster_overrides(context.owner, context.backend, [original])
+
+    {:ok, view, _html} =
+      live_with_redirect(context.conn, ~p"/backends/#{context.backend.id}/edit")
+
+    assert has_element?(view, "#{@form} input[readonly][name$='[endpoint_name]']")
+    assert has_element?(view, "#{@form} input[readonly][name$='[label]']")
+    assert has_element?(view, "#{@form} small", "This value contains line breaks")
+
+    fields = %{"endpoint_name" => "dailylogs", "label" => "apipaid", "note" => "Updated note"}
+    view |> form(@form, row_fields(view, 1, fields)) |> render_change()
+    view |> form(@form, row_fields(view, 1, fields)) |> render_submit()
+
+    assert has_element?(view, "[role=status]", "Read routing rules saved")
+
+    assert Backends.get_backend(context.backend.id).config.read_cluster_overrides == [
+             Map.put(original, "note", "Updated note")
+           ]
+  end
+
   test "saving a class refreshes suggestions without resetting a draft or its save baseline",
        context do
     {:ok, view, _html} =

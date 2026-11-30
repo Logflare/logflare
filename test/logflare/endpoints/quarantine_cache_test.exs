@@ -3,6 +3,7 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Endpoints
   alias Logflare.Endpoints.Cache
@@ -54,6 +55,41 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
              })
 
     assert {:error, :database_unavailable} = Endpoints.run_cached_query(endpoint)
+  end
+
+  for first_redacts? <- [false, true] do
+    @tag first_redacts?: first_redacts?
+    test "quarantine separates cached results when the first caller redacts: #{first_redacts?}",
+         %{first_redacts?: first_redacts?} do
+      user = insert(:user)
+      backend = insert(:backend, type: :clickhouse, user: user)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          query: "SELECT '192.0.2.1' AS ip",
+          cache_duration_seconds: 60,
+          proactive_requerying_seconds: 0,
+          redact_pii: true
+        )
+
+      expect(ClickHouseAdaptor, :execute_query, 2, fn _, _, _ ->
+        {:ok, QueryResult.new([%{"ip" => "192.0.2.1"}], %{total_bytes_processed: 0})}
+      end)
+
+      other_redacts? = not first_redacts?
+
+      for redact? <- [first_redacts?, other_redacts?, first_redacts?, other_redacts?] do
+        opts = [read_cluster: "quarantine"]
+        opts = if redact?, do: opts, else: Keyword.put(opts, :redact_pii, false)
+        ip = if redact?, do: "REDACTED", else: "192.0.2.1"
+        assert {:ok, %{rows: [%{"ip" => ^ip}]}} = Endpoints.run_cached_query(endpoint, %{}, opts)
+      end
+
+      assert [_, _] = Resolver.list_caches(endpoint)
+    end
   end
 
   test "a version carries the type of its own backend, not the latest backend" do

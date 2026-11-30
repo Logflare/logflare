@@ -60,6 +60,24 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
     end
   end
 
+  test "endpoint version selectors only accept canonical positive integers as strings" do
+    rule = %{@rule | "match" => %{"endpoint_version" => "1"}}
+    assert :ok = ReadClusterOverrides.validate([rule], %{}, %{})
+    config = %{read_cluster_overrides: [rule]}
+
+    assert {"quarantine", 1} =
+             ReadClusterOverrides.match(config, %EndpointQuery{version_number: 1}, nil)
+
+    assert nil == ReadClusterOverrides.match(config, %EndpointQuery{}, nil)
+
+    for invalid <- ["01", "0", "-1", "+1", "1\n", "latest", 1, nil] do
+      invalid_rule = put_in(rule, ["match", "endpoint_version"], invalid)
+
+      assert {:error, "Rule 1: endpoint_version must be a canonical positive integer string" <> _} =
+               ReadClusterOverrides.validate([invalid_rule], %{}, %{})
+    end
+  end
+
   test "the dedicated writer allows owners, team members, and platform admins" do
     insert(:plan)
     admin = insert(:user, admin: true)
