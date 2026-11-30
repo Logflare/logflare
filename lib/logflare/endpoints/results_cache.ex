@@ -323,9 +323,9 @@ defmodule Logflare.Endpoints.ResultsCache do
     {query_id, version_key} = endpoint_cache_key(query)
 
     key =
-      case opts[:read_cluster] do
-        "quarantine" -> {query_id, version_key, param_hash, :quarantine}
-        _label -> {query_id, version_key, param_hash}
+      case opts[:result_cache_route] do
+        :quarantine -> {query_id, version_key, param_hash, :quarantine}
+        nil -> {query_id, version_key, param_hash}
       end
 
     {:via, :syn, {endpoints_part(query_id, version_key, params), key}}

@@ -893,8 +893,9 @@ defmodule Logflare.Endpoints do
   def run_cached_query(%EndpointQuery{} = query, params \\ %{}, opts \\ [])
       when is_map(params) and is_list(opts) do
     with :ok <- validate_query_override(query, params),
-         true <- is_pos_integer(query.cache_duration_seconds) do
-      query_results_cache(query, params, opts, 3, node())
+         true <- is_pos_integer(query.cache_duration_seconds),
+         {:ok, route} <- quarantine_cache_route(query, opts) do
+      query_results_cache(query, params, Keyword.put(opts, :result_cache_route, route), 3, node())
     else
       false ->
         run_query(query, params, opts)
@@ -903,6 +904,35 @@ defmodule Logflare.Endpoints do
         error
     end
   end
+
+  @spec quarantine_cache_route(EndpointQuery.t(), keyword()) ::
+          {:ok, :quarantine | nil} | {:error, term()}
+  defp quarantine_cache_route(%EndpointQuery{} = query, opts) do
+    case opts[:read_cluster] do
+      "quarantine" ->
+        case cache_backend_type(query) do
+          :clickhouse -> {:ok, :quarantine}
+          {:error, _reason} = error -> error
+          _type -> {:ok, nil}
+        end
+
+      _label ->
+        {:ok, nil}
+    end
+  end
+
+  @spec cache_backend_type(EndpointQuery.t()) :: atom() | nil | {:error, term()}
+  defp cache_backend_type(%EndpointQuery{backend_id: id}) when is_integer(id),
+    do: QueryContext.get_backend_type(id)
+
+  defp cache_backend_type(%EndpointQuery{language: :ch_sql} = query) do
+    case get_backend_for_query(query) do
+      {:ok, %Backend{type: type}} -> type
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp cache_backend_type(%EndpointQuery{}), do: nil
 
   @spec query_results_cache(EndpointQuery.t(), map(), keyword(), non_neg_integer(), node()) ::
           run_query_return()

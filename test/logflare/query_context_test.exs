@@ -165,6 +165,18 @@ defmodule Logflare.QueryContextTest do
     assert [_] = QueryContext.list_backends(user.id)
   end
 
+  test "backend type snapshots are invalidated when the backend changes type", %{backend: backend} do
+    assert QueryContext.get_backend_type(backend.id) == :clickhouse
+
+    assert {:ok, _} =
+             Backends.update_backend(backend, %{
+               type: :postgres,
+               config: %{url: "postgresql://localhost:5432/logflare_test"}
+             })
+
+    assert QueryContext.get_backend_type(backend.id) == :postgres
+  end
+
   test "known-owner invalidation leaves other owners warm", %{user: user, backend: backend} do
     other = insert(:user)
     assert [_] = QueryContext.list_backends(user.id)
