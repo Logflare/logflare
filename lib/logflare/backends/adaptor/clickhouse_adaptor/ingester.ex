@@ -176,7 +176,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
 
     adapter =
       {Tesla.Adapter.Finch,
-       name: finch_pool(async?), pool_timeout: @pool_timeout, receive_timeout: @receive_timeout}
+       name: finch_pool(async?),
+       pool_timeout: @pool_timeout,
+       receive_timeout: @receive_timeout,
+       request_timeout: @receive_timeout}
 
     Tesla.client(middleware, adapter)
   end
