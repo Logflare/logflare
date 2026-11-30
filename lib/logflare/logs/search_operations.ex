@@ -927,6 +927,10 @@ defmodule Logflare.Logs.SearchOperations do
   end
 
   @spec empty_range_aggs(dt_or_ndt, dt_or_ndt, atom()) :: list(map)
+  defp empty_range_aggs(from, until, step_period)
+       when from == until and step_period != :seconds,
+       do: []
+
   defp empty_range_aggs(from, until, step_period) do
     until =
       if from == until and step_period == :seconds do

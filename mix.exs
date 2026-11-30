@@ -119,7 +119,7 @@ defmodule Logflare.Mixfile do
 
       # Ecto and DB
       {:postgrex, ">= 0.0.0"},
-      {:gettext, "~> 0.11"},
+      {:gettext, "~> 1.0"},
       {:jason, "~> 1.0"},
       {:ezstd, "~> 1.0"},
       {:uuidv7, "~> 1.0"},
@@ -128,7 +128,7 @@ defmodule Logflare.Mixfile do
       # that 3.x keeps (new, from_float, round, to_string, to_integer, compare, div).
       # Drop the override once poison accepts decimal 3 or poison is gone (see :poison below).
       {:decimal, "~> 3.1 and >= 3.1.2", override: true},
-      {:timex, "~> 3.1"},
+      {:timex, "~> 4.0"},
       {:typed_struct, "~> 0.1", runtime: false},
       {:lqueue, "~> 1.1"},
       {:cachex, "~> 4.0"},
@@ -154,11 +154,7 @@ defmodule Logflare.Mixfile do
       # Outbound Requests
       {:inet_cidr, "~> 1.0"},
       {:castore, "~> 1.0"},
-      # Stay on 0.21 until Logflare.Networking.FinchHttpClient stops
-      # passing ExAws's http_opts (follow_redirect, recv_timeout) to
-      # Finch.request/3: Finch 0.22 validates request options. 0.22 also
-      # changed error structs and pool metrics used by ClickHouse.
-      {:finch, "~> 0.21.0"},
+      {:finch, "~> 0.25"},
       {:mint, "~> 1.0"},
       # Required by google_gax and by the Poison.Encoder/Decoder impls of every google_api_*
       # model. Removable only together with the google_api_* packages.

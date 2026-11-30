@@ -427,6 +427,30 @@ defmodule Logflare.Logs.SearchOperationsTest do
       assert corrected.lql_ts_filters == so.lql_ts_filters
     end
 
+    test "applies the daylight saving offset that is in effect on the filter's date" do
+      summer = ~N[2026-07-01 12:00:00]
+      winter = ~N[2026-01-15 12:00:00]
+
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{path: "timestamp", operator: :>, value: summer, modifiers: %{}},
+            %FilterRule{path: "timestamp", operator: :>, value: winter, modifiers: %{}}
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [summer_rule, winter_rule]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert summer_rule.value == ~U[2026-07-01 16:00:00Z]
+      assert winter_rule.value == ~U[2026-01-15 17:00:00Z]
+    end
+
     test "shifts local timestamp filters using the search timezone" do
       range_start = ~N[2026-03-17 14:47:02]
       range_end = ~N[2026-03-17 15:47:02]

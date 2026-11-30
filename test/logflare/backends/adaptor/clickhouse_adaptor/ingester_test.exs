@@ -344,6 +344,28 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.IngesterTest do
              }) == :tls_alert
     end
 
+    test "classifies Finch transport errors by their reason" do
+      for {reason, class} <- [
+            timeout: :timeout,
+            econnrefused: :connection_refused,
+            econnreset: :connection_reset,
+            closed: :connection_closed,
+            nxdomain: :dns_error
+          ] do
+        assert Ingester.error_class(%Finch.TransportError{reason: reason}) == class
+
+        assert Ingester.error_class(%Finch.TransportError{reason: reason, phase: :connect}) ==
+                 class
+      end
+
+      assert Ingester.error_class(%Finch.TransportError{
+               reason: {:tls_alert, {:bad_certificate, ""}}
+             }) ==
+               :tls_alert
+
+      assert Ingester.error_class(%Finch.TransportError{reason: :something_else}) == :unknown
+    end
+
     test "classifies bare transport atoms" do
       assert Ingester.error_class(:timeout) == :timeout
       assert Ingester.error_class(:econnrefused) == :connection_refused
