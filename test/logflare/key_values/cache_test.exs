@@ -63,6 +63,31 @@ defmodule Logflare.KeyValues.CacheTest do
     assert {:cached, nil} = Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "gone", nil]})
   end
 
+  test "emits a db_lookup event only when a miss queries the database", %{user: user} do
+    insert(:key_value, user: user, key: "proj1", value: %{"org" => %{"id" => "abc"}})
+    KeyFilter.add(user.id, "proj1")
+    handler_id = "kv-db-lookup-#{inspect(make_ref())}"
+
+    :telemetry.attach(
+      handler_id,
+      [:logflare, :key_values, :cache, :db_lookup],
+      fn _event, measurements, _meta, pid -> send(pid, {:db_lookup, measurements}) end,
+      self()
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    assert KeyValues.Cache.lookup(user.id, "absent") == nil
+    refute_received {:db_lookup, _}
+
+    assert %{"org" => %{"id" => "abc"}} = KeyValues.Cache.lookup(user.id, "proj1")
+    assert_received {:db_lookup, %{count: 1}}
+
+    assert %{"org" => %{"id" => "abc"}} = KeyValues.Cache.lookup(user.id, "proj1")
+    assert "abc" = KeyValues.Cache.lookup(user.id, "proj1", "org.id")
+    refute_received {:db_lookup, _}
+  end
+
   test "lookup/3 on a warmed entry", %{user: user} do
     value = %{"org" => %{"id" => "abc", "name" => "Acme"}}
     insert(:key_value, user: user, key: "proj1", value: value)

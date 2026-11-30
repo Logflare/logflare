@@ -73,6 +73,7 @@ defmodule Logflare.KeyValues.Cache do
         {:commit, {:cached, KeyValues.extract_value(full_value, accessor_path)}}
 
       {:ok, nil} ->
+        :telemetry.execute([:logflare, :key_values, :cache, :db_lookup], %{count: 1}, %{})
         {:commit, {:cached, Repo.apply_with_replica(KeyValues, :lookup, key_args)}}
     end
   end
