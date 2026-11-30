@@ -1035,7 +1035,11 @@ defmodule Logflare.Endpoints do
       70_000 * attempts
     )
   catch
-    :error, {:erpc, _reason} -> cache_replaced_error()
+    :error, {:exception, :undef, [{__MODULE__, :run_cached_query, [_q, _p, _o, _a], _} | _]} ->
+      run_cached_query(query, params, opts, attempts)
+
+    :error, {:erpc, _reason} ->
+      cache_replaced_error()
   end
 
   @spec validate_query_override(EndpointQuery.t(), map()) ::
