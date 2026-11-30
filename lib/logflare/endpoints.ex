@@ -53,6 +53,7 @@ defmodule Logflare.Endpoints do
               | Cache.policy_error()}
 
   @typep query_route :: {:ok, Backend.t(), ReadClusterOverrides.match_result()} | {:error, term()}
+  @typep result_cache_route :: {integer(), String.t(), boolean()} | :quarantine | nil
 
   defguardp is_integer_or_string(value) when is_integer(value) or is_non_empty_binary(value)
 
@@ -955,6 +956,15 @@ defmodule Logflare.Endpoints do
        when language != :ch_sql,
        do: :not_clickhouse
 
+  defp route_for_cache_lookup(%EndpointQuery{backend_id: id} = query, opts) when is_integer(id) do
+    case QueryContext.get_backend_type(id) do
+      :clickhouse -> query_route(query, opts)
+      nil -> {:error, "Backend not found"}
+      {:error, _reason} = error -> error
+      _type -> :not_clickhouse
+    end
+  end
+
   defp route_for_cache_lookup(query, opts), do: query_route(query, opts)
 
   @spec query_route(EndpointQuery.t(), keyword()) :: query_route()
@@ -972,9 +982,13 @@ defmodule Logflare.Endpoints do
   end
 
   @spec result_cache_route(query_route() | :not_clickhouse, EndpointQuery.t(), keyword()) ::
-          {integer(), String.t(), boolean()} | nil
+          result_cache_route()
   defp result_cache_route({:ok, %Backend{id: id}, {label, _index}}, query, opts),
     do: {id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}
+
+  defp result_cache_route({:ok, %Backend{type: :clickhouse}, nil}, _query, opts) do
+    if opts[:read_cluster] == "quarantine", do: :quarantine
+  end
 
   defp result_cache_route(_route, _query, _opts), do: nil
 
@@ -1000,7 +1014,7 @@ defmodule Logflare.Endpoints do
         requested_class =
           case opts[:result_cache_route] do
             {_id, label, _redact_pii} -> label
-            nil -> opts[:read_cluster]
+            _route -> opts[:read_cluster]
           end
 
         case ResultsCache.query(pid) do

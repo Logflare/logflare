@@ -240,6 +240,9 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     assert [_cache] = Resolver.list_caches(endpoint)
     expect(QueryContext, :get_backend, fn _id -> {:error, :database_unavailable} end)
     assert {:error, :database_unavailable} = Endpoints.run_cached_query(endpoint)
+
+    expect(QueryContext, :get_backend_type, fn _id -> {:error, :database_unavailable} end)
+    assert {:error, :database_unavailable} = Endpoints.run_cached_query(endpoint)
   end
 
   for {requested, expected, ordinary?} <-

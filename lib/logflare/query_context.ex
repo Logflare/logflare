@@ -6,6 +6,8 @@ defmodule Logflare.QueryContext do
   after commit; other nodes converge through WAL rather than snapshot gossip.
   """
 
+  import Ecto.Query, only: [from: 2]
+
   alias Logflare.Backends
   alias Logflare.Backends.Backend
   alias Logflare.QueryContext.Cache
@@ -18,6 +20,17 @@ defmodule Logflare.QueryContext do
 
   @spec get_backend(pos_integer()) :: Backend.t() | nil | {:error, :database_unavailable}
   def get_backend(id), do: read({:get_backend, [id]}, fn -> Backends.get_backend(id) end)
+
+  @doc """
+  Reads a backend's type independently of its connection config so warm non-ClickHouse
+  result caches do not need to reload full backend metadata.
+  """
+  @spec get_backend_type(pos_integer()) :: atom() | nil | {:error, :database_unavailable}
+  def get_backend_type(id) do
+    read({:get_backend_type, [id]}, fn ->
+      Repo.one(from(backend in Backend, where: backend.id == ^id, select: backend.type))
+    end)
+  end
 
   @spec list_backends(pos_integer()) :: [Backend.t()] | {:error, :database_unavailable}
   def list_backends(user_id) do
