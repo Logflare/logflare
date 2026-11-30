@@ -166,7 +166,7 @@ defmodule Logflare.QueryContextTest do
   end
 
   test "backend type snapshots are invalidated when the backend changes type", %{backend: backend} do
-    assert QueryContext.get_backend_type(backend.id) == :clickhouse
+    assert {_, :clickhouse, _} = snapshot = QueryContext.backend_type_snapshot(backend.id)
 
     assert {:ok, _} =
              Backends.update_backend(backend, %{
@@ -174,6 +174,7 @@ defmodule Logflare.QueryContextTest do
                config: %{url: "postgresql://localhost:5432/logflare_test"}
              })
 
+    refute QueryContext.cached_backend_type(backend.id, snapshot)
     assert QueryContext.get_backend_type(backend.id) == :postgres
   end
 

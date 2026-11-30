@@ -187,6 +187,14 @@ defmodule Logflare.Endpoints do
   @spec get_by(Keyword.t()) :: EndpointQuery.t() | nil
   def get_by(kw), do: Repo.get_by(EndpointQuery, kw)
 
+  @doc false
+  @spec snapshot_backend_type(EndpointQuery.t() | {:error, :database_unavailable} | nil) ::
+          EndpointQuery.t() | {:error, :database_unavailable} | nil
+  def snapshot_backend_type(%EndpointQuery{backend_id: id} = query) when is_integer(id),
+    do: %{query | backend_type_snapshot: QueryContext.backend_type_snapshot(id)}
+
+  def snapshot_backend_type(query), do: query
+
   @spec create_query(User.t(), map(), origin()) :: {:ok, EndpointQuery.t()} | {:error, any()}
   def create_query(%User{} = user, params, origin) when is_map(params) do
     changeset =
@@ -634,6 +642,7 @@ defmodule Logflare.Endpoints do
       enforced_clickhouse_settings: endpoint.enforced_clickhouse_settings,
       version_number: version_number
     })
+    |> snapshot_backend_type()
     |> map_query_sources()
   end
 
@@ -922,8 +931,9 @@ defmodule Logflare.Endpoints do
   end
 
   @spec cache_backend_type(EndpointQuery.t()) :: atom() | nil | {:error, term()}
-  defp cache_backend_type(%EndpointQuery{backend_id: id}) when is_integer(id),
-    do: QueryContext.get_backend_type(id)
+  defp cache_backend_type(%EndpointQuery{backend_id: id, backend_type_snapshot: snapshot})
+       when is_integer(id),
+       do: QueryContext.cached_backend_type(id, snapshot) || QueryContext.get_backend_type(id)
 
   defp cache_backend_type(%EndpointQuery{language: :ch_sql} = query) do
     case get_backend_for_query(query) do

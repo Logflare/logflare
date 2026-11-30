@@ -400,7 +400,6 @@ defmodule Logflare.Backends do
         Repo.transact(fn -> persist_query_class_settings(actor, backend.id, settings, opts) end)
 
       with {:ok, updated} <- result do
-        QueryContext.invalidate_backend(updated)
         invalidate_query_policy(updated)
         {:ok, typecast_config_string_map_to_atom_map(updated)}
       end
@@ -457,7 +456,10 @@ defmodule Logflare.Backends do
 
     case result do
       {:ok, {backend, updated}} ->
-        QueryContext.invalidate_backend(updated)
+        if backend.type == updated.type and backend.user_id == updated.user_id,
+          do: QueryContext.invalidate_backend_config(updated),
+          else: QueryContext.invalidate_backend(updated)
+
         updated = preload_sources(updated)
 
         if backend.default_ingest? != updated.default_ingest? do
@@ -477,7 +479,10 @@ defmodule Logflare.Backends do
 
   @spec invalidate_query_policy(Backend.t()) :: :ok
   defp invalidate_query_policy(%Backend{id: id, user_id: user_id}) do
-    keys = [{__MODULE__, id}, {QueryContext, [backend_id: id, owner_id: user_id]}]
+    keys = [
+      {__MODULE__, id},
+      {QueryContext, [backend_id: id, owner_id: user_id, keep_backend_type: true]}
+    ]
 
     Repo.after_commit(fn ->
       Logflare.ContextCache.bust_keys(keys)

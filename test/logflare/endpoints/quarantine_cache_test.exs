@@ -4,6 +4,7 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Endpoints
+  alias Logflare.Endpoints.Cache
   alias Logflare.Endpoints.Resolver
   alias Logflare.QueryContext
 
@@ -32,6 +33,10 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
 
     assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
     assert [cache] = Resolver.list_caches(endpoint)
+    assert %{backend_type_snapshot: {_, :bigquery, _}} = Cache.get_by(token: endpoint.token)
+
+    stub(QueryContext, :get_backend_type, fn _id -> {:error, :database_unavailable} end)
+    endpoint = Cache.get_by(token: endpoint.token)
 
     assert {:ok, %{rows: [%{"n" => 1}]}} =
              Endpoints.run_cached_query(endpoint, %{}, read_cluster: "quarantine")
@@ -39,5 +44,24 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     stub(QueryContext, :get_backend, fn _id -> {:error, :database_unavailable} end)
     assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
     assert [^cache] = Resolver.list_caches(endpoint)
+  end
+
+  test "a version carries the type of its own backend, not the latest backend" do
+    user = insert(:user)
+    backend = insert(:backend, user: user, type: :bigquery)
+
+    latest =
+      insert(:endpoint, user: user, backend: insert(:backend, user: user, type: :clickhouse))
+
+    insert(:endpoint_version,
+      endpoint: latest,
+      version_number: 1,
+      snapshot_overrides: %{"backend_id" => backend.id}
+    )
+
+    assert {:ok, %{backend_id: id, backend_type_snapshot: {id, :bigquery, _}}} =
+             Endpoints.get_endpoint_query_at_version(latest, 1)
+
+    assert id == backend.id
   end
 end
