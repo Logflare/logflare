@@ -43,7 +43,12 @@ defmodule Logflare.JsonLogHandlerTest do
       path = Path.join(tmp_dir, "json.log")
       config = JsonLogHandler.handler_config()
       config = put_in(config, [:config, :type], {:file, String.to_charlist(path)})
-      config = Map.put(config, :level, :all)
+
+      config =
+        Map.merge(config, %{
+          level: :all,
+          filters: [{:only_test_process, {&log_from?/2, self()}}]
+        })
 
       assert :ok = :logger.add_handler(@handler_id, :logger_std_h, config)
 
@@ -59,4 +64,8 @@ defmodule Logflare.JsonLogHandlerTest do
       assert entry["time"]
     end
   end
+
+  @spec log_from?(:logger.log_event(), pid()) :: :stop | :ignore
+  defp log_from?(%{meta: %{pid: pid}}, pid), do: :ignore
+  defp log_from?(_log_event, _pid), do: :stop
 end
