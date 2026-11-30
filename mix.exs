@@ -255,6 +255,9 @@ defmodule Logflare.Mixfile do
       {:grpc, "~> 1.1"},
       {:grpc_server, "~> 1.1"},
       {:protobuf, "~> 0.17.1", override: true},
+      # Only the gRPC test client uses the Gun adapter; lib/ uses GRPC.Client.Adapters.Mint.
+      # grpc declares gun ~> 2.7.0 as optional, hence the override to stay on 2.8.
+      {:gun, "~> 2.0", only: :test, override: true},
       {:phoenix_live_dashboard, "~> 0.8"},
       {:plug_cowboy, "~> 2.0"},
 
