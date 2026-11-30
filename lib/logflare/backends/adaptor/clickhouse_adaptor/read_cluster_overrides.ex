@@ -7,7 +7,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
   alias Logflare.Endpoints.EndpointQuery
 
   @rule_keys ~w(match read_cluster note)
-  @selector_keys ~w(endpoint_id endpoint_name label)
+  @selector_keys ~w(endpoint_id endpoint_name endpoint_version label)
 
   @type match_result :: {String.t(), pos_integer()} | nil
 
@@ -81,6 +81,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
   defp matches?({"endpoint_id", expected}, endpoint, _requested), do: endpoint.id == expected
   defp matches?({"endpoint_name", expected}, endpoint, _requested), do: endpoint.name == expected
   defp matches?({"label", expected}, _endpoint, requested), do: requested == expected
+
+  defp matches?({"endpoint_version", expected}, %{version_number: version}, _requested)
+       when is_integer(version),
+       do: Integer.to_string(version) == expected
+
+  defp matches?({"endpoint_version", _expected}, _endpoint, _requested), do: false
 
   defp matches?({key, expected}, endpoint, _requested),
     do: Map.get(endpoint.parsed_labels || %{}, key) == expected

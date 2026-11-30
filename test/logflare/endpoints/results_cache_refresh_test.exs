@@ -192,8 +192,9 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     end
   end
 
-  test "version labels bypass a warm shared cache and select policy in preview", context do
-    endpoint = cached_endpoint(context)
+  test "only an explicitly selected version bypasses the cache and selects policy in preview",
+       context do
+    endpoint = cached_endpoint(context, labels: "endpoint_version")
     insert(:endpoint_version, endpoint: endpoint, version_number: 1)
     assert {:ok, version} = Endpoints.get_endpoint_query_at_version(endpoint, 1)
 
@@ -218,6 +219,19 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     assert {:ok, %{rows: [%{"n" => 2}]}} = Endpoints.run_cached_query(version)
     assert {:ok, preview} = Endpoints.get_transformed_query(version)
     assert preview =~ "max_threads = 2"
+
+    labels = Endpoints.parse_labels(endpoint.labels, "endpoint_version=1", %{})
+    latest = %{endpoint | parsed_labels: labels}
+
+    expect(ClickHouseAdaptor, :execute_query, fn _, _, opts ->
+      assert opts[:shared_results_cache]
+      refute opts[:read_cluster]
+      {:ok, QueryResult.new([%{"n" => 3}], %{total_bytes_processed: 0})}
+    end)
+
+    assert {:ok, %{rows: [%{"n" => 3}]}} = Endpoints.run_cached_query(latest)
+    assert {:ok, preview} = Endpoints.get_transformed_query(latest)
+    refute preview =~ "max_threads = 2"
   end
 
   test "positive intervals refresh and reschedule while retaining the TTL", context do

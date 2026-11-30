@@ -111,16 +111,17 @@ defmodule Logflare.Endpoints.ResultsCache do
 
   @impl true
   def init({query, params, opts}) do
-    {:via, :syn, {scope, key}} = name(query, params)
+    cache_name = {:via, :syn, {scope, key}} = name(query, params, opts)
 
     case :syn.register(scope, key, self()) do
-      :ok -> init_cache(query, params, opts)
+      :ok -> init_cache(query, params, opts, cache_name)
       {:error, :taken} -> :ignore
     end
   end
 
-  @spec init_cache(EndpointQuery.t(), map(), keyword()) :: {:ok, t()}
-  defp init_cache(query, params, opts) do
+  @spec init_cache(EndpointQuery.t(), map(), keyword(), {:via, :syn, {atom(), tuple()}}) ::
+          {:ok, t()}
+  defp init_cache(query, params, opts, cache_name) do
     endpoint_cache_key = {query_id, version_key} = endpoint_cache_key(query)
     endpoints = endpoints_part(query_id, version_key)
     :syn.join(endpoints, endpoint_cache_key, self())
@@ -135,7 +136,7 @@ defmodule Logflare.Endpoints.ResultsCache do
 
     state =
       %__MODULE__{
-        cache_name: name(query, params),
+        cache_name: cache_name,
         endpoint_query_id: query.id,
         endpoint_query_token: query.token,
         endpoint_version_number: query.version_number,
@@ -329,11 +330,16 @@ defmodule Logflare.Endpoints.ResultsCache do
     "endpoints_#{part}" |> String.to_existing_atom()
   end
 
-  def name(%EndpointQuery{} = query, params) do
+  @spec name(EndpointQuery.t(), map(), keyword()) :: {:via, :syn, {atom(), tuple()}}
+  def name(%EndpointQuery{} = query, params, opts \\ []) do
     param_hash = :erlang.phash2(params)
     {query_id, version_key} = endpoint_cache_key(query)
 
-    key = {query_id, version_key, param_hash}
+    key =
+      case opts[:read_cluster] do
+        "quarantine" -> {query_id, version_key, param_hash, :quarantine}
+        _label -> {query_id, version_key, param_hash}
+      end
 
     {:via, :syn, {endpoints_part(query_id, version_key, params), key}}
   end

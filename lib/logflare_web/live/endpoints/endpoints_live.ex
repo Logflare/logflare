@@ -470,6 +470,11 @@ defmodule LogflareWeb.EndpointsLive do
       user_id: endpoint.user_id
     )
 
+    endpoint = %{
+      endpoint
+      | parsed_labels: Endpoints.parse_labels(endpoint.labels, "", sandbox_params)
+    }
+
     case Endpoints.run_query(endpoint, sandbox_params, reservation: reservation) do
       {:ok, result} ->
         transformed_query = maybe_transformed_query(show_transformed?, endpoint, sandbox_params)
