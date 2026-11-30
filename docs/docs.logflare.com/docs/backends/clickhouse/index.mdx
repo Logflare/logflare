@@ -139,7 +139,7 @@ The same options can be set through the backends API with the `read_only_urls`, 
 
 #### Override routing for endpoint queries
 
-Backend owners and team members with backend access can save ordered `read_cluster_overrides`. Platform administrators retain internal access across accounts. The following example uses the dedicated internal writer; ordinary backend API updates cannot change these rules. For example, this rule moves one project on one endpoint into the built-in quarantine class:
+On a ClickHouse backend's edit page, use **Read routing rules** to add, reorder, remove, and save rules independently of the connection form. Backend owners and team members with backend access can save ordered `read_cluster_overrides`. Platform administrators retain internal access across accounts. The following example uses the dedicated internal writer; ordinary backend API updates cannot change these rules. For example, this rule moves one project on one endpoint into the built-in quarantine class:
 
 ```elixir
 admin = Logflare.Users.get(admin_id)
