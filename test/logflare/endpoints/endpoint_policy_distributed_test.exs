@@ -9,6 +9,7 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
+  alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
   alias Logflare.Repo
@@ -160,18 +161,65 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
            ])
   end
 
-  defp start_peer do
+  test "retries locally when the remote node has no cache retry entry point" do
+    :ok = Sandbox.checkout(Repo)
+    :ok = Sandbox.mode(Repo, {:shared, self()})
+
+    insert(:plan)
+    owner = insert(:user)
+
+    backend =
+      insert(:backend,
+        user: owner,
+        type: :clickhouse,
+        config: %{url: "http://localhost:8123", port: 8123, database: "default"}
+      )
+
+    endpoint =
+      insert(:endpoint,
+        user: owner,
+        backend: backend,
+        language: :ch_sql,
+        query: "SELECT 1 AS n",
+        cache_duration_seconds: 60
+      )
+
+    peer_node = start_bare_peer([~c"-hidden"])
+    assert :non_existing = :erpc.call(peer_node, :code, :which, [Endpoints])
+    stale_pid = :erpc.call(peer_node, :erlang, :spawn, [:erlang, :exit, [:normal]])
+    monitor = Process.monitor(stale_pid)
+    assert_receive {:DOWN, ^monitor, :process, ^stale_pid, _reason}, 2_000
+
+    stub(Endpoints.Resolver, :resolve, fn query, params, opts ->
+      if Process.put(:resolved, true),
+        do: Mimic.call_original(Endpoints.Resolver, :resolve, [query, params, opts]),
+        else: stale_pid
+    end)
+
+    expect(ClickHouseAdaptor, :execute_query, fn _, _, _ ->
+      {:ok, QueryResult.new([%{"n" => 1}], %{total_bytes_processed: 0})}
+    end)
+
+    assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
+  end
+
+  defp start_bare_peer(extra_args \\ []) do
     schedulers = if System.schedulers_online() == 2, do: 1, else: 2
 
     {:ok, peer, peer_node} =
       :peer.start(%{
         name: :endpoint_policy_peer,
         host: ~c"127.0.0.1",
-        args: [~c"+S", String.to_charlist("#{schedulers}:#{schedulers}")],
+        args: [~c"+S", String.to_charlist("#{schedulers}:#{schedulers}") | extra_args],
         env: [{~c"ERL_AFLAGS", ~c"-setcookie #{:erlang.get_cookie()}"}]
       })
 
     on_exit(fn -> if Process.alive?(peer), do: :peer.stop(peer) end)
+    peer_node
+  end
+
+  defp start_peer do
+    peer_node = start_bare_peer()
     :erpc.call(peer_node, :code, :add_paths, [:code.get_path()])
 
     for {app, _, _} <- Application.loaded_applications(),
