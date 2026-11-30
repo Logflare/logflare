@@ -20,7 +20,7 @@ defmodule Logflare.JsonLogHandler do
   @spec handler_config() :: :logger.handler_config()
   def handler_config do
     %{
-      formatter: GoogleCloud.new(metadata: :all),
+      formatter: GoogleCloud.new(metadata: :all, reported_levels: []),
       config: %{
         type: :standard_io,
         sync_mode_qlen: 10_000,

@@ -62,6 +62,7 @@ defmodule Logflare.JsonLogHandlerTest do
       assert entry["message"] =~ "something failed"
       assert entry["custom_key"] == "custom value"
       assert entry["time"]
+      refute Map.has_key?(entry, "@type")
     end
   end
 
