@@ -110,7 +110,7 @@ defmodule Logflare.Mixfile do
       {:ueberauth_google, "~> 0.8"},
       {:ueberauth_github, github: "Logflare/ueberauth_github"},
       {:ueberauth_slack_v2, "~> 1.0"},
-      {:oauth2, "~> 2.1", override: true},
+      {:oauth2, "~> 2.1"},
 
       # Oauth2 provider
       {:phoenix_oauth2_provider,
@@ -179,7 +179,6 @@ defmodule Logflare.Mixfile do
 
       # Pagination
       {:scrivener_ecto, "~> 2.2"},
-      {:scrivener_list, "~> 2.0"},
       {:numerator, "~> 0.2.0"},
 
       # GCP
@@ -236,7 +235,6 @@ defmodule Logflare.Mixfile do
 
       # Utils
       {:recase, "~> 0.7.0"},
-      {:unicode, "~> 1.20"},
       {:configcat, "~> 5.0"},
       {:ex2ms, "~> 1.7"},
 
@@ -257,8 +255,6 @@ defmodule Logflare.Mixfile do
       {:grpc, "~> 1.1"},
       {:grpc_server, "~> 1.1"},
       {:protobuf, "~> 0.17.1", override: true},
-      {:gun, "~> 2.0", override: true},
-      {:cowlib, ">=2.12.0", override: true},
       {:phoenix_live_dashboard, "~> 0.8"},
       {:plug_cowboy, "~> 2.0"},
 
@@ -269,11 +265,6 @@ defmodule Logflare.Mixfile do
       # benchmarking
       {:benchee, "~> 1.0", only: [:dev, :test]},
       {:benchee_async, "~> 0.1.0", only: [:dev, :test]},
-      # Filesystem fix to respect `CFLAGS` and `LDFLAGS`
-      # https://github.com/falood/file_system/pull/87
-      #
-      # Credo is currently holding us back
-      {:file_system, "~> 1.0", override: true, only: [:dev, :test]},
 
       # otel
       {:opentelemetry, "~> 1.3"},
