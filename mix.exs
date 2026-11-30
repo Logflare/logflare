@@ -343,6 +343,8 @@ defmodule Logflare.Mixfile do
 
   defp lint_migrations(args), do: Mix.Task.rerun("credo", ["-C", "migrations" | args])
 
+  # Dependabot only copies files named in Code.require_file/1 or Code.eval_file/1 calls,
+  # so the next line lets it fetch VERSION: Code.require_file("VERSION")
   defp version,
     do: File.read!(Path.join(__DIR__, "VERSION")) |> String.replace("\n", "") |> String.trim()
 end

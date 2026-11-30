@@ -55,6 +55,13 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # These resolve to file:../deps/<name>, which Dependabot cannot fetch,
+      # so they are updated through the Mix ecosystem.
+      - dependency-name: phoenix
+      - dependency-name: phoenix_html
+      - dependency-name: phoenix_live_react
+      - dependency-name: phoenix_live_view
 
   - package-ecosystem: npm
     directory: /docs/docs.logflare.com
