@@ -168,6 +168,19 @@ defmodule Logflare.SourcesTest do
       assert changes == %{labels: "test=some_label"}
     end
 
+    test "source updates cannot change the source token" do
+      source = insert(:source, user: insert(:user))
+      attrs = %{description: "updated description", token: Ecto.UUID.generate()}
+
+      for changeset <- [
+            Source.changeset(source, attrs),
+            Source.update_by_user_changeset(source, attrs)
+          ] do
+        assert Ecto.Changeset.get_change(changeset, :description) == "updated description"
+        assert Ecto.Changeset.get_field(changeset, :token) == source.token
+      end
+    end
+
     test "bug: update_by_user_changeset  empty string should clear labels" do
       source = insert(:source, user: insert(:user), labels: "status=m.level")
 
@@ -249,7 +262,7 @@ defmodule Logflare.SourcesTest do
 
       assert {:ok, %Source{}} = Sources.delete_source(source)
       refute Sources.get(source.id)
-      # the backend itself is untouched
+      assert link_count("sources_backends", source.id) == 0
       assert Backends.get_backend(backend.id)
     end
 
@@ -894,6 +907,15 @@ defmodule Logflare.SourcesTest do
         assert String.starts_with?(source.name, "system.")
       end
     end
+
+    test "loads a traces system source without creating one", %{user: user} do
+      traces = insert(:source, user: user, system_source: true, system_source_type: :traces)
+
+      sources = Sources.create_user_system_sources(user.id)
+
+      assert Sources.get(traces.id).system_source_type == :traces
+      assert Enum.count(sources, &(&1.system_source_type == :traces)) == 1
+    end
   end
 
   describe "labels validation and normalization" do
@@ -1014,5 +1036,12 @@ defmodule Logflare.SourcesTest do
       assert is_nil(result),
              "Expected nil when querying for non-existent source name, got: #{inspect(result)}"
     end
+  end
+
+  defp link_count(table, source_id) do
+    %{rows: [[count]]} =
+      Repo.query!("SELECT count(*) FROM #{table} WHERE source_id = $1", [source_id])
+
+    count
   end
 end
