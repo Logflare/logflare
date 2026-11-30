@@ -224,20 +224,11 @@ defmodule Logflare.Endpoints.ResultsCache do
         %__MODULE__{draining?: false} = state
       )
       when is_reference(ref) do
-    {:via, :syn, {scope, key}} = state.cache_name
-    pid = self()
-    if match?({^pid, _meta}, :syn.lookup(scope, key)), do: :syn.unregister(scope, key)
-
-    {:stop, :normal, complete_query(state, ref, {:error, response})}
+    retire_cache(state, ref, response)
   end
 
-  def handle_info({ref, {:error, :read_cluster_override, _query}}, state)
-      when is_reference(ref) do
-    {:via, :syn, {scope, key}} = state.cache_name
-    pid = self()
-    if match?({^pid, _meta}, :syn.lookup(scope, key)), do: :syn.unregister(scope, key)
-
-    {:stop, :normal, complete_query(state, ref, {:error, :read_cluster_override})}
+  def handle_info({ref, {:error, :stale_cache, _query}}, state) when is_reference(ref) do
+    retire_cache(state, ref, :stale_cache)
   end
 
   def handle_info({ref, {:error, response, _query}}, state) when is_reference(ref) do
@@ -275,6 +266,15 @@ defmodule Logflare.Endpoints.ResultsCache do
   end
 
   defp start_query(state), do: state
+
+  @spec retire_cache(t(), reference(), term()) :: {:stop, :normal, t()}
+  defp retire_cache(state, ref, error) do
+    {:via, :syn, {scope, key}} = state.cache_name
+    pid = self()
+    if match?({^pid, _meta}, :syn.lookup(scope, key)), do: :syn.unregister(scope, key)
+
+    {:stop, :normal, complete_query(state, ref, {:error, error})}
+  end
 
   @spec complete_query(t(), reference(), term()) :: t()
   defp complete_query(state, ref, response) do

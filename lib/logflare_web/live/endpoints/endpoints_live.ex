@@ -409,6 +409,7 @@ defmodule LogflareWeb.EndpointsLive do
            params: query_params,
            parsed_labels: parsed_labels,
            endpoint_id: socket.assigns.endpoint_changeset.data.id,
+           endpoint_name: Ecto.Changeset.get_field(socket.assigns.endpoint_changeset, :name),
            allow_clickhouse_sql_settings: true,
            max_limit: Ecto.Changeset.get_field(socket.assigns.endpoint_changeset, :max_limit),
            use_query_cache: false,

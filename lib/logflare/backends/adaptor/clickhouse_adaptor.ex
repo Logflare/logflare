@@ -38,7 +38,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints.ClickHouseSettings
   alias Logflare.Endpoints.ClickHouseSqlSettings
-  alias Logflare.Endpoints.EndpointQuery
   alias Logflare.LogEvent
   alias Logflare.LogEvent.TypeDetection
   alias Logflare.Sources.Source
@@ -234,11 +233,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       when is_non_empty_binary(query_string) and is_list(declared_params) and is_map(input_params) and
              is_list(opts) do
     with {:ok, {limited_query, max_rows}} <- limit_endpoint_query(query_string, endpoint_query) do
-      opts =
-        if is_struct(endpoint_query, EndpointQuery),
-          do: Keyword.put(opts, :routing_endpoint, endpoint_query),
-          else: opts
-
       execute_query_with_params(
         backend,
         limited_query,
@@ -808,14 +802,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   def execute_ch_query(%Backend{} = backend, statement, params, opts)
       when is_list_or_map(params) and is_list(opts) do
     requested = Keyword.get(opts, :read_cluster)
-    {opts, rule} = route_endpoint_read(backend, opts)
-    effective = Keyword.get(opts, :read_cluster)
-    label = resolve_read_cluster_label(backend, effective)
-
-    emit_read_cluster_override(backend, requested, effective, rule)
+    label = resolve_read_cluster_label(backend, requested)
 
     with {:ok, statement} <- prepare_query_result(backend, statement, opts) do
-      warn_on_unconfigured_read_cluster(backend, effective, label)
+      warn_on_unconfigured_read_cluster(backend, requested, label)
       headers = Keyword.get(opts, :headers, [])
 
       {result, queried_label} =
@@ -849,29 +839,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     end
   end
 
-  @spec route_endpoint_read(Backend.t(), keyword()) :: {keyword(), pos_integer() | nil}
-  defp route_endpoint_read(%Backend{config: config}, opts) do
-    case ReadClusterOverrides.match(config, opts[:routing_endpoint], opts[:read_cluster]) do
-      {target, rule} -> {Keyword.put(opts, :read_cluster, target), rule}
-      nil -> {opts, nil}
-    end
-  end
-
-  @spec emit_read_cluster_override(Backend.t(), term(), term(), pos_integer() | nil) :: :ok
-  defp emit_read_cluster_override(_backend, _requested, _effective, nil), do: :ok
-
-  defp emit_read_cluster_override(%Backend{id: id}, requested, effective, rule) do
-    metadata = %{
-      backend_id: id,
-      requested_label: requested,
-      final_label: effective,
-      rule_index: rule
-    }
-
-    Logger.debug("ClickHouse endpoint read cluster override applied", Map.to_list(metadata))
-    :telemetry.execute([:logflare, :clickhouse, :read_cluster_override], %{count: 1}, metadata)
-  end
-
   @spec query_policy_error(String.t() | ClickHouseSqlSettings.missing_baseline_error(), term()) ::
           QueryError.t()
   defp query_policy_error({:missing_clickhouse_sql_baseline, message}, requested_class) do
@@ -891,8 +858,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @spec prepare_query(Backend.t(), iodata(), Keyword.t()) ::
           {:ok, String.t()} | {:error, String.t()}
   def prepare_query(%Backend{} = backend, statement, opts \\ []) do
-    {opts, _rule} = route_endpoint_read(backend, opts)
-
     case prepare_query_result(backend, statement, opts) do
       {:error, {:missing_clickhouse_sql_baseline, message}} -> {:error, message}
       result -> result

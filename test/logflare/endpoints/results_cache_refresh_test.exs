@@ -6,6 +6,7 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
   alias Logflare.Endpoints
   alias Logflare.Endpoints.Resolver
   alias Logflare.Endpoints.ResultsCache
+  alias Logflare.QueryContext
 
   setup do
     insert(:plan)
@@ -105,7 +106,90 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
 
     send(cache, :refresh)
     assert_receive {:DOWN, ^monitor, :process, ^cache, :normal}, 2_000
+    refute GenServer.whereis(ResultsCache.name(endpoint, %{}))
+  end
+
+  test "ClickHouse routing uses the backend, not the SQL dialect, on cold and warm caches",
+       context do
+    endpoint = cached_endpoint(context, language: :bq_sql)
+    rules = [%{"match" => %{"label" => "api_paid"}, "read_cluster" => "quarantine"}]
+
+    assert {:ok, _} =
+             Backends.configure_read_cluster_overrides(context.user, context.backend, rules)
+
+    expect(ClickHouseAdaptor, :execute_query, 3, fn _, _, opts ->
+      case {opts[:read_cluster], opts[:shared_results_cache]} do
+        {"quarantine", nil} -> {:ok, QueryResult.new([%{"n" => 2}], %{total_bytes_processed: 0})}
+        {"default", true} -> {:ok, QueryResult.new([%{"n" => 1}], %{total_bytes_processed: 0})}
+      end
+    end)
+
+    assert {:ok, %{rows: [%{"n" => 2}]}} =
+             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "api_paid")
+
     assert Resolver.list_caches(endpoint) == []
+
+    assert {:ok, %{rows: [%{"n" => 1}]}} =
+             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "default")
+
+    assert [cache] = Resolver.list_caches(endpoint)
+
+    assert {:ok, %{rows: [%{"n" => 2}]}} =
+             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "api_paid")
+
+    assert {:ok, %{rows: [%{"n" => 1}]}} =
+             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "default")
+
+    assert Resolver.list_caches(endpoint) == [cache]
+  end
+
+  test "unavailable backend metadata does not allow a warm cache hit", context do
+    endpoint = cached_endpoint(context)
+
+    expect(ClickHouseAdaptor, :execute_query, fn _, _, _ ->
+      {:ok, QueryResult.new([%{"n" => 1}], %{total_bytes_processed: 0})}
+    end)
+
+    assert {:ok, _} = Endpoints.run_cached_query(endpoint)
+    assert [_cache] = Resolver.list_caches(endpoint)
+    expect(QueryContext, :get_backend, fn _id -> {:error, :database_unavailable} end)
+    assert {:error, :database_unavailable} = Endpoints.run_cached_query(endpoint)
+  end
+
+  for {requested, expected, cached?} <-
+        [{"api_paid", "quarantine", false}, {"api_free", "api_free", true}] do
+    @tag requested: requested, expected: expected, cached?: cached?
+    test "rechecks the waiting caller after a stale worker for #{requested}", context do
+      endpoint = cached_endpoint(context)
+      old_backend = Backends.get_backend(context.backend.id)
+      old_cache = start_supervised!({ResultsCache, {endpoint, %{}, [read_cluster: "api_paid"]}})
+      old_cache_monitor = Process.monitor(old_cache)
+
+      rules = [%{"match" => %{"label" => "api_paid"}, "read_cluster" => "quarantine"}]
+
+      assert {:ok, _} =
+               Backends.configure_read_cluster_overrides(context.user, context.backend, rules)
+
+      caller = self()
+
+      stub(QueryContext, :get_backend, fn id ->
+        if self() == caller and is_nil(Process.put(:read_routing_recheck, true)),
+          do: old_backend,
+          else: Mimic.call_original(QueryContext, :get_backend, [id])
+      end)
+
+      expect(ClickHouseAdaptor, :execute_query, fn _, _, opts ->
+        assert opts[:read_cluster] == context.expected
+        assert opts[:shared_results_cache] == if(context.cached?, do: true, else: nil)
+        {:ok, QueryResult.new([%{"n" => 2}], %{total_bytes_processed: 0})}
+      end)
+
+      assert {:ok, %{rows: [%{"n" => 2}]}} =
+               Endpoints.run_cached_query(endpoint, %{}, read_cluster: context.requested)
+
+      assert_receive {:DOWN, ^old_cache_monitor, :process, ^old_cache, :normal}
+      assert is_pid(GenServer.whereis(ResultsCache.name(endpoint, %{}))) == context.cached?
+    end
   end
 
   test "version labels bypass a warm shared cache and select policy in preview", context do
@@ -176,14 +260,16 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     end)
   end
 
-  defp cached_endpoint(context) do
-    insert(:endpoint,
+  defp cached_endpoint(context, attrs \\ []) do
+    defaults = [
       user: context.user,
       backend: context.backend,
       language: :ch_sql,
       query: "SELECT 1 AS n",
       cache_duration_seconds: 60,
       proactive_requerying_seconds: 60
-    )
+    ]
+
+    insert(:endpoint, Keyword.merge(defaults, attrs))
   end
 end

@@ -4,6 +4,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
+  alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
 
   @rule %{
@@ -117,16 +118,23 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
     insert(:plan)
     admin = insert(:user, admin: true)
     {_source, original} = setup_clickhouse_test()
-    assert {:ok, backend} = Backends.configure_read_cluster_overrides(admin, original, [@rule])
+    owner = Logflare.Users.get(original.user_id)
+
+    endpoint =
+      insert(:endpoint,
+        user: owner,
+        backend: original,
+        language: :ch_sql,
+        query: "SELECT toUInt64(getSetting('max_threads')) AS threads"
+      )
+
+    rules = [put_in(@rule, ["match", "endpoint_id"], endpoint.id)]
+    assert {:ok, backend} = Backends.configure_read_cluster_overrides(admin, original, rules)
     start_supervised!({ClickHouseAdaptor, backend})
     TestUtils.attach_forwarder([:logflare, :clickhouse, :read_cluster_override])
 
-    endpoint = %EndpointQuery{id: 238, parsed_labels: %{"project" => "example"}}
-    sql = "SELECT toUInt64(getSetting('max_threads')) AS threads"
-
     assert {:ok, %{rows: [%{"threads" => 2}]}} =
-             ClickHouseAdaptor.execute_query(backend, {sql, [], %{}, endpoint},
-               query_type: :endpoint,
+             Endpoints.run_query(%{endpoint | parsed_labels: %{"project" => "example"}}, %{},
                read_cluster: "api_paid"
              )
 
@@ -140,5 +148,69 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
                       final_label: "quarantine",
                       rule_index: 1
                     }}
+  end
+
+  test "a named override uses its target class both on its own pool and on failover" do
+    insert(:plan)
+    {_source, original} = setup_clickhouse_test()
+    owner = Logflare.Users.get(original.user_id)
+
+    assert {:ok, backend} =
+             Backends.update_backend(original, %{
+               config: %{
+                 default_read_cluster: "general",
+                 read_only_urls: %{
+                   "general" => "http://localhost:8123",
+                   "quarantine" => "http://localhost:8123"
+                 }
+               }
+             })
+
+    assert {:ok, backend} =
+             Backends.configure_read_cluster_overrides(owner, backend, [
+               %{"match" => %{"endpoint_name" => "routed"}, "read_cluster" => "quarantine"}
+             ])
+
+    start_supervised!({ClickHouseAdaptor, backend})
+
+    endpoint =
+      insert(:endpoint,
+        user: owner,
+        backend: backend,
+        language: :ch_sql,
+        name: "routed",
+        query: "SELECT toUInt64(getSetting('priority')) AS priority"
+      )
+
+    target = ClickHouseAdaptor.connection_pool_via(backend, "quarantine")
+    default = ClickHouseAdaptor.connection_pool_via(backend, "general")
+    test_pid = self()
+
+    stub(Ch, :query, fn pool, sql, params, opts ->
+      if pool in [target, default], do: send(test_pid, {:queried, pool})
+      Mimic.call_original(Ch, :query, [pool, sql, params, opts])
+    end)
+
+    assert {:ok, %{rows: [%{"priority" => 20}]}} =
+             Endpoints.run_query(endpoint, %{}, read_cluster: "general")
+
+    assert_received {:queried, ^target}
+    refute_received {:queried, ^default}
+
+    stub(Ch, :query, fn
+      ^target, _sql, _params, _opts ->
+        send(test_pid, :target_failed)
+        {:error, %DBConnection.ConnectionError{message: "unreachable"}}
+
+      pool, sql, params, opts ->
+        if pool == default, do: send(test_pid, {:queried, pool})
+        Mimic.call_original(Ch, :query, [pool, sql, params, opts])
+    end)
+
+    assert {:ok, %{rows: [%{"priority" => 20}]}} =
+             Endpoints.run_query(endpoint, %{}, read_cluster: "general")
+
+    assert_received :target_failed
+    assert_received {:queried, ^default}
   end
 end
