@@ -162,18 +162,15 @@ defmodule Logflare.Rules do
   end
 
   @doc """
-  Syncs rules across all cluster nodes for sources with drain rules targeting this backend.
-
-  This invalidates cached rule lists and routing trees when the backend changes,
-  including trees cached as empty while the backend was disabled.
+  Invalidates cached routing trees across the cluster for sources with drain rules
+  targeting this backend, including trees cached as empty while it was disabled.
   """
   @spec sync_rules_across_cluster(pos_integer()) :: :ok
   def sync_rules_across_cluster(backend_id) do
     # Query once on the sending node so receiving nodes only evict cached entries.
     source_ids =
-      for rule <- list_by_backend_id(backend_id), uniq: true do
-        rule.source_id
-      end
+      from(r in Rule, where: r.backend_id == ^backend_id, select: r.source_id, distinct: true)
+      |> Repo.all()
 
     if source_ids != [] do
       Cluster.Utils.rpc_multicast(__MODULE__, :sync_rules_local, [source_ids])
@@ -186,7 +183,7 @@ defmodule Logflare.Rules do
   @spec sync_rules_local([pos_integer()]) :: :ok
   def sync_rules_local(source_ids) do
     source_ids
-    |> Enum.map(&{__MODULE__, source_id: &1})
+    |> Enum.map(&{__MODULE__, tree_source_id: &1})
     |> ContextCache.bust_keys()
 
     :ok

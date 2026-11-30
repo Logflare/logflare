@@ -45,6 +45,9 @@ defmodule Logflare.Rules.Cache do
       {:source_id, source_id} ->
         [{:list_by_source_id, [source_id]}, {:rules_tree_by_source_id, [source_id]}]
 
+      {:tree_source_id, source_id} ->
+        [{:rules_tree_by_source_id, [source_id]}]
+
       {:backend_id, backend_id} ->
         [{:list_by_backend_id, [backend_id]}]
     end)
