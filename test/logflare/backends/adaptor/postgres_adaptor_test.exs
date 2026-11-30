@@ -249,6 +249,28 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
       end)
     end
 
+    test "execute_query/3 pages results with a next_page_token", %{
+      backend: backend,
+      source: source
+    } do
+      backend = %{backend | user_id: source.user_id}
+      query = {"SELECT n FROM generate_series(1, $1) AS n ORDER BY n;", [5]}
+
+      assert {:ok, %QueryResult{rows: [%{"n" => 1}, %{"n" => 2}], next_page_token: token}} =
+               PostgresAdaptor.execute_query(backend, query, page_size: 2)
+
+      assert {:ok, %QueryResult{rows: [%{"n" => 3}, %{"n" => 4}], next_page_token: token}} =
+               PostgresAdaptor.execute_query(backend, query, page_size: 2, page_token: token)
+
+      assert {:ok, %QueryResult{rows: [%{"n" => 5}], next_page_token: nil}} =
+               PostgresAdaptor.execute_query(backend, query, page_size: 2, page_token: token)
+    end
+
+    test "execute_query/3 does not page EXPLAIN statements", %{backend: backend} do
+      assert {:ok, %QueryResult{rows: [_ | _], next_page_token: nil}} =
+               PostgresAdaptor.execute_query(backend, "EXPLAIN SELECT 1", page_size: 1)
+    end
+
     test "execute_query/3 normalizes raw SQL syntax errors", %{backend: backend} do
       TestUtils.retry_assert(fn ->
         assert {:error,
