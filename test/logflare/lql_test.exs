@@ -602,8 +602,7 @@ defmodule Logflare.LqlTest do
       {:ok, sql} = Lql.to_sandboxed_sql(lql, "traces", :bigquery)
 
       assert String.downcase(sql) =~ "approx_quantiles"
-      # Offset value is interpolated
-      assert sql =~ "OFFSET(?)"
+      assert sql =~ "OFFSET(95)"
     end
 
     test "converts chart p99 percentile to BigQuery SQL" do
@@ -611,7 +610,7 @@ defmodule Logflare.LqlTest do
       {:ok, sql} = Lql.to_sandboxed_sql(lql, "traces", :bigquery)
 
       assert String.downcase(sql) =~ "approx_quantiles"
-      assert sql =~ "OFFSET(?)"
+      assert sql =~ "OFFSET(99)"
     end
 
     test "converts chart aggregation with filters to BigQuery SQL" do

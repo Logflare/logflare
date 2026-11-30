@@ -93,6 +93,64 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       assert param.parameterValue.value == 1
     end
 
+    test "inlines scalar and array parameters in binding order" do
+      query =
+        from(t in "test_table",
+          where: t.id > ^7,
+          select: [
+            ^"plain",
+            ^false,
+            ^42,
+            ^2.5,
+            ^nil,
+            ^~D[2026-01-07],
+            ^~U[2026-01-07 05:06:07Z],
+            ^~N[2026-01-07 08:09:10],
+            ^[1, nil, 3],
+            ^[],
+            ^[~D[2026-01-08], nil]
+          ]
+        )
+
+      assert {:ok, {sql, []}} = BigQueryAdaptor.ecto_to_sql(query, inline_params: true)
+
+      assert sql ==
+               "SELECT 'plain', false, 42, 2.5, NULL, '2026-01-07', " <>
+                 "'2026-01-07 05:06:07Z', '2026-01-07 08:09:10', " <>
+                 "[1, NULL, 3], [], ['2026-01-08', NULL] FROM test_table AS t0 WHERE (t0.id > 7)"
+    end
+
+    test "preserves placeholder-looking literals without bindings" do
+      query = from("test_table", select: fragment("'$1 \\?'"))
+
+      for opts <- [[], [inline_params: true]] do
+        assert {:ok, {"SELECT '$1 ?' FROM test_table AS t0", []}} =
+                 BigQueryAdaptor.ecto_to_sql(query, opts)
+      end
+    end
+
+    test "escapes scalar and array strings without rewriting literal SQL" do
+      message =
+        "quote'\" \\d+ $1 ? .\"field\"; -- 日本😀" <> :erlang.list_to_binary(Enum.to_list(0..31))
+
+      for value <- [message, String.duplicate("'", 800_000)] do
+        query = from("test_table", select: [fragment("'$1 \\?'"), ^value, ^[value, nil]])
+        assert {:ok, {sql, []}} = BigQueryAdaptor.ecto_to_sql(query, inline_params: true)
+        literal = "CAST(FROM_BASE64('#{Base.encode64(value)}') AS STRING)"
+        assert sql == "SELECT '$1 ?', #{literal}, [#{literal}, NULL] FROM test_table AS t0"
+      end
+    end
+
+    test "inlines negative parameters under unary minus" do
+      query =
+        from("test_table",
+          select: [fragment("-?", ^(-5)), fragment("-?", ^(-2.5)), fragment("-?", ^(-0.0))]
+        )
+
+      assert {:ok, {"SELECT -(-5), -(-2.5), -(-0.0) FROM test_table AS t0", []}} =
+               BigQueryAdaptor.ecto_to_sql(query, inline_params: true)
+    end
+
     test "converts complex query with joins and aggregates" do
       query =
         from(t in "test_table", as: :base)
