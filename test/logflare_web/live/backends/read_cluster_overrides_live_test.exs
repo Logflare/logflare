@@ -169,6 +169,8 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
 
     assert has_element?(view, "#{@form} textarea[readonly]")
 
+    assert has_element?(view, "#{@form} small", "They will be saved unchanged.")
+
     view |> form(@form, row_fields(view, 1, %{"note" => "Updated note"})) |> render_submit()
 
     assert has_element?(view, "[role=status]", "Read routing rules saved")

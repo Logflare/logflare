@@ -135,20 +135,18 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
       |> Map.take(@conditions)
       |> Map.new(fn {key, value} -> {key, to_string(value)} end)
       |> Map.merge(%{"read_cluster" => target, "note" => rule["note"] || ""})
-      |> put_label_fields(Map.drop(conditions, @conditions))
+      |> Map.put("labels", editable_labels(Map.drop(conditions, @conditions)))
 
     {Ecto.UUID.generate(), Map.merge(@blank, fields)}
   end
 
-  @spec put_label_fields(map(), map()) :: map()
-  defp put_label_fields(fields, labels) do
+  @spec editable_labels(map()) :: String.t() | map()
+  defp editable_labels(labels) do
     text = labels |> Enum.sort() |> Enum.map_join("\n", fn {key, value} -> "#{key}=#{value}" end)
 
-    if parse_labels(text) == {:ok, labels} and not String.contains?(text, "\r") do
-      Map.put(fields, "labels", text)
-    else
-      Map.merge(fields, %{"labels" => Jason.encode!(labels), locked_labels: labels})
-    end
+    if parse_labels(text) == {:ok, labels} and not String.contains?(text, "\r"),
+      do: text,
+      else: labels
   end
 
   @spec form_rows(list(), map()) :: {:ok, list()} | :error
@@ -166,9 +164,8 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   defp form_rows(_rows, _payload), do: :error
 
   @spec update_fields(map(), map()) :: map()
-  defp update_fields(%{locked_labels: _} = fields, submitted) do
-    Map.merge(Map.take(submitted, @fields), Map.take(fields, [:locked_labels, "labels"]))
-  end
+  defp update_fields(%{"labels" => labels}, submitted) when is_map(labels),
+    do: submitted |> Map.take(@fields) |> Map.put("labels", labels)
 
   defp update_fields(_fields, submitted), do: Map.take(submitted, @fields)
 
@@ -196,7 +193,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
 
   @spec parse_rule(map()) :: {:ok, map()} | {:error, String.t()}
   defp parse_rule(fields) do
-    with {:ok, labels} <- parse_rule_labels(fields),
+    with {:ok, labels} <- parse_rule_labels(fields["labels"]),
          {:ok, conditions} <- parse_endpoint_id(fields["endpoint_id"], labels) do
       conditions = add_endpoint_conditions(conditions, fields)
 
@@ -224,9 +221,13 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
     end
   end
 
-  @spec parse_rule_labels(map()) :: {:ok, map()} | {:error, String.t()}
-  defp parse_rule_labels(%{locked_labels: labels}), do: {:ok, labels}
-  defp parse_rule_labels(%{"labels" => text}), do: parse_labels(text)
+  @spec parse_rule_labels(String.t() | map()) :: {:ok, map()} | {:error, String.t()}
+  defp parse_rule_labels(labels) when is_map(labels), do: {:ok, labels}
+  defp parse_rule_labels(text), do: parse_labels(text)
+
+  @spec label_text(String.t() | map()) :: String.t()
+  defp label_text(labels) when is_map(labels), do: Jason.encode!(labels)
+  defp label_text(text), do: text
 
   @spec parse_labels(String.t()) :: {:ok, map()} | {:error, String.t()}
   defp parse_labels(input) do
