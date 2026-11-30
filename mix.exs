@@ -153,6 +153,7 @@ defmodule Logflare.Mixfile do
 
       # Outbound Requests
       {:inet_cidr, "~> 1.0"},
+      {:snappyer, "~> 1.2"},
       {:castore, "~> 1.0"},
       # Stay on 0.21 until Logflare.Networking.FinchHttpClient stops
       # passing ExAws's http_opts (follow_redirect, recv_timeout) to
