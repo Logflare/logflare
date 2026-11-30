@@ -71,6 +71,9 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   end
 
   test "backend WAL events invalidate rows and owner membership", %{user: user} do
+    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+
     other = insert(:user)
     assert [] = QueryContext.list_backends(user.id)
     assert [] = QueryContext.list_backends(other.id)
@@ -111,6 +114,9 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   end
 
   test "backend WAL updates without old ownership leave unrelated owners warm", %{user: user} do
+    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+
     other = insert(:user)
     backend = insert(:backend, user: user)
     assert [_] = QueryContext.list_backends(user.id)
@@ -289,6 +295,9 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   end
 
   test "backend ownership WAL changes invalidate both owners and the type snapshot", %{user: user} do
+    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+
     other = insert(:user)
     backend = insert(:backend, user: user)
     assert {_, :bigquery, _} = snapshot = QueryContext.backend_type_snapshot(backend.id)
