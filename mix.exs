@@ -169,7 +169,7 @@ defmodule Logflare.Mixfile do
 
       # Concurrency and pipelines
       {:broadway, "~> 1.3"},
-      {:syn, "~> 3.4"},
+      {:syn, github: "Logflare/syn"},
       {:durable_buffer, github: "chasers/durable_buffer", tag: "v0.6.3"},
 
       # Test

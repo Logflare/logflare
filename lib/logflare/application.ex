@@ -18,7 +18,6 @@ defmodule Logflare.Application do
   alias Logflare.NaturalLanguageLql.AnthropicClient
   alias Logflare.Shutdown
   alias Logflare.SingleTenant
-  alias Logflare.SynLogFilter
   alias Logflare.SystemMetricsSup
   alias Logflare.Sources.Counters
   alias Logflare.Sources.RateCounters
@@ -37,7 +36,6 @@ defmodule Logflare.Application do
 
     set_global_logger_metadata()
     start_user_log_interceptor()
-    add_syn_log_filter()
     add_logger_backends()
     warn_if_stripe_webhook_secret_unset()
     warn_if_anthropic_api_key_unset()
@@ -202,10 +200,6 @@ defmodule Logflare.Application do
         {&UserMonitoring.log_interceptor/2, []}
       )
     end
-  end
-
-  defp add_syn_log_filter do
-    :logger.add_primary_filter(:syn_notice_filter, {&SynLogFilter.filter/2, []})
   end
 
   defp add_logger_backends do
