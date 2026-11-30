@@ -1,6 +1,8 @@
 defmodule Logflare.EnrichmentRulesTest do
   use Logflare.DataCase
 
+  import ExUnit.CaptureLog
+
   alias Logflare.Backends
   alias Logflare.Backends.SourceSup
   alias Logflare.EnrichmentRules
@@ -80,6 +82,98 @@ defmodule Logflare.EnrichmentRulesTest do
         assert %{set_fields: [error]} = errors_on(changeset)
         assert error =~ message
       end
+    end
+  end
+
+  describe "validate_params/1" do
+    test "rejects a rule that is not an object instead of raising" do
+      for params <- [["not a rule"], [nil], [1]] do
+        assert {:error, changeset} = EnrichmentRules.validate_params(params)
+        assert "each rule must be an object" in errors_on(changeset).enrichment_rules
+      end
+    end
+
+    test "accepts valid rules" do
+      assert :ok =
+               EnrichmentRules.validate_params([
+                 %{
+                   "conditions" => [%{"path" => "a", "predicate" => "exists"}],
+                   "set_fields" => %{"b" => 1}
+                 }
+               ])
+    end
+  end
+
+  describe "stored rules that no longer validate" do
+    setup %{source: source} do
+      valid = insert(:enrichment_rule, source: source)
+
+      unknown_predicate =
+        insert(:enrichment_rule,
+          source: source,
+          conditions: [%{"path" => "event_message", "predicate" => "matches", "value" => "x"}]
+        )
+
+      missing_predicate =
+        insert(:enrichment_rule, source: source, conditions: [%{"path" => "event_message"}])
+
+      bad_value =
+        insert(:enrichment_rule,
+          source: source,
+          conditions: [%{"path" => "m.status", "predicate" => "less_than", "value" => "abc"}]
+        )
+
+      reserved_set_field =
+        insert(:enrichment_rule, source: source, set_fields: %{"timestamp" => 1})
+
+      [
+        valid: valid,
+        invalid: [unknown_predicate, missing_predicate, bad_value, reserved_set_field]
+      ]
+    end
+
+    test "are skipped and logged while the valid rules still apply", %{
+      source: source,
+      invalid: invalid
+    } do
+      event = build(:log_event, source: source, message: "testing")
+
+      log =
+        capture_log(fn ->
+          assert [enriched] = EnrichmentRules.apply_rules([event], source)
+          assert enriched.body["enriched"] == true
+          assert enriched.body["timestamp"] == event.body["timestamp"]
+        end)
+
+      for rule <- invalid, do: assert(log =~ "skipping invalid rule #{rule.id} ")
+    end
+
+    test "are checked once per cache fill, not on every batch", %{source: source} do
+      event = build(:log_event, source: source, message: "testing")
+
+      assert capture_log(fn -> EnrichmentRules.apply_rules([event], source) end) =~
+               "skipping invalid rule"
+
+      assert {:cached, %{}} =
+               Cachex.get!(EnrichmentRules.Cache, {:compiled_by_source_id, [source.id]})
+
+      assert capture_log(fn ->
+               assert [%{body: %{"enriched" => true}}] =
+                        EnrichmentRules.apply_rules([event], source)
+             end) == ""
+    end
+
+    test "leave events unchanged when no rule of the source is valid", %{
+      source: source,
+      valid: valid
+    } do
+      Repo.delete!(valid)
+      events = [build(:log_event, source: source, message: "testing")]
+
+      capture_log(fn -> assert EnrichmentRules.apply_rules(events, source) == events end)
+
+      assert Cachex.get!(EnrichmentRules.Cache, {:compiled_by_source_id, [source.id]}) ==
+               {:cached, nil}
     end
   end
 

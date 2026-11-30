@@ -12,6 +12,8 @@ defmodule Logflare.EnrichmentRules do
 
   import Ecto.Query
 
+  require Logger
+
   alias Logflare.EnrichmentRules.Cache
   alias Logflare.EnrichmentRules.EnrichmentRule
   alias Logflare.LogEvent
@@ -53,13 +55,8 @@ defmodule Logflare.EnrichmentRules do
   @doc """
   Validates the rule, checks its conditions compile, and inserts it. Takes string-keyed params.
   """
-  @spec create(Source.t(), map()) :: {:ok, EnrichmentRule.t()} | {:error, Ecto.Changeset.t()}
-  def create(%Source{} = source, params) do
-    %EnrichmentRule{}
-    |> EnrichmentRule.changeset(Map.put(params, "source_id", source.id))
-    |> validate_compiles()
-    |> Repo.insert()
-  end
+  @spec create(Source.t(), term()) :: {:ok, EnrichmentRule.t()} | {:error, Ecto.Changeset.t()}
+  def create(%Source{} = source, params), do: params |> rule_changeset(source.id) |> Repo.insert()
 
   @doc """
   Replaces all of a source's rules with `rules_params`, in order, in one transaction.
@@ -89,11 +86,7 @@ defmodule Logflare.EnrichmentRules do
   @spec validate_params(term()) :: :ok | {:error, Ecto.Changeset.t()}
   def validate_params(rules_params) when is_list(rules_params) do
     Enum.find_value(rules_params, :ok, fn params ->
-      changeset =
-        %EnrichmentRule{}
-        |> EnrichmentRule.changeset(Map.put(params, "source_id", 0))
-        |> validate_compiles()
-
+      changeset = rule_changeset(params, 0)
       if changeset.valid?, do: nil, else: {:error, changeset}
     end)
   end
@@ -112,6 +105,19 @@ defmodule Logflare.EnrichmentRules do
     }
   end
 
+  @spec rule_changeset(term(), integer()) :: Ecto.Changeset.t()
+  defp rule_changeset(params, source_id) when is_map(params) do
+    %EnrichmentRule{}
+    |> EnrichmentRule.changeset(Map.put(params, "source_id", source_id))
+    |> validate_compiles()
+  end
+
+  defp rule_changeset(_params, _source_id) do
+    {%{}, %{enrichment_rules: {:array, :map}}}
+    |> Ecto.Changeset.change()
+    |> Ecto.Changeset.add_error(:enrichment_rules, "each rule must be an object")
+  end
+
   defp not_a_list_changeset do
     {%{}, %{enrichment_rules: {:array, :map}}}
     |> Ecto.Changeset.change()
@@ -122,25 +128,60 @@ defmodule Logflare.EnrichmentRules do
   def delete(%EnrichmentRule{} = rule), do: Repo.delete(rule)
 
   @doc """
-  Compiles a source's rules into a mapping and parsed field paths. Returns nil when the source
-  has no rules.
+  Compiles a source's valid rules into a mapping and parsed field paths. A stored rule that no
+  longer validates is skipped and logged. Returns nil when the source has no valid rules.
   """
   @spec compiled_by_source_id(integer()) :: compiled() | nil
   def compiled_by_source_id(source_id) do
-    case list_by_source_id(source_id) do
-      [] -> nil
-      rules -> compile(rules)
+    source_id
+    |> list_by_source_id()
+    |> Enum.filter(&valid_stored_rule?/1)
+    |> compile_or_skip(source_id)
+  end
+
+  @spec compile([EnrichmentRule.t()]) :: {:ok, compiled()} | {:error, String.t()}
+  def compile(rules) do
+    with {:ok, mapping} <- rules |> mapping_config() |> Mapper.compile() do
+      {:ok,
+       %{
+         mapping: mapping,
+         fields: Enum.map(rules, &{field_name(&1), &1.id}),
+         set_fields: Map.new(rules, &{&1.id, parse_set_fields(&1.set_fields)})
+       }}
     end
   end
 
-  @spec compile([EnrichmentRule.t()]) :: compiled()
-  def compile(rules) do
-    %{
-      mapping: rules |> mapping_config() |> Mapper.compile!(),
-      fields: Enum.map(rules, &{field_name(&1), &1.id}),
-      set_fields: Map.new(rules, &{&1.id, parse_set_fields(&1.set_fields)})
-    }
+  @spec compile_or_skip([EnrichmentRule.t()], integer()) :: compiled() | nil
+  defp compile_or_skip([], _source_id), do: nil
+
+  defp compile_or_skip(rules, source_id) do
+    case compile(rules) do
+      {:ok, compiled} ->
+        compiled
+
+      {:error, reason} ->
+        Logger.error("enrichment rules: skipping all rules of source #{source_id}: #{reason}")
+        nil
+    end
   end
+
+  @spec valid_stored_rule?(EnrichmentRule.t()) :: boolean()
+  defp valid_stored_rule?(%EnrichmentRule{} = rule) do
+    changeset = rule |> to_params() |> rule_changeset(rule.source_id)
+
+    if not changeset.valid? do
+      Logger.error(
+        "enrichment rules: skipping invalid rule #{rule.id} of source #{rule.source_id}: " <>
+          inspect(Ecto.Changeset.traverse_errors(changeset, &elem(&1, 0)))
+      )
+    end
+
+    changeset.valid?
+  end
+
+  @spec to_params(EnrichmentRule.t()) :: map()
+  defp to_params(rule),
+    do: %{"match" => rule.match, "conditions" => rule.conditions, "set_fields" => rule.set_fields}
 
   @doc """
   Sets the fields of every matching rule on each event. Rules are applied in creation order, so
@@ -164,13 +205,19 @@ defmodule Logflare.EnrichmentRules do
 
   defp apply_compiled(%LogEvent{body: body} = event, compiled) do
     %{mapping: mapping, fields: fields, set_fields: set_fields} = compiled
-    output = Mapper.map(body, mapping)
 
-    case for {name, id} <- fields, Map.get(output, name) == @matched, do: id do
+    case matched_ids(Mapper.map_result(body, mapping), fields) do
       [] -> event
       ids -> LogEvent.put_fields(event, Enum.flat_map(ids, &Map.fetch!(set_fields, &1)))
     end
   end
+
+  @spec matched_ids({:ok, map()} | {:error, String.t()}, [{String.t(), EnrichmentRule.id()}]) ::
+          [EnrichmentRule.id()]
+  defp matched_ids({:ok, output}, fields),
+    do: for({name, id} <- fields, Map.get(output, name) == @matched, do: id)
+
+  defp matched_ids({:error, _reason}, _fields), do: []
 
   @spec validate_compiles(Ecto.Changeset.t()) :: Ecto.Changeset.t()
   defp validate_compiles(%Ecto.Changeset{valid?: false} = changeset), do: changeset

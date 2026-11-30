@@ -322,7 +322,7 @@ defmodule LogflareWeb.Api.SourceControllerTest do
       existing = insert(:enrichment_rule, source: source)
       invalid = put_in(@debug_rule, ["conditions"], [%{"path" => "a", "predicate" => "nope"}])
 
-      for rules <- [[@debug_rule, invalid], "not a list"] do
+      for rules <- [[@debug_rule, invalid], "not a list", ["not a rule"], [nil]] do
         assert %{"errors" => errors} =
                  conn
                  |> add_access_token(user, "private")
