@@ -146,7 +146,7 @@ defmodule Logflare.Mixfile do
       {:bertex, ">= 0.0.0"},
       {:nimble_parsec, "~> 1.4.2"},
       {:warpath, "~> 0.6"},
-      {:timber_logfmt, github: "Logflare/logfmt-elixir"},
+      {:timber_logfmt, "~> 2.0"},
 
       # in-app docs
       {:mdex, "~> 0.14.9"},
@@ -169,7 +169,7 @@ defmodule Logflare.Mixfile do
 
       # Concurrency and pipelines
       {:broadway, "~> 1.3"},
-      {:syn, github: "Logflare/syn"},
+      {:syn, "~> 3.4"},
       {:durable_buffer, github: "chasers/durable_buffer", tag: "v0.6.3"},
 
       # Test
@@ -214,7 +214,7 @@ defmodule Logflare.Mixfile do
       {:telemetry, "~> 1.0"},
       {:telemetry_metrics, "~> 1.0"},
       {:telemetry_poller, "~> 1.1"},
-      {:logflare_logger_backend, github: "Logflare/logflare_logger_backend", ref: "b257399"},
+      {:logflare_logger_backend, "~> 0.11.7"},
       {:logger_backends, "~> 1.0"},
       {:logger_json, "~> 5.1"},
 
@@ -275,10 +275,7 @@ defmodule Logflare.Mixfile do
       {:opentelemetry, "~> 1.3"},
       {:opentelemetry_api, "~> 1.2"},
       {:opentelemetry_exporter, "~> 1.6"},
-      # Drop the pin once the PR lands
-      # https://github.com/tsloughter/grpcbox/pull/120
-      {:grpcbox, github: "benoitc/grpcbox", ref: "468e460", override: true},
-      {:h2, "~> 0.18.3", override: true},
+      {:grpcbox, "~> 0.18"},
       {:opentelemetry_phoenix, "~> 2.0.0-rc.2"},
       {:opentelemetry_bandit, "~> 0.3"},
       {:otel_metric_exporter,
