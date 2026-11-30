@@ -8,6 +8,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
 
   @rule_keys ~w(match read_cluster note)
   @selector_keys ~w(endpoint_id endpoint_name endpoint_version label)
+  @max_endpoint_id 9_223_372_036_854_775_807
 
   @type match_result :: {String.t(), pos_integer()} | nil
 
@@ -60,8 +61,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
   defp validate_rule(_rule, _targets),
     do: {:error, "expected a nonempty match map and a read_cluster"}
 
+  @spec valid_endpoint_id?(term()) :: boolean()
+  def valid_endpoint_id?(id), do: is_integer(id) and id > 0 and id <= @max_endpoint_id
+
   @spec valid_condition?({term(), term()}) :: boolean()
-  defp valid_condition?({"endpoint_id", id}), do: is_integer(id) and id > 0
+  defp valid_condition?({"endpoint_id", id}), do: valid_endpoint_id?(id)
 
   defp valid_condition?({key, value}),
     do: is_binary(key) and key != "" and is_binary(value) and value != ""

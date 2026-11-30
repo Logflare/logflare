@@ -47,6 +47,19 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
     end
   end
 
+  test "endpoint IDs must fit in the database column" do
+    max_id = 9_223_372_036_854_775_807
+    rule = put_in(@rule, ["match", "endpoint_id"], max_id)
+    assert :ok = ReadClusterOverrides.validate([rule], %{}, %{})
+
+    for invalid <- [0, max_id + 1] do
+      rule = put_in(rule, ["match", "endpoint_id"], invalid)
+
+      assert {:error, "Rule 1: invalid match condition"} =
+               ReadClusterOverrides.validate([rule], %{}, %{})
+    end
+  end
+
   test "the dedicated writer allows owners, team members, and platform admins" do
     insert(:plan)
     admin = insert(:user, admin: true)
