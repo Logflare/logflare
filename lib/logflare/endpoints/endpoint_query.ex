@@ -75,6 +75,7 @@ defmodule Logflare.Endpoints.EndpointQuery do
     field(:parsed_labels, :map, virtual: true)
     field(:metrics, :map, virtual: true)
     field(:version_number, :integer, virtual: true)
+    field(:backend_type_snapshot, :any, virtual: true)
 
     belongs_to(:user, User)
     belongs_to(:backend, Backend)
