@@ -11,8 +11,10 @@ defmodule Logflare.Backends do
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BackendRegistry
   alias Logflare.Backends.ConsolidatedSup
+  alias Logflare.Backends.DefaultIngestRefresher
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.SourceRegistry
+  alias Logflare.Backends.SourceSupStarts
   alias Logflare.Backends.SourcesSup
   alias Logflare.Backends.SourceSup
   alias Logflare.Backends.Spool.DurableBuffer.Supervisor, as: SpoolDurableBufferSup
@@ -20,8 +22,10 @@ defmodule Logflare.Backends do
   alias Logflare.Backends.Spool.Health, as: SpoolHealth
   alias Logflare.ContextCache
   alias Logflare.Cluster
+  alias Logflare.IngressGate
   alias Logflare.LogEvent
   alias Logflare.PubSubRates
+  alias Logflare.QueryContext
   alias Logflare.Repo
   alias Logflare.Rules.Rule
   alias Logflare.SingleTenant
@@ -32,6 +36,7 @@ defmodule Logflare.Backends do
   alias Logflare.Sources.SourceRouter
   alias Logflare.SystemMetrics
   alias Logflare.Teams
+  alias Logflare.TeamUsers
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
 
@@ -39,6 +44,7 @@ defmodule Logflare.Backends do
 
   @max_future_event_us 1 * 3_600 * 1_000_000
   @max_pending_buffer_len_per_queue IngestEventQueue.max_queue_size()
+  @default_source_sup_start_timeout :timer.seconds(30)
   @max_pipeline_swap_delay_ms 5_000
 
   @type one_or_list_or_nil :: Backend.t() | [Backend.t()] | nil
@@ -110,7 +116,10 @@ defmodule Logflare.Backends do
         q
         |> join(:left, [b], sb in "sources_backends", on: sb.backend_id == b.id)
         |> join(:left, [b], r in Rule, on: r.backend_id == b.id)
-        |> where([b, ..., sb, r], not is_nil(sb.backend_id) or not is_nil(r.backend_id))
+        |> where(
+          [b, ..., sb, r],
+          not is_nil(sb.backend_id) or not is_nil(r.backend_id) or b.default_ingest? == true
+        )
         |> distinct_backends()
 
       _, q ->
@@ -231,10 +240,11 @@ defmodule Logflare.Backends do
       |> Repo.insert()
 
     with {:ok, updated} <- backend do
+      QueryContext.invalidate_backend(updated)
       backend = Repo.preload(updated, :sources)
       Enum.each(backend.sources, &restart_source_sup(&1))
 
-      if updated.default_ingest?, do: sync_backend_across_cluster(updated.id)
+      if updated.default_ingest?, do: default_ingest_flag_changed(updated)
 
       maybe_start_consolidated_pipeline(updated)
 
@@ -269,99 +279,194 @@ defmodule Logflare.Backends do
   end
 
   @doc """
-  Adds all given sources as default ingest for a backend in bulk.
+  Returns the backends flagged as the account's default ingest destinations, ordered by id.
+  A unique index guarantees at most one per backend type, and only backends that are
+  `Adaptor.default_ingest_capable?/1` are returned.
   """
-  @spec add_all_default_ingest_sources(Backend.t(), [Source.t()]) :: {:ok, Backend.t()}
-  def add_all_default_ingest_sources(
-        %Backend{default_ingest?: true} = backend,
-        [%Source{} | _] = sources
-      ) do
-    for source <- sources do
-      source = Sources.preload_backends(source)
-
-      unless Enum.any?(source.backends, &(&1.id == backend.id)) do
-        update_source_backends(source, source.backends ++ [backend])
-      end
-    end
-
-    sync_backend_across_cluster(backend.id)
-    maybe_restart_consolidated_pipeline(backend)
-
-    {:ok, Repo.reload!(backend) |> preload_sources()}
+  @spec list_default_ingest_backends(pos_integer()) :: [Backend.t()]
+  def list_default_ingest_backends(user_id) when is_pos_integer(user_id) do
+    from(b in Backend,
+      where: b.user_id == ^user_id and b.default_ingest? == true,
+      order_by: [asc: b.id]
+    )
+    |> Repo.all()
+    |> Enum.filter(&Adaptor.default_ingest_capable?/1)
+    |> Enum.map(&typecast_config_string_map_to_atom_map/1)
   end
 
   @doc """
-  Removes all sources from a default ingest backend and disables the flag.
+  Backends a source dispatches to: its explicit links plus the account default ingest
+  backends when the source participates in default ingest. Participation is read from the
+  cached source, falling back to the given struct when it is not cached, so long-lived
+  holders of a source struct follow opt in and opt out changes.
   """
-  @spec remove_all_default_ingest_sources(Backend.t()) :: {:ok, Backend.t()}
-  def remove_all_default_ingest_sources(%Backend{default_ingest?: true} = backend) do
-    backend = Repo.reload!(backend) |> Repo.preload(:sources)
+  @spec list_dispatch_backends(Source.t()) :: [Backend.t()]
+  def list_dispatch_backends(%Source{id: source_id, user_id: user_id} = source) do
+    explicit = __MODULE__.Cache.list_backends(source_id: source_id)
 
-    for source <- backend.sources do
-      source = Sources.preload_backends(source)
-      filtered_backends = Enum.reject(source.backends, &(&1.id == backend.id))
-      update_source_backends(source, filtered_backends)
+    source
+    |> cached_or_given_source()
+    |> default_ingest_backends_for(user_id)
+    |> Enum.concat(explicit)
+    |> Enum.uniq_by(& &1.id)
+  end
+
+  defp default_ingest_backends_for(%Source{default_ingest_backend_enabled?: true}, user_id),
+    do: __MODULE__.Cache.list_default_ingest_backends(user_id)
+
+  defp default_ingest_backends_for(_source, _user_id), do: []
+
+  defp cached_or_given_source(%Source{id: source_id} = source) do
+    case Sources.Cache.get_by_id(source_id) do
+      %Source{} = cached -> cached
+      nil -> source
     end
-
-    {:ok, updated} =
-      backend
-      |> Changeset.change(default_ingest?: false)
-      |> Repo.update()
-
-    sync_backend_across_cluster(updated.id)
-    maybe_restart_consolidated_pipeline(updated)
-
-    {:ok, preload_sources(updated)}
   end
 
   @doc """
-  Updates the config of a Backend.
+  Refreshes this node's cached account default ingest backend lookup from the primary
+  database, whether or not it was cached. A missing entry is filled, so a WAL bust that just
+  deleted it is not followed by a read from a lagging replica.
+
+  The refresh is queued on this node's `DefaultIngestRefresher` partition for the user and
+  this call waits for it to run, so refreshes for a user run one at a time in arrival order
+  and each reads the primary when it runs. The refresh attempts to start the consolidated
+  pipeline of each default on this node, then caches the lookup regardless of whether the
+  start succeeded; events dispatched to a default whose pipeline is not running buffer in
+  its consolidated queue until `ConsolidatedSupWorker` starts the pipeline.
+
+  Because a refresh can start a pipeline after the read, a refresh that read a default just
+  before it was disabled can start that pipeline again after the disable stopped it; the
+  orphaned pipeline is stopped by `ConsolidatedSupWorker` on its next check.
+
+  Returns `{:error, reason}` and leaves the cache untouched when the primary read fails with
+  a database connection or Postgrex error.
+
+  Multicast to every node when a backend's `default_ingest?` flag changes or a default
+  backend is deleted.
+  """
+  @spec refresh_default_ingest_backends_cache(pos_integer()) :: :ok | {:error, Exception.t()}
+  def refresh_default_ingest_backends_cache(user_id) when is_pos_integer(user_id),
+    do: DefaultIngestRefresher.refresh(user_id)
+
+  @doc """
+  Returns the user ids whose cached account default ingest lookup on this node contains
+  any of the given backend ids.
+  """
+  @spec cached_default_ingest_user_ids([pos_integer()]) :: [pos_integer()]
+  def cached_default_ingest_user_ids([]), do: []
+
+  def cached_default_ingest_user_ids(backend_ids) when is_list(backend_ids) do
+    for backend_id <- backend_ids,
+        {:list_default_ingest_backends, [user_id]} <-
+          __MODULE__.Cache.keys_to_bust(id: backend_id),
+        uniq: true,
+        do: user_id
+  end
+
+  @doc """
+  Updates the config of a Backend. Returns a changeset error if the backend no longer exists.
   """
   @spec update_backend(Backend.t(), map()) :: {:ok, Backend.t()} | {:error, Changeset.t()}
   def update_backend(%Backend{} = backend, attrs) do
-    alerts_modified = Map.has_key?(attrs, :alert_queries)
+    case update_backend_config(backend, attrs) do
+      {:error, :not_found} ->
+        changeset =
+          backend
+          |> Changeset.change()
+          |> Changeset.add_error(:base, "Backend no longer exists")
 
+        {:error, changeset}
+
+      result ->
+        result
+    end
+  end
+
+  @doc """
+  Persists backend query-class policy for backend owners, team members, or platform admins.
+  Authorization is rechecked against the locked backend using the persisted actor.
+  Pass `:expected_policy` to reject writes if the policy has changed since it was loaded.
+  Successful saves do not guarantee immediate cluster-wide application;
+  metadata cache propagation is eventual.
+  """
+  @spec configure_query_class_settings(User.t() | TeamUser.t(), Backend.t(), map()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  @spec configure_query_class_settings(User.t() | TeamUser.t(), Backend.t(), map(), keyword()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  def configure_query_class_settings(actor, %Backend{} = backend, settings, opts \\ []) do
+    Repo.with_primary(fn ->
+      result =
+        Repo.transact(fn -> persist_query_class_settings(actor, backend.id, settings, opts) end)
+
+      with {:ok, updated} <- result do
+        QueryContext.invalidate_backend(updated)
+        invalidate_query_policy(updated)
+        {:ok, typecast_config_string_map_to_atom_map(updated)}
+      end
+    end)
+  end
+
+  @spec persist_query_class_settings(User.t() | TeamUser.t(), integer(), map(), keyword()) ::
+          {:ok, Backend.t()}
+          | {:error,
+             Changeset.t() | :not_found | :not_clickhouse_backend | :forbidden | :stale_policy}
+  defp persist_query_class_settings(actor, backend_id, settings, opts) do
+    with {:ok, current} <- lock_backend(backend_id),
+         :ok <- authorize_query_policy_actor(persisted_policy_actor(actor), current),
+         :ok <- validate_query_policy_backend(current),
+         :ok <- check_expected_query_policy(current, opts) do
+      persist_backend_config(current, %{config: %{query_class_settings: settings}},
+        allow_query_class_settings: true
+      )
+    end
+  end
+
+  @spec persisted_policy_actor(User.t() | TeamUser.t()) :: User.t() | TeamUser.t() | nil
+  defp persisted_policy_actor(%User{id: id}), do: Repo.get(User, id)
+  defp persisted_policy_actor(%TeamUser{id: id}), do: TeamUsers.get_team_user_by(id: id)
+  defp persisted_policy_actor(_actor), do: nil
+
+  @spec authorize_query_policy_actor(User.t() | TeamUser.t() | nil, Backend.t()) ::
+          :ok | {:error, :forbidden}
+  defp authorize_query_policy_actor(%User{admin: true}, _backend), do: :ok
+  defp authorize_query_policy_actor(nil, _backend), do: {:error, :forbidden}
+
+  defp authorize_query_policy_actor(actor, backend) do
+    case get_backend_by_user_access(actor, backend.id) do
+      %Backend{} -> :ok
+      nil -> {:error, :forbidden}
+    end
+  end
+
+  @spec update_backend_config(Backend.t(), map()) ::
+          {:ok, Backend.t()} | {:error, Changeset.t() | :not_found}
+  defp update_backend_config(%Backend{} = backend, attrs) do
     default_ingest_modified? =
       Map.has_key?(attrs, "default_ingest?") or Map.has_key?(attrs, :default_ingest?)
 
     config_modified? = Map.has_key?(attrs, "config") or Map.has_key?(attrs, :config)
 
-    source_id = Map.get(attrs, "source_id") || Map.get(attrs, :source_id)
-
-    changeset =
-      backend
-      |> Backend.changeset(attrs)
-      |> validate_default_ingest_source(source_id)
-      |> then(fn changeset ->
-        if alerts_modified do
-          Changeset.put_assoc(changeset, :alert_queries, Map.get(attrs, :alert_queries))
-        else
-          changeset
+    result =
+      Repo.transact(fn ->
+        with {:ok, current} <- lock_backend(backend.id),
+             {:ok, updated} <- persist_backend_config(current, attrs, []) do
+          {:ok, {current, updated}}
         end
       end)
 
-    case Repo.update(changeset) do
-      {:ok, updated} ->
+    case result do
+      {:ok, {backend, updated}} ->
+        QueryContext.invalidate_backend(updated)
         updated = preload_sources(updated)
 
-        updated =
-          if default_ingest_modified? do
-            was_enabled? = backend.default_ingest?
-            is_enabled? = updated.default_ingest?
-            handle_default_ingest_associations(updated, source_id, was_enabled?, is_enabled?)
-            sync_backend_across_cluster(updated.id)
-
-            # force refresh after association changes
-            Repo.reload!(updated) |> preload_sources()
-          else
-            updated
-          end
+        if backend.default_ingest? != updated.default_ingest? do
+          default_ingest_flag_changed(updated)
+        end
 
         Enum.each(updated.sources, &restart_source_sup(&1))
-
         apply_consolidated_pipeline_change(backend, updated, default_ingest_modified?)
-
-        if config_modified?, do: Adaptor.on_backend_config_changed(updated)
+        notify_backend_config_change(updated, config_modified?)
 
         {:ok, typecast_config_string_map_to_atom_map(updated)}
 
@@ -370,77 +475,66 @@ defmodule Logflare.Backends do
     end
   end
 
-  @spec validate_default_ingest_source(Changeset.t(), String.t() | integer() | nil) ::
-          Changeset.t()
-  defp validate_default_ingest_source(%{changes: %{default_ingest?: true}} = changeset, source_id)
-       when is_non_empty_binary(source_id) or is_integer(source_id) do
-    case Sources.get(source_id) do
-      %Source{default_ingest_backend_enabled?: true} ->
-        changeset
+  @spec invalidate_query_policy(Backend.t()) :: :ok
+  defp invalidate_query_policy(%Backend{id: id, user_id: user_id}) do
+    keys = [{__MODULE__, id}, {QueryContext, [backend_id: id, owner_id: user_id]}]
 
-      %Source{default_ingest_backend_enabled?: false} ->
-        Changeset.add_error(
-          changeset,
-          :default_ingest?,
-          "Source must have default ingest backend support enabled"
-        )
-
-      nil ->
-        Changeset.add_error(
-          changeset,
-          :default_ingest?,
-          "Source not found"
-        )
-    end
-  end
-
-  defp validate_default_ingest_source(
-         %Changeset{changes: %{default_ingest?: true}} = changeset,
-         _source_id
-       ) do
-    Changeset.add_error(
-      changeset,
-      :default_ingest?,
-      "Please select a source when enabling default ingest"
-    )
-  end
-
-  defp validate_default_ingest_source(changeset, _source_id), do: changeset
-
-  @spec handle_default_ingest_associations(
-          Backend.t(),
-          source_id :: String.t() | integer() | nil,
-          was_enabled :: boolean(),
-          is_enabled :: boolean()
-        ) :: :ok
-  defp handle_default_ingest_associations(backend, source_id, _was_enabled, true)
-       when is_non_empty_binary(source_id) or is_integer(source_id) do
-    source = Sources.get(source_id) |> Sources.preload_backends()
-
-    if not Enum.any?(source.backends, &(&1.id == backend.id)) do
-      update_source_backends(source, source.backends ++ [backend])
-    end
-
-    :ok
-  end
-
-  defp handle_default_ingest_associations(backend, _source_id, true, false) do
-    backend_with_sources =
-      backend
-      |> Repo.reload!()
-      |> Repo.preload(:sources)
-
-    Enum.each(backend_with_sources.sources, fn source ->
-      source = Sources.preload_backends(source)
-      filtered_backends = Enum.reject(source.backends, &(&1.id == backend.id))
-      update_source_backends(source, filtered_backends)
+    Repo.after_commit(fn ->
+      Logflare.ContextCache.bust_keys(keys)
+      Cluster.Utils.rpc_multicast(Logflare.ContextCache, :bust_keys, [keys])
     end)
-
-    :ok
   end
 
-  defp handle_default_ingest_associations(_backend, _source_id, _was_enabled, _is_enabled),
-    do: :ok
+  @spec check_expected_query_policy(Backend.t(), keyword()) :: :ok | {:error, :stale_policy}
+  defp check_expected_query_policy(backend, opts) do
+    current = backend.config[:query_class_settings] || %{}
+
+    case Keyword.fetch(opts, :expected_policy) do
+      {:ok, expected} when expected != current -> {:error, :stale_policy}
+      _ -> :ok
+    end
+  end
+
+  @spec lock_backend(integer()) :: {:ok, Backend.t()} | {:error, :not_found}
+  defp lock_backend(id) do
+    case Repo.one(from(b in Backend, where: b.id == ^id, lock: "FOR UPDATE")) do
+      nil -> {:error, :not_found}
+      backend -> {:ok, typecast_config_string_map_to_atom_map(backend)}
+    end
+  end
+
+  @spec persist_backend_config(Backend.t(), map(), keyword()) ::
+          {:ok, Backend.t()} | {:error, Changeset.t()}
+  defp persist_backend_config(current, attrs, opts) do
+    alerts_modified? = Map.has_key?(attrs, :alert_queries)
+    current = if alerts_modified?, do: Repo.preload(current, :alert_queries), else: current
+
+    current
+    |> Backend.changeset(attrs, opts)
+    |> maybe_put_backend_alerts(attrs, alerts_modified?)
+    |> Repo.update()
+  end
+
+  @spec maybe_put_backend_alerts(Changeset.t(), map(), boolean()) :: Changeset.t()
+  defp maybe_put_backend_alerts(changeset, attrs, true),
+    do: Changeset.put_assoc(changeset, :alert_queries, Map.get(attrs, :alert_queries))
+
+  defp maybe_put_backend_alerts(changeset, _attrs, false), do: changeset
+
+  @spec notify_backend_config_change(Backend.t(), boolean()) :: term()
+  defp notify_backend_config_change(_backend, false), do: :ok
+
+  defp notify_backend_config_change(backend, true),
+    do: Adaptor.on_backend_config_changed(backend)
+
+  @spec validate_query_policy_backend(Backend.t()) :: :ok | {:error, :not_clickhouse_backend}
+  defp validate_query_policy_backend(%Backend{type: :clickhouse}), do: :ok
+  defp validate_query_policy_backend(_backend), do: {:error, :not_clickhouse_backend}
+
+  @spec default_ingest_flag_changed(Backend.t()) :: :ok
+  defp default_ingest_flag_changed(%Backend{user_id: user_id}) do
+    Cluster.Utils.rpc_multicast(__MODULE__, :refresh_default_ingest_backends_cache, [user_id])
+  end
 
   @doc """
   Updates the backends of a source wholly. Does not work on partial data, all backends must be provided.
@@ -464,7 +558,7 @@ defmodule Logflare.Backends do
       ContextCache.bust_keys(cache_keys)
       clear_list_backends_cache(source.id)
 
-      if source_sup_started?(source) do
+      if source_sup_registered?(source) do
         sync_backend_children(source, source_with_backends.backends, backends)
       else
         :ok
@@ -508,7 +602,7 @@ defmodule Logflare.Backends do
   """
   @spec clear_list_backends_cache(source_id :: integer()) :: :ok
   def clear_list_backends_cache(source_id) when is_integer(source_id) do
-    Cachex.del(__MODULE__.Cache, {:list_backends, [[source_id: source_id]]})
+    {:ok, _deleted} = __MODULE__.Cache.delete_keys([{:list_backends, [[source_id: source_id]]}])
     :ok
   end
 
@@ -571,10 +665,54 @@ defmodule Logflare.Backends do
       |> Repo.delete()
 
     with {:ok, deleted} <- result do
-      maybe_stop_consolidated_pipeline(deleted)
-      Adaptor.on_backend_deleted(deleted)
+      after_backend_deleted(deleted)
       {:ok, deleted}
     end
+  end
+
+  @doc """
+  Deletes all backends owned by a user, along with their source links.
+
+  Must run inside a transaction: the user and backend rows are locked with `FOR UPDATE`, and the links and backends are deleted in separate statements.
+  """
+  @spec delete_user_backends(User.t()) :: {non_neg_integer(), [Backend.t()]}
+  def delete_user_backends(%User{id: user_id}) do
+    from(u in User, where: u.id == ^user_id, select: u.id, lock: "FOR UPDATE") |> Repo.all()
+
+    backend_ids =
+      from(b in Backend, where: b.user_id == ^user_id, select: b.id, lock: "FOR UPDATE")
+      |> Repo.all()
+
+    from(sb in "sources_backends", where: sb.backend_id in ^backend_ids) |> Repo.delete_all()
+
+    {count, deleted} =
+      from(b in Backend, where: b.id in ^backend_ids, select: b) |> Repo.delete_all()
+
+    deleted = Enum.map(deleted, &typecast_config_string_map_to_atom_map/1)
+
+    Repo.after_commit(fn -> Enum.each(deleted, &safe_after_backend_deleted/1) end)
+
+    {count, deleted}
+  end
+
+  @spec safe_after_backend_deleted(Backend.t()) :: :ok
+  defp safe_after_backend_deleted(%Backend{id: id} = backend) do
+    after_backend_deleted(backend)
+  catch
+    kind, reason ->
+      Logger.error(
+        "backends: after-delete hooks failed for backend #{id}: " <>
+          Exception.format(kind, reason, __STACKTRACE__)
+      )
+  end
+
+  @spec after_backend_deleted(Backend.t()) :: :ok
+  defp after_backend_deleted(deleted) do
+    QueryContext.invalidate_backend(deleted)
+    if deleted.default_ingest?, do: default_ingest_flag_changed(deleted)
+
+    maybe_stop_consolidated_pipeline(deleted)
+    Adaptor.on_backend_deleted(deleted)
   end
 
   @doc """
@@ -587,11 +725,12 @@ defmodule Logflare.Backends do
   end
 
   @doc """
-  Syncs backend across all cluster nodes for v2 pipeline sources.
+  Syncs backend across all cluster nodes for v2 pipeline sources explicitly linked to it.
 
-  This ensures that when a backend's configuration changes (e.g., `default_ingest?` flag),
-  all running `SourceSup` instances are updated immediately without waiting for the
-  periodic `SourceSupWorker` check.
+  This ensures that when a backend's configuration changes, the running `SourceSup`
+  instances of its explicitly linked sources are updated immediately without waiting for
+  the periodic `SourceSupWorker` check. Account default ingest dispatch does not use links
+  and is not affected.
   """
   @spec sync_backend_across_cluster(integer()) :: :ok
   def sync_backend_across_cluster(backend_id) when is_integer(backend_id) do
@@ -624,52 +763,80 @@ defmodule Logflare.Backends do
   Adds log events to the source event buffer.
   The ingestion pipeline then pulls from the buffer and dispatches log events to the correct backends.
 
-  Events are conditionally dispatched to backends based on whether they are registered. If they register for ingestion dispatching, events will get sent to the registered backend.
-
-  For a spoolable event (gated by `allow_spooling` and the global spool
-  mode — plus `source.enable_spooling` when the mode is `:both` — see
-  `spoolable?/3`), this blocks the
-  caller until the event's segment is durable in the buffer, or — in
-  blocking mode (`spool_blocking_mode?/0`) — until its batch is actually
-  committed. If spool dispatch fails, `:both` mode falls back to normal
-  (non-spool) dispatch; `:producer`-only mode has no backend adaptors to
-  fall back to, so it fails the request with `{:error, :spool_unavailable}`
-  instead.
+  Routes internally generated events directly to the registered backend queues,
+  without spooling or acquiring another client write lease.
   """
   @type log_param :: map()
   @spec ingest_logs([log_param()], Source.t()) ::
-          {:ok, count :: pos_integer()} | {:error, [term()]}
-  @spec ingest_logs([log_param()], Source.t(), Backend.t() | nil) ::
-          {:ok, count :: pos_integer()} | {:error, [term()]}
-  @spec ingest_logs([log_param()], Source.t(), Backend.t() | nil, boolean()) ::
           {:ok, count :: pos_integer()} | {:error, term()}
-  def ingest_logs(event_params, source, backend \\ nil, allow_spooling \\ false) do
-    ensure_source_sup_started(source)
-    {log_events, errors} = split_valid_events(source, event_params)
-    count = Enum.count(log_events)
-    increment_counters(source, count)
+  @spec ingest_logs([log_param()], Source.t(), Backend.t() | nil) ::
+          {:ok, count :: pos_integer()} | {:error, term()}
+  def ingest_logs(event_params, source, backend \\ nil) do
+    ingest(event_params, source, fn events, count ->
+      increment_counters(source, count)
+      dispatch_to_backend_path(source, backend, events)
+    end)
+  end
 
-    with :ok <- dispatch_logs(source, backend, log_events, allow_spooling) do
-      if Enum.empty?(errors), do: {:ok, count}, else: {:error, errors}
+  @doc """
+  Hands off client-submitted events under the shutdown write lease.
+  Spooling follows the node and source settings. In `:both` mode, a spool
+  failure falls back to direct delivery; in `:producer` mode it is returned.
+  """
+  @spec ingest_client_logs([log_param()], Source.t()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def ingest_client_logs(event_params, source) do
+    ingest(event_params, source, fn events, count ->
+      IngressGate.with_write(fn ->
+        increment_counters(source, count)
+        dispatch_client_logs(source, events)
+      end)
+    end)
+  end
+
+  @doc """
+  Makes sure that the SourceSup of the source is up before an ingest writes events.
+
+  Returns `{:error, :source_not_found}` for a deleted source and `{:error, :source_unavailable}`
+  for any other failed start. The caller must not write the events then.
+  """
+  @spec start_for_ingest(Source.t()) :: :ok | {:error, :source_not_found | :source_unavailable}
+  def start_for_ingest(source) do
+    case ensure_source_sup_started(source) do
+      :ok -> :ok
+      {:error, :not_found} -> {:error, :source_not_found}
+      {:error, _reason} -> {:error, :source_unavailable}
     end
   end
 
-  defp dispatch_logs(source, backend, log_events, allow_spooling) do
-    if spoolable?(log_events, source, allow_spooling) do
+  defp ingest(event_params, source, handoff) do
+    with :ok <- start_for_ingest(source),
+         {events, errors} = split_valid_events(source, event_params),
+         count = length(events),
+         :ok <- handoff.(events, count) do
+      case errors do
+        [] -> {:ok, count}
+        errors -> {:error, errors}
+      end
+    end
+  end
+
+  defp dispatch_client_logs(source, log_events) do
+    if spoolable?(log_events, source) do
       case dispatch_to_spool_producer(log_events) do
         :ok -> :ok
-        {:error, reason} -> handle_spool_dispatch_error(source, backend, log_events, reason)
+        {:error, reason} -> handle_spool_dispatch_error(source, log_events, reason)
       end
     else
-      dispatch_to_backend_path(source, backend, log_events)
+      dispatch_to_backend_path(source, nil, log_events)
     end
   end
 
-  defp handle_spool_dispatch_error(source, backend, log_events, reason) do
+  defp handle_spool_dispatch_error(source, log_events, reason) do
     Logger.error("backends: spool dispatch failed for source #{source.token}: #{inspect(reason)}")
 
     if spool_mode() == :both do
-      dispatch_to_backend_path(source, backend, log_events)
+      dispatch_to_backend_path(source, nil, log_events)
     else
       {:error, :spool_unavailable}
     end
@@ -726,20 +893,19 @@ defmodule Logflare.Backends do
     :exit, _reason -> {:error, :no_spool_partition_available}
   end
 
-  @spec spoolable?([LogEvent.t()], Source.t(), boolean()) :: boolean()
-  defp spoolable?(log_events, source, allow_spooling) do
-    allow_spooling and
-      case spool_mode() do
-        :producer ->
-          true
+  @spec spoolable?([LogEvent.t()], Source.t()) :: boolean()
+  defp spoolable?(log_events, source) do
+    case spool_mode() do
+      :producer ->
+        true
 
-        :both ->
-          spool_write_healthy?() and source.enable_spooling and
-            Enum.all?(log_events, &(&1.via_rule_id == nil))
+      :both ->
+        spool_write_healthy?() and (force_spooling?() or source.enable_spooling) and
+          Enum.all?(log_events, &(&1.via_rule_id == nil))
 
-        _ ->
-          false
-      end
+      _ ->
+        false
+    end
   end
 
   @doc """
@@ -753,10 +919,15 @@ defmodule Logflare.Backends do
   before `Logflare.Backends.Spool.SpoolAck` acks it — see that module's
   moduledoc.
   """
-  @spec dispatch_from_spool([map()], Source.t(), term()) :: {:ok, non_neg_integer()}
+  @spec dispatch_from_spool([map()], Source.t(), term()) ::
+          {:ok, non_neg_integer()} | {:error, :source_not_found | :source_unavailable}
   def dispatch_from_spool(spool_records, source, handle \\ nil) do
-    ensure_source_sup_started(source)
+    with :ok <- start_for_ingest(source) do
+      do_dispatch_from_spool(spool_records, source, handle)
+    end
+  end
 
+  defp do_dispatch_from_spool(spool_records, source, handle) do
     log_events =
       Enum.map(spool_records, fn record ->
         LogEvent.make_from_spool(record, source, handle)
@@ -792,7 +963,7 @@ defmodule Logflare.Backends do
               {events, errors, total + 1, bump(tally, :drop_future)}
 
             le ->
-              {[le | events], errors, total + 1, tally}
+              {[LogEvent.cache_sizes(le) | events], errors, total + 1, tally}
           end
       end
 
@@ -904,6 +1075,9 @@ defmodule Logflare.Backends do
   defp spool_mode,
     do: :logflare |> Application.get_env(:spool, []) |> Keyword.get(:mode, :disable)
 
+  defp force_spooling?,
+    do: :logflare |> Application.get_env(:spool, []) |> Keyword.get(:force_spooling, false)
+
   @broadcast_rate_ceiling 2
 
   defp maybe_broadcast_and_route(source, log_events) do
@@ -960,7 +1134,7 @@ defmodule Logflare.Backends do
   end
 
   defp dispatch_to_backends(source, nil, log_events) do
-    backends = __MODULE__.Cache.list_backends(source_id: source.id)
+    backends = list_dispatch_backends(source)
 
     for backend <- [nil | backends] do
       dispatch_to_default_backend(source, backend, log_events)
@@ -1006,7 +1180,7 @@ defmodule Logflare.Backends do
   defp maybe_pre_ingest(source, backend, events) do
     mod = Adaptor.get_adaptor(backend)
 
-    if function_exported?(mod, :pre_ingest, 3) do
+    if Adaptor.exports?(mod, :pre_ingest, 3) do
       mod.pre_ingest(source, backend, events)
     else
       events
@@ -1080,54 +1254,155 @@ defmodule Logflare.Backends do
   end
 
   @doc """
-  Checks if the SourceSup for a given source has been started.
+  Checks if the SourceSup for a given source is up and all its initial children are started.
+
+  A `SourceSup` that is registered but still in its start returns `false`. See
+  `Logflare.Backends.SourceSup.mark_ready/1`.
   """
   @spec source_sup_started?(Source.t() | non_neg_integer()) :: boolean()
   def source_sup_started?(%Source{id: id}), do: source_sup_started?(id)
 
   def source_sup_started?(id) when is_number(id) do
+    match?([{_pid, :ready}], Registry.lookup(SourceRegistry, {id, SourceSup}))
+  end
+
+  @doc """
+  Checks if the SourceSup for a given source is registered. It can still be in its start.
+
+  Backend reconciliation uses this check. A child start or stop on a `SourceSup` in its start
+  waits until its `init/1` returns. Thus a backend change during the start still reaches the
+  `SourceSup`. Ingest must use `source_sup_started?/1`.
+  """
+  @spec source_sup_registered?(Source.t() | non_neg_integer()) :: boolean()
+  def source_sup_registered?(%Source{id: id}), do: source_sup_registered?(id)
+
+  def source_sup_registered?(id) when is_number(id) do
     Registry.lookup(SourceRegistry, {id, SourceSup}) != []
   end
 
   @doc """
-  Starts a given SourceSup for a source. If already started, will return an error tuple.
+  Starts the SourceSup of a source.
+
+  Returns `{:error, :already_started}` when the SourceSup is already up.
+
+  The start has two steps: `SourceSup.prefetch/1` warms the caches, then the `SourcesSup`
+  partition starts the `SourceSup`. The caller waits for both steps for at most the
+  `:source_sup_start_timeout` application environment value. The default is 30 seconds. After
+  that time, the caller gets `{:error, :start_timeout}`. A blocked cache or partition can delay
+  ingest, but it can not hold the callers forever. The partition still completes the start after
+  the timeout.
+
+  A failed start logs its reason, except for `:already_started` and `:not_found`.
   """
-  @spec start_source_sup(Source.t()) :: :ok | {:error, :already_started}
-  def start_source_sup(%Source{} = source) do
-    if not source_sup_started?(source), do: SourceSup.prefetch(source)
-    do_start_source_sup(source)
+  @spec start_source_sup(Source.t()) ::
+          :ok | {:error, :already_started | :not_found | :start_timeout | term()}
+  def start_source_sup(%Source{} = source), do: do_start_source_sup(source.id, fn -> source end)
+
+  @spec do_start_source_sup(pos_integer(), (-> Source.t() | nil)) ::
+          :ok | {:error, :already_started | :not_found | :start_timeout | term()}
+  defp do_start_source_sup(source_id, load_source) do
+    timeout =
+      Application.get_env(:logflare, :source_sup_start_timeout, @default_source_sup_start_timeout)
+
+    task =
+      Task.Supervisor.async_nolink(
+        {:via, PartitionSupervisor, {Logflare.TaskSupervisors, source_id}},
+        fn -> start_loaded_source_sup(load_source.()) end
+      )
+
+    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} ->
+        result
+        |> handle_start_child_result()
+        |> log_start_failure(source_id)
+
+      {:exit, reason} ->
+        log_start_failure({:error, reason}, source_id)
+
+      nil ->
+        Logger.warning("SourceSup start timed out after #{timeout}ms", source_id: source_id)
+        {:error, :start_timeout}
+    end
   end
 
-  defp do_start_source_sup(source) do
-    case DynamicSupervisor.start_child(
-           {:via, PartitionSupervisor, {SourcesSup, source.id}},
-           SourceSup.child_spec(source)
-         ) do
+  defp start_loaded_source_sup(%Source{} = source) do
+    if not source_sup_started?(source), do: SourceSup.prefetch(source)
+
+    DynamicSupervisor.start_child(
+      {:via, PartitionSupervisor, {SourcesSup, source.id}},
+      SourceSup.child_spec(source)
+    )
+  end
+
+  defp start_loaded_source_sup(nil), do: :ignore
+
+  defp handle_start_child_result(result) do
+    case result do
       {:ok, _pid} ->
         :ok
+
+      :ignore ->
+        {:error, :not_found}
 
       {:error, {:already_started = reason, _pid}} ->
         {:error, reason}
 
       {:error, {:shutdown, {:failed_to_start_child, _mod, {:already_started = reason, _pid}}}} ->
         {:error, reason}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
+  defp log_start_failure({:error, reason} = error, source_id)
+       when reason not in [:already_started, :not_found] do
+    Logger.error("SourceSup start failed: #{inspect(reason)}", source_id: source_id)
+    error
+  end
+
+  defp log_start_failure(result, _source_id), do: result
+
   @doc """
-  Ensures that a the SourceSup is started.
+  Makes sure that the SourceSup of a source is up.
+
+  Every ingest batch calls this function. When the SourceSup is down, the first caller for the
+  source starts it. The other callers for that source wait for that start. Each caller gets the
+  result of the same start. Thus the `SourcesSup` partition gets one `start_child` call per source.
+
+  The start loads the source by id with `Sources.Cache.get_by_id_or_primary/1`. The lookup, the
+  prefetch and the `start_child` call share the deadline of `start_source_sup/1`. So a stalled
+  cache or primary read returns `{:error, :start_timeout}` to every caller.
+
+  The function also takes a source id. Then the caller does not need its own lookup, which would
+  run outside the deadline.
+
+  A failed start returns `{:error, reason}`. It does not raise.
   """
-  @spec ensure_source_sup_started(Source.t()) :: :ok
-  def ensure_source_sup_started(%Source{} = source) do
-    if source_sup_started?(source) == false do
-      case start_source_sup(source) do
-        :ok -> :ok
-        {:error, :already_started} -> :ok
-      end
-    else
+  @spec ensure_source_sup_started(Source.t() | pos_integer()) ::
+          :ok | {:error, :not_found | :start_timeout | term()}
+  def ensure_source_sup_started(%Source{id: id}), do: ensure_source_sup_started(id)
+
+  def ensure_source_sup_started(id) when is_integer(id) do
+    if source_sup_started?(id) do
       :ok
+    else
+      SourceSupStarts
+      |> Cachex.fetch(id, &start_source_sup_by_id/1)
+      |> handle_source_sup_start()
     end
   end
+
+  @spec start_source_sup_by_id(pos_integer()) :: {:ignore, :ok | {:error, term()}}
+  defp start_source_sup_by_id(source_id) do
+    {:ignore,
+     do_start_source_sup(source_id, fn -> Sources.Cache.get_by_id_or_primary(source_id) end)}
+  end
+
+  defp handle_source_sup_start({:ignore, :ok}), do: :ok
+  defp handle_source_sup_start({:ignore, {:error, :already_started}}), do: :ok
+  defp handle_source_sup_start({:ignore, {:error, _reason} = error}), do: error
+  defp handle_source_sup_start({:error, _reason} = error), do: error
 
   @doc """
   Stops a given SourceSup for a source. if not started, it will return an error tuple.
@@ -1150,7 +1425,7 @@ defmodule Logflare.Backends do
   Restarts a SourceSup of a given source.
   """
   @spec restart_source_sup(Source.t()) ::
-          :ok | {:error, :already_started} | {:error, :not_started}
+          :ok | {:error, :already_started | :not_started | :not_found | :start_timeout | term()}
   def restart_source_sup(%Source{} = source) do
     with :ok <- stop_source_sup(source),
          :ok <- start_source_sup(source) do
@@ -1260,86 +1535,103 @@ defmodule Logflare.Backends do
   end
 
   @doc """
-  Uses the buffers cache in `PubSubRates.Cache` to determine if pending buffer is full.
+  Uses the buffers cache in `PubSubRates.Cache` to determine if a source's pending buffer
+  is full on this node. A buffer is full when every one of its queues is over its limit.
 
-  For sources with `default_ingest_backend_enabled? = true`:
-    - Checks the system default backend queue
-    - Checks user-designated default backends
-    - Returns true if ANY of these are full
-    - Falls back to checking all queues if no user default backends are configured
+  For sources with `default_ingest_backend_enabled? = true`, returns true if the system
+  default backend buffer is full or the buffer of any `default_ingest?` backend among
+  `list_dispatch_backends/1` is full. That covers both explicitly linked backends flagged
+  `default_ingest?` and the account default ingest backends the source receives without a
+  link. A consolidated backend is checked against its shared `{:consolidated, backend_id}`
+  buffer and `IngestEventQueue.max_consolidated_queue_size/0`; any other backend against
+  its per-source buffer and `max_buffer_queue_len/0`. Backends not flagged
+  `default_ingest?` are ignored.
 
-  For normal sources:
-    - Checks ALL backend queues
-    - Returns true only if ALL queues are full
+  For other sources, only the system default backend buffer is checked.
   """
   @spec cached_local_pending_buffer_full?(Source.t()) :: boolean()
-  def cached_local_pending_buffer_full?(%Source{
-        id: source_id,
-        default_ingest_backend_enabled?: true
-      }) do
-    default_backend_ids =
-      __MODULE__.Cache.list_backends(source_id: source_id)
+  def cached_local_pending_buffer_full?(
+        %Source{id: source_id, default_ingest_backend_enabled?: true} = source
+      ) do
+    buffer_full_for_backend?(source_id, nil) or
+      source
+      |> list_dispatch_backends()
       |> Enum.filter(& &1.default_ingest?)
-      |> MapSet.new(& &1.id)
-
-    # Check system default backend (nil backend_id)
-    system_default_full? = buffer_full_for_backend?(source_id, nil)
-
-    # Check user-configured default backends
-    user_defaults_full? = Enum.any?(default_backend_ids, &buffer_full_for_backend?(source_id, &1))
-
-    system_default_full? || user_defaults_full?
+      |> Enum.any?(&buffer_full_for_backend?(source_id, &1))
   end
 
   def cached_local_pending_buffer_full?(%Source{id: source_id}) do
     buffer_full_for_backend?(source_id, nil)
   end
 
-  @spec buffer_full_for_backend?(
-          source_id :: non_neg_integer(),
-          backend_id :: non_neg_integer() | nil
-        ) ::
+  @spec buffer_full_for_backend?(non_neg_integer(), Backend.t() | pos_integer() | nil) ::
           boolean()
-  defp buffer_full_for_backend?(source_id, backend_id) do
-    case PubSubRates.Cache.get_local_buffer(source_id, backend_id) do
-      %{queues: [_ | _] = queues} ->
-        Enum.all?(queues, fn {_key, count} ->
-          count > @max_pending_buffer_len_per_queue
-        end)
+  defp buffer_full_for_backend?(_source_id, %Backend{consolidated_ingest?: true, id: backend_id}) do
+    :consolidated
+    |> PubSubRates.Cache.get_local_buffer(backend_id)
+    |> all_queues_over?(IngestEventQueue.max_consolidated_queue_size())
+  end
 
-      _ ->
-        false
+  defp buffer_full_for_backend?(source_id, %Backend{id: backend_id}),
+    do: buffer_full_for_backend?(source_id, backend_id)
+
+  defp buffer_full_for_backend?(source_id, backend_id) do
+    source_id
+    |> PubSubRates.Cache.get_local_buffer(backend_id)
+    |> all_queues_over?(@max_pending_buffer_len_per_queue)
+  end
+
+  defp all_queues_over?(%{queues: [_ | _] = queues}, limit),
+    do: Enum.all?(queues, fn {_key, count} -> count > limit end)
+
+  defp all_queues_over?(_buffer, _limit), do: false
+
+  @doc """
+  Returns true if ANY of a source's ingest queues on this node currently exceeds its limit:
+  the system default queue plus every backend in `list_dispatch_backends/1`, regardless of
+  `default_ingest?` flags. A consolidated backend is checked through its shared
+  `{:consolidated, backend_id}` queues against
+  `IngestEventQueue.max_consolidated_queue_size/0`; any other backend through its
+  per-source queues against `max_buffer_queue_len/0`. Unlike
+  `cached_local_pending_buffer_full?/1` (scoped to the system default and `default_ingest?`
+  backends for the HTTP 429 gate), this reads live `IngestEventQueue` sizes directly rather
+  than a separately-cadenced cache, matching `QueueJanitor`'s own `get_table_size/1`-based
+  overflow check. When the source is not cached, only its explicitly linked backends are
+  checked.
+  """
+  @spec any_ingest_queue_over_limit?(pos_integer()) :: boolean()
+  def any_ingest_queue_over_limit?(source_id) when is_pos_integer(source_id) do
+    queue_over_limit_for_backend?(source_id, nil) or
+      source_id
+      |> backends_for_queue_limit()
+      |> Enum.any?(&queue_over_limit_for_backend?(source_id, &1))
+  end
+
+  defp backends_for_queue_limit(source_id) do
+    case Sources.Cache.get_by_id(source_id) do
+      %Source{} = source -> list_dispatch_backends(source)
+      nil -> __MODULE__.Cache.list_backends(source_id: source_id)
     end
   end
 
-  @doc """
-  Returns true if ANY of a source's ingest queues — the system default plus
-  every backend actually configured on it, regardless of default-ingest
-  flags — currently exceeds `max_buffer_queue_len/0`. Unlike
-  `cached_local_pending_buffer_full?/1` (scoped to just the "default ingest"
-  backend(s), for the HTTP 429 gate's specific question), this checks every
-  backend a source can dispatch to and reads live `IngestEventQueue` sizes
-  directly rather than a separately-cadenced cache — matching
-  `QueueJanitor`'s own `get_table_size/1`-based overflow check exactly, so it
-  can't miss a backend that isn't part of the "default ingest" set.
-  """
-  @spec any_ingest_queue_over_limit?(pos_integer()) :: boolean()
-  def any_ingest_queue_over_limit?(source_id) do
-    backend_ids =
-      [nil | __MODULE__.Cache.list_backends(source_id: source_id) |> Enum.map(& &1.id)]
+  defp queue_over_limit_for_backend?(_source_id, %Backend{consolidated_ingest?: true, id: bid}),
+    do: any_queue_over?({:consolidated, bid}, IngestEventQueue.max_consolidated_queue_size())
 
-    Enum.any?(backend_ids, &any_queue_over_limit_for_backend?(source_id, &1))
-  end
+  defp queue_over_limit_for_backend?(source_id, %Backend{id: backend_id}),
+    do: queue_over_limit_for_backend?(source_id, backend_id)
 
-  defp any_queue_over_limit_for_backend?(source_id, backend_id) do
-    {source_id, backend_id}
+  defp queue_over_limit_for_backend?(source_id, backend_id),
+    do: any_queue_over?({source_id, backend_id}, max_buffer_queue_len())
+
+  defp any_queue_over?(queues_key, limit) do
+    queues_key
     |> IngestEventQueue.list_queues()
-    |> Enum.any?(&queue_over_limit?/1)
+    |> Enum.any?(&queue_over_limit?(&1, limit))
   end
 
-  defp queue_over_limit?(table_key) do
+  defp queue_over_limit?(table_key, limit) do
     case IngestEventQueue.get_table_size(table_key) do
-      size when is_integer(size) -> size > max_buffer_queue_len()
+      size when is_integer(size) -> size > limit
       _ -> false
     end
   end
@@ -1347,7 +1639,7 @@ defmodule Logflare.Backends do
   @doc """
   Caches total buffer len. Includes ingested events that are awaiting cleanup.
   """
-  @spec cache_local_buffer_lens(non_neg_integer(), non_neg_integer() | nil) ::
+  @spec cache_local_buffer_lens(non_neg_integer() | :consolidated, non_neg_integer() | nil) ::
           {:ok,
            %{
              len: non_neg_integer(),

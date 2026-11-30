@@ -389,16 +389,14 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
   describe "search tasks" do
     setup context do
-      user = insert(:user, Map.get(context, :user_attrs, []))
+      plan = insert(:plan, name: Map.get(context, :plan_name, "Free"))
+      user = insert(:user, billing_enabled: plan.name != "Legacy")
 
       source_attrs =
         [user: user, bigquery_clustering_fields: "user_id"]
         |> Keyword.merge(Map.get(context, :source_attrs, []))
 
       source = insert(:source, source_attrs)
-
-      plan =
-        insert(:plan, name: Map.get(context, :plan_name, "Free"))
 
       bq_schema =
         Map.get(context, :source_schema, TestUtils.build_bq_schema(%{"user_id" => "some_value"}))
@@ -527,7 +525,11 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
       saved_search = insert(:saved_search, %{source: source})
 
-      _ = Logflare.SavedSearches.Cache.bust_by(source_id: saved_search.source_id)
+      _ =
+        Logflare.ContextCache.bust_keys([
+          {Logflare.SavedSearches, source_id: saved_search.source_id}
+        ])
+
       {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
 
       assert view
@@ -693,30 +695,41 @@ defmodule LogflareWeb.Source.SearchLVTest do
       refute has_element?(view, "#ai-search-button")
     end
 
-    @tag plan_name: "Free"
-    test "rejects AI assist for free plans", %{conn: conn, source: source} do
-      reject(AnthropicClient, :generate, 1)
+    for plan_name <- ["Free", "Legacy"] do
+      @tag plan_name: plan_name
+      test "prompts #{plan_name} users to upgrade while rejecting AI assist", %{
+        conn: conn,
+        source: source
+      } do
+        reject(AnthropicClient, :generate, 1)
 
-      {:ok, view, _html} = live_with_redirect(conn, Routes.live_path(conn, SearchLV, source.id))
+        {:ok, view, _html} = live_with_redirect(conn, Routes.live_path(conn, SearchLV, source.id))
 
-      refute has_element?(view, "#ai-search-button")
+        assert has_element?(view, "#ai-search-button[disabled]")
+        assert has_element?(view, "#ai-search-upgrade-prompt")
 
-      render_change(view, :start_ai_search, %{"querystring" => "find errors"})
+        render_change(view, :start_ai_search, %{"querystring" => "find errors"})
 
-      refute get_view_assigns(view).ai_assist.loading?
-    end
+        refute get_view_assigns(view).ai_assist.loading?
 
-    @tag user_attrs: [billing_enabled: false]
-    test "rejects AI assist for legacy plans", %{conn: conn, source: source} do
-      reject(AnthropicClient, :generate, 1)
+        render_change(view, :start_search, %{"querystring" => "warning"})
 
-      {:ok, view, _html} = live_with_redirect(conn, Routes.live_path(conn, SearchLV, source.id))
+        assert has_element?(view, "#ai-search-button[disabled]")
+        assert has_element?(view, "#ai-search-upgrade-prompt")
+      end
 
-      refute has_element?(view, "#ai-search-button")
+      @tag plan_name: plan_name
+      test "hides the #{plan_name} upgrade prompt when Anthropic is not configured", %{
+        conn: conn,
+        source: source
+      } do
+        stub(AnthropicClient, :configured?, fn -> false end)
 
-      render_change(view, :start_ai_search, %{"querystring" => "find errors"})
+        {:ok, view, _html} = live_with_redirect(conn, Routes.live_path(conn, SearchLV, source.id))
 
-      refute get_view_assigns(view).ai_assist.loading?
+        refute has_element?(view, "#ai-search-button")
+        refute has_element?(view, "#ai-search-upgrade-prompt")
+      end
     end
 
     @tag source_attrs: [default_search_lql: "s:m.level"]
@@ -822,7 +835,7 @@ defmodule LogflareWeb.Source.SearchLVTest do
           schema_flat_map: schema_flat_map
         })
 
-      _ = Logflare.SavedSearches.Cache.bust_by(source_id: source.id)
+      _ = Logflare.ContextCache.bust_keys([{Logflare.SavedSearches, source_id: source.id}])
       Cachex.clear(Logflare.SourceSchemas.Cache)
 
       {:ok, view, _html} = live_with_redirect(conn, Routes.live_path(conn, SearchLV, source.id))
@@ -1062,8 +1075,10 @@ defmodule LogflareWeb.Source.SearchLVTest do
       le = build(:log_event, metadata: %{"nested" => "something"}, top: "level", source: source)
       :timer.sleep(100)
 
-      # Backends.via_source(source, Schema, nil)
-      Schema.handle_cast({:update, le, source}, %{
+      sample_counter = :atomics.new(1, signed: false)
+      :atomics.put(sample_counter, 1, 1)
+
+      Schema.handle_cast({:update, le, source, sample_counter}, %{
         source_id: source.id,
         source_token: source.token,
         bigquery_project_id: nil,
@@ -1143,6 +1158,36 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
       html = view |> element("#logs-list-container") |> render()
       assert html =~ "some event message"
+    end
+
+    @tag source_schema:
+           TestUtils.build_bq_schema(%{
+             "metadata" => %{"method" => "GET", "response_bytes" => 42}
+           })
+    test "shows aggregate and field-specific errors before running incompatible chart queries", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} =
+        live_with_redirect(conn, Routes.live_path(conn, SearchLV, source.id, tailing?: false))
+
+      for aggregates <- [
+            "c:sum(m.method)",
+            "c:avg(m.response_bytes) c:sum(m.method)"
+          ] do
+        render_change(view, :start_search, %{
+          "querystring" =>
+            "t:2026-11-04T04:40:00..2026-11-04T04:50:00 #{aggregates} c:group_by(t::minute)"
+        })
+
+        assert has_element?(
+                 view,
+                 ".message [role='alert']",
+                 "Chart aggregate 'sum' requires a numeric field, but path 'metadata.method' has type ':string'."
+               )
+
+        refute render(view) =~ "Backend error!"
+      end
     end
 
     test "date picker adjusts chart display interval", %{conn: conn, source: source} do
@@ -1517,16 +1562,22 @@ defmodule LogflareWeb.Source.SearchLVTest do
     end
 
     test "shows flash error for malformed query", %{conn: conn, source: source} do
-      assert {:ok, view, _html} =
-               live_with_redirect(
-                 conn,
-                 Routes.live_path(conn, SearchLV, source, querystring: "t:20022")
-               )
+      for {query, expected_error} <- [
+            {"t:20022", "Error while parsing timestamp filter"},
+            {"t:2026-11-04T04:50:00..2026-11-04T04:40:00",
+             "Timestamp range start must be before or equal to its end"}
+          ] do
+        assert {:ok, view, _html} =
+                 live_with_redirect(
+                   conn,
+                   Routes.live_path(conn, SearchLV, source,
+                     querystring: query,
+                     tailing?: false
+                   )
+                 )
 
-      %{executor_pid: search_executor_pid} = get_view_assigns(view)
-      allow_sandbox(search_executor_pid)
-
-      assert render(view) =~ "Error while parsing timestamp filter"
+        assert has_element?(view, ".message [role='alert']", expected_error)
+      end
     end
 
     test "shows flash error for query exceeding processed bytes limit", %{

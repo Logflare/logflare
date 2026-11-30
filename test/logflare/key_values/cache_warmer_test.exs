@@ -15,7 +15,7 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
     [user: user]
   end
 
-  describe "initial warm (full table stream)" do
+  describe "initial warm (top-N by recency)" do
     test "populates cache with all key_values", %{user: user} do
       kv1 = insert(:key_value, user: user, key: "k1", value: %{"v" => "1"})
       kv2 = insert(:key_value, user: user, key: "k2", value: %{"v" => "2"})
@@ -24,6 +24,25 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
 
       assert {:cached, kv1.value} == Cachex.get!(Cache, {:lookup, [user.id, "k1", nil]})
       assert {:cached, kv2.value} == Cachex.get!(Cache, {:lookup, [user.id, "k2", nil]})
+    end
+
+    for {context, keys, limit, warmed} <- [
+          {"usage rows beyond warm_limit", [{"a", used: 1}, {"b", used: 2}, {"unused", []}], 1,
+           ["a"]},
+          {"usage rows below warm_limit",
+           [{"old_unused", []}, {"used", used: 5}, {"new_unused", []}], 2,
+           ["used", "new_unused"]},
+          {"empty usage table", [{"old", []}, {"new", []}], 1, ["new"]},
+          {"unused key updated after a newer insert",
+           [{"updated", updated: 1}, {"newer", updated: 5}], 1, ["updated"]}
+        ] do
+      test context, %{user: user} do
+        insert_keys(user, unquote(keys))
+
+        assert {:ok, :ok} = CacheWarmer.warm_top_n(unquote(limit))
+
+        assert cached_keys(user, unquote(keys)) == unquote(warmed)
+      end
     end
 
     test "marks itself as initialized after first run" do
@@ -35,7 +54,7 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
     end
 
     test "if cache warmer fails, does not mark itself as initialized" do
-      stub(Logflare.KeyValues.CacheWarmer, :warm_full, fn ->
+      stub(Logflare.KeyValues.CacheWarmer, :warm_top_n, fn ->
         raise RuntimeError, "test"
       end)
 
@@ -89,5 +108,22 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
 
       assert :ignore = CacheWarmer.execute(nil)
     end
+  end
+
+  defp insert_keys(user, keys) do
+    for {key, opts} <- keys do
+      updated_at = minutes_ago(Keyword.get(opts, :updated, 0))
+      kv = insert(:key_value, user: user, key: key, updated_at: updated_at)
+
+      if used = opts[:used] do
+        insert(:key_value_usage, key_value: kv, last_used_at: minutes_ago(used))
+      end
+    end
+  end
+
+  defp minutes_ago(minutes), do: DateTime.add(DateTime.utc_now(), -minutes, :minute)
+
+  defp cached_keys(user, keys) do
+    for {key, _} <- keys, Cachex.get!(Cache, {:lookup, [user.id, key, nil]}), do: key
   end
 end

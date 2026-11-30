@@ -72,6 +72,13 @@ defmodule Logflare.SqlTest do
       refute "cte" in names
     end
 
+    test "optionally includes CTE aliases for conservative named-query expansion" do
+      query = "WITH cte AS (SELECT * FROM source_table) SELECT * FROM cte"
+
+      assert {:ok, names} = Sql.extract_table_names(query, include_cte_aliases: true)
+      assert Enum.sort(names) == ["cte", "source_table"]
+    end
+
     test "returns error for invalid SQL" do
       assert {:error, _} = Sql.extract_table_names("INVALID SQL QUERY!!!")
     end
@@ -140,6 +147,8 @@ defmodule Logflare.SqlTest do
             #  source names with dots
             {"select val from `my.table.name` where `my.table.name`.val > 5",
              "select val from #{table_dots} where #{table_dots}.val > 5"},
+            {"with `my.table.name` as (select 1 as n) select n from my.table.name",
+             "with `my.table.name` as (select 1 as n) select n from #{table_dots}"},
             # joins
             {"select a from my_table join other_table as f on a = 123",
              "select a from #{table} join #{table_other} as f on a = 123"},
@@ -442,6 +451,23 @@ defmodule Logflare.SqlTest do
   end
 
   describe "clickhouse dialect" do
+    test "rejects converter-only native positional parameters in customer SQL" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_ch_table")
+
+      for sql <- ["select {$0:String} as v from my_ch_table", "select v from {$0:Identifier}"] do
+        assert {:error, _reason} = Sql.transform(:ch_sql, sql, user)
+      end
+
+      assert {:error, _reason} =
+               Sql.transform(
+                 :ch_sql,
+                 {"WITH data AS (SELECT a FROM my_ch_table) SELECT a FROM data",
+                  "SELECT {$0:String} AS v FROM data"},
+                 user
+               )
+    end
+
     test "preserves FINAL on a source table" do
       user = insert(:user)
       insert(:source, user: user, name: "my_ch_table")
@@ -1028,6 +1054,114 @@ defmodule Logflare.SqlTest do
 
       assert {:ok, transformed} = Sql.transform(:pg_sql, input, user)
       assert transformed =~ ~s("#{PostgresAdaptor.table_name(source)}")
+    end
+
+    test "keeps a same-name CTE distinct from its source input", %{source: source, user: user} do
+      table = ~s("#{PostgresAdaptor.table_name(source)}")
+
+      input =
+        "WITH source_a AS (SELECT source_a.event_message FROM source_a) SELECT source_a.event_message FROM source_a"
+
+      expected =
+        "WITH source_a AS (SELECT #{table}.event_message FROM #{table}) SELECT source_a.event_message FROM source_a"
+
+      assert {:ok, transformed} = Sql.transform(:pg_sql, input, user)
+      assert_semantically_equal(transformed, expected)
+    end
+
+    for operation <- ["UNION ALL", "INTERSECT", "EXCEPT"] do
+      test "binds CTE qualifiers in #{operation} branches", %{user: user} do
+        operation = unquote(operation)
+
+        input =
+          "WITH source_a AS (SELECT 1 AS x) SELECT source_a.x FROM source_a #{operation} SELECT 2"
+
+        assert {:ok, transformed} = Sql.transform(:pg_sql, input, user)
+        assert_semantically_equal(transformed, input)
+      end
+    end
+
+    test "keeps alias collisions isolated between set-operation branches", %{
+      source: source,
+      user: user
+    } do
+      other = insert(:source, user: user, name: "other_table")
+      table = ~s("#{PostgresAdaptor.table_name(source)}")
+      other_table = ~s("#{PostgresAdaptor.table_name(other)}")
+      alias_branch = "SELECT source_a.event_message FROM other_table AS source_a"
+      source_branch = "SELECT source_a.event_message FROM source_a"
+      expected_alias = "SELECT source_a.event_message FROM #{other_table} AS source_a"
+      expected_source = "SELECT #{table}.event_message FROM #{table}"
+
+      for {input, expected} <- [
+            {alias_branch, expected_alias},
+            {"#{alias_branch} UNION ALL #{source_branch}",
+             "#{expected_alias} UNION ALL #{expected_source}"},
+            {"#{source_branch} UNION ALL #{alias_branch}",
+             "#{expected_source} UNION ALL #{expected_alias}"}
+          ] do
+        assert {:ok, transformed} = Sql.transform(:pg_sql, input, user)
+        assert_semantically_equal(transformed, expected)
+      end
+    end
+
+    test "scopes CTE names without hiding their source inputs", %{source: source, user: user} do
+      table = ~s("#{PostgresAdaptor.table_name(source)}")
+      insert(:source, user: user, name: "earlier")
+
+      recursive =
+        "WITH RECURSIVE source_a AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM source_a WHERE n < 2) SELECT source_a.n FROM source_a"
+
+      for {input, expected} <- [
+            {recursive, recursive},
+            {
+              "SELECT event_message FROM (WITH source_a AS (SELECT event_message FROM source_a) SELECT source_a.event_message FROM source_a ORDER BY source_a.event_message) AS nested UNION ALL SELECT event_message FROM source_a",
+              "SELECT event_message FROM (WITH source_a AS (SELECT event_message FROM #{table}) SELECT source_a.event_message FROM source_a ORDER BY source_a.event_message) AS nested UNION ALL SELECT event_message FROM #{table}"
+            },
+            {
+              "WITH earlier AS (SELECT event_message FROM source_a), source_a AS (SELECT event_message FROM earlier) SELECT source_a.event_message FROM source_a",
+              "WITH earlier AS (SELECT event_message FROM #{table}), source_a AS (SELECT event_message FROM earlier) SELECT source_a.event_message FROM source_a"
+            }
+          ] do
+        assert {:ok, transformed} = Sql.transform(:pg_sql, input, user)
+        assert_semantically_equal(transformed, expected)
+      end
+    end
+
+    test "preserves outer source correlations when a nested CTE has the same name", %{
+      source: source,
+      user: user
+    } do
+      table = ~s("#{PostgresAdaptor.table_name(source)}")
+
+      for from <- ["", " FROM source_a AS c"] do
+        input =
+          "SELECT (WITH source_a AS (SELECT 1 AS n) SELECT source_a.event_message#{from}) AS message FROM source_a"
+
+        expected =
+          "SELECT (WITH source_a AS (SELECT 1 AS n) SELECT #{table}.event_message#{from}) AS message FROM #{table}"
+
+        assert {:ok, transformed} = Sql.transform(:pg_sql, input, user)
+        assert_semantically_equal(transformed, expected)
+      end
+    end
+
+    test "distinguishes a quoted CTE alias from a multipart source name", %{user: user} do
+      source = insert(:source, user: user, name: "review.source_a")
+      table = ~s("#{PostgresAdaptor.table_name(source)}")
+
+      for {relation, expected_relation} <- [
+            {"review.source_a", table},
+            {~s("review.source_a"), ~s("review.source_a")}
+          ] do
+        input = ~s|WITH "review.source_a" AS (SELECT 1 AS n) SELECT n FROM #{relation}|
+
+        expected =
+          ~s|WITH "review.source_a" AS (SELECT 1 AS n) SELECT n FROM #{expected_relation}|
+
+        assert {:ok, transformed} = Sql.transform(:pg_sql, input, user)
+        assert_semantically_equal(transformed, expected)
+      end
     end
 
     test "rejects DML UPDATE statements", %{source: %{name: name}, user: user} do
@@ -1680,6 +1814,45 @@ defmodule Logflare.SqlTest do
       assert translated =~ ~s("c.d.e")
     end
 
+    test "IFNULL with a string fallback is translated and runs", %{backend: backend, user: user} do
+      bq_query = """
+      select ifnull(m.nested, '') as nested, ifnull(m.missing, '') as missing
+      from `c.d.e` t
+      cross join unnest(t.metadata) as m
+      """
+
+      pg_query = ~s"""
+      select coalesce((body #>> '{metadata,nested}'), '') as nested,
+        coalesce((body #>> '{metadata,missing}'), '') as missing
+      from "c.d.e" t
+      """
+
+      {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, bq_query)
+      assert_semantically_equal(translated, pg_query)
+
+      assert {:ok, transformed} = Sql.transform(:pg_sql, translated, user)
+
+      assert {:ok, %QueryResult{rows: [%{"nested" => "value", "missing" => ""}]}} =
+               PostgresAdaptor.execute_query(backend, transformed, [])
+    end
+
+    test "IFNULL with a numeric fallback is translated and runs", %{backend: backend, user: user} do
+      bq_query = """
+      select ifnull(safe_cast(m.num as int64), 0) as num,
+        ifnull(safe_cast(m.missing as int64), 0) as missing
+      from `c.d.e` t
+      cross join unnest(t.metadata) as m
+      """
+
+      {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, bq_query)
+      refute translated =~ ~r/ifnull/i
+
+      assert {:ok, transformed} = Sql.transform(:pg_sql, translated, user)
+
+      assert {:ok, %QueryResult{rows: [%{"num" => 123, "missing" => 0}]}} =
+               PostgresAdaptor.execute_query(backend, transformed, [])
+    end
+
     test "countif into count-filter" do
       bq_query = "select countif(test = '1') from my_table"
       pg_query = ~s|select count(*) filter (where (body ->> 'test') = '1') from my_table|
@@ -1938,12 +2111,30 @@ defmodule Logflare.SqlTest do
       bq_query = ~s|select `@field` as f, @p from my_source where `@field` = @p|
 
       pg_query =
-        ~s|select (body -> '@field') as f, $1::text from my_source where (body ->> '@field') = (cast($2::text as jsonb) #>> '{}')|
+        ~s|select (body -> '@field') as f, $1::text from my_source where (body ->> '@field') = $2::text|
 
       {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, bq_query)
       assert_semantically_equal(translated, pg_query)
       assert {:ok, ["p"]} = Sql.parameters(bq_query)
       assert {:ok, %{1 => "p", 2 => "p"}} = Sql.parameter_positions(bq_query)
+    end
+
+    test "parameters compared with Eq are not cast to jsonb" do
+      for bq_query <- [
+            "select id from my_source where project = @project",
+            "select id from my_source where @project = project"
+          ] do
+        {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, bq_query)
+        assert translated =~ "$1::text"
+        refute String.downcase(translated) =~ "jsonb"
+      end
+    end
+
+    test "column compared with a column in a CTE is still cast to jsonb" do
+      bq_query = "with c as (select a, b from my_source) select a from c where a = b"
+
+      {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, bq_query)
+      assert String.downcase(translated) =~ "jsonb"
     end
 
     test "malformed table name when global bq project id is not set" do

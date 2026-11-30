@@ -5,12 +5,15 @@ defmodule Logflare.KeyValues.CacheWarmer do
 
   alias Logflare.KeyValues.Cache
   alias Logflare.KeyValues.KeyValue
+  alias Logflare.KeyValues.KeyValueUsage
   alias Logflare.Repo
 
   require Logger
   import Ecto.Query
 
   @pt_key {__MODULE__, :initialized}
+  @pt_warmed_at {__MODULE__, :warmed_at}
+  @warm_limit Application.compile_env!(:logflare, [__MODULE__, :warm_limit])
 
   @impl true
   def execute(_state) do
@@ -18,7 +21,8 @@ defmodule Logflare.KeyValues.CacheWarmer do
       Repo.apply_with_replica(__MODULE__, :warm_recent, [])
     else
       try do
-        Repo.apply_with_replica(__MODULE__, :warm_full, [])
+        Repo.apply_with_replica(__MODULE__, :warm_top_n, [])
+        :persistent_term.put(@pt_warmed_at, DateTime.utc_now())
         :persistent_term.put(@pt_key, true)
       rescue
         e ->
@@ -29,15 +33,44 @@ defmodule Logflare.KeyValues.CacheWarmer do
     :ignore
   end
 
-  def warm_full do
+  @doc """
+  Warms up to `limit` entries: keys with recorded usage, most recently used
+  first, then keys never used, most recently updated first.
+  """
+  @spec warm_top_n(pos_integer()) :: {:ok, :ok} | {:error, term()}
+  def warm_top_n(limit \\ @warm_limit) do
     Repo.transaction(fn ->
-      KeyValue
-      |> Repo.stream()
-      |> Stream.chunk_every(500)
-      |> Enum.each(fn chunk ->
-        entries = Enum.map(chunk, &to_cache_entry/1)
-        Cachex.put_many(Cache, entries)
-      end)
+      warmed = limit |> recently_used_query() |> put_all()
+      remaining = limit - warmed
+      if remaining > 0, do: remaining |> never_used_query() |> put_all()
+      :ok
+    end)
+  end
+
+  defp recently_used_query(limit) do
+    KeyValueUsage
+    |> join(:inner, [u], kv in assoc(u, :key_value))
+    |> order_by([u], desc: u.last_used_at)
+    |> limit(^limit)
+    |> select([_u, kv], kv)
+  end
+
+  defp never_used_query(limit) do
+    used = where(KeyValueUsage, [u], u.key_value_id == parent_as(:kv).id)
+
+    from(kv in KeyValue, as: :kv)
+    |> where(not exists(used))
+    |> order_by(desc: :updated_at)
+    |> limit(^limit)
+  end
+
+  defp put_all(query) do
+    query
+    |> Repo.stream()
+    |> Stream.chunk_every(500)
+    |> Enum.reduce(0, fn chunk, count ->
+      Cachex.put_many(Cache, Enum.map(chunk, &to_cache_entry/1))
+      count + length(chunk)
     end)
   end
 
@@ -53,6 +86,18 @@ defmodule Logflare.KeyValues.CacheWarmer do
 
   defp to_cache_entry(%KeyValue{} = kv) do
     {{:lookup, [kv.user_id, kv.key, nil]}, {:cached, kv.value}}
+  end
+
+  @doc """
+  When the last full warm completed on this node, or `nil` if none has.
+
+  Entries `put` by the warmer were written at or before this moment, so consumers
+  of write-recency (like `Cache.touch_recent_usages/1`) can use it to tell warmed
+  entries apart from genuine cache misses.
+  """
+  @spec warmed_at() :: DateTime.t() | nil
+  def warmed_at do
+    :persistent_term.get(@pt_warmed_at, nil)
   end
 
   defp initialized? do

@@ -41,6 +41,12 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   handed off (including any in-flight prefetch) so it's redelivered rather
   than silently lost.
 
+  ## Stopping fetches
+
+  `stop_receiving/2` stops new queue receives without waiting for any
+  prefetch nack. The loaded file keeps emitting, and `drained?/2` remains
+  false until the prefetch has settled and nothing is left to emit.
+
   ## Queue acking
 
   This producer never acks a queue message directly. It registers each
@@ -68,6 +74,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   alias Logflare.Backends.Spool.Encoder
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.SpoolAck
+  alias Logflare.Readiness
 
   @throttle_interval 100
   @min_backoff 100
@@ -85,6 +92,15 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
     GenStage.start_link(__MODULE__, opts)
   end
 
+  @doc "Stops receiving queue messages, letting the already-loaded file finish emitting."
+  @spec stop_receiving(GenServer.server(), timeout()) :: :ok
+  def stop_receiving(producer, timeout \\ 5_000),
+    do: GenStage.call(producer, :stop_receiving, timeout)
+
+  @doc "True once receiving has stopped and all loaded or prefetched work has settled."
+  @spec drained?(GenServer.server(), timeout()) :: boolean()
+  def drained?(producer, timeout \\ 5_000), do: GenStage.call(producer, :drained?, timeout)
+
   @impl GenStage
   def init(opts) do
     queue_url = Keyword.fetch!(opts, :queue_url)
@@ -101,7 +117,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
       demand: 0,
       current: nil,
       # nil | :running | {:ready, fetch_result}
-      # fetch_result = {:ok, handle, segments} | :empty | {:error, handle, reason}
+      # fetch_result = {:ok, handle, segments, file_key} | :empty | {:error, handle, reason}
       prefetch: nil,
       poll_timer: nil,
       poll_backoff_ms: @min_backoff,
@@ -110,7 +126,9 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
       max_in_flight: Keyword.get(opts, :max_in_flight, :infinity),
       # Set by prepare_for_draining/1 — stops new fetches while letting
       # anything already in flight drain out and ack normally.
-      draining: false
+      draining: false,
+      # stop_receiving/2 clears this on graceful shutdown but lets the current file keep emitting.
+      receiving: not Readiness.draining?()
     }
 
     Process.put(@in_flight_key, in_flight_ref)
@@ -128,16 +146,35 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
       nack_and_notify(state.queue_mod, state.queue_url, handle, :draining)
     end
 
-    {:noreply, [], %{state | draining: true, demand: 0, current: nil, prefetch: nil}}
+    prefetch = if match?({:settling, _, _}, state.prefetch), do: state.prefetch
+    {:noreply, [], %{state | draining: true, demand: 0, current: nil, prefetch: prefetch}}
   end
 
   defp current_handle(%{segments: [], handle: _}), do: nil
   defp current_handle(%{handle: handle}), do: handle
   defp current_handle(nil), do: nil
 
-  defp prefetch_handle({:ready, {:ok, handle, _segments}}), do: handle
+  defp prefetch_handle({:ready, {:ok, handle, _segments, _file_key}}), do: handle
   defp prefetch_handle({:ready, {:error, handle, _reason}}), do: handle
   defp prefetch_handle(_), do: nil
+
+  @impl GenStage
+  def handle_call(:stop_receiving, _from, state) do
+    state = %{state | receiving: false}
+
+    case state.prefetch do
+      {:ready, _} = prefetch ->
+        {:reply, :ok, [], settle_prefetch(state, prefetch_handle(prefetch))}
+
+      _ ->
+        {:reply, :ok, [], state}
+    end
+  end
+
+  def handle_call(:drained?, _from, state) do
+    drained? = not state.receiving and state.prefetch == nil and not buffered?(state)
+    {:reply, drained?, [], state}
+  end
 
   @impl GenStage
   def handle_demand(_demand, %{draining: true} = state), do: {:noreply, [], state}
@@ -199,19 +236,29 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
 
   @impl GenStage
   def handle_info({:prefetch_result, result}, %{draining: true} = state) do
-    case result do
-      {:ok, handle, _segments} ->
-        nack_and_notify(state.queue_mod, state.queue_url, handle, :draining)
-
-      {:error, handle, _reason} when not is_nil(handle) ->
-        nack_and_notify(state.queue_mod, state.queue_url, handle, :draining)
-
-      _ ->
-        :ok
-    end
-
+    nack_predraining_result(result, state, :draining)
     {:noreply, [], state}
   end
+
+  def handle_info({:prefetch_result, result}, %{receiving: false} = state) do
+    {:noreply, [], settle_prefetch(state, prefetch_handle({:ready, result}))}
+  end
+
+  def handle_info({:prefetch_settled, pid, result}, %{prefetch: {:settling, pid, ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    prefetch = if result == :ok, do: nil, else: :settlement_failed
+    {:noreply, [], %{state | prefetch: prefetch}}
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, pid, _reason},
+        %{prefetch: {:settling, pid, ref}} = state
+      ) do
+    {:noreply, [], %{state | prefetch: :settlement_failed}}
+  end
+
+  def handle_info({:prefetch_settled, _pid, _result}, state), do: {:noreply, [], state}
+  def handle_info({:DOWN, _ref, :process, _pid, _reason}, state), do: {:noreply, [], state}
 
   def handle_info({:prefetch_result, result}, state) do
     {poll_backoff_ms, delay} =
@@ -259,8 +306,16 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
 
   defp maybe_clear_exhausted(state), do: state
 
-  defp maybe_load_next(%{current: nil, prefetch: {:ready, {:ok, handle, segments}}} = state) do
-    SpoolAck.register(handle, state.queue_mod, state.queue_url)
+  defp maybe_load_next(
+         %{current: nil, prefetch: {:ready, {:ok, handle, segments, file_key}}} = state
+       ) do
+    SpoolAck.register(
+      handle,
+      state.queue_mod,
+      state.queue_url,
+      {state.storage_mod, state.bucket, file_key}
+    )
+
     SpoolAck.bump(handle, length(segments))
     %{state | current: %{handle: handle, segments: segments}, prefetch: nil}
   end
@@ -287,10 +342,32 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
 
   defp maybe_load_next(state), do: state
 
+  defp settle_prefetch(state, nil), do: %{state | prefetch: nil}
+
+  defp settle_prefetch(%{queue_mod: queue_mod, queue_url: queue_url} = state, handle) do
+    parent = self()
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        result = nack_and_notify(queue_mod, queue_url, handle, :stop_receiving)
+        send(parent, {:prefetch_settled, self(), result})
+      end)
+
+    %{state | prefetch: {:settling, pid, ref}}
+  end
+
+  defp nack_predraining_result({:ok, handle, _segments, _file_key}, state, reason),
+    do: nack_and_notify(state.queue_mod, state.queue_url, handle, reason)
+
+  defp nack_predraining_result({:error, handle, _reason}, state, reason) when not is_nil(handle),
+    do: nack_and_notify(state.queue_mod, state.queue_url, handle, reason)
+
+  defp nack_predraining_result(_result, _state, _reason), do: :ok
+
   # The only place safe_fetch_next runs — always in a background Task,
   # never inline in this process.
-  defp maybe_start_prefetch(%{prefetch: nil} = state) do
-    if over_limit?() do
+  defp maybe_start_prefetch(%{prefetch: nil, receiving: true} = state) do
+    if Readiness.draining?() or over_limit?() do
       state
     else
       parent = self()
@@ -334,7 +411,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
     deliver_or_settle(result, parent, parent_ref, queue_mod, queue_url)
   end
 
-  defp prefetch_result_tag({:ok, _handle, _segments}), do: :ok
+  defp prefetch_result_tag({:ok, _handle, _segments, _file_key}), do: :ok
   defp prefetch_result_tag(:empty), do: :empty
   defp prefetch_result_tag({:error, _handle, _reason}), do: :error
 
@@ -353,7 +430,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
     end
   end
 
-  defp settle_orphaned_result({:ok, handle, _segments}, queue_mod, queue_url),
+  defp settle_orphaned_result({:ok, handle, _segments, _file_key}, queue_mod, queue_url),
     do: nack_and_notify(queue_mod, queue_url, handle, :producer_gone)
 
   defp settle_orphaned_result({:error, handle, _reason}, queue_mod, queue_url)
@@ -476,7 +553,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
       {:ok, %{"file_key" => file_key}} when is_binary(file_key) ->
         case download_and_parse(bucket, file_key, storage_mod) do
           {:ok, segments} ->
-            {:ok, handle, segments}
+            {:ok, handle, segments, file_key}
 
           {:error, :not_found} ->
             Logger.debug(

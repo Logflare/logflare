@@ -1,36 +1,23 @@
 defmodule Logflare.Backends.Cache do
   @moduledoc false
 
+  use Logflare.ContextCache
+
   alias Logflare.Backends
-  alias Logflare.Utils
-  import Cachex.Spec
+  alias Logflare.Cache.CachexOps
 
   def child_spec(_) do
-    stats = Application.get_env(:logflare, :cache_stats, false)
-
-    %{
-      id: __MODULE__,
-      start:
-        {Cachex, :start_link,
-         [
-           __MODULE__,
-           [
-             warmers: [
-               warmer(required: false, module: Backends.CacheWarmer, name: Backends.CacheWarmer)
-             ],
-             hooks:
-               [
-                 if(stats, do: Utils.cache_stats()),
-                 Utils.cache_limit(100_000)
-               ]
-               |> Enum.filter(& &1),
-             expiration: Utils.cache_expiration_min()
-           ]
-         ]}
-    }
+    CachexOps.child_spec(__MODULE__, limit: 100_000, warmer: Backends.CacheWarmer)
   end
 
   def list_backends(arg), do: apply_repo_fun(__ENV__.function, [arg])
+  @spec list_default_ingest_backends(pos_integer()) :: [Backends.Backend.t()]
+  def list_default_ingest_backends(user_id) do
+    fetch({:list_default_ingest_backends, [user_id]}, fn ->
+      Backends.list_default_ingest_backends(user_id)
+    end)
+  end
+
   def get_backend(arg), do: apply_repo_fun(__ENV__.function, [arg])
 
   defp apply_repo_fun(arg1, arg2) do
