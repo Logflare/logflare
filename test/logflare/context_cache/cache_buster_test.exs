@@ -828,6 +828,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
     assert Rules.Cache.rules_tree_by_source_id(source.id) == []
     assert Rules.Cache.rules_tree_by_source_id(second_source.id) == []
+    raw_rules = Rules.Cache.list_by_source_id(source.id)
     unrelated_tree = Rules.Cache.rules_tree_by_source_id(unrelated_source.id)
     expected = MapSet.new([source.id, second_source.id])
     test_pid = self()
@@ -863,6 +864,8 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
       assert {:cached, ^unrelated_tree} =
                Cachex.get!(Rules.Cache, {:rules_tree_by_source_id, [unrelated_source.id]})
+
+      assert {:cached, ^raw_rules} = Cachex.get!(Rules.Cache, {:list_by_source_id, [source.id]})
     end
   end
 
