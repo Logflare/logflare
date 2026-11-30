@@ -23,18 +23,21 @@ defmodule Logflare.QueryContext.Cache do
   def keys_to_bust(fields) do
     users = Enum.map(Keyword.get_values(fields, :user_id), &{:get_user, [&1]})
 
-    backends =
-      for id <- Keyword.get_values(fields, :backend_id),
-          fun <- [:get_backend, :get_backend_type],
-          do: {fun, [id]}
+    backend_ids = Keyword.get_values(fields, :backend_id)
+    configs = Enum.map(backend_ids, &{:get_backend, [&1]})
+
+    types =
+      if fields[:keep_backend_type],
+        do: [],
+        else: Enum.map(backend_ids, &{:get_backend_type, [&1]})
 
     owners =
       case Keyword.get_values(fields, :owner_id) do
-        [] when backends != [] -> owner_keys()
+        [] when configs != [] -> owner_keys()
         ids -> Enum.map(ids, &{:list_backends, [&1]})
       end
 
-    CatalogCache.keys_to_bust(__MODULE__, users ++ backends ++ owners)
+    CatalogCache.keys_to_bust(__MODULE__, users ++ configs ++ types ++ owners)
   end
 
   defp owner_keys do

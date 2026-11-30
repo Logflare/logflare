@@ -88,9 +88,28 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     |> render_submit()
 
     assert has_element?(view, "[role=status]", "Read routing rules saved")
-    assert has_element?(view, "[id$='-warning']", "will not match: caller_agent.")
+
+    assert has_element?(
+             view,
+             "[id$='-warning']",
+             "Endpoint version 2 does not allow these labels:"
+           )
+
+    assert has_element?(view, "[id$='-warning']", "caller_agent.")
     refute has_element?(view, "[id$='-warning']", "project")
-    refute has_element?(view, "[id$='-warning']", "endpoint_version")
+
+    view
+    |> form(@form, row_fields(view, 1, %{"endpoint_name" => "", "labels" => "project=example"}))
+    |> render_submit()
+
+    assert has_element?(
+             view,
+             "[id$='-warning']",
+             "The latest endpoint version does not allow these labels:"
+           )
+
+    assert has_element?(view, "[id$='-warning']", "project.")
+    refute has_element?(view, "[id$='-warning']", "will not match")
   end
 
   test "can save and reopen rules whose endpoint name is ambiguous", context do

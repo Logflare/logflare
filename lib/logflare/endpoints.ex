@@ -192,6 +192,14 @@ defmodule Logflare.Endpoints do
   @spec get_by(Keyword.t()) :: EndpointQuery.t() | nil
   def get_by(kw), do: Repo.get_by(EndpointQuery, kw)
 
+  @doc false
+  @spec snapshot_backend_type(EndpointQuery.t() | {:error, :database_unavailable} | nil) ::
+          EndpointQuery.t() | {:error, :database_unavailable} | nil
+  def snapshot_backend_type(%EndpointQuery{backend_id: id} = query) when is_integer(id),
+    do: %{query | backend_type_snapshot: QueryContext.backend_type_snapshot(id)}
+
+  def snapshot_backend_type(query), do: query
+
   @spec create_query(User.t(), map(), origin()) :: {:ok, EndpointQuery.t()} | {:error, any()}
   def create_query(%User{} = user, params, origin) when is_map(params) do
     changeset =
@@ -639,6 +647,7 @@ defmodule Logflare.Endpoints do
       enforced_clickhouse_settings: endpoint.enforced_clickhouse_settings,
       version_number: version_number
     })
+    |> snapshot_backend_type()
     |> map_query_sources()
   end
 
@@ -989,7 +998,11 @@ defmodule Logflare.Endpoints do
        do: :not_clickhouse
 
   defp route_for_cache_lookup(%EndpointQuery{backend_id: id} = query, opts) when is_integer(id) do
-    case QueryContext.get_backend_type(id) do
+    type =
+      QueryContext.cached_backend_type(id, query.backend_type_snapshot) ||
+        QueryContext.get_backend_type(id)
+
+    case type do
       :clickhouse -> query_route(query, opts)
       nil -> {:error, "Backend not found"}
       {:error, _reason} = error -> error

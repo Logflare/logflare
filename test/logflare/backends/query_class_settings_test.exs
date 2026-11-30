@@ -76,7 +76,9 @@ defmodule Logflare.Backends.QueryClassSettingsTest do
              end)
 
     assert_received {:policy_evictions, keys}
-    assert {QueryContext, [backend_id: backend.id, owner_id: owner.id]} in keys
+
+    assert {QueryContext, [backend_id: backend.id, owner_id: owner.id, keep_backend_type: true]} in keys
+
     assert QueryContext.get_backend(backend.id).config.query_class_settings == @policy
     assert [cached] = QueryContext.list_backends(owner.id)
     assert cached.config.query_class_settings == @policy

@@ -33,7 +33,12 @@
       </div>
 
       <p :if={@warnings[id]} id={"routing-rule-#{id}-warning"} class="text-warning" role="status">
-        This endpoint does not allow these labels, so the rule will not match: {Enum.join(@warnings[id], ", ")}.
+        <%= if @warnings[id].version do %>
+          Endpoint version {@warnings[id].version} does not allow these labels:
+        <% else %>
+          The latest endpoint version does not allow these labels:
+        <% end %>
+        {Enum.join(@warnings[id].labels, ", ")}.
       </p>
 
       <div class="tw-mt-3 tw-flex tw-flex-wrap tw-gap-2">

@@ -96,6 +96,18 @@ defmodule Logflare.ContextCache.CacheBuster do
 
   defp query_context_fields(%UpdatedRecord{
          relation: {_schema, "backends"},
+         record: %{"id" => id, "type" => type, "user_id" => owner_id},
+         old_record: %{"type" => type, "user_id" => owner_id}
+       })
+       when is_binary(id) and is_binary(type) and is_binary(owner_id),
+       do: [
+         backend_id: String.to_integer(id),
+         owner_id: String.to_integer(owner_id),
+         keep_backend_type: true
+       ]
+
+  defp query_context_fields(%UpdatedRecord{
+         relation: {_schema, "backends"},
          record: %{"id" => id, "user_id" => owner_id},
          old_record: %{"user_id" => old_owner_id}
        })

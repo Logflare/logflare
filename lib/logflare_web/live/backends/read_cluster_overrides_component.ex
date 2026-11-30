@@ -105,13 +105,13 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   end
 
   @spec label_warnings(Logflare.Backends.Backend.t(), list(), [map()]) :: %{
-          String.t() => [String.t()]
+          String.t() => %{version: String.t() | nil, labels: [String.t()]}
         }
   defp label_warnings(backend, rows, rules) do
-    for {{id, _fields}, rule} <- Enum.zip(rows, rules),
+    for {{id, _fields}, %{"match" => conditions} = rule} <- Enum.zip(rows, rules),
         [_ | _] = labels <- [Endpoints.missing_read_routing_labels(backend, rule)],
         into: %{},
-        do: {id, labels}
+        do: {id, %{version: conditions["endpoint_version"], labels: labels}}
   end
 
   @spec move(list(), String.t(), String.t()) :: list()
