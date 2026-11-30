@@ -1369,10 +1369,15 @@ defmodule Logflare.Endpoints do
   @spec allow_cache_execution(query_route(), EndpointQuery.t(), keyword()) ::
           :ok | {:error, :stale_cache}
   defp allow_cache_execution(route, query, opts) do
-    if opts[:shared_results_cache] &&
-         result_cache_route(route, query, opts) != opts[:result_cache_route],
-       do: {:error, :stale_cache},
-       else: :ok
+    case Keyword.fetch(opts, :result_cache_route) do
+      {:ok, expected_route} ->
+        if expected_route == result_cache_route(route, query, opts),
+          do: :ok,
+          else: {:error, :stale_cache}
+
+      :error ->
+        :ok
+    end
   end
 
   @spec put_read_cluster_override(keyword(), ReadClusterOverrides.match_result()) :: keyword()
