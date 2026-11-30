@@ -332,16 +332,25 @@ defmodule Logflare.Endpoints.ResultsCache do
 
   @spec name(EndpointQuery.t(), map(), keyword()) :: {:via, :syn, {atom(), tuple()}}
   def name(%EndpointQuery{} = query, params, opts \\ []) do
-    param_hash = :erlang.phash2(params)
     {query_id, version_key} = endpoint_cache_key(query)
+    scope = endpoints_part(query_id, version_key, params)
+    key = result_key(query_id, version_key, params, opts)
+    {:via, :syn, {scope, key}}
+  end
 
-    key =
-      case opts[:read_cluster] do
-        "quarantine" -> {query_id, version_key, param_hash, :quarantine}
-        _label -> {query_id, version_key, param_hash}
-      end
+  @spec result_key(integer(), tuple(), map(), keyword()) :: tuple()
+  defp result_key(query_id, version_key, params, opts) do
+    case {opts[:result_cache_route], opts[:read_cluster]} do
+      {{_backend_id, _label, _redact_pii} = route, _requested} ->
+        digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
+        {query_id, version_key, digest, {:routed, route}}
 
-    {:via, :syn, {endpoints_part(query_id, version_key, params), key}}
+      {nil, "quarantine"} ->
+        {query_id, version_key, :erlang.phash2(params), :quarantine}
+
+      {nil, _requested} ->
+        {query_id, version_key, :erlang.phash2(params)}
+    end
   end
 
   @spec cache_partition_key(EndpointQuery.t(), map(), Keyword.t()) :: tuple()

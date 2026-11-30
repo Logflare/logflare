@@ -793,12 +793,6 @@ defmodule Logflare.Endpoints do
         opts \\ []
       )
       when is_map(params) and is_list(opts) do
-    run_query(endpoint_query, params, opts, :resolve_route)
-  end
-
-  @spec run_query(EndpointQuery.t(), map(), keyword(), query_route() | :resolve_route) ::
-          run_query_return()
-  defp run_query(endpoint_query, params, opts, route) do
     %{language: query_language} = endpoint_query = put_endpoint_version_label(endpoint_query)
     opts = Keyword.put_new(opts, :allow_clickhouse_sql_settings, true)
 
@@ -840,8 +834,7 @@ defmodule Logflare.Endpoints do
             transformed_query,
             declared_params,
             params,
-            opts,
-            route
+            opts
           )
           |> emit_query_telemetry(endpoint_query)
         end
@@ -941,9 +934,12 @@ defmodule Logflare.Endpoints do
     with :ok <- validate_query_override(query, params),
          true <- is_pos_integer(query.cache_duration_seconds) do
       case route_for_cache_lookup(query, opts) do
-        {:ok, _backend, {_label, _index}} = route -> run_query(query, params, opts, route)
-        {:error, _reason} = error -> error
-        _no_override -> query_results_cache(query, params, opts, attempts)
+        {:error, _reason} = error ->
+          error
+
+        route ->
+          opts = Keyword.put(opts, :result_cache_route, result_cache_route(route, query, opts))
+          query_results_cache(query, params, opts, attempts)
       end
     else
       false -> run_query(query, params, opts)
@@ -956,10 +952,10 @@ defmodule Logflare.Endpoints do
        when language != :ch_sql,
        do: :not_clickhouse
 
-  defp route_for_cache_lookup(query, opts), do: query_route(query, opts, :resolve_route)
+  defp route_for_cache_lookup(query, opts), do: query_route(query, opts)
 
-  @spec query_route(EndpointQuery.t(), keyword(), query_route() | :resolve_route) :: query_route()
-  defp query_route(query, opts, :resolve_route) do
+  @spec query_route(EndpointQuery.t(), keyword()) :: query_route()
+  defp query_route(query, opts) do
     case get_backend_for_query(query) do
       {:ok, %Backend{type: :clickhouse, config: config} = backend} ->
         {:ok, backend, ReadClusterOverrides.match(config, query, opts[:read_cluster])}
@@ -972,7 +968,12 @@ defmodule Logflare.Endpoints do
     end
   end
 
-  defp query_route(_query, _opts, route), do: route
+  @spec result_cache_route(query_route() | :not_clickhouse, EndpointQuery.t(), keyword()) ::
+          {integer(), String.t(), boolean()} | nil
+  defp result_cache_route({:ok, %Backend{id: id}, {label, _index}}, query, opts),
+    do: {id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}
+
+  defp result_cache_route(_route, _query, _opts), do: nil
 
   @spec cache_replaced_error() :: {:error, map()}
   defp cache_replaced_error do
@@ -993,7 +994,11 @@ defmodule Logflare.Endpoints do
         cache_replaced_error()
 
       pid when is_pid(pid) ->
-        requested_class = Keyword.get(opts, :read_cluster)
+        requested_class =
+          case opts[:result_cache_route] do
+            {_id, label, _redact_pii} -> label
+            nil -> opts[:read_cluster]
+          end
 
         case ResultsCache.query(pid) do
           {:error, :stale_cache} ->
@@ -1192,7 +1197,7 @@ defmodule Logflare.Endpoints do
          opts
        )
        when language == :ch_sql or is_integer(id) do
-    case query_route(endpoint, opts, :resolve_route) do
+    case query_route(endpoint, opts) do
       {:ok, %Backend{type: :clickhouse} = backend, override} ->
         with {:ok, settings} <- endpoint_clickhouse_settings(endpoint, params) do
           policy_opts = [
@@ -1297,21 +1302,19 @@ defmodule Logflare.Endpoints do
           transformed_query :: String.t(),
           declared_params :: [String.t()],
           input_params :: map(),
-          opts :: Keyword.t(),
-          route :: query_route() | :resolve_route
+          opts :: Keyword.t()
         ) :: run_query_return()
   defp exec_query_on_backend(
          %EndpointQuery{language: sql_language} = endpoint_query,
          transformed_query,
          declared_params,
          input_params,
-         opts,
-         route
+         opts
        )
        when sql_language in @valid_sql_languages and is_binary(transformed_query) and
               is_list(declared_params) and is_map(input_params) and is_list(opts) do
-    with {:ok, %Backend{} = backend, override} <- query_route(endpoint_query, opts, route),
-         :ok <- allow_shared_cache_execution(override, opts),
+    with {:ok, %Backend{} = backend, override} = route <- query_route(endpoint_query, opts),
+         :ok <- allow_cache_execution(route, endpoint_query, opts),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
          {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params) do
       # let the adaptor transform the query if needed
@@ -1356,12 +1359,13 @@ defmodule Logflare.Endpoints do
     end
   end
 
-  @spec allow_shared_cache_execution(ReadClusterOverrides.match_result(), keyword()) ::
+  @spec allow_cache_execution(query_route(), EndpointQuery.t(), keyword()) ::
           :ok | {:error, :stale_cache}
-  defp allow_shared_cache_execution(nil, _opts), do: :ok
-
-  defp allow_shared_cache_execution({_label, _index}, opts) do
-    if opts[:shared_results_cache], do: {:error, :stale_cache}, else: :ok
+  defp allow_cache_execution(route, query, opts) do
+    if opts[:shared_results_cache] &&
+         result_cache_route(route, query, opts) != opts[:result_cache_route],
+       do: {:error, :stale_cache},
+       else: :ok
   end
 
   @spec put_read_cluster_override(keyword(), ReadClusterOverrides.match_result()) :: keyword()
