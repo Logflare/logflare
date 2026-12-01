@@ -84,6 +84,8 @@ config :logflare, Oban, testing: :manual
 
 config :phoenix_test, otp_app: :logflare, endpoint: LogflareWeb.Endpoint
 
+config :phoenix_live_view, :test_warnings, missing_form_id: :raise
+
 config :opentelemetry,
   sdk_disabled: false,
   span_processor: :simple,

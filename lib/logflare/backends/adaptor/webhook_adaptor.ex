@@ -341,13 +341,15 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
       adaptor =
         cond do
           is_possible_pool(pool_name) ->
-            {Tesla.Adapter.Finch, name: pool_name, receive_timeout: 5_000}
+            {Tesla.Adapter.Finch, name: pool_name, receive_timeout: 5_000, request_timeout: 5_000}
 
           http_opt == "http2" ->
-            {Tesla.Adapter.Finch, name: Logflare.FinchDefault, receive_timeout: 5_000}
+            {Tesla.Adapter.Finch,
+             name: Logflare.FinchDefault, receive_timeout: 5_000, request_timeout: 5_000}
 
           true ->
-            {Tesla.Adapter.Finch, name: Logflare.FinchDefaultHttp1, receive_timeout: 5_000}
+            {Tesla.Adapter.Finch,
+             name: Logflare.FinchDefaultHttp1, receive_timeout: 5_000, request_timeout: 5_000}
         end
 
       reserved = reserved_header_names(opts)
