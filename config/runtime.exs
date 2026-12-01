@@ -598,6 +598,10 @@ config :logflare, Oban,
 
 config :logflare, Logflare.Alerting, enabled: enable_alerting?
 
+config :logflare,
+  clickhouse_read_routing_writes_enabled:
+    Env.get_boolean("LOGFLARE_CLICKHOUSE_READ_ROUTING_WRITES_ENABLED", config_env() == :test)
+
 # LOGFLARE_CACHE_GOSSIP_ENABLED: Enable or disable cache gossip
 default_cache_gossip_enabled = if config_env() == :test, do: "true", else: "false"
 

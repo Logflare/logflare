@@ -398,8 +398,15 @@ defmodule Logflare.Backends do
     configure_backend_read_policy(actor, backend.id, :query_class_settings, settings, opts)
   end
 
+  @doc "Reports whether this instance accepts writes to ClickHouse read routing rules."
+  @spec read_routing_writes_enabled?() :: boolean()
+  def read_routing_writes_enabled? do
+    Application.get_env(:logflare, :clickhouse_read_routing_writes_enabled, false)
+  end
+
   @doc """
   Saves ordered ClickHouse read routing rules without restarting ingest or read pools.
+  Returns `{:error, :read_routing_writes_disabled}` when rollout has not enabled writes.
   Pass `:expected_rules` to reject stale edits.
   """
   @spec configure_read_cluster_overrides(User.t() | TeamUser.t(), Backend.t(), [map()]) ::
@@ -407,7 +414,11 @@ defmodule Logflare.Backends do
   @spec configure_read_cluster_overrides(User.t() | TeamUser.t(), Backend.t(), [map()], keyword()) ::
           {:ok, Backend.t()} | {:error, term()}
   def configure_read_cluster_overrides(actor, %Backend{} = backend, rules, opts \\ []) do
-    configure_backend_read_policy(actor, backend.id, :read_cluster_overrides, rules, opts)
+    if read_routing_writes_enabled?() do
+      configure_backend_read_policy(actor, backend.id, :read_cluster_overrides, rules, opts)
+    else
+      {:error, :read_routing_writes_disabled}
+    end
   end
 
   @spec configure_backend_read_policy(

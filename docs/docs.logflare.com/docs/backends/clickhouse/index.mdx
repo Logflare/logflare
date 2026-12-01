@@ -139,6 +139,10 @@ The same options can be set through the backends API with the `read_only_urls`, 
 
 #### Override routing for endpoint queries
 
+Routing rule writes are off by default. First upgrade every Logflare instance that reads or writes backend configuration to a version that supports `read_cluster_overrides`. Then set `LOGFLARE_CLICKHOUSE_READ_ROUTING_WRITES_ENABLED=true` and restart those instances to allow saves. Older versions can silently discard saved rules during an unrelated backend edit and do not enforce them on reads.
+
+Setting the flag back to `false` pauses rule writes without removing or disabling saved rules. After saving rules, roll back only to a version that preserves and enforces them. To roll back further, remove the saved rules using a version that supports them first, and plan for endpoint traffic to return to its ordinary routes.
+
 Backend owners and team members with backend access can save ordered `read_cluster_overrides`. Platform administrators retain internal access across accounts. The following example uses the dedicated internal writer; ordinary backend API updates cannot change these rules. For example, this rule moves one project on one endpoint into the built-in quarantine class:
 
 ```elixir
@@ -160,7 +164,7 @@ The target must have its own read URL, a saved query-class policy, or be the bui
 
 If backend routing metadata is unavailable, ClickHouse endpoint requests fail rather than use a warm result cache whose route cannot be verified. This also applies when no routing rules are saved.
 
-Remove a rule, or save `[]` to remove all rules. If a rule depends on a saved query class without a read URL, remove or retarget that rule before removing the class policy. Changes take effect as backend metadata updates propagate, without restarting the read pools. Deploy rule support to every Logflare instance before saving any overrides.
+Remove a rule, or save `[]` to remove all rules. If a rule depends on a saved query class without a read URL, remove or retarget that rule before removing the class policy. Changes take effect as backend metadata updates propagate, without restarting the read pools.
 
 Read clusters use the query credentials when **ClickHouse Query Username** and **ClickHouse Query Password** are set, otherwise falling back to the ingest credentials. That user needs `SELECT` on every read cluster. **Test connection** on the backend page checks the `SELECT` grant on each configured read cluster.
 
