@@ -198,6 +198,47 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     assert [_new_cache] = Resolver.list_caches(endpoint)
   end
 
+  test "stale endpoint label definitions are rejected before fills and refreshes", context do
+    endpoint = cached_endpoint(context, labels: "project=old")
+    rule = %{"match" => %{"project" => "old"}, "read_cluster" => "quarantine"}
+
+    assert {:ok, _} =
+             Backends.configure_read_cluster_overrides(context.user, context.backend, [rule])
+
+    in_flight = %{endpoint | parsed_labels: Endpoints.parse_labels(endpoint.labels, "", %{})}
+
+    stub(ClickHouseAdaptor, :execute_query, fn _, _, _ ->
+      {:ok, QueryResult.new([%{"n" => 0}], %{total_bytes_processed: 0})}
+    end)
+
+    assert {:ok, updated} =
+             Endpoints.update_query(
+               context.user,
+               endpoint,
+               %{"labels" => "project=new"},
+               context.user
+             )
+
+    assert {:error, %{"code" => 503, "status" => "CACHE_REPLACED"}} =
+             Endpoints.run_cached_query(in_flight)
+
+    assert [] = Resolver.list_caches(endpoint)
+
+    opts = [result_cache_route: {context.backend.id, "quarantine", false}]
+    cache = start_supervised!({ResultsCache, {in_flight, %{}, opts}})
+    monitor = Process.monitor(cache)
+    send(cache, :refresh)
+    assert_receive {:DOWN, ^monitor, :process, ^cache, :normal}, 2_000
+
+    expect(ClickHouseAdaptor, :execute_query, fn _, _, opts ->
+      assert opts[:read_cluster] == nil
+      {:ok, QueryResult.new([%{"n" => 1}], %{total_bytes_processed: 0})}
+    end)
+
+    fresh = %{updated | parsed_labels: Endpoints.parse_labels(updated.labels, "", %{})}
+    assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(fresh)
+  end
+
   test "ClickHouse routing uses the backend, not the SQL dialect, on cold and warm caches",
        context do
     endpoint = cached_endpoint(context, language: :bq_sql)

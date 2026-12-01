@@ -122,8 +122,10 @@ defmodule E2e.Features.QueryClassSettingsTest do
     |> fill_in(priority, "Priority", with: "")
     |> Playwright.press(priority, "-")
     |> assert_has("#{priority}:invalid")
-    |> click_button("Disable query-class policy")
-    |> assert_has("[role=status]", text: "Query-class policy disabled")
+    |> click_button("Clear saved query-class settings")
+    |> assert_has("[role=status]",
+      text: "Saved query-class settings cleared. Built-in quarantine limits remain active."
+    )
     |> assert_has("#{priority}:valid")
 
     assert Backends.get_backend(backend.id).config.query_class_settings == %{}

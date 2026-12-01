@@ -399,6 +399,26 @@ defmodule Logflare.Backends do
   end
 
   @doc """
+  Reads the current ClickHouse backend from the primary for read routing rule validation.
+  """
+  @spec get_backend_for_read_routing(User.t() | TeamUser.t(), integer()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  def get_backend_for_read_routing(actor, backend_id) do
+    Repo.with_primary(fn ->
+      with %Backend{} = current <- get_backend(backend_id),
+           :ok <- authorize_query_policy_actor(persisted_policy_actor(actor), current),
+           :ok <- validate_query_policy_backend(current) do
+        {:ok, current}
+      else
+        nil -> {:error, :not_found}
+        {:error, _reason} = error -> error
+      end
+    end)
+  rescue
+    DBConnection.ConnectionError -> {:error, :database_unavailable}
+  end
+
+  @doc """
   Saves ordered ClickHouse read routing rules without restarting ingest or read pools.
   Pass `:expected_rules` to reject stale edits.
   """

@@ -376,6 +376,34 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     assert Backends.get_backend(backend.id).config.read_cluster_overrides == [@rule]
   end
 
+  test "Check rules validates against the current targets without saving the draft", context do
+    %{conn: conn, owner: owner, backend: backend} = context
+    policy = %{"default" => %{"priority" => 5}, "api_paid" => %{"priority" => 10}}
+    assert {:ok, _} = Backends.configure_query_class_settings(owner, backend, policy)
+    {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+    assert has_element?(view, "datalist option[value='api_paid']")
+
+    assert {:ok, _} = Backends.configure_query_class_settings(owner, backend, %{})
+    view |> element("button", "Add rule") |> render_click()
+    draft = row_fields(view, 1, %{"endpoint_name" => "logs", "read_cluster" => "api_paid"})
+    view |> form(@form, draft) |> put_submitter("button[value=check]") |> render_submit()
+
+    assert has_element?(
+             view,
+             "#read-routing-rules-error",
+             "target must have a read cluster or query-class policy"
+           )
+
+    refute has_element?(view, "datalist option[value='api_paid']")
+    assert has_element?(view, "#{@form} input[value='api_paid']")
+
+    assert {:ok, _} = Backends.configure_query_class_settings(owner, backend, policy)
+    view |> form(@form) |> put_submitter("button[value=check]") |> render_submit()
+
+    assert has_element?(view, "[role=status]", "Draft checked. No changes saved.")
+    assert Backends.get_backend(backend.id).config[:read_cluster_overrides] in [nil, []]
+  end
+
   defp row_fields(view, index, fields) do
     id =
       view

@@ -63,6 +63,26 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
 
   @spec check_rules(Phoenix.LiveView.Socket.t()) :: {:noreply, Phoenix.LiveView.Socket.t()}
   defp check_rules(socket) do
+    %{actor: actor, backend: backend} = socket.assigns
+
+    case Backends.get_backend_for_read_routing(actor, backend.id) do
+      {:ok, current} ->
+        socket
+        |> assign(backend: current, targets: targets(current.config))
+        |> check_current_rules()
+
+      {:error, :forbidden} ->
+        {:noreply, assign(socket, :error, save_error(:forbidden))}
+
+      {:error, _reason} ->
+        {:noreply,
+         assign(socket, :error, "Could not check rules against the current backend. Try again.")}
+    end
+  end
+
+  @spec check_current_rules(Phoenix.LiveView.Socket.t()) ::
+          {:noreply, Phoenix.LiveView.Socket.t()}
+  defp check_current_rules(socket) do
     %{backend: backend, rows: rows} = socket.assigns
     config = backend.config
 

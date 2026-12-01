@@ -1451,14 +1451,21 @@ defmodule Logflare.Endpoints do
   defp allow_cache_execution(route, query, opts) do
     case Keyword.fetch(opts, :result_cache_route) do
       {:ok, expected_route} ->
-        if expected_route == result_cache_route(route, query, opts),
-          do: :ok,
-          else: {:error, {:stale_route, cache_route_snapshot(query)}}
+        if expected_route == result_cache_route(route, query, opts) and
+             cache_labels_current?(route, query, opts),
+           do: :ok,
+           else: {:error, {:stale_route, cache_route_snapshot(query)}}
 
       :error ->
         :ok
     end
   end
+
+  @spec cache_labels_current?(query_route(), EndpointQuery.t(), keyword()) :: boolean()
+  defp cache_labels_current?({:ok, %Backend{type: :clickhouse}, _override}, query, opts),
+    do: Keyword.get(opts, :result_cache_label_definition, query.labels) == query.labels
+
+  defp cache_labels_current?(_route, _query, _opts), do: true
 
   @spec cache_route_snapshot(EndpointQuery.t()) :: route_snapshot()
   defp cache_route_snapshot(%EndpointQuery{} = query),
