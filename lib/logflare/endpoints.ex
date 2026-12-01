@@ -52,6 +52,9 @@ defmodule Logflare.Endpoints do
               | {:stale_route, route_snapshot()}
               | Cache.policy_error()}
 
+  @typep cache_error :: %{required(String.t()) => term()}
+  @typep cached_query_return :: run_query_return() | {:error, cache_error()}
+
   defguardp is_integer_or_string(value) when is_integer(value) or is_non_empty_binary(value)
 
   @spec count_endpoints_by_user(User.t()) :: integer()
@@ -901,7 +904,7 @@ defmodule Logflare.Endpoints do
   @doc """
   Runs a cached query.
   """
-  @spec run_cached_query(query :: EndpointQuery.t(), params :: map()) :: run_query_return()
+  @spec run_cached_query(EndpointQuery.t(), map(), keyword()) :: cached_query_return()
   def run_cached_query(%EndpointQuery{} = query, params \\ %{}, opts \\ [])
       when is_map(params) and is_list(opts) do
     with :ok <- validate_query_override(query, params),
@@ -955,7 +958,7 @@ defmodule Logflare.Endpoints do
 
   defp quarantine_backend_id(%EndpointQuery{}), do: nil
 
-  @spec cache_replaced_error() :: {:error, map()}
+  @spec cache_replaced_error() :: {:error, cache_error()}
   defp cache_replaced_error do
     {:error,
      %{
@@ -967,7 +970,7 @@ defmodule Logflare.Endpoints do
   end
 
   @spec query_results_cache(EndpointQuery.t(), map(), keyword(), non_neg_integer(), node()) ::
-          run_query_return()
+          cached_query_return()
   defp query_results_cache(_query, _params, _opts, 0, _resolver_node),
     do: cache_replaced_error()
 
@@ -996,7 +999,7 @@ defmodule Logflare.Endpoints do
           pos_integer(),
           node()
         ) ::
-          run_query_return()
+          cached_query_return()
   defp query_results_cache_pid(cache, query, params, opts, attempts, resolver_node) do
     case cache do
       {:error, :cache_replaced} ->
