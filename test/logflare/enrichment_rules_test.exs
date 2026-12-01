@@ -5,6 +5,7 @@ defmodule Logflare.EnrichmentRulesTest do
 
   alias Logflare.Backends
   alias Logflare.Backends.SourceSup
+  alias Logflare.ContextCache
   alias Logflare.EnrichmentRules
   alias Logflare.EnrichmentRules.EnrichmentRule
   alias Logflare.LogEvent
@@ -197,8 +198,7 @@ defmodule Logflare.EnrichmentRulesTest do
       assert capture_log(fn -> EnrichmentRules.apply_rules([event], source) end) =~
                "skipping invalid rule"
 
-      assert {:cached, %{}} =
-               Cachex.get!(EnrichmentRules.Cache, {:compiled_by_source_id, [source.id]})
+      assert {:cached, %{}} = cached_rules(source.id)
 
       assert capture_log(fn ->
                assert [%{body: %{"enriched" => true}}] =
@@ -215,13 +215,52 @@ defmodule Logflare.EnrichmentRulesTest do
 
       capture_log(fn -> assert EnrichmentRules.apply_rules(events, source) == events end)
 
-      assert Cachex.get!(EnrichmentRules.Cache, {:compiled_by_source_id, [source.id]}) ==
-               {:cached, nil}
+      assert cached_rules(source.id) == {:cached, nil}
     end
   end
 
   describe "cache refills" do
     setup :set_mimic_global
+
+    test "a refill that read the rules before a WAL bust is not served after it", %{
+      source: source
+    } do
+      old = insert(:enrichment_rule, source: source, set_fields: %{"version" => "old"})
+      test_pid = self()
+      reads = start_supervised!({Agent, fn -> 0 end})
+
+      stub(EnrichmentRules, :compiled_by_source_id, fn source_id ->
+        compiled = call_original(EnrichmentRules, :compiled_by_source_id, [source_id])
+
+        if Agent.get_and_update(reads, &{&1, &1 + 1}) == 0 do
+          send(test_pid, {:read_old_rules, self()})
+
+          receive do
+            :release -> compiled
+          end
+        else
+          compiled
+        end
+      end)
+
+      task = Task.async(fn -> EnrichmentRules.Cache.compiled_by_source_id(source.id) end)
+      assert_receive {:read_old_rules, worker}, 1_000
+
+      Repo.update!(Ecto.Changeset.change(old, set_fields: %{"version" => "new"}))
+      ContextCache.bust_keys([{EnrichmentRules, [source_id: source.id]}])
+      send(worker, :release)
+
+      assert %{set_fields: %{} = after_bust} = Task.await(task)
+      assert after_bust[old.id] == [{["version"], "new"}]
+
+      [event] =
+        EnrichmentRules.apply_rules(
+          [build(:log_event, source: source, message: "testing")],
+          source
+        )
+
+      assert event.body["version"] == "new"
+    end
 
     test "read the primary, so a lagging replica can't cache the old rules", %{source: source} do
       insert(:enrichment_rule, source: source)
@@ -456,16 +495,15 @@ defmodule Logflare.EnrichmentRulesTest do
 
     test "skips the rules lookup when every event was routed in", %{source: source} do
       insert(:enrichment_rule, source: source)
-      cache_key = {:compiled_by_source_id, [source.id]}
       routed = %{build(:log_event, source: source, message: "testing") | via_rule_id: 1}
 
       assert EnrichmentRules.apply_rules([routed, routed], source) == [routed, routed]
-      assert Cachex.get!(EnrichmentRules.Cache, cache_key) == nil
+      assert cached_rules(source.id) == nil
 
       fresh = build(:log_event, source: source, message: "testing")
       assert [^routed, enriched] = EnrichmentRules.apply_rules([routed, fresh], source)
       assert enriched.body["enriched"] == true
-      assert {:cached, %{}} = Cachex.get!(EnrichmentRules.Cache, cache_key)
+      assert {:cached, %{}} = cached_rules(source.id)
     end
 
     test "resets cached byte sizes so metering measures the enriched body", %{source: source} do
@@ -517,6 +555,18 @@ defmodule Logflare.EnrichmentRulesTest do
       assert [queued] = Backends.list_recent_logs_local(source)
       assert queued.body["alert"] == true
     end
+  end
+
+  defp cached_rules(source_id) do
+    EnrichmentRules.Cache
+    |> Cachex.stream!()
+    |> Enum.find_value(fn
+      {:entry, {:catalog, {:compiled_by_source_id, [^source_id]}, _generation}, value, _, _} ->
+        value
+
+      _entry ->
+        nil
+    end)
   end
 
   defp collect_queries(ref, acc \\ []) do
