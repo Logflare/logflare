@@ -5,9 +5,9 @@
     These settings apply independently of read-cluster routing. Saving does not restart ingestion.
   </p>
   <p class="form-text text-muted">
-    Default priority is required when policy is enabled. Priority 1 is highest; larger numbers are lower priority.
+    Default priority is required when saving query-class settings. Priority 1 is highest; larger numbers are lower priority.
     Blank numeric class fields inherit defaults. Resource limits use the smallest value across default, class, and endpoint policies.
-    Clearing a numeric limit keeps any existing overflow mode; use Reset class to defaults or Disable query-class policy to remove it.
+    Clearing a numeric limit keeps any existing overflow mode; use Reset class to defaults or Clear saved query-class settings to remove it.
     ClickHouse profile constraints still apply.
   </p>
   <p class="form-text text-muted">
@@ -65,8 +65,8 @@
     <p :if={@message} class="text-success" role="status">{@message}</p>
     <div class="tw-flex tw-gap-3">
       <button type="submit" class="btn btn-primary">Save query-class settings</button>
-      <button type="button" class="btn btn-outline-danger" phx-click="clear" phx-target={@myself} data-confirm="Disable query-class policy for this backend? Endpoint limits and ClickHouse profile constraints will remain active.">
-        Disable query-class policy
+      <button type="button" class="btn btn-outline-danger" phx-click="clear" phx-target={@myself} data-confirm="Clear saved query-class settings for this backend? Built-in quarantine limits, endpoint limits, and ClickHouse profile constraints will remain active.">
+        Clear saved query-class settings
       </button>
     </div>
   </.form>
