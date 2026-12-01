@@ -235,18 +235,24 @@ defmodule Logflare.Google.BigQuery do
 
   @doc """
   Creates dataset, accepts user_id, dataset_id, dataset_location, project_id
+
+  Options:
+  - `:manage_access` - the value of `bigquery_manage_access` to use instead of the stored value.
+    When Logflare does not manage access for the project, the request sends no `access` list, and
+    BigQuery applies the project defaults.
   """
-  @spec create_dataset(User.id(), String.t(), String.t(), String.t()) ::
+  @spec create_dataset(User.id(), String.t(), String.t(), String.t(), keyword()) ::
           {:ok, Model.Dataset.t()} | {:error, Tesla.Env.t()}
   def create_dataset(
         user_id,
         dataset_id,
         dataset_location,
-        project_id \\ GCPConfig.default_project_id()
+        project_id \\ GCPConfig.default_project_id(),
+        opts \\ []
       ) do
     conn = GenUtils.get_conn()
 
-    %User{email: email, provider: provider} = user = Users.get_by(id: user_id)
+    %User{} = user = Users.get_by(id: user_id)
     %Plan{name: plan} = Billing.Cache.get_plan_by_user(user)
 
     reference = %Model.DatasetReference{
@@ -254,37 +260,16 @@ defmodule Logflare.Google.BigQuery do
       projectId: project_id
     }
 
-    access =
-      if provider == "google" do
-        [
-          %Model.DatasetAccess{
-            role: "READER",
-            userByEmail: email
-          },
-          %Model.DatasetAccess{
-            role: "WRITER",
-            specialGroup: "projectWriters"
-          },
-          %Model.DatasetAccess{
-            role: "OWNER",
-            specialGroup: "projectOwners"
-          },
-          %Model.DatasetAccess{
-            role: "OWNER",
-            userByEmail: GCPConfig.service_account()
-          },
-          %Model.DatasetAccess{
-            role: "READER",
-            specialGroup: "projectReaders"
-          }
-        ]
-      else
-        []
-      end
+    manage_access? =
+      Users.manage_bigquery_access?(%User{
+        user
+        | bigquery_project_id: project_id,
+          bigquery_manage_access: Keyword.get(opts, :manage_access, user.bigquery_manage_access)
+      })
 
     body = %Model.Dataset{
       datasetReference: reference,
-      access: access,
+      access: dataset_access(user, manage_access?),
       description: "Managed by Logflare",
       labels: %{
         "managed_by" => "logflare",
@@ -299,12 +284,57 @@ defmodule Logflare.Google.BigQuery do
     |> GenUtils.maybe_parse_google_api_result()
   end
 
-  def patch_dataset_access(
-        %User{
-          bigquery_dataset_id: dataset_id,
-          bigquery_project_id: project_id
-        } = user
-      ) do
+  defp dataset_access(_user, false), do: nil
+
+  defp dataset_access(%User{provider: "google", email: email}, true) do
+    [
+      %Model.DatasetAccess{
+        role: "READER",
+        userByEmail: email
+      },
+      %Model.DatasetAccess{
+        role: "WRITER",
+        specialGroup: "projectWriters"
+      },
+      %Model.DatasetAccess{
+        role: "OWNER",
+        specialGroup: "projectOwners"
+      },
+      %Model.DatasetAccess{
+        role: "OWNER",
+        userByEmail: GCPConfig.service_account()
+      },
+      %Model.DatasetAccess{
+        role: "READER",
+        specialGroup: "projectReaders"
+      }
+    ]
+  end
+
+  defp dataset_access(_user, true), do: []
+
+  @doc """
+  Replaces the access list of the user's dataset with Logflare's access list.
+
+  It patches nothing and returns `{:ok, :skipped}` when Logflare does not manage BigQuery access
+  for the user. See `Logflare.Users.manage_bigquery_access?/1`.
+  """
+  @spec patch_dataset_access(User.t()) ::
+          {:ok, :skipped | :nothing_patched | :patch_attempted}
+  def patch_dataset_access(%User{} = user) do
+    if Users.manage_bigquery_access?(user) do
+      do_patch_dataset_access(user)
+    else
+      {:ok, :skipped}
+    end
+  end
+
+  defp do_patch_dataset_access(
+         %User{
+           bigquery_dataset_id: dataset_id,
+           bigquery_project_id: project_id
+         } = user
+       ) do
     user =
       user
       |> Users.preload_sources()

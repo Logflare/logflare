@@ -29,6 +29,18 @@ defmodule Logflare.Users do
     User.changeset(user, attrs)
   end
 
+  @doc """
+  Returns true when Logflare manages BigQuery access for the user.
+
+  It is false only for a BYOB account that turned off `bigquery_manage_access`. Then Logflare
+  makes no access changes in the customer's Google Cloud project.
+  """
+  @spec manage_bigquery_access?(User.t()) :: boolean()
+  def manage_bigquery_access?(%User{bigquery_manage_access: false} = user),
+    do: not User.byob?(user)
+
+  def manage_bigquery_access?(%User{}), do: true
+
   @spec count_users() :: integer()
   def count_users do
     Repo.aggregate(User, :count)

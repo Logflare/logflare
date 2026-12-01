@@ -1,0 +1,194 @@
+defmodule Logflare.UserTest do
+  use Logflare.DataCase
+
+  alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Google.BigQuery.AccessCheck
+  alias Logflare.User
+
+  setup do
+    original_pool_size =
+      Application.get_env(:logflare, :bigquery_backend_adaptor)[
+        :managed_service_account_pool_size
+      ]
+
+    Application.put_env(:logflare, :bigquery_backend_adaptor,
+      managed_service_account_pool_size: 2
+    )
+
+    on_exit(fn ->
+      Application.put_env(:logflare, :bigquery_backend_adaptor,
+        managed_service_account_pool_size: original_pool_size
+      )
+    end)
+
+    insert(:plan)
+
+    user =
+      insert(:user,
+        bigquery_project_id: "customer-project",
+        bigquery_dataset_id: "customer_dataset",
+        bigquery_enable_managed_service_accounts: true
+      )
+
+    [email_0, email_1] = BigQueryAdaptor.managed_service_account_emails()
+
+    {:ok, user: user, email_0: email_0, email_1: email_1}
+  end
+
+  describe "validate_bigquery_manage_access/1" do
+    test "refuses the opt-out for an account without its own BigQuery project" do
+      user = insert(:user)
+      reject(&AccessCheck.check/1)
+
+      changeset = User.user_allowed_changeset(user, %{"bigquery_manage_access" => "false"})
+
+      refute changeset.valid?
+
+      assert {"can be turned off only for your own BigQuery project", _opts} =
+               changeset.errors[:bigquery_manage_access]
+    end
+
+    test "runs the access check when a BYOB account opts out", %{user: user} do
+      pid = self()
+
+      expect(AccessCheck, :check, fn %User{} = checked ->
+        send(pid, {:checked, checked})
+        :ok
+      end)
+
+      changeset = User.user_allowed_changeset(user, %{"bigquery_manage_access" => "false"})
+
+      assert changeset.valid?
+      assert changeset.changes.bigquery_manage_access == false
+      assert changeset.changes.bigquery_enable_managed_service_accounts == false
+
+      assert_received {:checked,
+                       %User{
+                         bigquery_project_id: "customer-project",
+                         bigquery_manage_access: false
+                       }}
+    end
+
+    test "refuses the save and names each failing account", %{user: user, email_1: email_1} do
+      expect(AccessCheck, :check, fn _user ->
+        {:error,
+         [
+           {"logflare@example.iam.gserviceaccount.com", "cannot read the dataset (Denied)"},
+           {email_1, "does not have bigquery.tables.getData on the tables"}
+         ]}
+      end)
+
+      changeset =
+        User.user_allowed_changeset(user, %{
+          "bigquery_manage_access" => "false",
+          "bigquery_managed_service_accounts" => ["", email_1]
+        })
+
+      refute changeset.valid?
+      {message, _opts} = changeset.errors[:bigquery_manage_access]
+      assert message =~ "logflare@example.iam.gserviceaccount.com: cannot read the dataset"
+      assert message =~ "#{email_1}: does not have bigquery.tables.getData"
+    end
+
+    test "stores the selection without blanks and duplicates", %{
+      user: user,
+      email_0: email_0,
+      email_1: email_1
+    } do
+      expect(AccessCheck, :check, fn _user -> :ok end)
+
+      changeset =
+        User.user_allowed_changeset(user, %{
+          "bigquery_manage_access" => "false",
+          "bigquery_managed_service_accounts" => ["", email_1, email_0, email_1]
+        })
+
+      assert changeset.valid?
+      assert changeset.changes.bigquery_managed_service_accounts == [email_1, email_0]
+    end
+
+    test "refuses a selection that is not in the pool", %{user: user} do
+      reject(&AccessCheck.check/1)
+
+      changeset =
+        User.user_allowed_changeset(user, %{
+          "bigquery_manage_access" => "false",
+          "bigquery_managed_service_accounts" => ["intruder@example.iam.gserviceaccount.com"]
+        })
+
+      refute changeset.valid?
+
+      assert {"must be managed service accounts in the Logflare pool", _opts} =
+               changeset.errors[:bigquery_managed_service_accounts]
+    end
+
+    test "clears the selection when the account opts back in", %{user: user, email_0: email_0} do
+      user = opted_out(user, [email_0])
+      reject(&AccessCheck.check/1)
+
+      changeset = User.user_allowed_changeset(user, %{"bigquery_manage_access" => "true"})
+
+      assert changeset.valid?
+      assert changeset.changes.bigquery_manage_access == true
+      assert changeset.changes.bigquery_managed_service_accounts == []
+    end
+
+    test "resets the opt-out and the selection when the project is removed", %{
+      user: user,
+      email_0: email_0
+    } do
+      user = opted_out(user, [email_0])
+      reject(&AccessCheck.check/1)
+
+      changeset = User.user_allowed_changeset(user, %{"bigquery_project_id" => nil})
+
+      assert changeset.valid?
+      assert changeset.changes.bigquery_manage_access == true
+      assert changeset.changes.bigquery_managed_service_accounts == []
+    end
+
+    test "does not run the access check when no access field changes", %{
+      user: user,
+      email_0: email_0
+    } do
+      user = opted_out(user, [email_0])
+      reject(&AccessCheck.check/1)
+
+      changeset = User.user_allowed_changeset(user, %{"name" => "New Name"})
+
+      assert changeset.valid?
+    end
+
+    test "runs the access check when an opted-out account changes its selection", %{
+      user: user,
+      email_0: email_0,
+      email_1: email_1
+    } do
+      user = opted_out(user, [email_0])
+      expect(AccessCheck, :check, fn _user -> :ok end)
+
+      changeset =
+        User.user_allowed_changeset(user, %{
+          "bigquery_managed_service_accounts" => [email_0, email_1]
+        })
+
+      assert changeset.valid?
+    end
+
+    test "requires a value for the opt-out", %{user: user} do
+      changeset = User.user_allowed_changeset(user, %{"bigquery_manage_access" => nil})
+
+      refute changeset.valid?
+      assert {"can't be blank", _opts} = changeset.errors[:bigquery_manage_access]
+    end
+  end
+
+  defp opted_out(%User{} = user, selection) do
+    %{
+      user
+      | bigquery_manage_access: false,
+        bigquery_enable_managed_service_accounts: false,
+        bigquery_managed_service_accounts: selection
+    }
+  end
+end

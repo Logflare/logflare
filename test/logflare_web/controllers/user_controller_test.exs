@@ -117,7 +117,8 @@ defmodule LogflareWeb.UserControllerTest do
       expect(Logflare.Google.BigQuery, :create_dataset, fn user_id,
                                                            _dataset_id,
                                                            _location,
-                                                           project_id ->
+                                                           project_id,
+                                                           _opts ->
         send(pid, {{:user_id, :project_id}, {user_id, project_id}})
         {:ok, []}
       end)
@@ -240,7 +241,8 @@ defmodule LogflareWeb.UserControllerTest do
       expect(Logflare.Google.BigQuery, :create_dataset, fn _user_id,
                                                            _dataset_id,
                                                            _location,
-                                                           _project_id ->
+                                                           _project_id,
+                                                           _opts ->
         {:ok, []}
       end)
 

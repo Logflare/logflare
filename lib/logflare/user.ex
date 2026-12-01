@@ -10,6 +10,7 @@ defmodule Logflare.User do
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Billing.BillingAccount
   alias Logflare.Google.BigQuery
+  alias Logflare.Google.BigQuery.AccessCheck
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.Partners.Partner
   alias Logflare.Sources.Source
@@ -86,6 +87,8 @@ defmodule Logflare.User do
     field :bigquery_processed_bytes_limit, :integer
     field :bigquery_enable_managed_service_accounts, :boolean, default: false
     field :bigquery_additional_projects, :string
+    field :bigquery_manage_access, :boolean, default: true
+    field :bigquery_managed_service_accounts, {:array, :string}, default: []
     field :api_quota, :integer, default: @default_user_api_quota
     field :valid_google_account, :boolean
     field :provider_uid, :string
@@ -126,6 +129,8 @@ defmodule Logflare.User do
     :bigquery_processed_bytes_limit,
     :bigquery_enable_managed_service_accounts,
     :bigquery_additional_projects,
+    :bigquery_manage_access,
+    :bigquery_managed_service_accounts,
     :valid_google_account,
     :provider_uid,
     :company,
@@ -206,7 +211,105 @@ defmodule Logflare.User do
     |> validate_bq_dataset_location()
     |> validate_bq_dataset_id()
     |> validate_gcp_project(:bigquery_project_id, user_id: user.id)
+    |> validate_bigquery_manage_access()
   end
+
+  @doc """
+  Returns true when the user stores data in their own BigQuery project (BYOB).
+  """
+  @spec byob?(t()) :: boolean()
+  def byob?(%__MODULE__{bigquery_project_id: project_id}), do: byob_project_id?(project_id)
+
+  @doc """
+  Validates the BYOB access opt-out and the selection of managed service accounts.
+
+  The opt-out needs the user's own BigQuery project. When the account has no own project,
+  or Logflare manages access, the opt-out and the selection reset. When the account opts out,
+  the selection replaces `bigquery_enable_managed_service_accounts`, so that field turns off.
+  When an opted-out account changes the opt-out, the selection, the project, or the dataset,
+  `Logflare.Google.BigQuery.AccessCheck` must pass.
+  """
+  @spec validate_bigquery_manage_access(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  def validate_bigquery_manage_access(changeset) do
+    changeset
+    |> validate_required([:bigquery_manage_access, :bigquery_managed_service_accounts])
+    |> update_change(:bigquery_managed_service_accounts, &normalize_managed_service_accounts/1)
+    |> reset_bigquery_manage_access()
+    |> validate_subset(
+      :bigquery_managed_service_accounts,
+      BigQueryAdaptor.managed_service_account_emails(),
+      message: "must be managed service accounts in the Logflare pool"
+    )
+    |> validate_bigquery_dataset_access()
+  end
+
+  defp normalize_managed_service_accounts(nil), do: nil
+
+  defp normalize_managed_service_accounts(emails) do
+    emails
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+  end
+
+  defp reset_bigquery_manage_access(changeset) do
+    byob_project? = byob_project_id?(get_field(changeset, :bigquery_project_id))
+    opt_out_change = fetch_change(changeset, :bigquery_manage_access)
+
+    cond do
+      not byob_project? and opt_out_change == {:ok, false} ->
+        add_error(
+          changeset,
+          :bigquery_manage_access,
+          "can be turned off only for your own BigQuery project"
+        )
+
+      not byob_project? ->
+        changeset
+        |> put_change(:bigquery_manage_access, true)
+        |> put_change(:bigquery_managed_service_accounts, [])
+
+      get_field(changeset, :bigquery_manage_access) ->
+        put_change(changeset, :bigquery_managed_service_accounts, [])
+
+      true ->
+        put_change(changeset, :bigquery_enable_managed_service_accounts, false)
+    end
+  end
+
+  defp validate_bigquery_dataset_access(%Ecto.Changeset{valid?: true} = changeset) do
+    opted_out? = get_field(changeset, :bigquery_manage_access) == false
+
+    access_changed? =
+      Enum.any?(
+        [
+          :bigquery_manage_access,
+          :bigquery_managed_service_accounts,
+          :bigquery_project_id,
+          :bigquery_dataset_id
+        ],
+        &changed?(changeset, &1)
+      )
+
+    if opted_out? and access_changed? do
+      changeset
+      |> apply_changes()
+      |> AccessCheck.check()
+      |> case do
+        :ok ->
+          changeset
+
+        {:error, failures} ->
+          add_error(changeset, :bigquery_manage_access, AccessCheck.format_failures(failures))
+      end
+    else
+      changeset
+    end
+  end
+
+  defp validate_bigquery_dataset_access(changeset), do: changeset
+
+  defp byob_project_id?(project_id) when is_binary(project_id), do: project_id != bq_project_id()
+  defp byob_project_id?(_project_id), do: false
 
   @spec parse_bigquery_additional_projects(t()) :: [String.t()]
   def parse_bigquery_additional_projects(%__MODULE__{bigquery_additional_projects: nil}), do: []
@@ -258,7 +361,8 @@ defmodule Logflare.User do
              options[:user_id],
              dataset_id,
              location,
-             project_id
+             project_id,
+             manage_access: get_field(changeset, :bigquery_manage_access)
            ) do
         {:ok, _} ->
           []
