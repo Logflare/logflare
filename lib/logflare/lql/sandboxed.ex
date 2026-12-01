@@ -121,16 +121,20 @@ defmodule Logflare.Lql.Sandboxed do
         ) :: Ecto.Query.t()
   defp build_chart_query(
          cte_table_name,
-         %ChartRule{aggregate: aggregate, path: path, period: period},
+         %ChartRule{aggregate: aggregate, path: path, period: period, filters: filters},
          filter_rules,
          dialect
        ) do
     query =
       from(t in cte_table_name)
-      |> Logflare.Lql.apply_filter_rules(filter_rules, dialect: dialect)
+      |> Logflare.Lql.apply_filter_rules(filter_rules,
+        dialect: dialect,
+        countif: aggregate == :countif
+      )
 
     transformer = BackendTransformer.for_dialect(dialect)
-    transformer.transform_chart_rule(query, aggregate, path, period, "timestamp")
+    argument = if aggregate == :countif, do: filters, else: path
+    transformer.transform_chart_rule(query, aggregate, argument, period, "timestamp")
   end
 
   @spec infer_select_fields_from_filters(filter_rules :: [FilterRule.t()]) :: [String.t()]

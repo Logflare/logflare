@@ -778,7 +778,7 @@ defmodule Logflare.Logs.SearchOperations do
           |> Lql.apply_filter_rules(non_chart_filters, dialect: so.backend_type)
           |> PostgresTransformer.transform_chart_rule(
             chart_rule.aggregate,
-            chart_rule.path,
+            if(chart_rule.aggregate == :countif, do: chart_rule.filters, else: chart_rule.path),
             chart_rule.period,
             "timestamp"
           )
@@ -795,7 +795,7 @@ defmodule Logflare.Logs.SearchOperations do
 
     query =
       query
-      |> Lql.apply_filter_rules(non_chart_filters)
+      |> Lql.apply_filter_rules(non_chart_filters, countif: chart_rule.aggregate == :countif)
       |> order_by([t, ...], desc: 1)
 
     query = select_timestamp(query, chart_period)
@@ -803,6 +803,15 @@ defmodule Logflare.Logs.SearchOperations do
     query = group_by(query, 1)
 
     %{so | query: query}
+  end
+
+  defp apply_bq_chart_select(
+         query,
+         %ChartRule{aggregate: :countif, filters: filters},
+         _chart_data_shape_id,
+         _filter_rules
+       ) do
+    BigQueryTransformer.select_countif(query, filters, :value)
   end
 
   defp apply_bq_chart_select(
@@ -915,6 +924,8 @@ defmodule Logflare.Logs.SearchOperations do
   defp normalize_aggregate_timestamp(timestamp), do: timestamp
 
   @spec reject_chart_filters([FilterRule.t()], ChartRule.t()) :: [FilterRule.t()]
+  defp reject_chart_filters(filter_rules, %ChartRule{aggregate: :countif}), do: filter_rules
+
   defp reject_chart_filters(filter_rules, %ChartRule{path: chart_path}) do
     Enum.reject(filter_rules, fn %FilterRule{path: path} -> path == chart_path end)
   end

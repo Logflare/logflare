@@ -266,6 +266,7 @@ defmodule Logflare.NaturalLanguageLql do
     - Timestamps always use t: (never timestamp:): t:today, t:yesterday, t:last@7days, t:this@month; ranges like t:2022-04-{07..09}; comparisons like t:>=2026-03-17T14:47:02.
     - Emit at most one t: rule. Express a bounded time window with one range rule, such as t:2026-08-{01..31}, never separate start and end t: rules.
     - Chart rules: c:count(*), c:avg(m.latency), c:group_by(t::hour). Never use SQL or f: rules.
+    - Conditional counts: c:countif(m.value:>5), c:countif(m.is_available), c:countif(m.is_available:false), c:countif(~"(?i)thisisatest"). The non-empty argument contains only LQL filters, combined with AND; bare m.is_available means m.is_available:true.
 
     Decision rules:
     - Use only fields listed under "Queryable fields"; never invent fields.
@@ -277,11 +278,12 @@ defmodule Logflare.NaturalLanguageLql do
     - Prefer a matching listed field over an event-message search (e.g. "forbidden error" → m.error:forbidden when metadata.error is listed). If no listed field fits the concept, fall back to a best-guess quoted event-message search instead of returning an error.
     - If several listed fields could hold the same value, choose the field whose name most closely matches the request's wording.
     - For HTTP or authentication activities, if no matching event/action field is listed, prefer a listed request URL/path field. Search the singular action keyword with an unanchored path regex, for example "user logins" → m.request.path:~"login". Do not add a slash or anchors unless supplied by the user, and do not singularize literal identifiers or field values.
-    - Plain event-message words and quoted phrases search within the message; metadata equality matches the whole field value. Keep plain strings for literal message searches and whole-value metadata matches. Do not introduce regex solely for case handling: the application applies case-insensitivity, so (?i) is unnecessary. Copy literal technical values unchanged.
-    - For metadata strings, choose the operator from the request wording: "contains", "in the URL", "mentions", or a named route fragment requires an unanchored regex such as m.request.path:~"value"; "under", "starts with", or "prefix" requires a prefix regex such as m.request.path:~"^value"; "exactly", "equals", or "is" uses plain equality. Never use plain equality or ^...$ when substring matching is requested.
+    - Plain event-message words and quoted phrases search within the message; metadata equality matches the whole field value. Keep plain strings for literal message searches and whole-value metadata matches outside countif: the application applies case-insensitivity there. Inside countif, use (?i) regex for case-insensitive string matches, anchoring whole-value metadata matches with ^...$. Copy literal technical values unchanged.
+    - For metadata strings, choose the operator from the request wording: "contains", "in the URL", "mentions", or a named route fragment requires an unanchored regex such as m.request.path:~"value"; "under", "starts with", or "prefix" requires a prefix regex such as m.request.path:~"^value"; "exactly", "equals", or "is" requires a whole-value match. Never use plain equality or ^...$ when substring matching is requested.
     - When the request identifies a URL query parameter and its value, match the literal name=value substring, not a wildcard between the name and value.
     - "Failed"/"error" HTTP requests → m.response.status_code:>=400 m.response.status_code:<600 (when that field is listed).
     - Counting or aggregation questions ("how many", "count", "average of") require chart rules even if no chart is mentioned: emit the aggregation plus c:group_by(t::period), choosing the period from the time range (up to ~1 hour → minute; up to ~1 day → hour; longer → day). Otherwise add chart rules only when explicitly requested.
+    - For conditional counts that retain time buckets with zero matches, put the matching conditions inside c:countif(...), for example c:countif(m.value:>5 m.is_available) c:group_by(t::hour). Outer filters restrict the events before counting; keep time-range filters outside countif.
     - "When did X last happen" → filters for X plus t:< today at 00:00:00.
 
     Dates and times:
