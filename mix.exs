@@ -124,9 +124,9 @@ defmodule Logflare.Mixfile do
       {:ezstd, "~> 1.0"},
       {:uuidv7, "~> 1.0"},
       {:deep_merge, "~> 1.0"},
-      {:number, "~> 1.0.0"},
-      # number and poison still declare decimal ~> 2, but only call Decimal functions that 3.x
-      # keeps (new, from_float, round, to_string, to_integer, compare, div).
+      # poison (optional dep) still declares decimal ~> 2, but only calls Decimal functions
+      # that 3.x keeps (new, from_float, round, to_string, to_integer, compare, div).
+      # Drop the override once poison accepts decimal 3 or poison is gone (see :poison below).
       {:decimal, "~> 3.1 and >= 3.1.2", override: true},
       {:timex, "~> 3.1"},
       {:typed_struct, "~> 0.1", runtime: false},
@@ -138,14 +138,14 @@ defmodule Logflare.Mixfile do
       {:atomic_map, "~> 0.9.3"},
       {:libcluster, "~> 3.2"},
       {:map_keys, "~> 0.1.0"},
-      {:observer_cli, "~> 1.5"},
+      {:observer_cli, "~> 2.0"},
       {:cloak_ecto, github: "logflare/cloak_ecto"},
       {:paper_trail, "~> 1.1.0"},
 
       # Parsing
       {:bertex, ">= 0.0.0"},
       {:nimble_parsec, "~> 1.4.2"},
-      {:warpath, "~> 0.5.0"},
+      {:warpath, "~> 0.6"},
       {:timber_logfmt, github: "Logflare/logfmt-elixir"},
 
       # in-app docs
@@ -160,9 +160,11 @@ defmodule Logflare.Mixfile do
       # changed error structs and pool metrics used by ClickHouse.
       {:finch, "~> 0.21.0"},
       {:mint, "~> 1.0"},
-      {:poison, "~> 5.0.0", override: true},
+      # Required by google_gax and by the Poison.Encoder/Decoder impls of every google_api_*
+      # model. Removable only together with the google_api_* packages.
+      {:poison, "~> 6.0"},
       {:swoosh, "~> 1.0"},
-      {:ex_twilio, "~> 0.8.1"},
+      {:ex_twilio, "~> 0.10"},
       {:tesla, "~> 1.18 and >= 1.18.3"},
 
       # Concurrency and pipelines
@@ -175,14 +177,14 @@ defmodule Logflare.Mixfile do
       {:phoenix_test, "~> 0.9.1", only: :test, runtime: false},
       {:phoenix_test_playwright, "~> 0.11.1", only: :test, runtime: false},
       {:mimic, "~> 2.0", only: [:dev, :test]},
-      {:stream_data, "~> 1.2.0", only: [:dev, :test]},
+      {:stream_data, "~> 1.4", only: [:dev, :test]},
 
       # Pagination
-      {:scrivener_ecto, "~> 2.2"},
-      {:numerator, "~> 0.2.0"},
+      {:scrivener_ecto, "~> 3.1"},
+      {:numerator, "~> 0.3"},
 
       # GCP
-      {:google_api_cloud_resource_manager, "~> 0.34.0"},
+      {:google_api_cloud_resource_manager, "~> 0.44"},
       {:google_api_big_query, "~> 0.88.0"},
       {:google_api_iam, "~> 0.45.0"},
       {:google_api_storage, "~> 0.46"},
@@ -193,7 +195,7 @@ defmodule Logflare.Mixfile do
       # Ecto
       {:ecto, "~> 3.14 and >= 3.14.3"},
       {:ecto_sql, "~> 3.14"},
-      {:typed_ecto_schema, "~> 0.4.3", runtime: false},
+      {:typed_ecto_schema, "~> 0.5", runtime: false},
 
       # ClickHouse
       {:ch, "~> 0.9"},
@@ -234,7 +236,7 @@ defmodule Logflare.Mixfile do
       {:money, "~> 1.15"},
 
       # Utils
-      {:recase, "~> 0.7.0"},
+      {:recase, "~> 0.9"},
       {:configcat, "~> 5.0"},
       {:ex2ms, "~> 1.7"},
 
@@ -278,7 +280,7 @@ defmodule Logflare.Mixfile do
       {:grpcbox, github: "benoitc/grpcbox", ref: "468e460", override: true},
       {:h2, "~> 0.18.3", override: true},
       {:opentelemetry_phoenix, "~> 2.0.0-rc.2"},
-      {:opentelemetry_bandit, "~> 0.2.0-rc.1"},
+      {:opentelemetry_bandit, "~> 0.3"},
       {:otel_metric_exporter,
        git: "https://github.com/supabase/elixir-otel-metric-exporter", ref: "2a6de91"},
       {:live_monaco_editor, "~> 0.2"}

@@ -169,13 +169,6 @@ config :tesla, GoogleApi.PubSub.V1.Connection,
 # point it at the same Finch pool as the rest of the app.
 config :oauth2, adapter: {Tesla.Adapter.Finch, name: Logflare.FinchDefault}
 
-config :number,
-  delimit: [
-    precision: 0,
-    delimiter: ",",
-    separator: "."
-  ]
-
 config :logflare, Logflare.ContextCache.CacheBuster,
   replication_slot: :temporary,
   publications: ["logflare_pub"]
