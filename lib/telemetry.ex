@@ -767,6 +767,10 @@ defmodule Logflare.Telemetry do
         unit: {:native, :millisecond},
         description: "Latency of processing an incoming cache gossip cast"
       ),
+      counter("logflare.key_values.cache.db_lookup.count",
+        event_name: [:logflare, :key_values, :cache, :db_lookup],
+        description: "Count of key value cache misses that query the database"
+      ),
       counter("logflare.ingest_event_queue.stale_table.count",
         event_name: [:logflare, :ingest_event_queue, :stale_table],
         description: "Count of ack operations on a stale (already deleted) ETS table"
