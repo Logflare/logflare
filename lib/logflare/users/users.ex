@@ -353,7 +353,11 @@ defmodule Logflare.Users do
 
   def insert_or_update_user(auth_params) do
     cond do
-      user = Repo.get_by(User, provider_uid: auth_params.provider_uid) ->
+      user =
+          Repo.get_by(User,
+            provider: auth_params.provider,
+            provider_uid: auth_params.provider_uid
+          ) ->
         update_user_by_provider_id(user, auth_params)
 
       user = Repo.get_by(User, email: auth_params.email) ->

@@ -396,6 +396,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     {:ok_found_user, user} =
       Users.insert_or_update_user(%{
         email: user.email,
+        provider: user.provider,
         provider_uid: user.provider_uid,
         billing_enabled: false
       })
@@ -405,6 +406,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     {:ok_found_user, user} =
       Users.insert_or_update_user(%{
         email: user.email,
+        provider: user.provider,
         provider_uid: "new-#{user.provider_uid}",
         billing_enabled: true
       })

@@ -443,7 +443,7 @@ defmodule Logflare.UsersTest do
 
       params = %{
         name: name,
-        provider: "email",
+        provider: u1.provider,
         email: u1.email,
         provider_uid: u1.provider_uid,
         token: u1.token
@@ -527,6 +527,26 @@ defmodule Logflare.UsersTest do
       }
 
       assert {:ok_found_user, _user} = Users.insert_or_update_user(params)
+    end
+
+    test "rejects an identity from another provider with a colliding provider_uid" do
+      stub(Logflare.Users.SignupDomains, :allowed_domains, fn -> ["supabase.com"] end)
+
+      user =
+        insert(:user, email: "existing@example.com", provider: "google", provider_uid: "1234567")
+
+      params = %{
+        name: TestUtils.random_string(),
+        provider: "github",
+        email: "outsider@example.com",
+        provider_uid: "1234567",
+        token: Ecto.UUID.generate()
+      }
+
+      assert {:error, :signup_domain_not_allowed} = Users.insert_or_update_user(params)
+
+      assert %{email: "existing@example.com", provider: "google"} =
+               Users.get_by(id: user.id)
     end
 
     test "if there are missing params, returns the error changeset" do

@@ -158,6 +158,26 @@ defmodule Logflare.TeamUsersTest do
       assert {:ok, %TeamUser{id: id}} = TeamUsers.insert_or_update_team_user(team, params)
       assert id == existing.id
     end
+
+    test "rejects an identity from another provider with a colliding provider_uid", %{
+      team: team
+    } do
+      existing =
+        insert(:team_user,
+          team: team,
+          email: "member@example.com",
+          provider: "google",
+          provider_uid: "1234567"
+        )
+
+      params = %{email: "outsider@example.com", provider: "github", provider_uid: "1234567"}
+
+      assert {:error, :signup_domain_not_allowed} =
+               TeamUsers.insert_or_update_team_user(team, params)
+
+      assert %TeamUser{email: "member@example.com", provider: "google"} =
+               TeamUsers.get_team_user!(existing.id)
+    end
   end
 
   describe "update_team_user/2" do

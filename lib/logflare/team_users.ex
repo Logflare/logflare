@@ -67,7 +67,9 @@ defmodule Logflare.TeamUsers do
     cond do
       team_user =
           from(u in TeamUser,
-            where: u.team_id == ^team_id and u.provider_uid == ^auth_params.provider_uid
+            where:
+              u.team_id == ^team_id and u.provider == ^auth_params.provider and
+                  u.provider_uid == ^auth_params.provider_uid
           )
           |> Repo.one() ->
         update_team_user(team_user, auth_params)
