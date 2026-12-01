@@ -193,6 +193,12 @@ ClickHouse scheduling classes do not partition successful result caches. Operato
 
 Queries that do not reference another endpoint or alert skip loading those full query catalogs. Queries with table references use a compact name index cached for up to two minutes; its initial fill can still require a database read. Matching named queries retain the existing expansion behavior, including precedence over same-named sources.
 
+If Logflare cannot recover from a result cache being replaced during a query,
+the endpoint query API returns HTTP `503 Service Unavailable` with
+`"code": "CACHE_REPLACED"` and `Retry-After: 5`. Wait five seconds before retrying.
+This applies to all cached endpoint queries, not just ClickHouse quarantine
+requests, and replaces the previous generic HTTP 200 error for this condition.
+
 ### Proactive Requerying
 
 Logflare endpoints can be proactively requeried to ensure that the cache does not become stale throughout the cache lifetime.
