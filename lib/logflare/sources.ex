@@ -131,18 +131,31 @@ defmodule Logflare.Sources do
     end
   end
 
+  @type in_transaction() :: (Source.t() -> {:ok, term()} | {:error, term()})
+
   @spec create_source(map(), User.t()) :: {:ok, Source.t()} | {:error, Ecto.Changeset.t()}
-  def create_source(source_params, user) do
+  def create_source(source_params, user),
+    do: create_source_with(source_params, user, &{:ok, &1})
+
+  @doc """
+  Like `create_source/2`, but also runs `in_transaction` on the new source in the insert's
+  transaction. An error from it rolls back the insert. The BigQuery schema is created and the
+  source started only after commit.
+  """
+  @spec create_source_with(map(), User.t(), in_transaction()) ::
+          {:ok, Source.t()} | {:error, term()}
+  def create_source_with(source_params, user, in_transaction) do
     source_params =
       source_params
       |> Map.new(fn {k, v} -> {to_string(k), v} end)
       |> Map.put_new("default_ingest_backend_enabled?", true)
 
-    with {:ok, source} <-
-           user
-           |> Ecto.build_assoc(:sources)
-           |> Source.update_by_user_changeset(source_params)
-           |> Repo.insert() do
+    changeset =
+      user
+      |> Ecto.build_assoc(:sources)
+      |> Source.update_by_user_changeset(source_params)
+
+    with {:ok, source} <- write_with(&Repo.insert/1, changeset, in_transaction) do
       if !SingleTenant.postgres_backend?() do
         create_big_query_schema_and_start_source(source)
       end
@@ -290,11 +303,37 @@ defmodule Logflare.Sources do
 
   defp post_update(res, _prev), do: res
 
-  def update_source_by_user(source, attrs) do
+  def update_source_by_user(source, attrs),
+    do: update_source_by_user_with(source, attrs, &{:ok, &1})
+
+  @doc """
+  Like `update_source_by_user/2`, but also runs `in_transaction` on the updated source in the
+  update's transaction. An error from it rolls back the update. BigQuery table patches run only
+  after commit.
+  """
+  @spec update_source_by_user_with(Source.t(), map(), in_transaction()) ::
+          {:ok, Source.t()} | {:error, term()}
+  def update_source_by_user_with(source, attrs, in_transaction) do
     source
     |> Source.update_by_user_changeset(attrs)
-    |> Repo.update()
+    |> then(&write_with(fn changeset -> Repo.update(changeset) end, &1, in_transaction))
     |> post_update(source)
+  end
+
+  @spec write_with(
+          (Ecto.Changeset.t() -> {:ok, Source.t()} | {:error, Ecto.Changeset.t()}),
+          Ecto.Changeset.t(),
+          in_transaction()
+        ) :: {:ok, Source.t()} | {:error, term()}
+  defp write_with(write, changeset, in_transaction) do
+    Repo.transaction(fn ->
+      with {:ok, source} <- write.(changeset),
+           {:ok, _result} <- in_transaction.(source) do
+        source
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
   @doc """

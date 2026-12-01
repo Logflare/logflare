@@ -59,8 +59,8 @@ defmodule LogflareWeb.Api.SourceController do
 
   def create(%{assigns: %{user: user}} = conn, params) do
     with :ok <- validate_enrichment_rules(params),
-         {:ok, source} <- Sources.create_source(params, user),
-         {:ok, _rules} <- replace_enrichment_rules(source, params) do
+         {:ok, source} <-
+           Sources.create_source_with(params, user, &replace_enrichment_rules(&1, params)) do
       source = Sources.preload_defaults(source)
 
       conn
@@ -84,8 +84,12 @@ defmodule LogflareWeb.Api.SourceController do
   def update(%{assigns: %{user: user}} = conn, %{"token" => token} = params) do
     with {:ok, source} <- Sources.fetch_source_by(token: token, user_id: user.id),
          :ok <- validate_enrichment_rules(params),
-         {:ok, source} <- Sources.update_source_by_user(source, params),
-         {:ok, _rules} <- replace_enrichment_rules(source, params) do
+         {:ok, source} <-
+           Sources.update_source_by_user_with(
+             source,
+             params,
+             &replace_enrichment_rules(&1, params)
+           ) do
       source = Sources.preload_defaults(source)
 
       conn

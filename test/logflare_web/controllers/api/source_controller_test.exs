@@ -343,6 +343,31 @@ defmodule LogflareWeb.Api.SourceControllerTest do
       assert id == existing.id
     end
 
+    test "a failed rule write rolls back the source settings written with it", %{
+      conn: conn,
+      user: user,
+      sources: [source | _]
+    } do
+      changeset =
+        Ecto.Changeset.add_error(
+          Ecto.Changeset.change(%EnrichmentRules.EnrichmentRule{}),
+          :conditions,
+          "conflict"
+        )
+
+      stub(EnrichmentRules, :replace_for_source, fn _source, _rules -> {:error, changeset} end)
+
+      conn
+      |> add_access_token(user, "private")
+      |> put("/api/sources/#{source.token}", %{
+        description: "changed",
+        enrichment_rules: [@debug_rule]
+      })
+      |> json_response(422)
+
+      assert Sources.get(source.id).description == source.description
+    end
+
     test "POST creates a source with its rules", %{conn: conn, user: user} do
       response =
         conn
