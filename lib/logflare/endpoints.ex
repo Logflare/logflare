@@ -754,14 +754,14 @@ defmodule Logflare.Endpoints do
   def parse_labels(allowlist_str, header_str, params) do
     header_values =
       for item <- String.split(header_str || "", ","), into: %{} do
-        case String.split(item, "=") do
+        case String.split(item, "=", parts: 2) do
           [key, value] -> {key, value}
           [key] -> {key, nil}
         end
       end
 
     for split <- String.split(allowlist_str || "", ","), split != "", into: %{} do
-      case String.split(split, "=") do
+      case String.split(split, "=", parts: 2) do
         [key, "@" <> param_key] ->
           {key, Map.get(params, param_key) || Map.get(header_values, key)}
 

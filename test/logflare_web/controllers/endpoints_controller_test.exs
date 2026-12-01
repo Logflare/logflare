@@ -1491,6 +1491,41 @@ defmodule LogflareWeb.EndpointsControllerTest do
       {:ok, user: user, backend: backend, endpoint: endpoint}
     end
 
+    test "routes by the complete value of an endpoint label supplied in the header", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          query: "select 1 as test",
+          enable_auth: false,
+          labels: "project"
+        )
+
+      assert {:ok, _} =
+               Backends.configure_read_cluster_overrides(user, backend, [
+                 %{"match" => %{"project" => "example=v2"}, "read_cluster" => "api"}
+               ])
+
+      expected_pool = ClickHouseAdaptor.connection_pool_via(backend, "api")
+
+      expect(Ch, :query, fn ^expected_pool, _statement, _params, _opts ->
+        {:ok, %Ch.Result{rows: [], columns: [], num_rows: 0, headers: []}}
+      end)
+
+      conn =
+        conn
+        |> put_req_header("lf-endpoint-labels", "project=example=v2")
+        |> get(~p"/endpoints/query/#{endpoint.token}")
+
+      assert json_response(conn, 200)
+      refute conn.halted
+    end
+
     test "queries the read cluster named by the header", %{
       conn: init_conn,
       backend: backend,
