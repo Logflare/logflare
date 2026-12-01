@@ -9,8 +9,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassSettings do
   alias Logflare.Endpoints.ClickHouseSettings
 
   @quarantine "quarantine"
-  @quarantine_policy %{
-    "priority" => 20,
+  @quarantine_priority 20
+  @quarantine_limits %{
     "max_threads" => 2,
     "max_execution_time" => 10.0,
     "max_bytes_to_read" => 1_073_741_824,
@@ -46,32 +46,27 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassSettings do
     with {:ok, endpoint_settings} <- ClickHouseSettings.normalize(endpoint_settings) do
       class_settings = classes |> Map.get(requested, %{}) |> discard_invalid_timeout()
 
-      settings =
-        ClickHouseSettings.merge_normalized([
-          classes |> Map.get("default", %{}) |> discard_invalid_timeout(),
-          class_settings,
-          endpoint_settings
-        ])
+      policies = [
+        classes |> Map.get("default", %{}) |> discard_invalid_timeout(),
+        class_settings,
+        endpoint_settings
+      ]
 
-      {:ok, apply_class_ceiling(requested, settings, class_settings)}
+      {:ok, merge_class_policy(requested, policies, class_settings)}
     end
   end
 
-  @spec apply_class_ceiling(term(), map(), map()) :: map()
-  defp apply_class_ceiling(@quarantine, settings, class_settings) do
-    priority =
-      Enum.max([
-        Map.get(settings, "priority", 0),
-        Map.get(class_settings, "priority", 0),
-        @quarantine_policy["priority"]
-      ])
+  @spec merge_class_policy(term(), [map()], map()) :: map()
+  defp merge_class_policy(@quarantine, policies, class_settings) do
+    priority_floor = max(Map.get(class_settings, "priority", 0), @quarantine_priority)
 
-    [settings, @quarantine_policy]
+    [@quarantine_limits | policies]
     |> ClickHouseSettings.merge_normalized()
-    |> Map.put("priority", priority)
+    |> Map.update("priority", priority_floor, &max(&1, priority_floor))
   end
 
-  defp apply_class_ceiling(_requested, settings, _class_settings), do: settings
+  defp merge_class_policy(_requested, policies, _class_settings),
+    do: ClickHouseSettings.merge_normalized(policies)
 
   @spec discard_invalid_timeout(map()) :: map()
   defp discard_invalid_timeout(%{"max_execution_time" => seconds} = policy)
