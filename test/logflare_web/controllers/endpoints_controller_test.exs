@@ -172,7 +172,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       TestUtils.retry_assert(fn ->
         assert_received {:conn_adapter,
                          {Tesla.Adapter.Finch, :call,
-                          [[name: Logflare.FinchQuery, receive_timeout: _]]}}
+                          [[name: Logflare.FinchQuery, receive_timeout: _, request_timeout: _]]}}
       end)
 
       response =
