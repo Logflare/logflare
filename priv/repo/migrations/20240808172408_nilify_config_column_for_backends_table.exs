@@ -9,8 +9,6 @@ defmodule Logflare.Repo.Migrations.NilifyConfigColumnForBackendsTable do
   end
 
   def down do
-    {:ok, pid} = Logflare.Vault.start_link()
-
     # copy configs over
     repo().all(from b in "backends", select: [:id, :config_encrypted])
     |> Enum.each(fn %{id: id} = backend ->
@@ -22,10 +20,5 @@ defmodule Logflare.Repo.Migrations.NilifyConfigColumnForBackendsTable do
       )
       |> repo().update_all([])
     end)
-
-    # stop the vault
-    Process.unlink(pid)
-    Process.exit(pid, :kill)
-    :timer.sleep(100)
   end
 end
