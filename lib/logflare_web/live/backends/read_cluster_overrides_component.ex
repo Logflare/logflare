@@ -38,17 +38,16 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   end
 
   def handle_event("add", _payload, socket) do
-    {:noreply,
-     assign(socket, rows: socket.assigns.rows ++ [{Ecto.UUID.generate(), @blank}], message: nil)}
+    change_draft_rows(socket, socket.assigns.rows ++ [{Ecto.UUID.generate(), @blank}])
   end
 
   def handle_event("remove", %{"id" => id}, socket) do
-    {:noreply, assign(socket, rows: List.keydelete(socket.assigns.rows, id, 0), message: nil)}
+    change_draft_rows(socket, List.keydelete(socket.assigns.rows, id, 0))
   end
 
   def handle_event("move", %{"id" => id, "direction" => direction}, socket)
       when direction in ["up", "down"] do
-    {:noreply, assign(socket, rows: move(socket.assigns.rows, id, direction), message: nil)}
+    change_draft_rows(socket, move(socket.assigns.rows, id, direction))
   end
 
   def handle_event("save", payload, socket) do
@@ -60,6 +59,12 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
       :error ->
         invalid_form(socket)
     end
+  end
+
+  @spec change_draft_rows(Phoenix.LiveView.Socket.t(), list()) ::
+          {:noreply, Phoenix.LiveView.Socket.t()}
+  defp change_draft_rows(socket, rows) do
+    {:noreply, assign(socket, rows: rows, error: nil, message: nil)}
   end
 
   @spec check_rules(Phoenix.LiveView.Socket.t()) :: {:noreply, Phoenix.LiveView.Socket.t()}
@@ -138,6 +143,10 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
     do: "Someone else changed these rules. Reload this page and reapply your changes."
 
   defp save_error(:forbidden), do: "You no longer have access to edit this backend."
+
+  defp save_error(:database_unavailable),
+    do: "Could not reach the database. Try saving again."
+
   defp save_error(reason) when is_binary(reason), do: reason
   defp save_error(_reason), do: "Could not save read routing rules."
 

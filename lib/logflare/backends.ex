@@ -447,6 +447,8 @@ defmodule Logflare.Backends do
         {:ok, typecast_config_string_map_to_atom_map(updated)}
       end
     end)
+  rescue
+    DBConnection.ConnectionError -> {:error, :database_unavailable}
   end
 
   @spec persist_read_policy(

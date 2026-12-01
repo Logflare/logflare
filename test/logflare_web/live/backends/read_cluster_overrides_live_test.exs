@@ -388,6 +388,54 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     assert Backends.get_backend(backend.id).config.read_cluster_overrides == [@rule]
   end
 
+  test "a database connection failure preserves the draft for retry", %{
+    conn: conn,
+    owner: owner,
+    backend: backend
+  } do
+    assert {:ok, _} = Backends.configure_read_cluster_overrides(owner, backend, [@rule])
+    {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+    view |> element("button", "Add rule") |> render_click()
+    draft = row_fields(view, 2, %{"endpoint_name" => "logs", "read_cluster" => "quarantine"})
+
+    stub(Repo, :transact, fn _fun ->
+      raise DBConnection.ConnectionError, message: "database unavailable"
+    end)
+
+    view |> form(@form, draft) |> render_submit()
+    assert has_element?(view, "#read-routing-rules-error", "Try saving again")
+    assert has_element?(view, "#{@form} input[value='logs']")
+    assert Backends.get_backend(backend.id).config.read_cluster_overrides == [@rule]
+
+    stub(Repo, :transact, &Mimic.call_original(Repo, :transact, [&1]))
+    view |> form(@form) |> render_submit()
+    refute has_element?(view, "#read-routing-rules-error")
+    assert Backends.get_backend(backend.id).config.read_cluster_overrides == [@rule, @other_rule]
+  end
+
+  test "reordering and removing rules clears outdated validation positions", %{
+    conn: conn,
+    owner: owner,
+    backend: backend
+  } do
+    assert {:ok, _} = Backends.configure_read_cluster_overrides(owner, backend, [@rule, @other_rule])
+    {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+    draft = row_fields(view, 1, %{"read_cluster" => "missing"})
+
+    view |> form(@form, draft) |> render_submit()
+    assert has_element?(view, "#read-routing-rules-error", "Rule 1:")
+    view |> element(~s(button[aria-label="Move rule 1 down"])) |> render_click()
+    refute has_element?(view, "#read-routing-rules-error")
+
+    view |> form(@form) |> render_submit()
+    assert has_element?(view, "#read-routing-rules-error", "Rule 2:")
+    view |> element(~s(button[aria-label="Remove rule 2"])) |> render_click()
+    refute has_element?(view, "#read-routing-rules-error")
+
+    view |> form(@form) |> render_submit()
+    assert Backends.get_backend(backend.id).config.read_cluster_overrides == [@other_rule]
+  end
+
   test "Check rules validates against the current targets without saving the draft", context do
     %{conn: conn, owner: owner, backend: backend} = context
     policy = %{"default" => %{"priority" => 5}, "api_paid" => %{"priority" => 10}}
