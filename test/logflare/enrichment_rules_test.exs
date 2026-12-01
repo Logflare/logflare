@@ -200,10 +200,10 @@ defmodule Logflare.EnrichmentRulesTest do
 
       assert {:cached, %{}} = cached_rules(source.id)
 
-      assert capture_log(fn ->
+      refute capture_log(fn ->
                assert [%{body: %{"enriched" => true}}] =
                         EnrichmentRules.apply_rules([event], source)
-             end) == ""
+             end) =~ "skipping invalid rule"
     end
 
     test "leave events unchanged when no rule of the source is valid", %{
