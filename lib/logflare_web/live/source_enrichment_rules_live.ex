@@ -13,6 +13,7 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
     <div class="my-4">
       <ul :if={@rules != []} id="enrichment-rule-list" class="list-unstyled">
         <li :for={rule <- @rules} id={"enrichment-rule-#{rule.id}"} class="tw-flex tw-flex-row tw-items-center tw-gap-4 tw-mb-2">
+          <span :if={MapSet.member?(@invalid_rule_ids, rule.id)} class="badge badge-warning">Invalid, skipped at ingest</span>
           <code>{format_conditions(rule)}</code>
           <span>&rarr;</span>
           <code>{format_set_fields(rule.set_fields)}</code>
@@ -123,7 +124,10 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
     do: "debug_mode equals errors_only\nm.response.status_code less_than 400"
 
   defp refresh_rules(%{assigns: %{source: source}} = socket) do
-    assign(socket, :rules, EnrichmentRules.list_by_source_id(source.id))
+    rules = EnrichmentRules.list_by_source_id(source.id)
+    invalid = for rule <- rules, not EnrichmentRules.valid?(rule), into: MapSet.new(), do: rule.id
+
+    assign(socket, rules: rules, invalid_rule_ids: invalid)
   end
 
   defp assign_form(socket, match, conditions, set_fields) do
@@ -135,7 +139,8 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
     Enum.map_join(conditions, joiner, &format_condition/1)
   end
 
-  defp format_condition(%{"path" => path, "predicate" => predicate} = condition) do
+  defp format_condition(%{"path" => path, "predicate" => predicate} = condition)
+       when is_binary(path) and is_binary(predicate) do
     predicate = if condition["case_insensitive"], do: predicate <> "/i", else: predicate
 
     case Map.fetch(condition, "value") do
@@ -143,6 +148,8 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
       :error -> "#{path} #{predicate}"
     end
   end
+
+  defp format_condition(condition), do: Jason.encode!(condition)
 
   defp parse_conditions(text) do
     text

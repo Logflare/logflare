@@ -82,6 +82,21 @@ defmodule LogflareWeb.SourceEnrichmentRulesLiveTest do
     assert view |> element("#enrichment-rule-conditions-0") |> render() =~ "m.user_id bogus"
   end
 
+  test "shows a malformed stored rule as invalid and can still delete it", %{
+    conn: conn,
+    source: source
+  } do
+    rule = insert(:enrichment_rule, source: source, conditions: [%{"path" => "event_message"}])
+    {view, html} = render_view(conn, source)
+
+    assert html =~ "Invalid, skipped at ingest"
+    assert html =~ "event_message"
+
+    view |> element("#enrichment-rule-#{rule.id} button") |> render_click()
+
+    assert EnrichmentRules.list_by_source_id(source.id) == []
+  end
+
   test "lists rules under an id distinct from the edit page section", %{
     conn: conn,
     source: source
