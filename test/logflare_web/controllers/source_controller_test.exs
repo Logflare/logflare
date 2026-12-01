@@ -319,7 +319,7 @@ defmodule LogflareWeb.SourceControllerTest do
       |> login_user(user)
       |> visit(~p"/sources/#{source}/edit")
       |> assert_has("h5", text: "Monitoring Labels")
-      |> assert_has("small", text: "__LF_MONITORING_EXCLUDE_BYTES=field")
+      |> assert_has("small", text: "Directive label __LF_MONITORING_EXCLUDE_BYTES=field.path")
     end
 
     test "pipeline", %{conn: conn, free_user: user} do

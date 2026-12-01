@@ -378,7 +378,9 @@
         <%= error_tag f, :labels %>
       <small class="form-text text-muted">
         Comma-separated. For example: <code>status=m.level,my_project=project.name</code>.
-        <code>__LF_MONITORING_EXCLUDE_BYTES=field</code> is not a label: events where <code>field</code> is <code>true</code> count as <code>excluded_bytes</code> instead of <code>ingested_bytes</code>.
+      </small>
+      <small class="form-text text-muted">
+        Directive label <code>__LF_MONITORING_EXCLUDE_BYTES=field.path</code>: events where the field is <code>true</code> count as <code>excluded_bytes</code> instead of <code>ingested_bytes</code>. Directive labels are not added to metric attributes.
       </small>
       </div>
       <%= submit "Save", class: "btn btn-primary form-button" %>
