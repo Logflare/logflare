@@ -282,17 +282,16 @@ defmodule Logflare.Billing do
            Billing.Stripe.list_payment_methods(cust_id),
          {_count, _} <- delete_all_payment_methods_by(customer_id: cust_id) do
       new_pms =
-        for x <- stripe_payment_methods do
-          {:ok, new_pm} =
-            create_payment_method(%{
-              stripe_id: x.id,
-              customer_id: x.customer,
-              last_four: x.card.last4,
-              exp_month: x.card.exp_month,
-              exp_year: x.card.exp_year,
-              brand: x.card.brand
-            })
-
+        for x <- stripe_payment_methods,
+            {:ok, new_pm} =
+              create_payment_method(%{
+                stripe_id: x.id,
+                customer_id: x.customer,
+                last_four: x.card.last4,
+                exp_month: x.card.exp_month,
+                exp_year: x.card.exp_year,
+                brand: x.card.brand
+              }) do
           new_pm
         end
 

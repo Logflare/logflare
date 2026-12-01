@@ -348,7 +348,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
     state = %__MODULE__{
       config: backend.config,
       backend: backend,
-      backend_token: backend.token,
+      backend_token: if(backend, do: backend.token, else: nil),
       source_token: source.token,
       source: source,
       pipeline_name: Backends.via_source(source, Pipeline, backend.id)
