@@ -33,7 +33,8 @@ defmodule Logflare.Backends.Spool.SpoolAckTest do
       test_pid = self()
 
       stub(StorageMod, :delete, fn bucket, key ->
-        send(test_pid, {:deleted, bucket, key}) && :ok
+        send(test_pid, {:deleted, bucket, key})
+        :ok
       end)
 
       %{handle: handle, test_pid: test_pid}
@@ -118,7 +119,11 @@ defmodule Logflare.Backends.Spool.SpoolAckTest do
       other = unique_handle()
       test_pid = self()
       stub(StorageMod, :delete, fn _b, _k -> Process.sleep(:infinity) end)
-      stub(QueueMod, :ack, fn _url, h -> send(test_pid, {:acked, h}) && :ok end)
+
+      stub(QueueMod, :ack, fn _url, h ->
+        send(test_pid, {:acked, h})
+        :ok
+      end)
 
       for h <- [handle, other] do
         SpoolAck.register(h, QueueMod, "queue-url", {StorageMod, "bucket", "key-#{h}"})

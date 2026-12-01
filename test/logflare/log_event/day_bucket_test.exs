@@ -31,9 +31,9 @@ defmodule Logflare.LogEvent.DayBucketTest do
     end
 
     test "raises FunctionClauseError for non-integer input" do
-      assert_raise FunctionClauseError, fn -> DayBucket.from_microseconds(1.5) end
-      assert_raise FunctionClauseError, fn -> DayBucket.from_microseconds("123") end
-      assert_raise FunctionClauseError, fn -> DayBucket.from_microseconds(nil) end
+      assert_raise FunctionClauseError, fn -> apply(DayBucket, :from_microseconds, [1.5]) end
+      assert_raise FunctionClauseError, fn -> apply(DayBucket, :from_microseconds, ["123"]) end
+      assert_raise FunctionClauseError, fn -> apply(DayBucket, :from_microseconds, [nil]) end
     end
   end
 

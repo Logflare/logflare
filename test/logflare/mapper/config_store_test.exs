@@ -15,7 +15,7 @@ defmodule Logflare.Mapper.ConfigStoreTest do
 
     test "raises for unknown event type" do
       assert_raise FunctionClauseError, fn ->
-        ConfigStore.get_compiled(:unknown, :ch_row_binary)
+        apply(ConfigStore, :get_compiled, [:unknown, :ch_row_binary])
       end
     end
 
@@ -43,7 +43,7 @@ defmodule Logflare.Mapper.ConfigStoreTest do
 
     test "raises for unknown output format" do
       assert_raise FunctionClauseError, fn ->
-        ConfigStore.get_compiled(:log, :csv)
+        apply(ConfigStore, :get_compiled, [:log, :csv])
       end
     end
   end
