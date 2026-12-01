@@ -13,7 +13,14 @@ defmodule Logflare.QueryContextTest do
     insert(:plan)
     stub(BigQuery, :create_dataset, fn _, _, _, _ -> {:ok, %{}} end)
     user = insert(:user, bigquery_project_id: "original-project", bigquery_dataset_id: "logs")
-    backend = insert(:backend, user: user, type: :clickhouse)
+
+    backend =
+      insert(:backend,
+        user: user,
+        type: :clickhouse,
+        config: %{url: "http://localhost:8123", port: 8123, database: "default"}
+      )
+
     %{user: user, backend: backend}
   end
 
@@ -163,6 +170,26 @@ defmodule Logflare.QueryContextTest do
     assert {:ok, _} = Backends.delete_backend(created)
     assert nil == QueryContext.get_backend(created.id)
     assert [_] = QueryContext.list_backends(user.id)
+  end
+
+  test "backend type snapshots survive config-only backend updates", %{backend: backend} do
+    assert {_, :clickhouse, _} = snapshot = QueryContext.backend_type_snapshot(backend.id)
+
+    assert {:ok, _} =
+             Backends.update_backend(backend, %{config: %{read_pool_size: 3}})
+
+    assert QueryContext.get_backend(backend.id).config.read_pool_size == 3
+    assert QueryContext.cached_backend_type(backend.id, snapshot) == :clickhouse
+  end
+
+  test "backend type snapshots survive query-class policy saves", %{user: user, backend: backend} do
+    assert {_, :clickhouse, _} = snapshot = QueryContext.backend_type_snapshot(backend.id)
+    policy = %{"default" => %{"priority" => 5}}
+
+    assert {:ok, _} = Backends.configure_query_class_settings(user, backend, policy)
+
+    assert QueryContext.get_backend(backend.id).config.query_class_settings == policy
+    assert QueryContext.cached_backend_type(backend.id, snapshot) == :clickhouse
   end
 
   test "backend type snapshots are invalidated when the backend changes type", %{backend: backend} do

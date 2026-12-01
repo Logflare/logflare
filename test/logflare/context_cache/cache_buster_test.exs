@@ -214,9 +214,34 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     assert_receive :invalidated
   end
 
-  test "backend ownership WAL changes invalidate both owners", %{user: user} do
+  test "backend WAL updates preserve type snapshots when type and owner are unchanged", %{
+    user: user
+  } do
+    backend = insert(:backend, user: user)
+    assert {_, :bigquery, _} = snapshot = QueryContext.backend_type_snapshot(backend.id)
+    assert QueryContext.get_backend(backend.id).name == backend.name
+    Repo.update!(Ecto.Changeset.change(backend, name: "Updated"))
+
+    fields = %{
+      "id" => to_string(backend.id),
+      "type" => "bigquery",
+      "user_id" => to_string(user.id)
+    }
+
+    bust_records(%UpdatedRecord{
+      relation: {"public", "backends"},
+      record: Map.put(fields, "name", "Updated"),
+      old_record: Map.put(fields, "name", backend.name)
+    })
+
+    assert QueryContext.get_backend(backend.id).name == "Updated"
+    assert QueryContext.cached_backend_type(backend.id, snapshot) == :bigquery
+  end
+
+  test "backend ownership WAL changes invalidate both owners and the type snapshot", %{user: user} do
     other = insert(:user)
     backend = insert(:backend, user: user)
+    assert {_, :bigquery, _} = snapshot = QueryContext.backend_type_snapshot(backend.id)
     assert [_] = QueryContext.list_backends(user.id)
     assert [] = QueryContext.list_backends(other.id)
     assert QueryContext.get_backend(backend.id).user_id == user.id
@@ -224,10 +249,15 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
     bust_records(%UpdatedRecord{
       relation: {"public", "backends"},
-      record: %{"id" => to_string(backend.id), "user_id" => to_string(other.id)},
-      old_record: %{"user_id" => to_string(user.id)}
+      record: %{
+        "id" => to_string(backend.id),
+        "type" => "bigquery",
+        "user_id" => to_string(other.id)
+      },
+      old_record: %{"type" => "bigquery", "user_id" => to_string(user.id)}
     })
 
+    refute QueryContext.cached_backend_type(backend.id, snapshot)
     assert [] = QueryContext.list_backends(user.id)
     assert [cached] = QueryContext.list_backends(other.id)
     assert cached.id == backend.id
