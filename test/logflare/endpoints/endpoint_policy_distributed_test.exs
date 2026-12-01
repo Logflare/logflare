@@ -217,7 +217,7 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
                %{"match" => %{"endpoint_id" => endpoint.id}, "read_cluster" => "quarantine"}
              ])
 
-    peer_node = start_peer()
+    peer_node = start_peer(System.schedulers_online())
 
     old_route = {:routed, {backend.id, "quarantine", endpoint.redact_pii}}
 
@@ -289,7 +289,7 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
         cache_duration_seconds: 60
       )
 
-    peer_node = start_bare_peer([~c"-hidden"])
+    peer_node = start_bare_peer(other_scheduler_count(), [~c"-hidden"])
     assert :non_existing = :erpc.call(peer_node, :code, :which, [Endpoints])
     stale_pid = :erpc.call(peer_node, :erlang, :spawn, [:erlang, :exit, [:normal]])
     monitor = Process.monitor(stale_pid)
@@ -308,9 +308,9 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
     assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
   end
 
-  defp start_bare_peer(extra_args \\ []) do
-    schedulers = if System.schedulers_online() == 2, do: 1, else: 2
+  defp other_scheduler_count, do: if(System.schedulers_online() == 2, do: 1, else: 2)
 
+  defp start_bare_peer(schedulers, extra_args \\ []) do
     {:ok, peer, peer_node} =
       :peer.start(%{
         name: :endpoint_policy_peer,
@@ -323,8 +323,8 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
     peer_node
   end
 
-  defp start_peer do
-    peer_node = start_bare_peer()
+  defp start_peer(schedulers \\ other_scheduler_count()) do
+    peer_node = start_bare_peer(schedulers)
     :erpc.call(peer_node, :code, :add_paths, [:code.get_path()])
 
     for {app, _, _} <- Application.loaded_applications(),

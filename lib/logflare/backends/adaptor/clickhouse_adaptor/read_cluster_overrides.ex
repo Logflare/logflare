@@ -28,6 +28,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
   def endpoint_labels(conditions), do: Map.keys(conditions) -- @selector_keys
 
   @spec validate([map()], map(), map()) :: :ok | {:error, String.t()}
+  def validate([], _urls, _policies), do: :ok
+
   def validate(rules, urls, policies) do
     targets = MapSet.new(targets(urls, policies))
 
