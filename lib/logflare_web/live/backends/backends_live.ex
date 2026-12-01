@@ -9,7 +9,6 @@ defmodule LogflareWeb.BackendsLive do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
-  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
   alias Logflare.Backends.Adaptor.HttpBased.Headers
   alias Logflare.Backends.Adaptor.WebhookAdaptor
   alias Logflare.Backends.Backend
@@ -68,15 +67,6 @@ defmodule LogflareWeb.BackendsLive do
 
     {:noreply, socket}
   end
-
-  def handle_info(
-        {:query_class_settings_saved, id, targets},
-        %{assigns: %{backend: %Backend{id: id}}} = socket
-      ) do
-    {:noreply, assign(socket, :read_routing_targets, targets)}
-  end
-
-  def handle_info({:query_class_settings_saved, _id, _targets}, socket), do: {:noreply, socket}
 
   defp verify_resource_access(%{assigns: %{user: user, backend: backend}}) when backend != nil do
     if backend.user_id != user.id do
@@ -374,7 +364,6 @@ defmodule LogflareWeb.BackendsLive do
   defp refresh_backend(socket, nil) do
     socket
     |> assign(:backend, nil)
-    |> assign(:read_routing_targets, [])
     |> assign(:connection_status, nil)
     |> assign(:form_type, nil)
     |> assign(:elastic_transport, "filebeat")
@@ -404,12 +393,8 @@ defmodule LogflareWeb.BackendsLive do
         "filebeat"
       end
 
-    read_routing_targets =
-      if backend.type == :clickhouse, do: ReadClusterOverrides.targets(backend.config), else: []
-
     socket
     |> assign(:backend, backend)
-    |> assign(:read_routing_targets, read_routing_targets)
     |> assign(:connection_status, nil)
     |> assign(:form_type, Atom.to_string(backend.type))
     |> assign(:elastic_transport, elastic_transport)

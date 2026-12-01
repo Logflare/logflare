@@ -16,7 +16,7 @@
 
       <div class="tw-grid tw-gap-3 md:tw-grid-cols-2">
         <div :for={{key, label} <- [{"endpoint_id", "Endpoint ID"}, {"endpoint_name", "Endpoint name"}, {"label", "Incoming routing label"}, {"read_cluster", "Target read cluster or query class"}, {"note", "Note"}]}>
-          <% locked? = locked_field?(key, row[key]) %>
+          <% locked? = ReadRoutingDraft.locked_field?(key, row[key]) %>
           <label for={"#{id}-#{key}"}>{label}</label>
           <input
             class="form-control"
@@ -32,7 +32,7 @@
         </div>
         <div>
           <label for={"#{id}-labels"}>Endpoint label conditions</label>
-          <textarea class="form-control" id={"#{id}-labels"} name={"rules[#{id}][labels]"} rows="2" aria-describedby={"#{id}-labels-help"} readonly={is_map(row["labels"])}>{label_text(row["labels"])}</textarea>
+          <textarea class="form-control" id={"#{id}-labels"} name={"rules[#{id}][labels]"} rows="2" aria-describedby={"#{id}-labels-help"} readonly={is_map(row["labels"])}>{ReadRoutingDraft.label_text(row["labels"])}</textarea>
           <small id={"#{id}-labels-help"}>
             <%= if is_map(row["labels"]) do %>
               These conditions cannot be edited as key=value lines. They will be saved unchanged.
