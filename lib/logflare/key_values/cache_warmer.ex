@@ -16,17 +16,17 @@ defmodule Logflare.KeyValues.CacheWarmer do
   @pt_warmed_at {__MODULE__, :warmed_at}
   @pt_filter_built_at {__MODULE__, :filter_built_at}
   @pt_recent_since {__MODULE__, :recent_since}
-  @retry_delay {__MODULE__, :filter_retry_delay}
+  @retry_task {__MODULE__, :filter_retry_task}
   @warm_limit Application.compile_env!(:logflare, [__MODULE__, :warm_limit])
   @filter_rebuild_interval to_timeout(hour: 12)
   @filter_page_size 10_000
-  @replica_lag_margin to_timeout(minute: 5)
+  @replica_lag_overlap to_timeout(minute: 5)
   @retry_base_delay to_timeout(second: 1)
   @retry_max_delay to_timeout(minute: 5)
 
   @impl true
   def execute(_state) do
-    if filter_due?(), do: refresh_filter()
+    if filter_due?() and not filter_retrying?(), do: refresh_filter_or_retry()
 
     if initialized?() do
       Repo.apply_with_replica(__MODULE__, :warm_recent, [])
@@ -37,26 +37,36 @@ defmodule Logflare.KeyValues.CacheWarmer do
     :ignore
   end
 
+  defp refresh_filter_or_retry do
+    with :error <- refresh_filter() do
+      {:ok, pid} = Task.start_link(fn -> retry_filter(@retry_base_delay) end)
+      Process.put(@retry_task, pid)
+    end
+  end
+
+  defp filter_retrying? do
+    case Process.get(@retry_task) do
+      nil -> false
+      pid -> Process.alive?(pid)
+    end
+  end
+
+  defp retry_filter(delay) do
+    Process.sleep(div(delay, 2) + :rand.uniform(div(delay, 2)))
+
+    with :error <- refresh_filter() do
+      retry_filter(min(delay * 2, @retry_max_delay))
+    end
+  end
+
   defp refresh_filter do
     {:ok, _count} = Repo.apply_with_replica(__MODULE__, :rebuild_filter, [])
     sweep()
     :persistent_term.put(@pt_filter_built_at, DateTime.utc_now())
-    Process.delete(@retry_delay)
   rescue
     e ->
       Logger.error("Error rebuilding the KeyValues filter: #{inspect(e)}")
-      schedule_filter_retry()
-  end
-
-  defp schedule_filter_retry do
-    delay = Process.get(@retry_delay, @retry_base_delay)
-    Process.put(@retry_delay, min(delay * 2, @retry_max_delay))
-
-    Process.send_after(
-      self(),
-      {:cachex_warmer, nil},
-      div(delay, 2) + :rand.uniform(div(delay, 2))
-    )
+      :error
   end
 
   defp warm_on_startup do
@@ -70,12 +80,16 @@ defmodule Logflare.KeyValues.CacheWarmer do
   end
 
   @doc """
-  Rebuilds the `KeyFilter` from every key, then adds keys changed shortly before the rebuild from
-  the primary, in case the replica has not replayed them yet.
+  Rebuilds the `KeyFilter` from every key on the replica, then adds keys from the primary whose
+  `updated_at` is within `@replica_lag_overlap` of the rebuild start.
+
+  The overlap is a time window, not a verified replay position: if the replica lags by more than
+  it, a key inserted before the window that the replica has not replayed reads as absent until the
+  next rebuild.
   """
   @spec rebuild_filter() :: {:ok, non_neg_integer()}
   def rebuild_filter do
-    since = DateTime.add(DateTime.utc_now(), -@replica_lag_margin, :millisecond)
+    since = DateTime.add(DateTime.utc_now(), -@replica_lag_overlap, :millisecond)
 
     count =
       KeyValue
@@ -182,7 +196,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
     since =
       @pt_recent_since
       |> :persistent_term.get(DateTime.add(started_at, -1, :hour))
-      |> DateTime.add(-@replica_lag_margin, :millisecond)
+      |> DateTime.add(-@replica_lag_overlap, :millisecond)
 
     key_values = KeyValue |> where([kv], kv.updated_at >= ^since) |> Repo.all()
 

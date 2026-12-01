@@ -20,7 +20,7 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       :persistent_term.erase(key)
     end
 
-    Process.delete({CacheWarmer, :filter_retry_delay})
+    Process.delete({CacheWarmer, :filter_retry_task})
     KeyFilter.clear()
     on_exit(&KeyFilter.clear/0)
     user = insert(:user)
@@ -155,7 +155,8 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       assert KeyValues.Cache.lookup(user.id, "late") == kv.value
     end
 
-    test "a failed filter build is retried with backoff and recovers", %{user: user} do
+    test "a failed filter build is retried in the background without warming values",
+         %{user: user} do
       insert(:key_value, user: user, key: "k1")
       {:ok, attempts} = Agent.start_link(fn -> 0 end)
 
@@ -170,12 +171,27 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       assert log =~ "Error rebuilding the KeyValues filter"
       assert KeyFilter.info() == nil
       assert :persistent_term.get(@pt_key, false)
-      assert_receive {:cachex_warmer, nil}, 1_500
+
+      reject(&CacheWarmer.warm_recent/0)
+      reject(&CacheWarmer.warm_top_n/0)
+      ref = Process.monitor(Process.get({CacheWarmer, :filter_retry_task}))
+
+      assert_receive {:DOWN, ^ref, :process, _pid, :normal}, 2_000
+      assert KeyFilter.maybe_exists?(user.id, "k1")
+      assert Agent.get(attempts, & &1) == 2
+      refute_received {:cachex_warmer, _}
+    end
+
+    test "a scheduled run leaves the filter to a running retry" do
+      mark_warmed()
+      :persistent_term.erase(@pt_filter_built_at)
+      retry = spawn(fn -> Process.sleep(:infinity) end)
+      Process.put({CacheWarmer, :filter_retry_task}, retry)
+      reject(&CacheWarmer.rebuild_filter/0)
 
       CacheWarmer.execute(nil)
 
-      assert KeyFilter.maybe_exists?(user.id, "k1")
-      assert Process.get({CacheWarmer, :filter_retry_delay}) == nil
+      Process.exit(retry, :kill)
     end
 
     test "a failed rebuild keeps the previous filter", %{user: user} do
