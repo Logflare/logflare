@@ -25,6 +25,27 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     %{conn: login_user(conn, owner), owner: owner, backend: backend}
   end
 
+  test "pausing writes hides the editor and rejects saves from an open editor",
+       %{conn: conn, backend: backend, owner: owner} do
+    assert {:ok, _} = Backends.configure_read_cluster_overrides(owner, backend, [@rule])
+    path = ~p"/backends/#{backend.id}/edit"
+    {:ok, open_view, _html} = live_with_redirect(conn, path)
+    open_view |> element(~s(button[aria-label="Remove rule 1"])) |> render_click()
+
+    on_exit(fn ->
+      Application.put_env(:logflare, :clickhouse_read_routing_writes_enabled, true)
+    end)
+
+    Application.put_env(:logflare, :clickhouse_read_routing_writes_enabled, false)
+
+    {:ok, new_view, _html} = live_with_redirect(conn, path)
+    refute has_element?(new_view, @form)
+    assert has_element?(new_view, "#backend-query-class-settings-#{backend.id}")
+
+    assert open_view |> form(@form) |> render_submit() =~ "Read routing rule saves are disabled."
+    assert Backends.get_backend(backend.id).config.read_cluster_overrides == [@rule]
+  end
+
   test "adds, validates, reorders and clears rules without saving the connection form",
        %{conn: conn, backend: backend, owner: owner} do
     assert {:ok, _} =

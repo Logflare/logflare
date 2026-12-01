@@ -145,6 +145,8 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
 
   defp save_error(:forbidden), do: "You no longer have access to edit this backend."
 
+  defp save_error(:read_routing_writes_disabled), do: "Read routing rule saves are disabled."
+
   defp save_error(:database_unavailable),
     do: "Could not reach the database. Try saving again."
 

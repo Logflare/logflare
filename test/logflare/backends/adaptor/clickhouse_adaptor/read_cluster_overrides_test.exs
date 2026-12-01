@@ -178,7 +178,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
     assert updated.config.read_cluster_overrides == [rule]
   end
 
-  test "executes matched endpoint reads with the final class on the default cluster" do
+  test "pausing rule writes preserves and enforces the saved route on the default cluster" do
     insert(:plan)
     admin = insert(:user, admin: true)
     {_source, original} = setup_clickhouse_test()
@@ -193,7 +193,22 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
       )
 
     rules = [put_in(@rule, ["match", "endpoint_id"], endpoint.id)]
-    assert {:ok, backend} = Backends.configure_read_cluster_overrides(admin, original, rules)
+    assert {:ok, _} = Backends.configure_read_cluster_overrides(admin, original, rules)
+
+    on_exit(fn ->
+      Application.put_env(:logflare, :clickhouse_read_routing_writes_enabled, true)
+    end)
+
+    Application.delete_env(:logflare, :clickhouse_read_routing_writes_enabled)
+
+    assert {:error, :read_routing_writes_disabled} =
+             Backends.configure_read_cluster_overrides(admin, original, [])
+
+    policy = %{"default" => %{"priority" => 5}}
+    assert {:ok, _} = Backends.configure_query_class_settings(owner, original, policy)
+    assert {:ok, backend} = Backends.update_backend(original, %{config: %{read_pool_size: 3}})
+    assert backend.config.read_cluster_overrides == rules
+
     start_supervised!({ClickHouseAdaptor, backend})
     TestUtils.attach_forwarder([:logflare, :clickhouse, :read_cluster_override])
 
