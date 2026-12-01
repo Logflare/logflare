@@ -14,6 +14,7 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
   alias Logflare.Endpoints.Resolver
+  alias Logflare.Endpoints.ResultsCache
   alias Logflare.QueryContext
   alias Logflare.Repo
   alias Logflare.TestUtils
@@ -154,7 +155,7 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
 
     assert inspect(error.raw_error) =~ "max_rows_to_read"
 
-    expect(Endpoints.Resolver, :resolve, fn _, _, _ -> cache end)
+    expect(Resolver, :resolve, fn _, _, _, _ -> cache end)
     assert {:error, %QueryError{} = retried_error} = Endpoints.run_cached_query(endpoint)
     assert inspect(retried_error.raw_error) =~ "max_rows_to_read"
 
@@ -218,17 +219,17 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
 
     peer_node = start_peer()
 
+    old_route = {:routed, {backend.id, "quarantine", endpoint.redact_pii}}
+
     cache =
-      :erpc.call(peer_node, Resolver, :resolve, [
-        endpoint,
-        %{},
-        [
-          read_cluster: "free",
-          result_cache_route: {backend.id, "quarantine", endpoint.redact_pii}
-        ]
-      ])
+      :erpc.call(peer_node, Resolver, :resolve, [endpoint, %{}, [read_cluster: "free"], old_route])
 
     assert node(cache) == peer_node
+
+    TestUtils.retry_assert(fn ->
+      assert GenServer.whereis(ResultsCache.name(endpoint, %{}, old_route)) == cache
+    end)
+
     monitor = Process.monitor(cache)
     :ok = :sys.suspend(cache)
 
@@ -241,12 +242,6 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
                  ])
 
         expect(QueryContext, :get_backend, 2, fn _id -> old_backend end)
-        old_route = {:routed, {backend.id, "quarantine", endpoint.redact_pii}}
-
-        expect(Resolver, :resolve, 2, fn _endpoint, %{}, opts ->
-          assert opts[:result_cache_route] == old_route
-          cache
-        end)
 
         callers =
           for {label, threads} <- [{"free", 3}, {"paid", 4}] do
@@ -300,9 +295,9 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
     monitor = Process.monitor(stale_pid)
     assert_receive {:DOWN, ^monitor, :process, ^stale_pid, _reason}, 2_000
 
-    stub(Endpoints.Resolver, :resolve, fn query, params, opts ->
+    stub(Resolver, :resolve, fn query, params, opts, route ->
       if Process.put(:resolved, true),
-        do: Mimic.call_original(Endpoints.Resolver, :resolve, [query, params, opts]),
+        do: Mimic.call_original(Resolver, :resolve, [query, params, opts, route]),
         else: stale_pid
     end)
 

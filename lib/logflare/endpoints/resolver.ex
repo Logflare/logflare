@@ -34,13 +34,21 @@ defmodule Logflare.Endpoints.Resolver do
   Returns the resolved pid or an error after repeated registration races.
   """
   @spec resolve(EndpointQuery.t(), map(), keyword()) :: pid() | {:error, :cache_replaced}
-  def resolve(%EndpointQuery{} = query, params, opts), do: resolve(query, params, opts, 3)
+  def resolve(%EndpointQuery{} = query, params, opts) do
+    {route, opts} = Keyword.pop(opts, :result_cache_route)
+    resolve(query, params, opts, route || :legacy)
+  end
 
-  @spec resolve(EndpointQuery.t(), map(), keyword(), non_neg_integer()) ::
+  @spec resolve(EndpointQuery.t(), map(), keyword(), ResultsCache.route()) ::
           pid() | {:error, :cache_replaced}
-  defp resolve(_query, _params, _opts, 0), do: {:error, :cache_replaced}
+  def resolve(%EndpointQuery{} = query, params, opts, route),
+    do: resolve(query, params, opts, route, 3)
 
-  defp resolve(%EndpointQuery{id: id} = query, params, opts, attempts) do
+  @spec resolve(EndpointQuery.t(), map(), keyword(), ResultsCache.route(), non_neg_integer()) ::
+          pid() | {:error, :cache_replaced}
+  defp resolve(_query, _params, _opts, _route, 0), do: {:error, :cache_replaced}
+
+  defp resolve(%EndpointQuery{id: id} = query, params, opts, route, attempts) do
     attributes = %{
       "endpoint.id" => id,
       "endpoint.token" => query.token,
@@ -48,7 +56,7 @@ defmodule Logflare.Endpoints.Resolver do
       "endpoint.user_id" => query.user_id
     }
 
-    ResultsCache.name(query, params, opts)
+    ResultsCache.name(query, params, route)
     |> GenServer.whereis()
     |> case do
       pid when is_pid(pid) ->
@@ -59,13 +67,13 @@ defmodule Logflare.Endpoints.Resolver do
         OpenTelemetry.Tracer.with_span "logflare.endpoints.results_cache.create", %{
           attributes: attributes
         } do
-          spec = {ResultsCache, {query, params, opts}}
+          spec = {ResultsCache, {query, params, opts, route}}
           Logger.debug("Starting up Endpoint.Cache for Endpoint.Query id=#{id}", endpoint_id: id)
 
           via =
             {:via, PartitionSupervisor,
              {Logflare.Endpoints.ResultsCache.PartitionSupervisor,
-              ResultsCache.cache_partition_key(query, params, opts)}}
+              ResultsCache.cache_partition_key(query, params, route)}}
 
           case DynamicSupervisor.start_child(via, spec) do
             {:ok, pid} ->
@@ -77,10 +85,10 @@ defmodule Logflare.Endpoints.Resolver do
               pid
 
             :ignore ->
-              resolve(query, params, opts, attempts - 1)
+              resolve(query, params, opts, route, attempts - 1)
 
             {:error, {:already_started, nil}} ->
-              resolve(query, params, opts, attempts - 1)
+              resolve(query, params, opts, route, attempts - 1)
 
             {:error, {:already_started, pid}} when is_pid(pid) ->
               OpenTelemetry.Tracer.add_event(

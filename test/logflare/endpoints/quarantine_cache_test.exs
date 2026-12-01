@@ -60,6 +60,36 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     assert {:error, :database_unavailable} = Endpoints.run_cached_query(endpoint)
   end
 
+  test "quarantine does not reuse a warm ordinary result when the explicit backend is gone" do
+    user = insert(:user)
+    backend = insert(:backend, type: :clickhouse, user: user)
+
+    endpoint =
+      insert(:endpoint,
+        user: user,
+        backend: backend,
+        language: :ch_sql,
+        query: "SELECT 1 AS n",
+        cache_duration_seconds: 60,
+        proactive_requerying_seconds: 0
+      )
+
+    expect(ClickHouseAdaptor, :execute_query, fn _, _, _ ->
+      {:ok, QueryResult.new([%{"n" => 1}], %{total_bytes_processed: 0})}
+    end)
+
+    assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
+    assert [cache] = Resolver.list_caches(endpoint)
+
+    in_flight = Cache.get_by(token: endpoint.token)
+    assert %{backend_type_snapshot: {_, :clickhouse, _}} = in_flight
+    assert {:ok, _} = Backends.delete_backend(backend)
+    assert [^cache] = Resolver.list_caches(endpoint)
+
+    assert {:error, "Backend not found"} =
+             Endpoints.run_cached_query(in_flight, %{}, read_cluster: "quarantine")
+  end
+
   for first_redacts? <- [false, true] do
     @tag first_redacts?: first_redacts?
     test "quarantine separates cached results when the first caller redacts: #{first_redacts?}",
@@ -134,9 +164,9 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     assert updated.backend_id == second_id
     assert [] = Resolver.list_caches(updated)
 
-    stub(Resolver, :resolve, fn query, params, opts ->
+    stub(Resolver, :resolve, fn query, params, opts, route ->
       send(self(), {:cache_lookup, query.backend_id})
-      Mimic.call_original(Resolver, :resolve, [query, params, opts])
+      Mimic.call_original(Resolver, :resolve, [query, params, opts, route])
     end)
 
     assert {:error, %{"status" => "CACHE_REPLACED"}} =
@@ -188,28 +218,27 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
   test "legacy, direct quarantine, and routed entries retain their distinct registry keys" do
     endpoint = insert(:endpoint)
     params = %{"region" => "east", "project" => "north"}
-    opts = [result_cache_route: {:quarantine, 1, false}]
+    quarantine = {:quarantine, 1, false}
     {id, version} = ResultsCache.endpoint_cache_key(endpoint)
     scope = ResultsCache.endpoints_part(id, version, params)
     digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
 
-    assert ResultsCache.name(endpoint, params, opts) ==
-             {:via, :syn, {scope, {id, version, digest, {:quarantine, 1, false}}}}
+    assert ResultsCache.name(endpoint, params, quarantine) ==
+             {:via, :syn, {scope, {id, version, digest, quarantine}}}
 
     routed = {:routed, {1, "quarantine", false}}
 
-    assert ResultsCache.name(endpoint, params, result_cache_route: routed) ==
+    assert ResultsCache.name(endpoint, params, routed) ==
              {:via, :syn, {scope, {id, version, digest, routed}}}
 
-    assert ResultsCache.name(endpoint, params, opts) ==
-             ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), opts)
+    assert ResultsCache.name(endpoint, params, quarantine) ==
+             ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), quarantine)
 
-    refute ResultsCache.name(endpoint, params, opts) ==
-             ResultsCache.name(endpoint, %{params | "region" => "west"}, opts)
+    refute ResultsCache.name(endpoint, params, quarantine) ==
+             ResultsCache.name(endpoint, %{params | "region" => "west"}, quarantine)
 
     legacy = {:via, :syn, {scope, {id, version, :erlang.phash2(params)}}}
     assert ResultsCache.name(endpoint, params) == legacy
-    assert ResultsCache.name(endpoint, params, result_cache_route: nil) == legacy
   end
 
   test "a version carries the type of its own backend, not the latest backend" do
