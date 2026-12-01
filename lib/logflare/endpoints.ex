@@ -41,6 +41,7 @@ defmodule Logflare.Endpoints do
 
   @typep language :: :bq_sql | :ch_sql | :pg_sql | :lql
   @typep origin :: User.t() | TeamUser.t() | OauthAccessToken.t()
+  @typep route_snapshot :: {integer() | nil, language(), String.t() | nil, String.t() | nil}
   @typep run_query_return ::
            {:ok, %{required(:rows) => [term()], optional(atom()) => any()}}
            | {:error,
@@ -48,7 +49,11 @@ defmodule Logflare.Endpoints do
               | QueryError.t()
               | FilesystemCachePolicy.error()
               | :sandboxing_disabled
+              | {:stale_route, route_snapshot()}
               | Cache.policy_error()}
+
+  @typep cache_error :: %{required(String.t()) => term()}
+  @typep cached_query_return :: run_query_return() | {:error, cache_error()}
 
   defguardp is_integer_or_string(value) when is_integer(value) or is_non_empty_binary(value)
 
@@ -186,6 +191,14 @@ defmodule Logflare.Endpoints do
 
   @spec get_by(Keyword.t()) :: EndpointQuery.t() | nil
   def get_by(kw), do: Repo.get_by(EndpointQuery, kw)
+
+  @doc false
+  @spec snapshot_backend_type(EndpointQuery.t() | {:error, :database_unavailable} | nil) ::
+          EndpointQuery.t() | {:error, :database_unavailable} | nil
+  def snapshot_backend_type(%EndpointQuery{backend_id: id} = query) when is_integer(id),
+    do: %{query | backend_type_snapshot: QueryContext.backend_type_snapshot(id)}
+
+  def snapshot_backend_type(query), do: query
 
   @spec create_query(User.t(), map(), origin()) :: {:ok, EndpointQuery.t()} | {:error, any()}
   def create_query(%User{} = user, params, origin) when is_map(params) do
@@ -566,7 +579,8 @@ defmodule Logflare.Endpoints do
         :enforced_clickhouse_settings,
         :filesystem_cache_policy,
         :enable_auth,
-        :labels
+        :labels,
+        :backend_id
       ],
       &is_map_key(changes, &1)
     )
@@ -634,6 +648,7 @@ defmodule Logflare.Endpoints do
       enforced_clickhouse_settings: endpoint.enforced_clickhouse_settings,
       version_number: version_number
     })
+    |> snapshot_backend_type()
     |> map_query_sources()
   end
 
@@ -889,7 +904,7 @@ defmodule Logflare.Endpoints do
   @doc """
   Runs a cached query.
   """
-  @spec run_cached_query(query :: EndpointQuery.t(), params :: map()) :: run_query_return()
+  @spec run_cached_query(EndpointQuery.t(), map(), keyword()) :: cached_query_return()
   def run_cached_query(%EndpointQuery{} = query, params \\ %{}, opts \\ [])
       when is_map(params) and is_list(opts) do
     with :ok <- validate_query_override(query, params),
@@ -904,34 +919,98 @@ defmodule Logflare.Endpoints do
     end
   end
 
-  @spec query_results_cache(EndpointQuery.t(), map(), keyword(), non_neg_integer(), node()) ::
-          run_query_return()
-  defp query_results_cache(_query, _params, _opts, 0, _resolver_node) do
+  @spec quarantine_cache_route(EndpointQuery.t(), keyword()) ::
+          {:ok, {:quarantine, integer(), boolean()} | nil} | {:error, term()}
+  defp quarantine_cache_route(%EndpointQuery{} = query, opts) do
+    if opts[:read_cluster] == "quarantine" do
+      case quarantine_backend_id(query) do
+        {:error, _reason} = error -> error
+        id -> {:ok, quarantine_result_route(id, query, opts)}
+      end
+    else
+      {:ok, nil}
+    end
+  end
+
+  @spec quarantine_backend_id(EndpointQuery.t()) :: integer() | nil | {:error, term()}
+  defp quarantine_backend_id(%EndpointQuery{backend_id: id, backend_type_snapshot: snapshot})
+       when is_integer(id) do
+    case QueryContext.cached_backend_type(id, snapshot) || QueryContext.get_backend_type(id) do
+      :clickhouse -> id
+      nil -> {:error, "Backend not found"}
+      {:error, _reason} = error -> error
+      _type -> nil
+    end
+  end
+
+  defp quarantine_backend_id(%EndpointQuery{language: :ch_sql} = query) do
+    case get_backend_for_query(query) do
+      {:ok, %Backend{type: :clickhouse, id: id}} -> id
+      {:ok, _backend} -> nil
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp quarantine_backend_id(%EndpointQuery{}), do: nil
+
+  @spec cache_replaced_error() :: {:error, cache_error()}
+  defp cache_replaced_error do
     {:error,
      %{
        "code" => 503,
        "errors" => [],
        "status" => "CACHE_REPLACED",
-       "message" => "Query cache repeatedly replaced during execution. Retry the request."
+       "message" => "Query cache was replaced during execution. Retry the request."
      }}
   end
 
-  defp query_results_cache(query, params, opts, attempts, resolver_node) do
-    cache =
-      if resolver_node == node() do
-        Resolver.resolve(query, params, opts)
-      else
-        :erpc.call(resolver_node, Resolver, :resolve, [query, params, opts], 5_000)
-      end
+  @spec query_results_cache(EndpointQuery.t(), map(), keyword(), non_neg_integer(), node()) ::
+          cached_query_return()
+  defp query_results_cache(_query, _params, _opts, 0, _resolver_node),
+    do: cache_replaced_error()
 
+  defp query_results_cache(query, params, opts, attempts, resolver_node) do
+    with {:ok, route} <- quarantine_cache_route(query, opts) do
+      cache_opts = Keyword.put(opts, :result_cache_route, route)
+
+      cache =
+        if resolver_node == node() do
+          Resolver.resolve(query, params, cache_opts)
+        else
+          :erpc.call(resolver_node, Resolver, :resolve, [query, params, cache_opts], 5_000)
+        end
+
+      query_results_cache_pid(cache, query, params, opts, attempts, resolver_node)
+    end
+  catch
+    :error, {:erpc, _reason} -> query_results_cache(query, params, opts, 0, resolver_node)
+  end
+
+  @spec query_results_cache_pid(
+          pid() | {:error, :cache_replaced},
+          EndpointQuery.t(),
+          map(),
+          keyword(),
+          pos_integer(),
+          node()
+        ) ::
+          cached_query_return()
+  defp query_results_cache_pid(cache, query, params, opts, attempts, resolver_node) do
     case cache do
       {:error, :cache_replaced} ->
         query_results_cache(query, params, opts, 0, resolver_node)
 
       pid when is_pid(pid) ->
         requested_class = Keyword.get(opts, :read_cluster)
+        snapshot = cache_route_snapshot(query)
 
         case ResultsCache.query(pid) do
+          {:error, {:stale_route, ^snapshot}} ->
+            query_results_cache(query, params, opts, attempts - 1, node(pid))
+
+          {:error, {:stale_route, _other_snapshot}} ->
+            cache_replaced_error()
+
           {:error, :stale_cache} ->
             query_results_cache(query, params, opts, attempts - 1, node(pid))
 
@@ -948,8 +1027,6 @@ defmodule Logflare.Endpoints do
             response
         end
     end
-  catch
-    :error, {:erpc, _reason} -> query_results_cache(query, params, opts, 0, resolver_node)
   end
 
   @spec validate_query_override(EndpointQuery.t(), map()) ::
@@ -1208,6 +1285,7 @@ defmodule Logflare.Endpoints do
        when sql_language in @valid_sql_languages and is_binary(transformed_query) and
               is_list(declared_params) and is_map(input_params) and is_list(opts) do
     with {:ok, %Backend{} = backend} <- get_backend_for_query(endpoint_query),
+         :ok <- allow_quarantine_cache_execution(backend, endpoint_query, opts),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
          {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params) do
       # let the adaptor transform the query if needed
@@ -1248,6 +1326,35 @@ defmodule Logflare.Endpoints do
       end
     end
   end
+
+  @spec allow_quarantine_cache_execution(Backend.t(), EndpointQuery.t(), keyword()) ::
+          :ok | {:error, {:stale_route, route_snapshot()}}
+  defp allow_quarantine_cache_execution(backend, query, opts) do
+    case Keyword.fetch(opts, :result_cache_route) do
+      {:ok, expected_route} ->
+        backend_id = if backend.type == :clickhouse, do: backend.id
+
+        if expected_route == quarantine_result_route(backend_id, query, opts),
+          do: :ok,
+          else: {:error, {:stale_route, cache_route_snapshot(query)}}
+
+      :error ->
+        :ok
+    end
+  end
+
+  @spec quarantine_result_route(integer() | nil, EndpointQuery.t(), keyword()) ::
+          {:quarantine, integer(), boolean()} | nil
+  defp quarantine_result_route(id, query, opts) when is_integer(id) do
+    if opts[:read_cluster] == "quarantine",
+      do: {:quarantine, id, Keyword.get(opts, :redact_pii, query.redact_pii)}
+  end
+
+  defp quarantine_result_route(nil, _query, _opts), do: nil
+
+  @spec cache_route_snapshot(EndpointQuery.t()) :: route_snapshot()
+  defp cache_route_snapshot(%EndpointQuery{} = query),
+    do: {query.backend_id, query.language, query.name, query.labels}
 
   @spec redact_query_error(term(), boolean()) :: term()
   defp redact_query_error(%QueryError{description: description} = error, true)

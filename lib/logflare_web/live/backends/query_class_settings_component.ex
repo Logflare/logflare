@@ -97,7 +97,8 @@ defmodule LogflareWeb.Backends.QueryClassSettingsComponent do
 
         {message, input_revisions} =
           if policy == %{} do
-            {"Query-class policy disabled", fresh_input_revisions()}
+            {"Saved query-class settings cleared. Built-in quarantine limits remain active.",
+             fresh_input_revisions()}
           else
             {"Query-class settings saved", socket.assigns.input_revisions}
           end

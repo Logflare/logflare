@@ -111,16 +111,17 @@ defmodule Logflare.Endpoints.ResultsCache do
 
   @impl true
   def init({query, params, opts}) do
-    {:via, :syn, {scope, key}} = name(query, params)
+    cache_name = {:via, :syn, {scope, key}} = name(query, params, opts)
 
     case :syn.register(scope, key, self()) do
-      :ok -> init_cache(query, params, opts)
+      :ok -> init_cache(query, params, opts, cache_name)
       {:error, :taken} -> :ignore
     end
   end
 
-  @spec init_cache(EndpointQuery.t(), map(), keyword()) :: {:ok, t()}
-  defp init_cache(query, params, opts) do
+  @spec init_cache(EndpointQuery.t(), map(), keyword(), {:via, :syn, {atom(), tuple()}}) ::
+          {:ok, t()}
+  defp init_cache(query, params, opts, cache_name) do
     endpoint_cache_key = {query_id, version_key} = endpoint_cache_key(query)
     endpoints = endpoints_part(query_id, version_key)
     :syn.join(endpoints, endpoint_cache_key, self())
@@ -133,9 +134,15 @@ defmodule Logflare.Endpoints.ResultsCache do
         do: nil,
         else: schedule_refresh(query.proactive_requerying_seconds)
 
+    opts =
+      case opts[:result_cache_route] do
+        {:quarantine, _backend_id, redact_pii} -> Keyword.put(opts, :redact_pii, redact_pii)
+        _route -> opts
+      end
+
     state =
       %__MODULE__{
-        cache_name: name(query, params),
+        cache_name: cache_name,
         endpoint_query_id: query.id,
         endpoint_query_token: query.token,
         endpoint_version_number: query.version_number,
@@ -169,11 +176,7 @@ defmodule Logflare.Endpoints.ResultsCache do
     {:via, :syn, {scope, key}} = state.cache_name
     :ok = :syn.unregister(scope, key)
 
-    {query_id, version_key} =
-      cache_key = {state.endpoint_query_id, version_cache_key(state.endpoint_version_number)}
-
-    :syn.leave(endpoints_part(query_id, version_key), cache_key, self())
-    :syn.leave(:core, {__MODULE__, query_id, :all_versions}, self())
+    leave_cache_groups(state)
     cancel_timer(state.refresh_timer)
     cancel_timer(state.shutdown_timer)
 
@@ -224,11 +227,12 @@ defmodule Logflare.Endpoints.ResultsCache do
         %__MODULE__{draining?: false} = state
       )
       when is_reference(ref) do
-    {:via, :syn, {scope, key}} = state.cache_name
-    pid = self()
-    if match?({^pid, _meta}, :syn.lookup(scope, key)), do: :syn.unregister(scope, key)
+    retire_cache(state, ref, response)
+  end
 
-    {:stop, :normal, complete_query(state, ref, {:error, response})}
+  def handle_info({ref, {:error, {:stale_route, _snapshot} = error, _query}}, state)
+      when is_reference(ref) do
+    retire_cache(state, ref, error)
   end
 
   def handle_info({ref, {:error, response, _query}}, state) when is_reference(ref) do
@@ -266,6 +270,25 @@ defmodule Logflare.Endpoints.ResultsCache do
   end
 
   defp start_query(state), do: state
+
+  @spec retire_cache(t(), reference(), term()) :: {:stop, :normal, t()}
+  defp retire_cache(state, ref, error) do
+    {:via, :syn, {scope, key}} = state.cache_name
+    pid = self()
+    if match?({^pid, _meta}, :syn.lookup(scope, key)), do: :syn.unregister(scope, key)
+    leave_cache_groups(state)
+
+    {:stop, :normal, complete_query(state, ref, {:error, error})}
+  end
+
+  @spec leave_cache_groups(t()) :: :ok
+  defp leave_cache_groups(%__MODULE__{} = state) do
+    query_id = state.endpoint_query_id
+    version_key = version_cache_key(state.endpoint_version_number)
+    :syn.leave(endpoints_part(query_id, version_key), {query_id, version_key}, self())
+    :syn.leave(:core, {__MODULE__, query_id, :all_versions}, self())
+    :ok
+  end
 
   @spec complete_query(t(), reference(), term()) :: t()
   defp complete_query(state, ref, response) do
@@ -316,14 +339,25 @@ defmodule Logflare.Endpoints.ResultsCache do
     "endpoints_#{part}" |> String.to_existing_atom()
   end
 
-  def name(%EndpointQuery{} = query, params) do
-    param_hash = :erlang.phash2(params)
+  @spec name(EndpointQuery.t(), map(), keyword()) :: {:via, :syn, {atom(), tuple()}}
+  def name(%EndpointQuery{} = query, params, opts \\ []) do
     {query_id, version_key} = endpoint_cache_key(query)
 
-    key = {query_id, version_key, param_hash}
+    key =
+      case opts[:result_cache_route] do
+        {:quarantine, _backend_id, _redact_pii} = route ->
+          {query_id, version_key, params_digest(params), route}
+
+        nil ->
+          {query_id, version_key, :erlang.phash2(params)}
+      end
 
     {:via, :syn, {endpoints_part(query_id, version_key, params), key}}
   end
+
+  @spec params_digest(map()) :: binary()
+  defp params_digest(params),
+    do: :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
 
   @spec cache_partition_key(EndpointQuery.t(), map(), Keyword.t()) :: tuple()
   def cache_partition_key(%EndpointQuery{} = query, params, opts) do
