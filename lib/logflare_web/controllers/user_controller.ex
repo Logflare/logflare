@@ -117,8 +117,12 @@ defmodule LogflareWeb.UserController do
           BigQueryAdaptor.update_iam_policy(updated_user)
         end
 
+        opted_in = user.bigquery_manage_access == false and updated_user.bigquery_manage_access
+
+        if opted_in, do: BigQueryAdaptor.patch_dataset_access(updated_user)
+
         conn
-        |> put_flash(:info, "Account updated!")
+        |> put_flash(:info, update_message(opted_in))
         |> redirect(to: ~p"/account/edit")
 
       {:error, changeset} ->
@@ -324,6 +328,13 @@ defmodule LogflareWeb.UserController do
       end
     end
   end
+
+  defp update_message(true) do
+    "Account updated! Logflare manages access in your Google Cloud project again. " <>
+      "Managed service accounts stay off. To use them, tick \"Enable managed service accounts\" and save."
+  end
+
+  defp update_message(false), do: "Account updated!"
 
   defp maybe_update_stripe_customer(nil, _new_owner), do: :ok
 

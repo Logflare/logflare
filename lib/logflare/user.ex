@@ -223,18 +223,19 @@ defmodule Logflare.User do
   @doc """
   Validates the BYOB access opt-out and the selection of managed service accounts.
 
-  The opt-out needs the user's own BigQuery project. When the account has no own project,
-  or Logflare manages access, the opt-out and the selection reset. When the account opts out,
+  An account can turn on the opt-out only together with its own BigQuery project. A stored
+  opt-out stays when the project is removed, so that it applies again when the account connects
+  a project. When Logflare manages access, the selection resets. When a BYOB account opts out,
   the selection replaces `bigquery_enable_managed_service_accounts`, so that field turns off.
-  When an opted-out account changes the opt-out, the selection, the project, or the dataset,
-  `Logflare.Google.BigQuery.AccessCheck` must pass.
+  When an opted-out BYOB account changes the opt-out, the selection, the project, or the
+  dataset, `Logflare.Google.BigQuery.AccessCheck` must pass.
   """
   @spec validate_bigquery_manage_access(Ecto.Changeset.t()) :: Ecto.Changeset.t()
   def validate_bigquery_manage_access(changeset) do
     changeset
     |> validate_required([:bigquery_manage_access, :bigquery_managed_service_accounts])
     |> update_change(:bigquery_managed_service_accounts, &normalize_managed_service_accounts/1)
-    |> reset_bigquery_manage_access()
+    |> apply_bigquery_manage_access()
     |> validate_subset(
       :bigquery_managed_service_accounts,
       BigQueryAdaptor.managed_service_account_emails(),
@@ -251,33 +252,30 @@ defmodule Logflare.User do
     |> Enum.uniq()
   end
 
-  defp reset_bigquery_manage_access(changeset) do
-    byob_project? = byob_project_id?(get_field(changeset, :bigquery_project_id))
-    opt_out_change = fetch_change(changeset, :bigquery_manage_access)
-
+  defp apply_bigquery_manage_access(changeset) do
     cond do
-      not byob_project? and opt_out_change == {:ok, false} ->
+      get_field(changeset, :bigquery_manage_access) ->
+        put_change(changeset, :bigquery_managed_service_accounts, [])
+
+      byob_project_id?(get_field(changeset, :bigquery_project_id)) ->
+        put_change(changeset, :bigquery_enable_managed_service_accounts, false)
+
+      changed?(changeset, :bigquery_manage_access) ->
         add_error(
           changeset,
           :bigquery_manage_access,
           "can be turned off only for your own BigQuery project"
         )
 
-      not byob_project? ->
-        changeset
-        |> put_change(:bigquery_manage_access, true)
-        |> put_change(:bigquery_managed_service_accounts, [])
-
-      get_field(changeset, :bigquery_manage_access) ->
-        put_change(changeset, :bigquery_managed_service_accounts, [])
-
       true ->
-        put_change(changeset, :bigquery_enable_managed_service_accounts, false)
+        changeset
     end
   end
 
   defp validate_bigquery_dataset_access(%Ecto.Changeset{valid?: true} = changeset) do
-    opted_out? = get_field(changeset, :bigquery_manage_access) == false
+    opted_out? =
+      get_field(changeset, :bigquery_manage_access) == false and
+        byob_project_id?(get_field(changeset, :bigquery_project_id))
 
     access_changed? =
       Enum.any?(
@@ -298,8 +296,10 @@ defmodule Logflare.User do
         :ok ->
           changeset
 
-        {:error, failures} ->
-          add_error(changeset, :bigquery_manage_access, AccessCheck.format_failures(failures))
+        {:error, error} ->
+          add_error(changeset, :bigquery_manage_access, AccessCheck.format_error(error),
+            access_check: error
+          )
       end
     else
       changeset

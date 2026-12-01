@@ -9,7 +9,7 @@
     <%= text_input e, :bigquery_dataset_id, placeholder: "wobbly_wombat", class: "form-control form-control-margin", readonly: true %>
     <%= error_tag e, :bigquery_dataset_id %>
     <small class="form-text text-muted">
-      Optional. Your dataset name. Alphanumberic string, and underscores are valid. Creates a new dataset if it doesn't exist.
+      Optional. Your dataset name. Alphanumeric string, and underscores are valid. Creates a new dataset if it doesn't exist.
     </small>
     <%= text_input e, :bigquery_dataset_location, placeholder: "US", class: "form-control form-control-margin", readonly: true %>
     <%= error_tag e, :bigquery_dataset_location %>
@@ -36,42 +36,7 @@
     </small>
 
 
-    <div class="form-check">
-      <%= checkbox e, :bigquery_manage_access, class: "form-check-input", checked_value: "false", unchecked_value: "true" %>
-      <%= label e, :bigquery_manage_access, "Do not let Logflare change access in my Google Cloud project", class: "form-check-label" %>
-    </div>
-    <%= error_tag e, :bigquery_manage_access %>
-    <small class="form-text text-muted">
-      Optional. Logflare does not change dataset access or IAM policies in your project. You grant access to the Logflare service account and to your team members in Google Cloud IAM.
-      Existing datasets keep their current access. See <%= link "the docs", to: "https://docs.logflare.app/backends/bigquery/#opt-out-of-access-changes" %>.
-    </small>
-
-    <%= if Ecto.Changeset.get_field(@changeset, :bigquery_manage_access) do %>
-    <div class="form-check">
-      <%= checkbox e, :bigquery_enable_managed_service_accounts, class: "form-check-input" %>
-      <%= label e, :bigquery_enable_managed_service_accounts, "Enable managed service accounts", class: "form-check-label" %>
-    </div>
-    <%= error_tag e, :bigquery_enable_managed_service_accounts %>
-    <small class="form-text text-muted">
-      Optional. Enable routing API requests through managed service accounts for queries made to BigQuery.
-      Requires the <code>resourcemanager.projects.setIamPolicy</code> permission on the project.
-    </small>
-    <% else %>
-    <div id="managed-service-account-selection">
-      <p>
-        Managed service accounts. Optional. Logflare routes queries only through the accounts that you select.
-        Grant each selected account the <code>roles/bigquery.admin</code> role in your project first. Logflare tests the access of each selected account when you save.
-      </p>
-      <input type="hidden" name="<%= input_name(e, :bigquery_managed_service_accounts) %>[]" value="">
-      <%= for email <- managed_service_account_emails() do %>
-      <div class="form-check">
-        <input type="checkbox" class="form-check-input" id="<%= input_id(e, :bigquery_managed_service_accounts, email) %>" name="<%= input_name(e, :bigquery_managed_service_accounts) %>[]" value="<%= email %>"<%= if email in Ecto.Changeset.get_field(@changeset, :bigquery_managed_service_accounts), do: " checked" %>>
-        <label class="form-check-label" for="<%= input_id(e, :bigquery_managed_service_accounts, email) %>"><code><%= email %></code> needs <code>roles/bigquery.admin</code></label>
-      </div>
-      <% end %>
-      <%= error_tag e, :bigquery_managed_service_accounts %>
-    </div>
-    <% end %>
+    <%= render(LogflareWeb.UserView, "bq_access_fields.html", form: e, changeset: @changeset) %>
     <%= text_input e, :bigquery_additional_projects, placeholder: "project-id-1, project-id-2", class: "form-control form-control-margin", readonly: true %>
     <%= error_tag e, :bigquery_additional_projects %>
     <small class="form-text text-muted">
@@ -103,7 +68,7 @@
     <%= text_input e, :bigquery_dataset_id, placeholder: "wobbly_wombat", class: "form-control form-control-margin" %>
     <%= error_tag e, :bigquery_dataset_id %>
     <small class="form-text text-muted">
-      Optional. Your dataset name. Alphanumberic string, and underscores are valid. Creates a new dataset if it doesn't exist.
+      Optional. Your dataset name. Alphanumeric string, and underscores are valid. Creates a new dataset if it doesn't exist.
     </small>
     <%= text_input e, :bigquery_dataset_location, placeholder: "US", class: "form-control form-control-margin" %>
     <%= error_tag e, :bigquery_dataset_location %>
@@ -131,15 +96,7 @@
     <small class="form-text text-muted">
       Optional. Set the processed bytes limit for queries. Defaults to 10 GB (10000000000 bytes).
     </small>
-    <div class="form-check">
-      <%= checkbox e, :bigquery_enable_managed_service_accounts, class: "form-check-input" %>
-      <%= label e, :bigquery_enable_managed_service_accounts, "Enable managed service accounts", class: "form-check-label" %>
-    </div>
-    <%= error_tag e, :bigquery_enable_managed_service_accounts %>
-    <small class="form-text text-muted">
-      Optional. Enable routing API requests through managed service accounts for queries made to BigQuery.
-      Requires the <code>resourcemanager.projects.setIamPolicy</code> permission on the project.
-    </small>
+    <%= render(LogflareWeb.UserView, "bq_access_fields.html", form: e, changeset: @changeset) %>
     <%= text_input e, :bigquery_additional_projects, placeholder: "project-id-1, project-id-2", class: "form-control form-control-margin" %>
     <%= error_tag e, :bigquery_additional_projects %>
     <small class="form-text text-muted">

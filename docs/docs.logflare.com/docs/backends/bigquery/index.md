@@ -162,6 +162,8 @@ By default, Logflare manages access in your GCP project:
 
 If you manage access yourself, the account owner can turn this off. Go to **Account > BigQuery Backend** and tick **Do not let Logflare change access in my Google Cloud project**. Only the account owner can change this setting. A team member cannot.
 
+You can tick the option before you connect your project. Then Logflare creates the dataset without an access list. If Logflare disconnects your project, for example because BigQuery is not enabled, the option stays on. When you connect a project again, Logflare does not change access in it.
+
 When you turn on this option:
 
 - Logflare does not change the access list of your dataset. An existing dataset keeps its current access list.
@@ -174,11 +176,20 @@ You must grant access in Google Cloud IAM yourself:
 1. Grant the Logflare service account the roles from [Step 2](#step-2-add-the-logflare-service-account) (`BigQuery Data Owner` and `BigQuery Job User`).
 2. Grant each team member the access that they need to read the dataset. Team members do not get the automatic `READER` grant on the dataset.
 
-When you save the setting, Logflare tests that its service account can read the dataset, list its tables, and read and write table data. If the test fails, Logflare does not save the setting. The error message names each service account that failed.
+When you save the setting, the project, the dataset, or the selection of managed service accounts, Logflare tests the access of each service account that it uses. Each account must:
+
+- read the dataset and list its tables;
+- have `bigquery.jobs.create` on your project;
+- have `bigquery.tables.create` on your project, or the `WRITER` or `OWNER` role in the access list of the dataset;
+- have `bigquery.tables.getData` and `bigquery.tables.updateData` on the table of one of your sources. Logflare skips this step when the dataset has no source table yet.
+
+If the test fails, Logflare does not save the setting. The error message names each service account that failed and the permissions that it does not have. The dataset must exist before you change it with the option on. Create a new dataset in BigQuery first, or connect it while Logflare manages access.
+
+If you turn the option off again, Logflare sets the access list of the dataset again at once. Managed service accounts stay off. To use them again, tick **Enable managed service accounts** and save.
 
 #### Managed Service Accounts With the Opt-Out
 
-When you opt out, the **Enable managed service accounts** checkbox goes away, and Logflare turns that setting off. Logflare cannot add the managed service accounts to your IAM policy. Instead, you select the managed service accounts that Logflare can use:
+When you tick the option, the **Enable managed service accounts** checkbox goes away, and the list of managed service accounts shows. When you save, Logflare turns that setting off. Logflare cannot add the managed service accounts to your IAM policy. Instead, you select the managed service accounts that Logflare can use:
 
 1. Go to **Account > BigQuery Backend**. The page lists the email of each managed service account in the Logflare pool.
 2. In Google Cloud IAM, grant `roles/bigquery.admin` on your project to each account that you want Logflare to use.

@@ -42,6 +42,7 @@ defmodule Logflare.BigQuery.PipelineTest do
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
   alias Logflare.Backends.Spool.SpoolAck
+  alias Logflare.Google.BigQuery.AccessCheck
   alias Logflare.LogEvent
   alias Logflare.Repo
   alias Logflare.Sources.Source.BigQuery.Pipeline
@@ -802,6 +803,54 @@ defmodule Logflare.BigQuery.PipelineTest do
       assert is_nil(updated_user.bigquery_project_id)
       assert is_nil(updated_user.bigquery_dataset_id)
       assert is_nil(updated_user.bigquery_dataset_location)
+    end
+
+    test "keeps the access opt-out and the selection on auto-disconnect", %{
+      user: user,
+      source: source
+    } do
+      selection = ["logflare-managed-1@example.iam.gserviceaccount.com"]
+
+      {:ok, user} =
+        user
+        |> Ecto.Changeset.change(
+          bigquery_manage_access: false,
+          bigquery_managed_service_accounts: selection
+        )
+        |> Repo.update()
+
+      error_body =
+        Jason.encode!(%{
+          "error" => %{"message" => "The project my-byob-project has not enabled BigQuery."}
+        })
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _context, _rows ->
+        {:error, %Tesla.Env{body: error_body}}
+      end)
+
+      reject(&AccessCheck.check/1)
+      expect(Logflare.Sources.Source.Supervisor, :reset_all_user_sources, fn _user -> :ok end)
+      expect(Logflare.Mailer, :deliver, fn _email -> {:ok, %{}} end)
+
+      context = %{
+        source_token: source.token,
+        user_id: user.id,
+        system_source: false,
+        bigquery_project_id: user.bigquery_project_id,
+        bigquery_dataset_id: user.bigquery_dataset_id
+      }
+
+      log =
+        capture_log([level: :warning], fn ->
+          Pipeline.stream_batch(context, [build(:log_event, source: source)])
+        end)
+
+      assert log =~ "user audit: BigQuery backend auto-disconnected"
+
+      updated_user = Repo.get!(User, user.id)
+      assert is_nil(updated_user.bigquery_project_id)
+      assert updated_user.bigquery_manage_access == false
+      assert updated_user.bigquery_managed_service_accounts == selection
     end
 
     test "does not reset BQ settings on other errors", %{user: user, source: source} do

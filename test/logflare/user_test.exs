@@ -1,7 +1,9 @@
 defmodule Logflare.UserTest do
   use Logflare.DataCase
 
+  alias GoogleApi.BigQuery.V2.Api.Datasets
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Google.BigQuery
   alias Logflare.Google.BigQuery.AccessCheck
   alias Logflare.User
 
@@ -133,7 +135,7 @@ defmodule Logflare.UserTest do
       assert changeset.changes.bigquery_managed_service_accounts == []
     end
 
-    test "resets the opt-out and the selection when the project is removed", %{
+    test "keeps the stored opt-out and the selection when the project is removed", %{
       user: user,
       email_0: email_0
     } do
@@ -143,8 +145,78 @@ defmodule Logflare.UserTest do
       changeset = User.user_allowed_changeset(user, %{"bigquery_project_id" => nil})
 
       assert changeset.valid?
+      assert changeset.changes.bigquery_project_id == nil
+      refute Map.has_key?(changeset.changes, :bigquery_manage_access)
+      refute Map.has_key?(changeset.changes, :bigquery_managed_service_accounts)
+    end
+
+    test "lets a disconnected account opt back in", %{user: user, email_0: email_0} do
+      user = %{opted_out(user, [email_0]) | bigquery_project_id: nil}
+      reject(&AccessCheck.check/1)
+
+      changeset = User.user_allowed_changeset(user, %{"bigquery_manage_access" => "true"})
+
+      assert changeset.valid?
       assert changeset.changes.bigquery_manage_access == true
       assert changeset.changes.bigquery_managed_service_accounts == []
+    end
+
+    test "accepts the opt-out together with a new project", %{user: user} do
+      user = %{user | bigquery_project_id: nil}
+      stub_dataset_insert(self())
+      expect(AccessCheck, :check, fn %User{bigquery_project_id: "customer-project-2"} -> :ok end)
+
+      changeset =
+        User.user_allowed_changeset(user, %{
+          "bigquery_project_id" => "customer-project-2",
+          "bigquery_manage_access" => "false"
+        })
+
+      assert changeset.valid?
+      assert changeset.changes.bigquery_manage_access == false
+      assert_received {:dataset_insert, "customer-project-2", nil}
+    end
+
+    test "creates the dataset without an access list when an opted-out account reconnects", %{
+      user: user,
+      email_0: email_0
+    } do
+      user = %{opted_out(user, [email_0]) | bigquery_project_id: nil}
+      stub_dataset_insert(self())
+      expect(AccessCheck, :check, fn %User{bigquery_project_id: "customer-project-2"} -> :ok end)
+      reject(&BigQuery.patch_dataset_access/1)
+
+      changeset =
+        User.user_allowed_changeset(user, %{"bigquery_project_id" => "customer-project-2"})
+
+      assert changeset.valid?
+      refute Map.has_key?(changeset.changes, :bigquery_manage_access)
+      assert_received {:dataset_insert, "customer-project-2", nil}
+    end
+
+    test "adds the access check error with its failures", %{user: user} do
+      failures = [
+        {"logflare@example.iam.gserviceaccount.com", "cannot read the dataset (Denied)"}
+      ]
+
+      expect(AccessCheck, :check, fn _user -> {:error, failures} end)
+
+      changeset = User.user_allowed_changeset(user, %{"bigquery_manage_access" => "false"})
+
+      assert {_message, opts} = changeset.errors[:bigquery_manage_access]
+      assert opts[:access_check] == failures
+    end
+
+    test "adds the missing dataset error", %{user: user} do
+      expect(AccessCheck, :check, fn _user ->
+        {:error, {:dataset_not_found, "customer_dataset"}}
+      end)
+
+      changeset = User.user_allowed_changeset(user, %{"bigquery_manage_access" => "false"})
+
+      refute changeset.valid?
+      {message, _opts} = changeset.errors[:bigquery_manage_access]
+      assert message =~ "The dataset customer_dataset does not exist yet."
     end
 
     test "does not run the access check when no access field changes", %{
@@ -181,6 +253,15 @@ defmodule Logflare.UserTest do
       refute changeset.valid?
       assert {"can't be blank", _opts} = changeset.errors[:bigquery_manage_access]
     end
+  end
+
+  defp stub_dataset_insert(pid) do
+    stub(Goth, :fetch, fn _name -> {:ok, %Goth.Token{token: "main"}} end)
+
+    stub(Datasets, :bigquery_datasets_insert, fn _conn, project_id, [body: body] ->
+      send(pid, {:dataset_insert, project_id, body.access})
+      {:ok, body}
+    end)
   end
 
   defp opted_out(%User{} = user, selection) do

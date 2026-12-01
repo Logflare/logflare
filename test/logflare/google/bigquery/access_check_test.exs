@@ -4,15 +4,20 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
   alias GoogleApi.BigQuery.V2.Api.Datasets
   alias GoogleApi.BigQuery.V2.Api.Tables
   alias GoogleApi.BigQuery.V2.Model.Dataset
+  alias GoogleApi.BigQuery.V2.Model.DatasetAccess
   alias GoogleApi.BigQuery.V2.Model.TableList
   alias GoogleApi.BigQuery.V2.Model.TableListTables
   alias GoogleApi.BigQuery.V2.Model.TableReference
   alias GoogleApi.BigQuery.V2.Model.TestIamPermissionsResponse
+  alias GoogleApi.CloudResourceManager.V1.Api.Projects
+  alias GoogleApi.CloudResourceManager.V1.Model
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Google.BigQuery.AccessCheck
   alias Logflare.Google.BigQuery.GCPConfig
 
-  @permissions ["bigquery.tables.getData", "bigquery.tables.updateData"]
+  @table_permissions ["bigquery.tables.getData", "bigquery.tables.updateData"]
+  @project_permissions ["bigquery.jobs.create", "bigquery.tables.create"]
+  @tables_prefix "projects/customer-project/datasets/customer_dataset/tables/"
 
   setup do
     original_pool_size =
@@ -41,15 +46,17 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
     [managed_0, managed_1] = BigQueryAdaptor.managed_service_account_emails()
 
     user =
-      build(:user,
-        id: 123,
+      insert(:user,
         bigquery_project_id: "customer-project",
         bigquery_dataset_id: "customer_dataset",
         bigquery_manage_access: false,
         bigquery_managed_service_accounts: [managed_1]
       )
 
-    {:ok, user: user, managed_0: managed_0, managed_1: managed_1}
+    source = insert(:source, user: user)
+    source_table = BigQueryAdaptor.format_table_name(source.token)
+
+    {:ok, user: user, managed_0: managed_0, managed_1: managed_1, source_table: source_table}
   end
 
   describe "accounts/1" do
@@ -71,52 +78,53 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
   end
 
   describe "check/1" do
-    test "returns :ok when each account can use the dataset", %{user: user} do
-      pid = self()
-      stub_dataset_access(pid, fn _token -> @permissions end)
+    test "returns :ok when each account can use the dataset", %{
+      user: user,
+      source_table: source_table
+    } do
+      stub_access(self(), tables: [table(source_table)])
 
       assert :ok = AccessCheck.check(user)
 
       assert_received {:datasets_get, "main", "customer-project", "customer_dataset"}
       assert_received {:datasets_get, "managed-1", "customer-project", "customer_dataset"}
+      assert_received {:project_permissions, "main", "customer-project"}
+      assert_received {:project_permissions, "managed-1", "customer-project"}
 
-      assert_received {:test_permissions, "main",
-                       "projects/customer-project/datasets/customer_dataset/tables/source_table"}
+      resource = @tables_prefix <> source_table
+      assert_received {:table_permissions, "main", ^resource}
+      assert_received {:table_permissions, "managed-1", ^resource}
     end
 
     test "uses the generated dataset id when the user has no dataset id", %{user: user} do
-      pid = self()
-      stub_dataset_access(pid, fn _token -> @permissions end)
-      dataset_id = "123" <> GCPConfig.dataset_id_append()
+      stub_access(self())
+      dataset_id = "#{user.id}" <> GCPConfig.dataset_id_append()
 
       assert :ok = AccessCheck.check(%{user | bigquery_dataset_id: nil})
 
       assert_received {:datasets_get, "main", "customer-project", ^dataset_id}
     end
 
-    test "skips the table permission test when the dataset has no tables", %{user: user} do
-      stub(Datasets, :bigquery_datasets_get, fn _conn, _project, _dataset -> {:ok, %Dataset{}} end)
-
-      stub(Tables, :bigquery_tables_list, fn _conn, _project, _dataset, [maxResults: 1] ->
-        {:ok, %TableList{tables: nil}}
+    test "returns a dataset error when the dataset does not exist", %{user: user} do
+      stub(Datasets, :bigquery_datasets_get, fn _conn, _project, _dataset ->
+        {:error, %Tesla.Env{status: 404, body: ~s({"error":{"message":"Not found"}})}}
       end)
 
-      reject(&Tables.bigquery_tables_test_iam_permissions/3)
+      reject(&Tables.bigquery_tables_list/4)
+      reject(&Projects.cloudresourcemanager_projects_test_iam_permissions/3)
 
-      assert :ok = AccessCheck.check(user)
+      assert {:error, {:dataset_not_found, "customer_dataset"}} = AccessCheck.check(user)
     end
 
     test "names the main account when it cannot read the dataset", %{user: user} do
+      stub_access(self())
+
       stub(Datasets, :bigquery_datasets_get, fn conn, _project, _dataset ->
         if token(conn) == "main" do
           {:error, %Tesla.Env{status: 403, body: ~s({"error":{"message":"Access Denied"}})}}
         else
           {:ok, %Dataset{}}
         end
-      end)
-
-      stub(Tables, :bigquery_tables_list, fn _conn, _project, _dataset, _opts ->
-        {:ok, %TableList{tables: []}}
       end)
 
       service_account = GCPConfig.service_account()
@@ -126,30 +134,176 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
       assert reason =~ "Access Denied"
     end
 
+    test "names each account that misses bigquery.jobs.create on the project", %{
+      user: user,
+      managed_1: managed_1
+    } do
+      stub_access(self(),
+        project_permissions: fn
+          "main" -> @project_permissions
+          "managed-1" -> ["bigquery.tables.create"]
+        end
+      )
+
+      assert {:error,
+              [{^managed_1, "does not have bigquery.jobs.create on the project customer-project"}]} =
+               AccessCheck.check(user)
+    end
+
+    test "names the account when it cannot test the project permissions", %{user: user} do
+      stub_access(self())
+
+      stub(Projects, :cloudresourcemanager_projects_test_iam_permissions, fn _conn,
+                                                                             _project,
+                                                                             _opts ->
+        {:error, %Tesla.Env{status: 403, body: ~s({"error":{"message":"API disabled"}})}}
+      end)
+
+      service_account = GCPConfig.service_account()
+
+      assert {:error,
+              [{^service_account, "cannot test the project permissions (API disabled)"} | _]} =
+               AccessCheck.check(user)
+    end
+
+    test "names each account that misses bigquery.tables.create on the dataset", %{
+      user: user,
+      managed_1: managed_1
+    } do
+      stub_access(self(), project_permissions: fn _token -> ["bigquery.jobs.create"] end)
+      service_account = GCPConfig.service_account()
+
+      assert {:error,
+              [
+                {^service_account,
+                 "does not have bigquery.tables.create on the dataset customer_dataset"},
+                {^managed_1,
+                 "does not have bigquery.tables.create on the dataset customer_dataset"}
+              ]} = AccessCheck.check(user)
+    end
+
+    test "accepts a dataset writer entry in place of bigquery.tables.create on the project", %{
+      user: user,
+      managed_1: managed_1
+    } do
+      access = [
+        %DatasetAccess{role: "OWNER", userByEmail: GCPConfig.service_account()},
+        %DatasetAccess{role: "WRITER", iamMember: "serviceAccount:" <> managed_1}
+      ]
+
+      stub_access(self(),
+        dataset: %Dataset{access: access},
+        project_permissions: fn _token -> ["bigquery.jobs.create"] end
+      )
+
+      assert :ok = AccessCheck.check(user)
+    end
+
+    test "does not accept a dataset reader entry for bigquery.tables.create", %{
+      user: user,
+      managed_1: managed_1
+    } do
+      access = [
+        %DatasetAccess{role: "OWNER", userByEmail: GCPConfig.service_account()},
+        %DatasetAccess{role: "READER", userByEmail: managed_1}
+      ]
+
+      stub_access(self(),
+        dataset: %Dataset{access: access},
+        project_permissions: fn _token -> ["bigquery.jobs.create"] end
+      )
+
+      assert {:error,
+              [
+                {^managed_1,
+                 "does not have bigquery.tables.create on the dataset customer_dataset"}
+              ]} = AccessCheck.check(user)
+    end
+
+    test "names all missing permissions of an account in one reason", %{
+      user: user,
+      source_table: source_table
+    } do
+      stub_access(self(),
+        tables: [table(source_table)],
+        project_permissions: fn _token -> [] end,
+        table_permissions: fn _token -> ["bigquery.tables.getData"] end
+      )
+
+      service_account = GCPConfig.service_account()
+
+      assert {:error, [{^service_account, reason} | _managed]} = AccessCheck.check(user)
+
+      assert reason ==
+               "does not have bigquery.jobs.create on the project customer-project; " <>
+                 "bigquery.tables.create on the dataset customer_dataset; " <>
+                 "bigquery.tables.updateData on the table #{source_table}"
+    end
+
     test "names each managed account that misses a table permission", %{
       user: user,
       managed_0: managed_0,
-      managed_1: managed_1
+      managed_1: managed_1,
+      source_table: source_table
     } do
       user = %{user | bigquery_managed_service_accounts: [managed_0, managed_1]}
 
-      stub_dataset_access(self(), fn
-        "main" -> @permissions
-        "managed-0" -> ["bigquery.tables.getData"]
-        "managed-1" -> []
-      end)
+      stub_access(self(),
+        tables: [table(source_table)],
+        table_permissions: fn
+          "main" -> @table_permissions
+          "managed-0" -> ["bigquery.tables.getData"]
+          "managed-1" -> []
+        end
+      )
 
       assert {:error, failures} = AccessCheck.check(user)
 
       assert [
-               {^managed_0, "does not have bigquery.tables.updateData on the tables"},
-               {^managed_1,
-                "does not have bigquery.tables.getData, bigquery.tables.updateData on the tables"}
-             ] = failures
+               {managed_0,
+                "does not have bigquery.tables.updateData on the table #{source_table}"},
+               {managed_1,
+                "does not have bigquery.tables.getData, bigquery.tables.updateData on the table #{source_table}"}
+             ] == failures
+    end
+
+    test "tests a source table and skips views and tables of other sources", %{
+      user: user,
+      source_table: source_table
+    } do
+      stub_access(self(),
+        tables: [
+          table("customer_table"),
+          table(source_table, "VIEW"),
+          table("other_source_table"),
+          table(source_table)
+        ]
+      )
+
+      assert :ok = AccessCheck.check(user)
+
+      resource = @tables_prefix <> source_table
+      assert_received {:table_permissions, "main", ^resource}
+      refute_received {:table_permissions, _token, @tables_prefix <> "customer_table"}
+      refute_received {:table_permissions, _token, @tables_prefix <> "other_source_table"}
+    end
+
+    test "skips the table permission test when the dataset has no source table", %{user: user} do
+      stub_access(self(), tables: [table("customer_table"), table("customer_view", "VIEW")])
+      reject(&Tables.bigquery_tables_test_iam_permissions/3)
+
+      assert :ok = AccessCheck.check(user)
+    end
+
+    test "skips the table permission test when the dataset has no tables", %{user: user} do
+      stub_access(self(), tables: nil)
+      reject(&Tables.bigquery_tables_test_iam_permissions/3)
+
+      assert :ok = AccessCheck.check(user)
     end
 
     test "names the account when it cannot list the tables", %{user: user, managed_1: managed_1} do
-      stub(Datasets, :bigquery_datasets_get, fn _conn, _project, _dataset -> {:ok, %Dataset{}} end)
+      stub_access(self())
 
       stub(Tables, :bigquery_tables_list, fn conn, _project, _dataset, _opts ->
         if token(conn) == "managed-1" do
@@ -164,46 +318,81 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
     end
   end
 
-  describe "format_failures/1" do
+  describe "describe_error/1" do
+    test "returns a lead sentence and each failing account" do
+      failures = [{"a@example.com", "cannot read the dataset (Access Denied)"}]
+
+      assert {lead, ^failures} = AccessCheck.describe_error(failures)
+      assert lead =~ "Grant the access in Google Cloud IAM"
+    end
+
+    test "returns a lead sentence and no accounts for a missing dataset" do
+      assert {lead, []} = AccessCheck.describe_error({:dataset_not_found, "new_dataset"})
+
+      assert lead ==
+               "The dataset new_dataset does not exist yet. Create it in BigQuery, or keep Logflare's access management on until the dataset exists."
+    end
+  end
+
+  describe "format_error/1" do
     test "names each failing account and its reason" do
       message =
-        AccessCheck.format_failures([
+        AccessCheck.format_error([
           {"a@example.com", "cannot read the dataset (Access Denied)"},
-          {"b@example.com", "does not have bigquery.tables.getData on the tables"}
+          {"b@example.com", "does not have bigquery.tables.getData on the table t"}
         ])
 
       assert message =~ "Grant the access in Google Cloud IAM"
       assert message =~ "a@example.com: cannot read the dataset (Access Denied)."
-      assert message =~ "b@example.com: does not have bigquery.tables.getData on the tables."
+      assert message =~ "b@example.com: does not have bigquery.tables.getData on the table t."
+    end
+
+    test "returns the lead sentence for a missing dataset" do
+      assert AccessCheck.format_error({:dataset_not_found, "new_dataset"}) =~
+               "The dataset new_dataset does not exist yet."
     end
   end
 
-  defp stub_dataset_access(pid, granted_fun) do
-    stub(Datasets, :bigquery_datasets_get, fn conn, project, dataset ->
-      send(pid, {:datasets_get, token(conn), project, dataset})
-      {:ok, %Dataset{}}
+  defp stub_access(pid, opts \\ []) do
+    dataset = Keyword.get(opts, :dataset, %Dataset{})
+    tables = Keyword.get(opts, :tables, [])
+
+    project_permissions =
+      Keyword.get(opts, :project_permissions, fn _ -> @project_permissions end)
+
+    table_permissions = Keyword.get(opts, :table_permissions, fn _ -> @table_permissions end)
+
+    stub(Datasets, :bigquery_datasets_get, fn conn, project, dataset_id ->
+      send(pid, {:datasets_get, token(conn), project, dataset_id})
+      {:ok, dataset}
     end)
 
-    stub(Tables, :bigquery_tables_list, fn _conn, project, dataset, [maxResults: 1] ->
-      {:ok,
-       %TableList{
-         tables: [
-           %TableListTables{
-             tableReference: %TableReference{
-               projectId: project,
-               datasetId: dataset,
-               tableId: "source_table"
-             }
-           }
-         ]
-       }}
+    stub(Tables, :bigquery_tables_list, fn _conn, project, dataset_id, [maxResults: 1000] ->
+      listed = tables && Enum.map(tables, &with_reference(&1, project, dataset_id))
+      {:ok, %TableList{tables: listed}}
+    end)
+
+    stub(Projects, :cloudresourcemanager_projects_test_iam_permissions, fn conn,
+                                                                           project,
+                                                                           [body: body] ->
+      assert body.permissions == @project_permissions
+      send(pid, {:project_permissions, token(conn), project})
+      {:ok, %Model.TestIamPermissionsResponse{permissions: project_permissions.(token(conn))}}
     end)
 
     stub(Tables, :bigquery_tables_test_iam_permissions, fn conn, resource, [body: body] ->
-      assert body.permissions == @permissions
-      send(pid, {:test_permissions, token(conn), resource})
-      {:ok, %TestIamPermissionsResponse{permissions: granted_fun.(token(conn))}}
+      assert body.permissions == @table_permissions
+      send(pid, {:table_permissions, token(conn), resource})
+      {:ok, %TestIamPermissionsResponse{permissions: table_permissions.(token(conn))}}
     end)
+  end
+
+  defp table(table_id, type \\ "TABLE") do
+    %TableListTables{type: type, tableReference: %TableReference{tableId: table_id}}
+  end
+
+  defp with_reference(%TableListTables{tableReference: ref} = table, project, dataset_id) do
+    %{table | tableReference: %{ref | projectId: project, datasetId: dataset_id}}
   end
 
   defp token(%Tesla.Client{pre: pre}) do
