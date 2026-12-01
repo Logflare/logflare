@@ -92,6 +92,84 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     end
   end
 
+  test "moving an endpoint retires its latest caches without touching historical caches" do
+    user = insert(:user)
+    first = insert(:backend, type: :clickhouse, user: user)
+    second = insert(:backend, type: :clickhouse, user: user)
+
+    endpoint =
+      insert(:endpoint,
+        user: user,
+        backend: first,
+        language: :ch_sql,
+        query: "SELECT 1 AS n",
+        cache_duration_seconds: 60,
+        proactive_requerying_seconds: 0
+      )
+
+    insert(:endpoint_version, endpoint: endpoint, version_number: 1)
+    assert {:ok, historical} = Endpoints.get_endpoint_query_at_version(endpoint, 1)
+
+    expect(ClickHouseAdaptor, :execute_query, 5, fn backend, _, _ ->
+      {:ok, QueryResult.new([%{"backend_id" => backend.id}], %{total_bytes_processed: 0})}
+    end)
+
+    first_id = first.id
+    second_id = second.id
+    quarantine = [read_cluster: "quarantine"]
+
+    for opts <- [[], quarantine] do
+      assert {:ok, %{rows: [%{"backend_id" => ^first_id}]}} =
+               Endpoints.run_cached_query(endpoint, %{}, opts)
+    end
+
+    assert {:ok, %{rows: [%{"backend_id" => ^first_id}]}} =
+             Endpoints.run_cached_query(historical, %{}, quarantine)
+
+    assert [historical_cache] = Resolver.list_caches(historical)
+    assert {:ok, updated} = Endpoints.update_query(user, endpoint, %{backend_id: second_id}, user)
+    assert updated.backend_id == second_id
+    assert [] = Resolver.list_caches(updated)
+
+    for opts <- [[], quarantine] do
+      assert {:ok, %{rows: [%{"backend_id" => ^second_id}]}} =
+               Endpoints.run_cached_query(updated, %{}, opts)
+    end
+
+    assert {:ok, %{rows: [%{"backend_id" => ^first_id}]}} =
+             Endpoints.run_cached_query(historical, %{}, quarantine)
+
+    assert [^historical_cache] = Resolver.list_caches(historical)
+  end
+
+  test "quarantine uses distinct cache keys when implicit ClickHouse backend selection changes" do
+    user = insert(:user)
+    first = insert(:backend, type: :clickhouse, user: user)
+    second = insert(:backend, type: :clickhouse, user: user)
+
+    endpoint =
+      insert(:endpoint,
+        user: user,
+        backend_id: nil,
+        language: :ch_sql,
+        query: "SELECT 1 AS n",
+        cache_duration_seconds: 60,
+        proactive_requerying_seconds: 0
+      )
+
+    expect(ClickHouseAdaptor, :execute_query, 2, fn backend, _, _ ->
+      {:ok, QueryResult.new([%{"backend_id" => backend.id}], %{total_bytes_processed: 0})}
+    end)
+
+    for backend <- [first, second, second] do
+      stub(QueryContext, :list_backends, fn _user_id -> [backend] end)
+      backend_id = backend.id
+
+      assert {:ok, %{rows: [%{"backend_id" => ^backend_id}]}} =
+               Endpoints.run_cached_query(endpoint, %{}, read_cluster: "quarantine")
+    end
+  end
+
   test "a version carries the type of its own backend, not the latest backend" do
     user = insert(:user)
     backend = insert(:backend, user: user, type: :bigquery)
