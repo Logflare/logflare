@@ -27,6 +27,8 @@ defmodule LogflareWeb.UserController do
     bigquery_processed_bytes_limit
     bigquery_enable_managed_service_accounts
     bigquery_additional_projects
+    bigquery_manage_access
+    bigquery_managed_service_accounts
   )a
 
   tags(["management"])
@@ -106,7 +108,11 @@ defmodule LogflareWeb.UserController do
         iam_projects_changed =
           updated_user.bigquery_additional_projects != user.bigquery_additional_projects
 
-        if updated_user.bigquery_enable_managed_service_accounts or iam_projects_changed do
+        manage_access_changed =
+          updated_user.bigquery_manage_access != user.bigquery_manage_access
+
+        if updated_user.bigquery_enable_managed_service_accounts or iam_projects_changed or
+             manage_access_changed do
           # update iam policy for primary and additional projects
           BigQueryAdaptor.update_iam_policy(updated_user)
         end
