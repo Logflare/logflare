@@ -2221,8 +2221,7 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       ref = :telemetry_test.attach_event_handlers(self(), [event])
       on_exit(fn -> :telemetry.detach(ref) end)
 
-      :ok =
-        GenerationJanitor.do_rotate(%{max_age_ms: :timer.minutes(2), interval: 0}, [queues_key])
+      :ok = GenerationJanitor.do_rotate(%{max_age_ms: :timer.minutes(2)}, [queues_key])
 
       # pruned outright, not just aged out — nothing left references this key
       assert_receive {^event, ^ref, %{generations: 1}, %{queues_key: ^queues_key}}

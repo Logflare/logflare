@@ -53,6 +53,8 @@ defmodule Logflare.Backends.IngestEventQueue.GenerationJanitor do
   """
   use GenServer
 
+  require Logger
+
   alias Logflare.Backends.IngestEventQueue
 
   @default_interval :timer.seconds(120)

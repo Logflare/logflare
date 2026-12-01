@@ -1,6 +1,7 @@
 defmodule Logflare.OpenTelemetryTest do
   use Logflare.DataCase, async: false
 
+  require OpenTelemetry.Tracer
   require Record
 
   use ExUnitProperties

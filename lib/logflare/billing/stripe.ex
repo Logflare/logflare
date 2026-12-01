@@ -215,7 +215,7 @@ defmodule Logflare.Billing.Stripe do
   end
 
   def list_payment_methods(id) do
-    Stripe.PaymentMethod.list(%{customer: id, type: :card})
+    Stripe.PaymentMethod.list(%{customer: id, type: "card"})
   end
 
   def delete_subscription(id) do
