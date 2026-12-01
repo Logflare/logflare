@@ -85,6 +85,49 @@ defmodule Logflare.EnrichmentRulesTest do
     end
   end
 
+  describe "replace_for_source/2" do
+    test "locks the source row before replacing its rules", %{source: source} do
+      ref = make_ref()
+      parent = self()
+
+      :telemetry.attach(
+        "lock-#{inspect(ref)}",
+        [:logflare, :repo, :query],
+        fn _event, _measurements, %{query: query}, _config -> send(parent, {ref, query}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach("lock-#{inspect(ref)}") end)
+
+      rule = %{
+        "conditions" => [%{"path" => "a", "predicate" => "exists"}],
+        "set_fields" => %{"b" => 1}
+      }
+
+      assert {:ok, [_rule]} = EnrichmentRules.replace_for_source(source, [rule])
+
+      queries = collect_queries(ref)
+      lock = Enum.find_index(queries, &(&1 =~ ~r/FROM "sources".*FOR UPDATE/s))
+      delete = Enum.find_index(queries, &(&1 =~ ~r/^DELETE FROM "enrichment_rules"/))
+
+      assert lock != nil
+      assert delete != nil
+      assert lock < delete
+    end
+
+    test "leaves exactly the submitted list", %{source: source} do
+      insert(:enrichment_rule, source: source)
+
+      rule = %{
+        "conditions" => [%{"path" => "a", "predicate" => "exists"}],
+        "set_fields" => %{"b" => 1}
+      }
+
+      assert {:ok, [_rule]} = EnrichmentRules.replace_for_source(source, [rule])
+      assert [%{set_fields: %{"b" => 1}}] = EnrichmentRules.list_by_source_id(source.id)
+    end
+  end
+
   describe "validate_params/1" do
     test "rejects a rule that is not an object instead of raising" do
       for params <- [["not a rule"], [nil], [1]] do
@@ -177,7 +220,40 @@ defmodule Logflare.EnrichmentRulesTest do
     end
   end
 
+  describe "cache refills" do
+    setup :set_mimic_global
+
+    test "read the primary, so a lagging replica can't cache the old rules", %{source: source} do
+      insert(:enrichment_rule, source: source)
+      stub(Logflare.Repo, :apply_with_replica, fn _module, _fun, _args -> nil end)
+
+      assert [%{body: %{"enriched" => true}}] =
+               EnrichmentRules.apply_rules(
+                 [build(:log_event, source: source, message: "testing")],
+                 source
+               )
+    end
+  end
+
   describe "apply_rules/2" do
+    test "sees the cleaned ingest body, where a field sent empty is missing", %{source: source} do
+      for {path, predicate} <- [{"note", "is_empty"}, {"tags", "not_exists"}] do
+        insert(:enrichment_rule,
+          source: source,
+          conditions: [%{"path" => path, "predicate" => predicate}],
+          set_fields: %{"matched_#{path}_#{predicate}" => true}
+        )
+      end
+
+      event =
+        LogEvent.make(%{"event_message" => "x", "note" => "", "tags" => []}, %{source: source})
+
+      [enriched] = EnrichmentRules.apply_rules([event], source)
+
+      refute Map.has_key?(enriched.body, "matched_note_is_empty")
+      assert enriched.body["matched_tags_not_exists"] == true
+    end
+
     test "leaves events unchanged when the source has no rules", %{source: source} do
       events = [build(:log_event, source: source, message: "testing")]
 
@@ -440,6 +516,14 @@ defmodule Logflare.EnrichmentRulesTest do
       assert {:ok, 1} = Backends.dispatch_from_spool([record], source)
       assert [queued] = Backends.list_recent_logs_local(source)
       assert queued.body["alert"] == true
+    end
+  end
+
+  defp collect_queries(ref, acc \\ []) do
+    receive do
+      {^ref, query} -> collect_queries(ref, [query | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 end

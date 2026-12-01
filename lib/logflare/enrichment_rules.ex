@@ -59,12 +59,14 @@ defmodule Logflare.EnrichmentRules do
   def create(%Source{} = source, params), do: params |> rule_changeset(source.id) |> Repo.insert()
 
   @doc """
-  Replaces all of a source's rules with `rules_params`, in order, in one transaction.
+  Replaces all of a source's rules with `rules_params`, in order, in one transaction. The source
+  row is locked first, so concurrent replacements for the same source run one after another.
   """
   @spec replace_for_source(Source.t(), [map()]) ::
           {:ok, [EnrichmentRule.t()]} | {:error, Ecto.Changeset.t()}
   def replace_for_source(%Source{} = source, rules_params) when is_list(rules_params) do
     Repo.transaction(fn ->
+      lock_source!(source.id)
       Repo.delete_all(from(r in EnrichmentRule, where: r.source_id == ^source.id))
 
       Enum.map(rules_params, &create_or_rollback(source, &1))
@@ -72,6 +74,10 @@ defmodule Logflare.EnrichmentRules do
   end
 
   def replace_for_source(%Source{}, _rules_params), do: {:error, not_a_list_changeset()}
+
+  @spec lock_source!(integer()) :: integer()
+  defp lock_source!(source_id),
+    do: Repo.one!(from(s in Source, where: s.id == ^source_id, lock: "FOR UPDATE", select: s.id))
 
   defp create_or_rollback(source, params) do
     case create(source, params) do
@@ -165,9 +171,18 @@ defmodule Logflare.EnrichmentRules do
     end
   end
 
+  @doc """
+  Whether a stored rule still validates and compiles. Ingest skips rules that don't.
+  """
+  @spec valid?(EnrichmentRule.t()) :: boolean()
+  def valid?(%EnrichmentRule{} = rule), do: stored_rule_changeset(rule).valid?
+
+  @spec stored_rule_changeset(EnrichmentRule.t()) :: Ecto.Changeset.t()
+  defp stored_rule_changeset(rule), do: rule |> to_params() |> rule_changeset(rule.source_id)
+
   @spec valid_stored_rule?(EnrichmentRule.t()) :: boolean()
   defp valid_stored_rule?(%EnrichmentRule{} = rule) do
-    changeset = rule |> to_params() |> rule_changeset(rule.source_id)
+    changeset = stored_rule_changeset(rule)
 
     if not changeset.valid? do
       Logger.error(
