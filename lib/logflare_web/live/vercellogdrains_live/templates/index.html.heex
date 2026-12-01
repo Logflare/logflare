@@ -26,7 +26,7 @@
   <%= if @selected_auth.installation_id do %>
     <div class="sub-form">
       {section_header("Manage Installation")}
-      <.form :let={a} for={:fields} action="#" phx-change="select_auth">
+      <.form :let={a} for={:fields} id="vercel-select-auth" action="#" phx-change="select_auth">
         {label(a, :select_an_installation, class: "label-padding")}
         {select(a, :installation, Enum.map(@auths, &{"Installed on #{&1.inserted_at}", &1.id}), selected: @selected_auth.id, class: "form-control form-control-margin")}
         {link("Delete installation", to: "#", class: "btn btn-danger form-button mt-4", phx_click: "delete_auth", phx_value_id: @selected_auth.id, phx_disable_with: "Deleting...")}<br />
@@ -64,7 +64,7 @@
 
     <div class="sub-form">
       {section_header("Create a Log Drain")}
-      <.form :let={f} for={:fields} action="#" phx-change="validate" phx-submit="create_drain">
+      <.form :let={f} for={:fields} id="vercel-create-drain" action="#" phx-change="validate" phx-submit="create_drain">
         {label(f, :name, class: "label-padding")}
         {text_input(f, :name, class: "form-control form-control-margin", value: "My log drain")}
         {error_tag(f, :name)}
