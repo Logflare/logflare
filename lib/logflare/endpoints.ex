@@ -54,8 +54,6 @@ defmodule Logflare.Endpoints do
               | Cache.policy_error()}
 
   @typep query_route :: {:ok, Backend.t(), ReadClusterOverrides.match_result()} | {:error, term()}
-  @typep result_cache_route ::
-           {integer(), String.t(), boolean()} | {:quarantine, integer(), boolean()} | nil
 
   @typep cache_error :: %{required(String.t()) => term()}
   @typep cached_query_return :: run_query_return() | {:error, cache_error()}
@@ -643,9 +641,8 @@ defmodule Logflare.Endpoints do
        when is_map(meta) do
     snapshot = Map.get(meta, "endpoint_snapshot", %{})
 
-    %EndpointQuery{}
-    |> Ecto.Changeset.cast(snapshot, EndpointQuery.version_snapshot_fields())
-    |> Ecto.Changeset.apply_changes()
+    snapshot
+    |> EndpointQuery.from_version_snapshot()
     |> Map.merge(%{
       id: endpoint.id,
       user_id: endpoint.user_id,
@@ -995,8 +992,8 @@ defmodule Logflare.Endpoints do
           error
 
         route ->
-          opts = Keyword.put(opts, :result_cache_route, result_cache_route(route, query, opts))
-          query_results_cache(query, params, opts, attempts)
+          cache_route = result_cache_route(route, query, opts)
+          query_results_cache(query, params, opts, cache_route, attempts)
       end
     else
       false -> run_query(query, params, opts)
@@ -1039,16 +1036,17 @@ defmodule Logflare.Endpoints do
   end
 
   @spec result_cache_route(query_route() | :not_clickhouse, EndpointQuery.t(), keyword()) ::
-          result_cache_route()
+          ResultsCache.route()
   defp result_cache_route({:ok, %Backend{id: id}, {label, _index}}, query, opts),
-    do: {id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}
+    do: {:routed, id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}
 
   defp result_cache_route({:ok, %Backend{type: :clickhouse, id: id}, nil}, query, opts) do
     if opts[:read_cluster] == "quarantine",
-      do: {:quarantine, id, Keyword.get(opts, :redact_pii, query.redact_pii)}
+      do: {:quarantine, id, "quarantine", Keyword.get(opts, :redact_pii, query.redact_pii)},
+      else: :legacy
   end
 
-  defp result_cache_route(_route, _query, _opts), do: nil
+  defp result_cache_route(_route, _query, _opts), do: :legacy
 
   @spec cache_replaced_error() :: {:error, cache_error()}
   defp cache_replaced_error do
@@ -1061,18 +1059,24 @@ defmodule Logflare.Endpoints do
      }}
   end
 
-  @spec query_results_cache(EndpointQuery.t(), map(), keyword(), pos_integer()) ::
+  @spec query_results_cache(
+          EndpointQuery.t(),
+          map(),
+          keyword(),
+          ResultsCache.route(),
+          pos_integer()
+        ) ::
           cached_query_return()
-  defp query_results_cache(query, params, opts, attempts) do
-    case Resolver.resolve(query, params, opts) do
+  defp query_results_cache(query, params, opts, cache_route, attempts) do
+    case Resolver.resolve(query, params, Keyword.put(opts, :result_cache_route, cache_route)) do
       {:error, :cache_replaced} ->
         cache_replaced_error()
 
       pid when is_pid(pid) ->
         requested_class =
-          case opts[:result_cache_route] do
-            {id, label, _redact_pii} when is_integer(id) -> label
-            _route -> opts[:read_cluster]
+          case cache_route do
+            {_namespace, _id, label, _redact_pii} -> label
+            :legacy -> opts[:read_cluster]
           end
 
         snapshot = cache_route_snapshot(query)
@@ -1400,8 +1404,10 @@ defmodule Logflare.Endpoints do
        )
        when sql_language in @valid_sql_languages and is_binary(transformed_query) and
               is_list(declared_params) and is_map(input_params) and is_list(opts) do
+    {cache_execution_route, opts} = Keyword.pop(opts, :cache_execution_route)
+
     with {:ok, %Backend{} = backend, override} = route <- query_route(endpoint_query, opts),
-         :ok <- allow_cache_execution(route, endpoint_query, opts),
+         :ok <- allow_cache_execution(cache_execution_route, route, endpoint_query, opts),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
          {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params) do
       # let the adaptor transform the query if needed
@@ -1446,26 +1452,30 @@ defmodule Logflare.Endpoints do
     end
   end
 
-  @spec allow_cache_execution(query_route(), EndpointQuery.t(), keyword()) ::
-          :ok | {:error, {:stale_route, route_snapshot()}}
-  defp allow_cache_execution(route, query, opts) do
-    case Keyword.fetch(opts, :result_cache_route) do
-      {:ok, expected_route} ->
-        if expected_route == result_cache_route(route, query, opts) and
-             cache_labels_current?(route, query, opts),
-           do: :ok,
-           else: {:error, {:stale_route, cache_route_snapshot(query)}}
+  @spec allow_cache_execution(
+          ResultsCache.execution_route() | nil,
+          query_route(),
+          EndpointQuery.t(),
+          keyword()
+        ) :: :ok | {:error, {:stale_route, route_snapshot()}}
+  defp allow_cache_execution(nil, _route, _query, _opts), do: :ok
 
-      :error ->
-        :ok
-    end
+  defp allow_cache_execution({expected_route, label_definition}, route, query, opts) do
+    if expected_route == result_cache_route(route, query, opts) and
+         cache_labels_current?(route, query, label_definition),
+       do: :ok,
+       else: {:error, {:stale_route, cache_route_snapshot(query)}}
   end
 
-  @spec cache_labels_current?(query_route(), EndpointQuery.t(), keyword()) :: boolean()
-  defp cache_labels_current?({:ok, %Backend{type: :clickhouse}, _override}, query, opts),
-    do: Keyword.get(opts, :result_cache_label_definition, query.labels) == query.labels
+  @spec cache_labels_current?(query_route(), EndpointQuery.t(), String.t() | nil) :: boolean()
+  defp cache_labels_current?(
+         {:ok, %Backend{type: :clickhouse}, _override},
+         query,
+         label_definition
+       ),
+       do: label_definition == query.labels
 
-  defp cache_labels_current?(_route, _query, _opts), do: true
+  defp cache_labels_current?(_route, _query, _label_definition), do: true
 
   @spec cache_route_snapshot(EndpointQuery.t()) :: route_snapshot()
   defp cache_route_snapshot(%EndpointQuery{} = query),
