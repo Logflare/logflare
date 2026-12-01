@@ -219,7 +219,7 @@ defmodule LogflareWeb.AlertsLiveTest do
       |> element("button", "Remove backend")
       |> render_click() =~ "Backend removed successfully"
 
-      refute has_element?(view, backend.name)
+      refute has_element?(view, "*", backend.name)
     end
 
     test "saves new alert_query", %{conn: conn, user: user} do

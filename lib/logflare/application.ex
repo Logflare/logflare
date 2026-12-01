@@ -14,6 +14,7 @@ defmodule Logflare.Application do
   alias Logflare.ContextCache
   alias Logflare.IngressGate
   alias Logflare.IngressGate.Sweeper
+  alias Logflare.JsonLogHandler
   alias Logflare.Logs
   alias Logflare.NaturalLanguageLql.AnthropicClient
   alias Logflare.Shutdown
@@ -36,6 +37,7 @@ defmodule Logflare.Application do
 
     set_global_logger_metadata()
     start_user_log_interceptor()
+    :ok = JsonLogHandler.add()
     add_logger_backends()
     warn_if_stripe_webhook_secret_unset()
     warn_if_anthropic_api_key_unset()

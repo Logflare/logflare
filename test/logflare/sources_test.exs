@@ -250,6 +250,73 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "create_source_with/3" do
+    setup do
+      insert(:plan, name: "Free")
+      %{user: insert(:user)}
+    end
+
+    test "runs the callback on the new source inside the insert's transaction", %{user: user} do
+      name = TestUtils.random_string()
+
+      assert {:ok, %Source{name: ^name} = source} =
+               Sources.create_source_with(%{name: name}, user, fn source ->
+                 assert Repo.in_transaction?()
+                 {:ok, source.id}
+               end)
+
+      assert Sources.get(source.id)
+      assert SourceSchemas.get_source_schema_by(source_id: source.id)
+    end
+
+    test "rolls back the insert and skips the schema and start when the callback fails", %{
+      user: user
+    } do
+      reject(Logflare.Sources.Source.Supervisor, :start_source, 1)
+      name = TestUtils.random_string()
+
+      assert {:error, :rules_failed} =
+               Sources.create_source_with(%{name: name}, user, fn _source ->
+                 {:error, :rules_failed}
+               end)
+
+      refute Repo.get_by(Source, name: name)
+    end
+  end
+
+  describe "update_source_by_user_with/3" do
+    setup do
+      insert(:plan, name: "Free", limit_source_ttl: :timer.hours(24) * 20)
+      user = insert(:user)
+      %{source: insert(:source, user: user, description: "before")}
+    end
+
+    test "commits the update and the callback's writes together", %{source: source} do
+      assert {:ok, %Source{description: "after"}} =
+               Sources.update_source_by_user_with(source, %{"description" => "after"}, fn s ->
+                 assert Repo.in_transaction?()
+                 {:ok, s}
+               end)
+
+      assert Sources.get(source.id).description == "after"
+    end
+
+    test "rolls back the update and skips BigQuery patches when the callback fails", %{
+      source: source
+    } do
+      reject(BigQuery, :patch_table_ttl, 4)
+
+      assert {:error, :rules_failed} =
+               Sources.update_source_by_user_with(
+                 source,
+                 %{"description" => "after", "retention_days" => 12},
+                 fn _source -> {:error, :rules_failed} end
+               )
+
+      assert Sources.get(source.id).description == "before"
+    end
+  end
+
   describe "delete_source/1" do
     setup do
       user = insert(:user)

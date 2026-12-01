@@ -91,11 +91,6 @@ config :logger, :default_handler,
     flush_qlen: 20_000
   }
 
-config :logger_json, :backend,
-  metadata: :all,
-  json_encoder: Jason,
-  formatter: LoggerJSON.Formatters.GoogleCloudLogger
-
 config :ueberauth, Ueberauth,
   providers: [
     github: {Ueberauth.Strategy.Github, [default_scope: "user:email"]},
@@ -150,7 +145,9 @@ config :swoosh, local: true
 config :tesla,
   # TODO: `use Tesla.Builder` and `use Tesla` are soft-deprecated. It will be removed in future major version in favor of Runtime Configuration instead. See https://github.com/elixir-tesla/tesla/discussions/732 to learn more.
   disable_deprecated_builder_warning: true,
-  adapter: {Tesla.Adapter.Finch, name: Logflare.FinchDefault, receive_timeout: 60_000}
+  adapter:
+    {Tesla.Adapter.Finch,
+     name: Logflare.FinchDefault, receive_timeout: 60_000, request_timeout: 60_000}
 
 # Per-module adapter overrides for the spool producer/consumer's GCS + Pub/Sub
 # clients — a global `config :tesla, :adapter` change does NOT affect these,
@@ -159,22 +156,19 @@ config :tesla,
 # Logflare.FinchSpool pool (see Logflare.Networking.pools/0) instead of sharing
 # FinchDefault's small, unconfigured :default bucket with everything else.
 config :tesla, GoogleApi.Storage.V1.Connection,
-  adapter: {Tesla.Adapter.Finch, name: Logflare.FinchSpool, receive_timeout: 60_000}
+  adapter:
+    {Tesla.Adapter.Finch,
+     name: Logflare.FinchSpool, receive_timeout: 60_000, request_timeout: 60_000}
 
 config :tesla, GoogleApi.PubSub.V1.Connection,
-  adapter: {Tesla.Adapter.Finch, name: Logflare.FinchSpool, receive_timeout: 60_000}
+  adapter:
+    {Tesla.Adapter.Finch,
+     name: Logflare.FinchSpool, receive_timeout: 60_000, request_timeout: 60_000}
 
 # oauth2 builds its own Tesla client and defaults to
 # Tesla.Adapter.Httpc, ignoring the global `config :tesla, :adapter`, so
 # point it at the same Finch pool as the rest of the app.
 config :oauth2, adapter: {Tesla.Adapter.Finch, name: Logflare.FinchDefault}
-
-config :number,
-  delimit: [
-    precision: 0,
-    delimiter: ",",
-    separator: "."
-  ]
 
 config :logflare, Logflare.ContextCache.CacheBuster,
   replication_slot: :temporary,

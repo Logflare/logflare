@@ -94,7 +94,7 @@ jobs:
           done
 
       - name: Bootstrap pglogical extension, nodes, replication set, subscription
-        run: mix run test/support/pglogical/bootstrap.exs
+        run: mix run --no-start test/support/pglogical/bootstrap.exs
 
       - name: Create and migrate the primary application database
         run: epmd -daemon; mix do ecto.create --quiet + ecto.migrate --quiet
