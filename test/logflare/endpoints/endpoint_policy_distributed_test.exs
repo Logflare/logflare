@@ -241,7 +241,7 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
                  ])
 
         expect(QueryContext, :get_backend, 2, fn _id -> old_backend end)
-        old_route = {backend.id, "quarantine", endpoint.redact_pii}
+        old_route = {:routed, backend.id, "quarantine", endpoint.redact_pii}
 
         expect(Resolver, :resolve, 2, fn _endpoint, %{}, opts ->
           assert opts[:result_cache_route] == old_route

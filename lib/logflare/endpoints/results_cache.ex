@@ -20,6 +20,8 @@ defmodule Logflare.Endpoints.ResultsCache do
             waiting_callers: [],
             params: %{},
             opts: [],
+            route: :legacy,
+            label_definition: nil,
             cached_result: nil,
             cache_name: nil,
             draining?: false,
@@ -30,6 +32,9 @@ defmodule Logflare.Endpoints.ResultsCache do
             endpoint_version_number: nil,
             parsed_labels: %{}
 
+  @type route :: :legacy | {:quarantine | :routed, pos_integer(), String.t(), boolean()}
+  @type execution_route :: {route(), String.t() | nil}
+
   @type t :: %__MODULE__{
           endpoint_query_id: integer(),
           endpoint_query_token: String.t(),
@@ -37,7 +42,9 @@ defmodule Logflare.Endpoints.ResultsCache do
           query_tasks: list(%Task{}),
           waiting_callers: [GenServer.from()],
           params: map(),
-          opts: list(),
+          opts: keyword(),
+          route: route(),
+          label_definition: String.t() | nil,
           cached_result: map() | nil,
           cache_name: tuple(),
           draining?: boolean(),
@@ -134,12 +141,17 @@ defmodule Logflare.Endpoints.ResultsCache do
         do: nil,
         else: schedule_refresh(query.proactive_requerying_seconds)
 
+    {route_opt, opts} = Keyword.pop(opts, :result_cache_route)
+    route = normalize_route(route_opt)
+
     opts =
-      case opts[:result_cache_route] do
-        {:quarantine, _backend_id, redact_pii} -> Keyword.put(opts, :redact_pii, redact_pii)
-        _route -> opts
+      case route do
+        {:quarantine, _backend_id, _label, redact_pii} ->
+          Keyword.put(opts, :redact_pii, redact_pii)
+
+        _route ->
+          opts
       end
-      |> Keyword.put(:result_cache_label_definition, query.labels)
 
     state =
       %__MODULE__{
@@ -149,6 +161,8 @@ defmodule Logflare.Endpoints.ResultsCache do
         endpoint_version_number: query.version_number,
         params: params,
         opts: opts,
+        route: route,
+        label_definition: query.labels,
         shutdown_timer: shutdown_timer,
         refresh_timer: refresh_timer,
         parsed_labels: query.parsed_labels
@@ -316,10 +330,10 @@ defmodule Logflare.Endpoints.ResultsCache do
     with %EndpointQuery{} = query <- endpoint_query(state) do
       query = Map.put(query, :parsed_labels, state.parsed_labels)
 
-      Logflare.Endpoints.run_query(
+      Endpoints.run_query(
         query,
         state.params,
-        Keyword.put_new(state.opts, :result_cache_route, nil)
+        Keyword.put(state.opts, :cache_execution_route, {state.route, state.label_definition})
       )
       |> Utils.append_to_tuple(query)
     else
@@ -348,23 +362,28 @@ defmodule Logflare.Endpoints.ResultsCache do
   def name(%EndpointQuery{} = query, params, opts \\ []) do
     {query_id, version_key} = endpoint_cache_key(query)
     scope = endpoints_part(query_id, version_key, params)
-    key = result_key(query_id, version_key, params, opts)
+    key = result_key(query_id, version_key, params, normalize_route(opts[:result_cache_route]))
     {:via, :syn, {scope, key}}
   end
 
-  @spec result_key(integer(), tuple(), map(), keyword()) :: tuple()
-  defp result_key(query_id, version_key, params, opts) do
-    case opts[:result_cache_route] do
-      {:quarantine, _backend_id, _redact_pii} = route ->
-        {query_id, version_key, params_digest(params), route}
+  @spec normalize_route(term()) :: route()
+  defp normalize_route(nil), do: :legacy
 
-      {_backend_id, _label, _redact_pii} = route ->
-        {query_id, version_key, params_digest(params), {:routed, route}}
+  defp normalize_route({:quarantine, id, redact_pii}),
+    do: {:quarantine, id, "quarantine", redact_pii}
 
-      nil ->
-        {query_id, version_key, :erlang.phash2(params)}
-    end
-  end
+  defp normalize_route({id, label, redact_pii}), do: {:routed, id, label, redact_pii}
+  defp normalize_route(route), do: route
+
+  @spec result_key(integer(), tuple(), map(), route()) :: tuple()
+  defp result_key(query_id, version_key, params, :legacy),
+    do: {query_id, version_key, :erlang.phash2(params)}
+
+  defp result_key(query_id, version_key, params, {:quarantine, id, _label, redact_pii}),
+    do: {query_id, version_key, params_digest(params), {:quarantine, id, redact_pii}}
+
+  defp result_key(query_id, version_key, params, {:routed, id, label, redact_pii}),
+    do: {query_id, version_key, params_digest(params), {:routed, {id, label, redact_pii}}}
 
   @spec params_digest(map()) :: binary()
   defp params_digest(params),
