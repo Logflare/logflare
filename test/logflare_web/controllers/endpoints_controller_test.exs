@@ -138,6 +138,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
              } = json_response(conn, 200)
     end
 
+    @tag capture_log: true
     test "GET query", %{conn: init_conn, user: user} do
       endpoint = insert(:endpoint, user: user, enable_auth: false)
       pid = self()

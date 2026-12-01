@@ -703,4 +703,17 @@ defmodule Logflare.TestUtils do
   def reset_associations(%schema{} = struct) do
     Ecto.reset_fields(struct, schema.__schema__(:associations))
   end
+
+  def ignore_backend_query_error(
+        %{
+          level: :error,
+          msg: {:string, "Backend query error"},
+          meta: %{backend_id: backend_id, error_kind: :backend_error, error_string: error_string}
+        },
+        {backend_id, expected}
+      ) do
+    if String.contains?(error_string, expected), do: :stop, else: :ignore
+  end
+
+  def ignore_backend_query_error(_event, _expected), do: :ignore
 end

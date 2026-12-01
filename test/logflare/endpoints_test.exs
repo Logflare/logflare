@@ -371,10 +371,12 @@ defmodule Logflare.EndpointsTest do
         "max_rows_to_read" => 1
       })
 
-    assert {:error, %QueryError{} = error} =
-             Endpoints.run_query(endpoint, %{"sql" => "SELECT count() FROM src"})
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert {:error, %QueryError{} = error} =
+               Endpoints.run_query(endpoint, %{"sql" => "SELECT count() FROM src"})
 
-    assert inspect(error.raw_error) =~ "max_rows_to_read"
+      assert inspect(error.raw_error) =~ "max_rows_to_read"
+    end)
   end
 
   test "get_mapped_query_by_token/1 transforms renamed source names correctly" do

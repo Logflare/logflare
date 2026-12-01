@@ -110,6 +110,7 @@ defmodule Logflare.Endpoints.ResultsCacheConcurrencyTest do
     assert_receive {:DOWN, ^monitor, :process, ^cache, :normal}
   end
 
+  @tag capture_log: true
   test "task failures give waiting callers a controlled error", %{cache: cache} do
     monitor = Process.monitor(cache)
     expect(ClickHouseAdaptor, :execute_query, fn _, _, _ -> raise "query task failed" end)

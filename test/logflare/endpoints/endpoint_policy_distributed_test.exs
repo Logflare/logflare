@@ -145,14 +145,30 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
 
     assert stale.enforced_clickhouse_settings == %{"max_rows_to_read" => 100}
 
-    assert {:error, %QueryError{} = error} =
-             :erpc.call(peer_node, Endpoints, :run_cached_query, [endpoint])
+    # The retry can execute its replacement query on the peer too.
+    filter = {&TestUtils.ignore_backend_query_error/2, {backend.id, "max_rows_to_read"}}
 
-    assert inspect(error.raw_error) =~ "max_rows_to_read"
+    :ok =
+      :erpc.call(peer_node, :logger, :add_primary_filter, [
+        :expected_endpoint_policy_error,
+        filter
+      ])
 
-    expect(Endpoints.Resolver, :resolve, fn _, _, _ -> cache end)
-    assert {:error, %QueryError{} = retried_error} = Endpoints.run_cached_query(endpoint)
-    assert inspect(retried_error.raw_error) =~ "max_rows_to_read"
+    try do
+      assert {:error, %QueryError{} = error} =
+               :erpc.call(peer_node, Endpoints, :run_cached_query, [endpoint])
+
+      assert inspect(error.raw_error) =~ "max_rows_to_read"
+
+      expect(Endpoints.Resolver, :resolve, fn _, _, _ -> cache end)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, %QueryError{} = retried_error} = Endpoints.run_cached_query(endpoint)
+        assert inspect(retried_error.raw_error) =~ "max_rows_to_read"
+      end)
+    after
+      :erpc.call(peer_node, :logger, :remove_primary_filter, [:expected_endpoint_policy_error])
+    end
 
     refute cache in :erpc.call(peer_node, Endpoints.Resolver, :list_caches, [
              endpoint,
