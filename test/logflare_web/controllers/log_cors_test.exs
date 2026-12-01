@@ -132,6 +132,22 @@ defmodule LogflareWeb.LogCorsTest do
       assert response(conn, 204)
     end
 
+    for content_type <- ["application/bert", "application/json", "application/x-ndjson"] do
+      test "does not parse the body of a credential-less preflight sent as #{content_type}", %{
+        conn: conn
+      } do
+        conn =
+          conn
+          |> put_req_header("content-type", unquote(content_type))
+          |> put_req_header("origin", "https://app.example.com")
+          |> put_req_header("access-control-request-method", "POST")
+          |> preflight("/api/logs", "not a valid #{unquote(content_type)} body")
+
+        assert response(conn, 204)
+        assert conn.body_params == %{}
+      end
+    end
+
     test "does not answer a credential-less OPTIONS on a route without an OPTIONS route", %{
       conn: conn
     } do
@@ -145,5 +161,6 @@ defmodule LogflareWeb.LogCorsTest do
     end
   end
 
-  defp preflight(conn, path), do: Phoenix.ConnTest.dispatch(conn, @endpoint, :options, path)
+  defp preflight(conn, path, body \\ nil),
+    do: Phoenix.ConnTest.dispatch(conn, @endpoint, :options, path, body)
 end
