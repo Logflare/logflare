@@ -544,6 +544,55 @@ defmodule Logflare.BigQuery.PipelineTest do
       refute Map.has_key?(metadata, "__LF_MONITORING_EXCLUDE_BYTES")
     end
 
+    test "handle_batch treats nested label paths through non-map values as missing", %{
+      source: source
+    } do
+      source =
+        insert(:source,
+          user_id: source.user_id,
+          labels: "__LF_MONITORING_EXCLUDE_BYTES=m.flags.excluded,lvl=m.level"
+        )
+
+      context = bq_context(source)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 4, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      events =
+        [
+          %{"flags" => %{"excluded" => true}, "level" => "info"},
+          %{"flags" => "excluded", "level" => "info"},
+          %{"flags" => [1, 2], "level" => "info"},
+          %{"flags" => 3, "level" => "info"}
+        ]
+        |> Enum.map(&build(:log_event, source: source, metadata: &1))
+        |> Enum.map(&LogEvent.cache_sizes/1)
+
+      {messages, _tid} = setup_queue(source, events)
+      attach_ingest_handler()
+
+      assert [_ | _] = acked = Pipeline.handle_batch(:bq, messages, batch_info, context)
+      assert Enum.all?(acked, &(&1.status == :ok))
+
+      [flagged_bytes | ingested] = Enum.map(events, &LogEvent.accounted_byte_size/1)
+
+      received =
+        for _ <- events do
+          assert_receive {:ingest, measurements, metadata}
+          {measurements, metadata}
+        end
+
+      assert Enum.sort(Enum.map(received, &elem(&1, 0))) ==
+               Enum.sort([
+                 %{ingested_bytes: 0, excluded_bytes: flagged_bytes}
+                 | Enum.map(ingested, &%{ingested_bytes: &1, excluded_bytes: 0})
+               ])
+
+      assert [%{"lvl" => "info"}] = received |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+    end
+
     test "handle_batch counts every event as ingested_bytes without the exclude bytes directive",
          %{source: source} do
       source = insert(:source, user_id: source.user_id, labels: "flag=excluded_by_user_config")
