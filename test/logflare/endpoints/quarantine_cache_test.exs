@@ -7,6 +7,7 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
   alias Logflare.Endpoints
   alias Logflare.Endpoints.Cache
   alias Logflare.Endpoints.Resolver
+  alias Logflare.Endpoints.ResultsCache
   alias Logflare.QueryContext
 
   test "the ClickHouse quarantine header does not split a warm BigQuery result cache" do
@@ -121,6 +122,18 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     assert updated.backend_id == second_id
     assert [] = Resolver.list_caches(updated)
 
+    stub(Resolver, :resolve, fn query, params, opts ->
+      send(self(), {:cache_lookup, query.backend_id})
+      Mimic.call_original(Resolver, :resolve, [query, params, opts])
+    end)
+
+    assert {:error, %{"status" => "CACHE_REPLACED"}} =
+             Endpoints.run_cached_query(endpoint, %{}, quarantine)
+
+    assert_received {:cache_lookup, ^first_id}
+    refute_received {:cache_lookup, _}
+    assert [] = Resolver.list_caches(updated)
+
     for opts <- [[], quarantine] do
       assert {:ok, %{rows: [%{"backend_id" => ^second_id}]}} =
                Endpoints.run_cached_query(updated, %{}, opts)
@@ -158,6 +171,29 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
       assert {:ok, %{rows: [%{"backend_id" => ^backend_id}]}} =
                Endpoints.run_cached_query(endpoint, %{}, read_cluster: "quarantine")
     end
+  end
+
+  test "only quarantine entries use the full parameter digest" do
+    endpoint = insert(:endpoint)
+    params = %{"region" => "east", "project" => "north"}
+    opts = [result_cache_route: {:quarantine, 1, false}]
+    {id, version} = ResultsCache.endpoint_cache_key(endpoint)
+
+    assert {:via, :syn, {_scope, {^id, ^version, digest, {:quarantine, 1, false}}}} =
+             ResultsCache.name(endpoint, params, opts)
+
+    assert <<_::256>> = digest
+
+    assert ResultsCache.name(endpoint, params, opts) ==
+             ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), opts)
+
+    refute ResultsCache.name(endpoint, params, opts) ==
+             ResultsCache.name(endpoint, %{params | "region" => "west"}, opts)
+
+    assert {:via, :syn, {_scope, {^id, ^version, param_hash}}} =
+             ResultsCache.name(endpoint, params)
+
+    assert param_hash == :erlang.phash2(params)
   end
 
   test "a version carries the type of its own backend, not the latest backend" do

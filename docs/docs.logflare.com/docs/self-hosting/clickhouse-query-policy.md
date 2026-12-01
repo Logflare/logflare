@@ -75,6 +75,8 @@ Historical endpoint versions retain current endpoint-owned limits. Cached snapsh
 
 Ordinary endpoint requests share successful results across query classes. ClickHouse requests that explicitly select `quarantine` use a separate result cache. A cache hit does not execute the query. Misses and background refreshes enforce policy at execution time. A refresh retains the class from the request that originally created the cache and uses backend policy obtained through the metadata cache, subject to the consistency limitations below. Backend class-policy changes invalidate backend metadata across the cluster, but do not evict reusable successful results, restart ingesters, or tear down active read connections.
 
+If a cached query cannot safely continue after its endpoint or cache changes, the endpoint API returns HTTP `503` with code `CACHE_REPLACED`. Retry the request to load current endpoint metadata.
+
 ## Lower-only settings in endpoint SQL
 
 Endpoint queries, including test runs in the endpoint editor, can request tighter limits directly in the outer `SETTINGS` clause without permission to change administrator-enforced policy:
