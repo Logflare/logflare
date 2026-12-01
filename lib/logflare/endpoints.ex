@@ -1068,7 +1068,7 @@ defmodule Logflare.Endpoints do
         ) ::
           cached_query_return()
   defp query_results_cache(query, params, opts, cache_route, attempts) do
-    case Resolver.resolve(query, params, Keyword.put(opts, :result_cache_route, cache_route)) do
+    case Resolver.resolve(query, params, opts, cache_route) do
       {:error, :cache_replaced} ->
         cache_replaced_error()
 

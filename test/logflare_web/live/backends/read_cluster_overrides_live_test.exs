@@ -75,6 +75,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
       live_with_redirect(context.conn, ~p"/backends/#{context.backend.id}/edit")
 
     view |> element("button", "Add rule") |> render_click()
+    assert has_element?(view, "small[id$='-labels-help'] code", "endpoint_version=1")
 
     view
     |> form(

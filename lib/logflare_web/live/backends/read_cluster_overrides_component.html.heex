@@ -37,7 +37,7 @@
             <%= if is_map(row["labels"]) do %>
               These conditions cannot be edited as key=value lines. They will be saved unchanged.
             <% else %>
-              One exact key=value condition per line, using labels allowed by the endpoint.
+              One exact key=value condition per line. Use labels allowed by the endpoint, or use <code>endpoint_version=1</code> to match an explicitly selected version without adding an endpoint label.
             <% end %>
           </small>
         </div>
