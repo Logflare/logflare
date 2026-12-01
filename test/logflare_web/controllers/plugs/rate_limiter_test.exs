@@ -3,6 +3,30 @@ defmodule LogflareWeb.Plugs.RateLimiterTest do
   use LogflareWeb.ConnCase
   alias LogflareWeb.Plugs.RateLimiter
 
+  describe "OPTIONS preflight" do
+    test "passes when no user or source was identified" do
+      conn = build_conn(:options, "/logs") |> RateLimiter.call()
+
+      refute conn.halted
+    end
+
+    test "still enforces the limit when a user and source were identified" do
+      plan = insert(:plan, limit_source_rate_limit: 0)
+      user = insert(:user)
+      source = insert(:source, user_id: user.id)
+
+      conn =
+        build_conn(:options, "/logs")
+        |> assign(:user, user)
+        |> assign(:source, source)
+        |> assign(:plan, plan)
+        |> RateLimiter.call()
+
+      assert conn.halted
+      assert conn.status == 429
+    end
+  end
+
   describe "multi-source mode" do
     test "passes when all declared sources are within rate limits" do
       plan = insert(:plan, limit_rate_limit: 5)

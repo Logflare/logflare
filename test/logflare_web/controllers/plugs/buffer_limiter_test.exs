@@ -29,6 +29,25 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
     Backends.cache_local_buffer_lens(:consolidated, backend.id)
   end
 
+  test "OPTIONS preflight passes when no source was identified" do
+    conn = build_conn(:options, "/api/logs") |> BufferLimiter.call(%{})
+
+    refute conn.halted
+  end
+
+  test "OPTIONS preflight is still limited when a source was identified", %{source: source} do
+    SystemCache
+    |> stub(:memory_utilization, fn -> 0.85 end)
+
+    conn =
+      build_conn(:options, "/api/logs")
+      |> assign(:source, source)
+      |> BufferLimiter.call(%{})
+
+    assert conn.halted
+    assert conn.status == 429
+  end
+
   test "returns 429 when memory utilization is at or over 85%", %{conn: conn, source: source} do
     SystemCache
     |> stub(:memory_utilization, fn -> 0.85 end)
