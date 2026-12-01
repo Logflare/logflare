@@ -94,13 +94,15 @@ defmodule LogflareWeb.EndpointsControllerTest do
       end
     end
 
-    test "a replaced result cache returns an HTTP 503 with a retryable error code", %{
+    test "an ordinary request with a replaced result cache returns a retryable HTTP 503", %{
       conn: conn,
       user: user
     } do
       endpoint = insert(:endpoint, user: user, enable_auth: false, query: "SELECT 1")
 
-      expect(Endpoints, :run_cached_query, fn _, _, _ ->
+      expect(Endpoints, :run_cached_query, fn _, _, opts ->
+        assert is_nil(opts[:read_cluster])
+
         {:error,
          %{"status" => "CACHE_REPLACED", "message" => "Retry the request.", "code" => 503}}
       end)
@@ -109,6 +111,8 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       assert %{"code" => "CACHE_REPLACED", "error" => "Retry the request."} =
                json_response(conn, 503)
+
+      assert get_resp_header(conn, "retry-after") == ["5"]
     end
 
     test "a referenced endpoint's lower-only settings return an actionable error", %{
