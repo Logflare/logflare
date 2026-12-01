@@ -220,16 +220,17 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     params = %{"region" => "east", "project" => "north"}
     quarantine = {:quarantine, 1, false}
     {id, version} = ResultsCache.endpoint_cache_key(endpoint)
-    scope = ResultsCache.endpoints_part(id, version, params)
+    legacy_part = :erlang.phash2({id, version, params}, System.schedulers_online())
+    legacy_scope = String.to_existing_atom("endpoints_#{legacy_part}")
     digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
 
     assert ResultsCache.name(endpoint, params, quarantine) ==
-             {:via, :syn, {scope, {id, version, digest, quarantine}}}
+             {:via, :syn, {:endpoint_isolated_results, {id, version, digest, quarantine}}}
 
     routed = {:routed, {1, "quarantine", false}}
 
     assert ResultsCache.name(endpoint, params, routed) ==
-             {:via, :syn, {scope, {id, version, digest, routed}}}
+             {:via, :syn, {:endpoint_isolated_results, {id, version, digest, routed}}}
 
     assert ResultsCache.name(endpoint, params, quarantine) ==
              ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), quarantine)
@@ -237,7 +238,7 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     refute ResultsCache.name(endpoint, params, quarantine) ==
              ResultsCache.name(endpoint, %{params | "region" => "west"}, quarantine)
 
-    legacy = {:via, :syn, {scope, {id, version, :erlang.phash2(params)}}}
+    legacy = {:via, :syn, {legacy_scope, {id, version, :erlang.phash2(params)}}}
     assert ResultsCache.name(endpoint, params) == legacy
   end
 

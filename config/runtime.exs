@@ -575,7 +575,7 @@ syn_endpoints_partitions =
   for n <- 0..System.schedulers_online(), do: "endpoints_#{n}" |> String.to_atom()
 
 config :syn,
-  scopes: [:core, :ui] ++ syn_endpoints_partitions,
+  scopes: [:core, :ui, :endpoint_isolated_results] ++ syn_endpoints_partitions,
   event_handler: Logflare.SynEventHandler
 
 enable_alerting? = Env.get_boolean("LOGFLARE_ALERTS_ENABLED", true)

@@ -165,7 +165,7 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
            ])
   end
 
-  test "waiting callers retry a stale remote worker with their own routing labels" do
+  test "isolated caches share workers across scheduler counts and retry with each caller's label" do
     {:ok, {plan, owner, backend, endpoint}} =
       Repo.transaction(fn ->
         plan = insert(:plan)
@@ -217,17 +217,41 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
                %{"match" => %{"endpoint_id" => endpoint.id}, "read_cluster" => "quarantine"}
              ])
 
-    peer_node = start_peer(System.schedulers_online())
+    peer_node = start_peer()
+    params = params_in_different_legacy_scopes(endpoint, peer_node)
+    quarantine = {:quarantine, backend.id, endpoint.redact_pii}
+    quarantine_opts = [read_cluster: "quarantine"]
+
+    quarantine_cache =
+      :erpc.call(peer_node, Resolver, :resolve, [endpoint, params, quarantine_opts, quarantine])
+
+    TestUtils.retry_assert(fn ->
+      assert GenServer.whereis(ResultsCache.name(endpoint, params, quarantine)) ==
+               quarantine_cache
+
+      assert Resolver.list_caches(endpoint) == [quarantine_cache]
+    end)
+
+    assert Resolver.resolve(endpoint, params, quarantine_opts, quarantine) == quarantine_cache
+    monitor = Process.monitor(quarantine_cache)
+    assert {:ok, :stopped} = ResultsCache.invalidate(quarantine_cache)
+    assert_receive {:DOWN, ^monitor, :process, ^quarantine_cache, :normal}, 5_000
 
     old_route = {:routed, {backend.id, "quarantine", endpoint.redact_pii}}
 
     cache =
-      :erpc.call(peer_node, Resolver, :resolve, [endpoint, %{}, [read_cluster: "free"], old_route])
+      :erpc.call(peer_node, Resolver, :resolve, [
+        endpoint,
+        params,
+        [read_cluster: "free"],
+        old_route
+      ])
 
     assert node(cache) == peer_node
 
     TestUtils.retry_assert(fn ->
-      assert GenServer.whereis(ResultsCache.name(endpoint, %{}, old_route)) == cache
+      assert GenServer.whereis(ResultsCache.name(endpoint, params, old_route)) == cache
+      assert Resolver.list_caches(endpoint) == [cache]
     end)
 
     monitor = Process.monitor(cache)
@@ -246,7 +270,9 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
         callers =
           for {label, threads} <- [{"free", 3}, {"paid", 4}] do
             {threads,
-             Task.async(fn -> Endpoints.run_cached_query(endpoint, %{}, read_cluster: label) end)}
+             Task.async(fn ->
+               Endpoints.run_cached_query(endpoint, params, read_cluster: label)
+             end)}
           end
 
         TestUtils.retry_assert(fn ->
@@ -323,8 +349,25 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
     peer_node
   end
 
-  defp start_peer(schedulers \\ other_scheduler_count()) do
-    peer_node = start_bare_peer(schedulers)
+  defp params_in_different_legacy_scopes(endpoint, peer_node) do
+    {id, version} = ResultsCache.endpoint_cache_key(endpoint)
+    local = System.schedulers_online()
+    remote = :erpc.call(peer_node, System, :schedulers_online, [])
+    assert local != remote
+
+    assert %{} =
+             params =
+             Enum.find_value(0..63, fn value ->
+               params = %{"scope_probe" => value}
+               key = {id, version, params}
+               if :erlang.phash2(key, local) != :erlang.phash2(key, remote), do: params
+             end)
+
+    params
+  end
+
+  defp start_peer do
+    peer_node = start_bare_peer(other_scheduler_count())
     :erpc.call(peer_node, :code, :add_paths, [:code.get_path()])
 
     for {app, _, _} <- Application.loaded_applications(),
