@@ -105,14 +105,23 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   end
 
   @spec label_warnings(Logflare.Backends.Backend.t(), list(), [map()]) :: %{
-          String.t() => %{version: String.t() | nil, labels: [String.t()]}
+          String.t() => %{
+            version: String.t() | nil,
+            missing: [String.t()],
+            conflicts: [{String.t(), String.t(), String.t()}]
+          }
         }
   defp label_warnings(backend, rows, rules) do
     for {{id, _fields}, %{"match" => conditions} = rule} <- Enum.zip(rows, rules),
-        [_ | _] = labels <- [Endpoints.missing_read_routing_labels(backend, rule)],
+        warning = Endpoints.read_routing_label_warnings(backend, rule),
+        warning.missing != [] or warning.conflicts != [],
         into: %{},
-        do: {id, %{version: conditions["endpoint_version"], labels: labels}}
+        do: {id, Map.put(warning, :version, conditions["endpoint_version"])}
   end
+
+  @spec endpoint_version_name(String.t() | nil) :: String.t()
+  defp endpoint_version_name(nil), do: "The latest endpoint version"
+  defp endpoint_version_name(version), do: "Endpoint version #{version}"
 
   @spec move(list(), String.t(), String.t()) :: list()
   defp move(rows, id, direction) do

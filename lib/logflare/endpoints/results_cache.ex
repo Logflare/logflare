@@ -136,7 +136,7 @@ defmodule Logflare.Endpoints.ResultsCache do
 
     opts =
       case opts[:result_cache_route] do
-        {:quarantine, redact_pii} -> Keyword.put(opts, :redact_pii, redact_pii)
+        {:quarantine, _backend_id, redact_pii} -> Keyword.put(opts, :redact_pii, redact_pii)
         _route -> opts
       end
 
@@ -347,12 +347,12 @@ defmodule Logflare.Endpoints.ResultsCache do
   @spec result_key(integer(), tuple(), map(), keyword()) :: tuple()
   defp result_key(query_id, version_key, params, opts) do
     case opts[:result_cache_route] do
+      {:quarantine, _backend_id, _redact_pii} = route ->
+        {query_id, version_key, :erlang.phash2(params), route}
+
       {_backend_id, _label, _redact_pii} = route ->
         digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
         {query_id, version_key, digest, {:routed, route}}
-
-      {:quarantine, _redact_pii} = route ->
-        {query_id, version_key, :erlang.phash2(params), route}
 
       nil ->
         {query_id, version_key, :erlang.phash2(params)}

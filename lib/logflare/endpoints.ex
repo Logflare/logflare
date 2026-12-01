@@ -53,7 +53,8 @@ defmodule Logflare.Endpoints do
               | Cache.policy_error()}
 
   @typep query_route :: {:ok, Backend.t(), ReadClusterOverrides.match_result()} | {:error, term()}
-  @typep result_cache_route :: {integer(), String.t(), boolean()} | {:quarantine, boolean()} | nil
+  @typep result_cache_route ::
+           {integer(), String.t(), boolean()} | {:quarantine, integer(), boolean()} | nil
 
   defguardp is_integer_or_string(value) when is_integer(value) or is_non_empty_binary(value)
 
@@ -579,7 +580,8 @@ defmodule Logflare.Endpoints do
         :enforced_clickhouse_settings,
         :filesystem_cache_policy,
         :enable_auth,
-        :labels
+        :labels,
+        :backend_id
       ],
       &is_map_key(changes, &1)
     )
@@ -755,7 +757,7 @@ defmodule Logflare.Endpoints do
       end
 
     for split <- String.split(allowlist_str || "", ","), split != "", into: %{} do
-      case String.split(split, "=") do
+      case String.split(split, "=", parts: 2) do
         [key, "@" <> param_key] ->
           {key, Map.get(params, param_key) || Map.get(header_values, key)}
 
@@ -769,20 +771,26 @@ defmodule Logflare.Endpoints do
   end
 
   @doc """
-  Returns missing allowlisted labels for a rule scoped to an endpoint in this account.
+  Returns missing labels and conflicting fixed values for a rule scoped to a known endpoint.
   """
-  @spec missing_read_routing_labels(Backend.t(), map()) :: [String.t()]
-  def missing_read_routing_labels(%Backend{user_id: user_id}, %{"match" => conditions}) do
+  @spec read_routing_label_warnings(Backend.t(), map()) ::
+          %{missing: [String.t()], conflicts: [{String.t(), String.t(), String.t()}]}
+  def read_routing_label_warnings(%Backend{user_id: user_id}, %{"match" => conditions}) do
     with [_ | _] = keys <- ReadClusterOverrides.endpoint_labels(conditions),
          %EndpointQuery{name: name, labels: labels} <- read_routing_endpoint(user_id, conditions),
          true <- Map.get(conditions, "endpoint_name", name) == name do
-      allowed =
-        for entry <- String.split(labels || "", ",", trim: true),
-            do: entry |> String.split("=", parts: 2) |> hd()
+      defaults = parse_labels(labels, "", %{})
 
-      Enum.sort(keys -- allowed)
+      conflicts =
+        for key <- Enum.sort(keys),
+            expected = conditions[key],
+            fixed = defaults[key],
+            is_binary(fixed) and fixed != expected,
+            do: {key, fixed, expected}
+
+      %{missing: Enum.sort(keys -- Map.keys(defaults)), conflicts: conflicts}
     else
-      _ -> []
+      _ -> %{missing: [], conflicts: []}
     end
   end
 
@@ -1031,9 +1039,9 @@ defmodule Logflare.Endpoints do
   defp result_cache_route({:ok, %Backend{id: id}, {label, _index}}, query, opts),
     do: {id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}
 
-  defp result_cache_route({:ok, %Backend{type: :clickhouse}, nil}, query, opts) do
+  defp result_cache_route({:ok, %Backend{type: :clickhouse, id: id}, nil}, query, opts) do
     if opts[:read_cluster] == "quarantine",
-      do: {:quarantine, Keyword.get(opts, :redact_pii, query.redact_pii)}
+      do: {:quarantine, id, Keyword.get(opts, :redact_pii, query.redact_pii)}
   end
 
   defp result_cache_route(_route, _query, _opts), do: nil
@@ -1059,7 +1067,7 @@ defmodule Logflare.Endpoints do
       pid when is_pid(pid) ->
         requested_class =
           case opts[:result_cache_route] do
-            {_id, label, _redact_pii} -> label
+            {id, label, _redact_pii} when is_integer(id) -> label
             _route -> opts[:read_cluster]
           end
 

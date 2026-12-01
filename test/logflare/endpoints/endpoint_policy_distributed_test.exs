@@ -8,10 +8,13 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
   import Mimic
 
   alias Ecto.Adapters.SQL.Sandbox
+  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
+  alias Logflare.Endpoints.Resolver
+  alias Logflare.QueryContext
   alias Logflare.Repo
   alias Logflare.TestUtils
 
@@ -159,6 +162,113 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
              endpoint,
              :all_versions
            ])
+  end
+
+  test "waiting callers retry a stale remote worker with their own routing labels" do
+    {:ok, {plan, owner, backend, endpoint}} =
+      Repo.transaction(fn ->
+        plan = insert(:plan)
+        owner = insert(:user)
+
+        backend =
+          insert(:backend,
+            user: owner,
+            type: :clickhouse,
+            config: %{
+              url: "http://localhost:8123",
+              port: 8123,
+              database: "logflare_test",
+              username: "logflare",
+              password: "logflare",
+              read_pool_size: 2
+            }
+          )
+
+        endpoint =
+          insert(:endpoint,
+            user: owner,
+            backend: backend,
+            language: :ch_sql,
+            query: "SELECT toUInt64(getSetting('max_threads')) AS threads",
+            cache_duration_seconds: 60,
+            proactive_requerying_seconds: 0
+          )
+
+        {plan, owner, backend, endpoint}
+      end)
+
+    on_exit(fn ->
+      Repo.delete!(endpoint)
+      Repo.delete!(backend)
+      Repo.delete!(owner)
+      Repo.delete!(plan)
+    end)
+
+    assert {:ok, backend} =
+             Backends.configure_query_class_settings(owner, backend, %{
+               "default" => %{"priority" => 1},
+               "api_free" => %{"max_threads" => 3},
+               "api_paid" => %{"max_threads" => 4}
+             })
+
+    assert {:ok, old_backend} =
+             Backends.configure_read_cluster_overrides(owner, backend, [
+               %{"match" => %{"endpoint_id" => endpoint.id}, "read_cluster" => "quarantine"}
+             ])
+
+    peer_node = start_peer()
+
+    cache =
+      :erpc.call(peer_node, Resolver, :resolve, [
+        endpoint,
+        %{},
+        [
+          read_cluster: "free",
+          result_cache_route: {backend.id, "quarantine", endpoint.redact_pii}
+        ]
+      ])
+
+    assert node(cache) == peer_node
+    monitor = Process.monitor(cache)
+    :ok = :sys.suspend(cache)
+
+    callers =
+      try do
+        assert {:ok, _} =
+                 Backends.configure_read_cluster_overrides(owner, backend, [
+                   %{"match" => %{"label" => "free"}, "read_cluster" => "api_free"},
+                   %{"match" => %{"label" => "paid"}, "read_cluster" => "api_paid"}
+                 ])
+
+        expect(QueryContext, :get_backend, 2, fn _id -> old_backend end)
+        old_route = {backend.id, "quarantine", endpoint.redact_pii}
+
+        expect(Resolver, :resolve, 2, fn _endpoint, %{}, opts ->
+          assert opts[:result_cache_route] == old_route
+          cache
+        end)
+
+        callers =
+          for {label, threads} <- [{"free", 3}, {"paid", 4}] do
+            {threads,
+             Task.async(fn -> Endpoints.run_cached_query(endpoint, %{}, read_cluster: label) end)}
+          end
+
+        TestUtils.retry_assert(fn ->
+          assert {:messages, messages} = :erpc.call(peer_node, Process, :info, [cache, :messages])
+          assert length(for {:"$gen_call", _from, :query} <- messages, do: :query) == 2
+        end)
+
+        callers
+      after
+        :sys.resume(cache)
+      end
+
+    assert_receive {:DOWN, ^monitor, :process, ^cache, :normal}, 5_000
+
+    for {threads, caller} <- callers do
+      assert {:ok, %{rows: [%{"threads" => ^threads}]}} = Task.await(caller, 10_000)
+    end
   end
 
   test "retries locally when the remote node has no cache retry entry point" do

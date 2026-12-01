@@ -43,14 +43,14 @@
         </div>
       </div>
 
-      <p :if={@warnings[id]} id={"routing-rule-#{id}-warning"} class="text-warning" role="status">
-        <%= if @warnings[id].version do %>
-          Endpoint version {@warnings[id].version} does not allow these labels:
-        <% else %>
-          The latest endpoint version does not allow these labels:
-        <% end %>
-        {Enum.join(@warnings[id].labels, ", ")}.
-      </p>
+      <div :if={warning = @warnings[id]} id={"routing-rule-#{id}-warning"} class="text-warning" role="status">
+        <p :if={warning.missing != []}>
+          {endpoint_version_name(warning.version)} does not allow these labels: {Enum.join(warning.missing, ", ")}.
+        </p>
+        <p :for={{key, fixed, expected} <- warning.conflicts}>
+          {endpoint_version_name(warning.version)} fixes {key} to "{fixed}", but this rule requires "{expected}".
+        </p>
+      </div>
 
       <div class="tw-mt-3 tw-flex tw-flex-wrap tw-gap-2">
         <button type="button" class="btn btn-outline-secondary btn-sm" aria-label={"Move rule #{index} up"} disabled={index == 1} phx-click="move" phx-target={@myself} phx-value-id={id} phx-value-direction="up">Move up</button>

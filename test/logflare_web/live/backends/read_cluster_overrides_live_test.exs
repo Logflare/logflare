@@ -67,7 +67,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     insert(:endpoint_version,
       endpoint: endpoint,
       version_number: 2,
-      snapshot_overrides: %{"labels" => "project=@ref", "name" => "old-logs"}
+      snapshot_overrides: %{"labels" => "project=@ref,region=west", "name" => "old-logs"}
     )
 
     {:ok, view, _html} =
@@ -82,7 +82,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
         "endpoint_id" => to_string(endpoint.id),
         "endpoint_name" => "old-logs",
         "read_cluster" => "quarantine",
-        "labels" => "project=example\ncaller_agent=datadog\nendpoint_version=2"
+        "labels" => "project=example\ncaller_agent=datadog\nregion=east\nendpoint_version=2"
       })
     )
     |> render_submit()
@@ -96,6 +96,13 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
            )
 
     assert has_element?(view, "[id$='-warning']", "caller_agent.")
+
+    assert has_element?(
+             view,
+             "[id$='-warning'] p",
+             ~s(Endpoint version 2 fixes region to "west", but this rule requires "east".)
+           )
+
     refute has_element?(view, "[id$='-warning']", "project")
 
     view
@@ -110,6 +117,53 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
 
     assert has_element?(view, "[id$='-warning']", "project.")
     refute has_element?(view, "[id$='-warning']", "will not match")
+  end
+
+  test "warns about conflicting fixed labels without rejecting the rule", context do
+    endpoint =
+      insert(:endpoint,
+        user: context.owner,
+        backend: context.backend,
+        labels: "project=alpha,caller_agent,region=@region"
+      )
+
+    {:ok, view, _html} =
+      live_with_redirect(context.conn, ~p"/backends/#{context.backend.id}/edit")
+
+    view |> element("button", "Add rule") |> render_click()
+
+    for project <- ["beta", "alpha"] do
+      conditions = "project=#{project}\ncaller_agent=datadog\nregion=east"
+
+      view
+      |> form(
+        @form,
+        row_fields(view, 1, %{
+          "endpoint_id" => to_string(endpoint.id),
+          "read_cluster" => "quarantine",
+          "labels" => conditions
+        })
+      )
+      |> render_submit()
+
+      assert has_element?(view, "[role=status]", "Read routing rules saved")
+
+      assert [%{"match" => %{"project" => ^project}}] =
+               Backends.get_backend(context.backend.id).config.read_cluster_overrides
+
+      if project == "beta" do
+        assert has_element?(
+                 view,
+                 "[id$='-warning'] p",
+                 ~s(The latest endpoint version fixes project to "alpha", but this rule requires "beta".)
+               )
+
+        refute has_element?(view, "[id$='-warning']", "caller_agent")
+        refute has_element?(view, "[id$='-warning']", "region")
+      else
+        refute has_element?(view, "[id$='-warning']")
+      end
+    end
   end
 
   test "can save and reopen rules whose endpoint name is ambiguous", context do
