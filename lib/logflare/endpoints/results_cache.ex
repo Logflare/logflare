@@ -176,11 +176,7 @@ defmodule Logflare.Endpoints.ResultsCache do
     {:via, :syn, {scope, key}} = state.cache_name
     :ok = :syn.unregister(scope, key)
 
-    {query_id, version_key} =
-      cache_key = {state.endpoint_query_id, version_cache_key(state.endpoint_version_number)}
-
-    :syn.leave(endpoints_part(query_id, version_key), cache_key, self())
-    :syn.leave(:core, {__MODULE__, query_id, :all_versions}, self())
+    leave_cache_groups(state)
     cancel_timer(state.refresh_timer)
     cancel_timer(state.shutdown_timer)
 
@@ -280,8 +276,18 @@ defmodule Logflare.Endpoints.ResultsCache do
     {:via, :syn, {scope, key}} = state.cache_name
     pid = self()
     if match?({^pid, _meta}, :syn.lookup(scope, key)), do: :syn.unregister(scope, key)
+    leave_cache_groups(state)
 
     {:stop, :normal, complete_query(state, ref, {:error, error})}
+  end
+
+  @spec leave_cache_groups(t()) :: :ok
+  defp leave_cache_groups(%__MODULE__{} = state) do
+    query_id = state.endpoint_query_id
+    version_key = version_cache_key(state.endpoint_version_number)
+    :syn.leave(endpoints_part(query_id, version_key), {query_id, version_key}, self())
+    :syn.leave(:core, {__MODULE__, query_id, :all_versions}, self())
+    :ok
   end
 
   @spec complete_query(t(), reference(), term()) :: t()

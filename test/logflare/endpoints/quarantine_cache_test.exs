@@ -166,6 +166,7 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     assert_received {:cache_lookup, ^first_id}
     refute_received {:cache_lookup, _}
     assert [] = Resolver.list_caches(updated)
+    assert [^historical_cache] = Resolver.list_caches(updated, :all_versions)
 
     for opts <- [[], quarantine] do
       assert {:ok, %{rows: [%{"backend_id" => ^second_id}]}} =
