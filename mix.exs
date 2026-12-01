@@ -261,7 +261,7 @@ defmodule Logflare.Mixfile do
       {:plug_cowboy, "~> 2.0"},
 
       # alerts feature
-      {:oban, "~> 2.19"},
+      {:oban, "~> 2.24"},
       {:crontab, "~> 1.2"},
 
       # benchmarking
