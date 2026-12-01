@@ -409,6 +409,7 @@ defmodule LogflareWeb.EndpointsLive do
            params: query_params,
            parsed_labels: parsed_labels,
            endpoint_id: socket.assigns.endpoint_changeset.data.id,
+           endpoint_name: Ecto.Changeset.get_field(socket.assigns.endpoint_changeset, :name),
            allow_clickhouse_sql_settings: true,
            max_limit: Ecto.Changeset.get_field(socket.assigns.endpoint_changeset, :max_limit),
            use_query_cache: false,
@@ -468,6 +469,11 @@ defmodule LogflareWeb.EndpointsLive do
       sandbox_params: sandbox_params,
       user_id: endpoint.user_id
     )
+
+    endpoint = %{
+      endpoint
+      | parsed_labels: Endpoints.parse_labels(endpoint.labels, "", sandbox_params)
+    }
 
     case Endpoints.run_query(endpoint, sandbox_params, reservation: reservation) do
       {:ok, result} ->

@@ -28,6 +28,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias Ecto.Changeset
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
   alias Logflare.Ecto.ClickHouse, as: EctoClickHouse
   alias Logflare.Backends.Backend
   alias Logflare.Backends.DynamicPipeline
@@ -63,6 +64,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     :read_only_urls,
     :default_read_cluster,
     :query_class_settings,
+    :read_cluster_overrides,
     :query_user,
     :query_password,
     :replica_routing_param
@@ -179,7 +181,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   def redact_config(config) do
     config
     |> Map.put(:password, "REDACTED")
-    |> Map.delete(:query_class_settings)
+    |> Map.drop([:query_class_settings, :read_cluster_overrides])
     |> redact_query_password()
   end
 
@@ -357,6 +359,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
        read_only_urls: {:map, :string},
        default_read_cluster: :string,
        query_class_settings: :map,
+       read_cluster_overrides: {:array, :map},
        use_async_inserts_for_small_batches: :boolean,
        use_async_inserts_only: :boolean,
        async_insert_cluster_url: :string,
@@ -381,6 +384,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       :read_only_urls,
       :default_read_cluster,
       :query_class_settings,
+      :read_cluster_overrides,
       :use_async_inserts_for_small_batches,
       :use_async_inserts_only,
       :async_insert_cluster_url,
@@ -470,6 +474,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     |> validate_read_only_urls()
     |> validate_default_read_cluster()
     |> validate_query_class_settings()
+    |> validate_read_cluster_overrides()
     |> validate_user_pass()
     |> validate_query_user_pass()
     |> validate_number(:read_pool_size,
@@ -802,10 +807,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   def execute_ch_query(%Backend{} = backend, statement, params, opts)
       when is_list_or_map(params) and is_list(opts) do
-    with {:ok, statement} <- prepare_query_result(backend, statement, opts) do
-      requested = Keyword.get(opts, :read_cluster)
-      label = resolve_read_cluster_label(backend, requested)
+    requested = Keyword.get(opts, :read_cluster)
+    label = resolve_read_cluster_label(backend, requested)
 
+    with {:ok, statement} <- prepare_query_result(backend, statement, opts) do
       warn_on_unconfigured_read_cluster(backend, requested, label)
       headers = Keyword.get(opts, :headers, [])
 
@@ -831,15 +836,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
           %{count: 1},
           %{
             backend_id: backend.id,
-            read_cluster:
-              read_cluster_tag(
-                resolve_read_cluster_label(backend, Keyword.get(opts, :read_cluster))
-              ),
+            read_cluster: read_cluster_tag(label),
             error_kind: :policy_rejection
           }
         )
 
-        {:error, query_policy_error(reason, Keyword.get(opts, :read_cluster))}
+        {:error, query_policy_error(reason, requested)}
     end
   end
 
@@ -939,6 +941,18 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   defp validate_query_class_settings(changeset), do: changeset
+
+  @spec validate_read_cluster_overrides(Changeset.t()) :: Changeset.t()
+  defp validate_read_cluster_overrides(changeset) do
+    rules = Changeset.get_field(changeset, :read_cluster_overrides) || []
+    urls = Changeset.get_field(changeset, :read_only_urls) || %{}
+    policies = Changeset.get_field(changeset, :query_class_settings) || %{}
+
+    case ReadClusterOverrides.validate(rules, urls, policies) do
+      :ok -> changeset
+      {:error, reason} -> Changeset.add_error(changeset, :read_cluster_overrides, reason)
+    end
+  end
 
   @spec do_ch_query_on_label(
           Backend.t(),

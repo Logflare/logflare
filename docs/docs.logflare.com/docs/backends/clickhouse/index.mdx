@@ -137,6 +137,35 @@ After saving, the backend's configuration lists the clusters under `read_only_ur
 
 The same options can be set through the backends API with the `read_only_urls`, `default_read_cluster`, and `labeled_read_pool_size` config keys.
 
+#### Override routing for endpoint queries
+
+Routing rule writes are off by default. First upgrade every Logflare instance that reads or writes backend configuration to a version that supports `read_cluster_overrides`. Then set `LOGFLARE_CLICKHOUSE_READ_ROUTING_WRITES_ENABLED=true` and restart those instances to allow saves. Older versions can silently discard saved rules during an unrelated backend edit and do not enforce them on reads.
+
+Setting the flag back to `false` pauses rule writes without removing or disabling saved rules. After saving rules, roll back only to a version that preserves and enforces them. To roll back further, remove the saved rules using a version that supports them first, and plan for endpoint traffic to return to its ordinary routes.
+
+Backend owners and team members with backend access can save ordered `read_cluster_overrides`. Platform administrators retain internal access across accounts. The following example uses the dedicated internal writer; ordinary backend API updates cannot change these rules. For example, this rule moves one project on one endpoint into the built-in quarantine class:
+
+```elixir
+admin = Logflare.Users.get(admin_id)
+backend = Logflare.Backends.get_backend(backend_id)
+
+Logflare.Backends.configure_read_cluster_overrides(admin, backend, [
+  %{
+    "match" => %{"endpoint_id" => 238, "label" => "api_paid", "project" => "example"},
+    "read_cluster" => "quarantine",
+    "note" => "Incident response: limit this workload during investigation"
+  }
+])
+```
+
+The first matching rule wins. `endpoint_id` (positive 64-bit integer), `endpoint_name`, and `label` (the incoming routing header) are optional conditions. Other keys match exact string values from the endpoint's parsed, allowlisted labels. A rule must specify at least one condition, and every condition must match. The reserved `endpoint_version` selector matches only the version explicitly selected by the request, not values supplied through endpoint labels. Use a positive integer string without a sign or leading zeros (for example, `"1"`).
+
+The target must have its own read URL, a saved query-class policy, or be the built-in `quarantine` class. The target label selects the query-class policy even if the query runs on the default read cluster. This also applies when the incoming label is `quarantine`: a rule that replaces it with another class replaces the built-in quarantine limits with the effective class’s policy. Requests that match an override share a separate endpoint result cache for the effective target and redaction mode. Identical requests share a fill without sharing results or errors with unmatched traffic. A cache worker stops instead of filling or refreshing its entry if the route used to create it no longer matches. This reduces repeat work; it does not cap concurrency for distinct queries. For query executions that apply a rule (including cache fills and background refreshes), the `[:logflare, :clickhouse, :read_cluster_override]` event and debug logs include the rule's one-based position and the requested and final labels. Cache hits and requests that share an in-flight fill do not emit a separate event, so this event does not count all requests matching a rule. Notes and match values are not emitted.
+
+If backend routing metadata is unavailable, ClickHouse endpoint requests fail rather than use a warm result cache whose route cannot be verified. This also applies when no routing rules are saved.
+
+Remove a rule, or save `[]` to remove all rules. If a rule depends on a saved query class without a read URL, remove or retarget that rule before removing the class policy. Changes take effect as backend metadata updates propagate, without restarting the read pools.
+
 Read clusters use the query credentials when **ClickHouse Query Username** and **ClickHouse Query Password** are set, otherwise falling back to the ingest credentials. That user needs `SELECT` on every read cluster. **Test connection** on the backend page checks the `SELECT` grant on each configured read cluster.
 
 ### Routing Endpoint Queries
@@ -151,11 +180,11 @@ curl "https://api.logflare.app/api/endpoints/query/my-endpoint" \
 
 Logflare picks the cluster for each query as follows:
 
-1. If the header matches a configured label, the query runs on that cluster.
-2. Otherwise, the query runs on the default read cluster.
-3. If no default read cluster is set, the query runs on the primary `url`, the same cluster that receives ingestion.
+1. The first matching override selects the effective label. If no rule matches, the request header supplies the label.
+2. If the effective label has a configured read cluster, the query runs on that cluster. Otherwise it runs on the default read cluster.
+3. If neither cluster is configured, the query runs on the primary `url`, the same cluster that receives ingestion.
 
-Logflare logs a warning when a request sends a label that is not configured, unless the label is one of the query classes. The header also selects the [query-class policy](../../self-hosting/clickhouse-query-policy.md) when one is configured, even if the label has no read cluster of its own.
+Logflare logs a warning when the effective label is not configured, unless the label is one of the query classes. The effective label also selects the [query-class policy](../../self-hosting/clickhouse-query-policy.md), even if it has no read cluster of its own or the query fails over to the default cluster.
 
 ### Failover
 
@@ -163,7 +192,7 @@ If a query on a non-default read cluster fails with a connection error, such as 
 
 ### Modifying Read Clusters
 
-Edit the backend and change, add, or remove rows, then save. Removing a label sends its traffic to the default read cluster until the row is restored, so callers do not need to change their headers first.
+Edit the backend and change, add, or remove rows, then save. If a routing rule targets a label you want to remove, first remove or retarget the rule unless the label also has a saved query-class policy or is `quarantine`. Otherwise, Logflare rejects the cluster edit. Requests that still select a removed label use the default read cluster, so callers do not need to change their headers first.
 
 :::note
 Saving a ClickHouse backend's configuration restarts its read connection pools on every Logflare node. Queries running on those pools fail and need to be retried. New pools start on the next query.

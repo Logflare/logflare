@@ -47,8 +47,17 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
              Endpoints.run_cached_query(endpoint, %{}, read_cluster: "quarantine")
 
     stub(QueryContext, :get_backend, fn _id -> {:error, :database_unavailable} end)
+    assert {:ok, _} = Backends.update_backend(backend, %{name: "Renamed BigQuery backend"})
     assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
     assert [^cache] = Resolver.list_caches(endpoint)
+
+    assert {:ok, _} =
+             Backends.update_backend(backend, %{
+               type: :clickhouse,
+               config: %{url: "http://localhost:8123", port: 8123, database: "default"}
+             })
+
+    assert {:error, :database_unavailable} = Endpoints.run_cached_query(endpoint)
   end
 
   test "quarantine does not reuse a warm ordinary result when the explicit backend is gone" do
@@ -155,9 +164,9 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     assert updated.backend_id == second_id
     assert [] = Resolver.list_caches(updated)
 
-    stub(Resolver, :resolve, fn query, params, opts ->
+    stub(Resolver, :resolve, fn query, params, opts, route ->
       send(self(), {:cache_lookup, query.backend_id})
-      Mimic.call_original(Resolver, :resolve, [query, params, opts])
+      Mimic.call_original(Resolver, :resolve, [query, params, opts, route])
     end)
 
     assert {:error, %{"status" => "CACHE_REPLACED"}} =
@@ -207,27 +216,31 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     end
   end
 
-  test "only quarantine entries use the full parameter digest" do
+  test "legacy, direct quarantine, and routed entries retain their distinct registry keys" do
     endpoint = insert(:endpoint)
     params = %{"region" => "east", "project" => "north"}
-    opts = [result_cache_route: {:quarantine, 1, false}]
+    quarantine = {:quarantine, 1, false}
     {id, version} = ResultsCache.endpoint_cache_key(endpoint)
+    legacy_part = :erlang.phash2({id, version, params}, System.schedulers_online())
+    legacy_scope = String.to_existing_atom("endpoints_#{legacy_part}")
+    digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
 
-    assert {:via, :syn, {_scope, {^id, ^version, digest, {:quarantine, 1, false}}}} =
-             ResultsCache.name(endpoint, params, opts)
+    assert ResultsCache.name(endpoint, params, quarantine) ==
+             {:via, :syn, {:endpoint_isolated_results, {id, version, digest, quarantine}}}
 
-    assert <<_::256>> = digest
+    routed = {:routed, {1, "quarantine", false}}
 
-    assert ResultsCache.name(endpoint, params, opts) ==
-             ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), opts)
+    assert ResultsCache.name(endpoint, params, routed) ==
+             {:via, :syn, {:endpoint_isolated_results, {id, version, digest, routed}}}
 
-    refute ResultsCache.name(endpoint, params, opts) ==
-             ResultsCache.name(endpoint, %{params | "region" => "west"}, opts)
+    assert ResultsCache.name(endpoint, params, quarantine) ==
+             ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), quarantine)
 
-    assert {:via, :syn, {_scope, {^id, ^version, param_hash}}} =
-             ResultsCache.name(endpoint, params)
+    refute ResultsCache.name(endpoint, params, quarantine) ==
+             ResultsCache.name(endpoint, %{params | "region" => "west"}, quarantine)
 
-    assert param_hash == :erlang.phash2(params)
+    legacy = {:via, :syn, {legacy_scope, {id, version, :erlang.phash2(params)}}}
+    assert ResultsCache.name(endpoint, params) == legacy
   end
 
   test "a version carries the type of its own backend, not the latest backend" do

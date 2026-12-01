@@ -576,7 +576,7 @@ syn_endpoints_partitions =
   for n <- 0..System.schedulers_online(), do: "endpoints_#{n}" |> String.to_atom()
 
 config :syn,
-  scopes: [:core, :ui] ++ syn_endpoints_partitions,
+  scopes: [:core, :ui, :endpoint_isolated_results] ++ syn_endpoints_partitions,
   event_handler: Logflare.SynEventHandler
 
 enable_alerting? = Env.get_boolean("LOGFLARE_ALERTS_ENABLED", true)
@@ -598,6 +598,10 @@ config :logflare, Oban,
   ]
 
 config :logflare, Logflare.Alerting, enabled: enable_alerting?
+
+config :logflare,
+  clickhouse_read_routing_writes_enabled:
+    Env.get_boolean("LOGFLARE_CLICKHOUSE_READ_ROUTING_WRITES_ENABLED", config_env() == :test)
 
 # LOGFLARE_CACHE_GOSSIP_ENABLED: Enable or disable cache gossip
 default_cache_gossip_enabled = if config_env() == :test, do: "true", else: "false"

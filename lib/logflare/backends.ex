@@ -396,9 +396,43 @@ defmodule Logflare.Backends do
   @spec configure_query_class_settings(User.t() | TeamUser.t(), Backend.t(), map(), keyword()) ::
           {:ok, Backend.t()} | {:error, term()}
   def configure_query_class_settings(actor, %Backend{} = backend, settings, opts \\ []) do
+    configure_backend_read_policy(actor, backend.id, :query_class_settings, settings, opts)
+  end
+
+  @doc "Reports whether this instance accepts writes to ClickHouse read routing rules."
+  @spec read_routing_writes_enabled?() :: boolean()
+  def read_routing_writes_enabled? do
+    Application.get_env(:logflare, :clickhouse_read_routing_writes_enabled, false)
+  end
+
+  @doc """
+  Saves ordered ClickHouse read routing rules without restarting ingest or read pools.
+  Returns `{:error, :read_routing_writes_disabled}` when rollout has not enabled writes.
+  Pass `:expected_rules` to reject stale edits.
+  """
+  @spec configure_read_cluster_overrides(User.t() | TeamUser.t(), Backend.t(), [map()]) ::
+          {:ok, Backend.t()} | {:error, term()}
+  @spec configure_read_cluster_overrides(User.t() | TeamUser.t(), Backend.t(), [map()], keyword()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  def configure_read_cluster_overrides(actor, %Backend{} = backend, rules, opts \\ []) do
+    if read_routing_writes_enabled?() do
+      configure_backend_read_policy(actor, backend.id, :read_cluster_overrides, rules, opts)
+    else
+      {:error, :read_routing_writes_disabled}
+    end
+  end
+
+  @spec configure_backend_read_policy(
+          User.t() | TeamUser.t(),
+          integer(),
+          :query_class_settings | :read_cluster_overrides,
+          map() | [map()],
+          keyword()
+        ) :: {:ok, Backend.t()} | {:error, term()}
+  defp configure_backend_read_policy(actor, backend_id, key, value, opts) do
     Repo.with_primary(fn ->
       result =
-        Repo.transact(fn -> persist_query_class_settings(actor, backend.id, settings, opts) end)
+        Repo.transact(fn -> persist_read_policy(actor, backend_id, key, value, opts) end)
 
       with {:ok, updated} <- result do
         invalidate_query_policy(updated)
@@ -407,18 +441,29 @@ defmodule Logflare.Backends do
     end)
   end
 
-  @spec persist_query_class_settings(User.t() | TeamUser.t(), integer(), map(), keyword()) ::
-          {:ok, Backend.t()}
-          | {:error,
-             Changeset.t() | :not_found | :not_clickhouse_backend | :forbidden | :stale_policy}
-  defp persist_query_class_settings(actor, backend_id, settings, opts) do
+  @spec persist_read_policy(
+          User.t() | TeamUser.t(),
+          integer(),
+          :query_class_settings | :read_cluster_overrides,
+          map() | [map()],
+          keyword()
+        ) :: {:ok, Backend.t()} | {:error, term()}
+  defp persist_read_policy(actor, backend_id, key, value, opts) do
+    {expected_key, empty, allow_key, stale_error} =
+      case key do
+        :query_class_settings ->
+          {:expected_policy, %{}, :allow_query_class_settings, :stale_policy}
+
+        :read_cluster_overrides ->
+          {:expected_rules, [], :allow_read_cluster_overrides, :stale_rules}
+      end
+
     with {:ok, current} <- lock_backend(backend_id),
          :ok <- authorize_query_policy_actor(persisted_policy_actor(actor), current),
          :ok <- validate_query_policy_backend(current),
-         :ok <- check_expected_query_policy(current, opts) do
-      persist_backend_config(current, %{config: %{query_class_settings: settings}},
-        allow_query_class_settings: true
-      )
+         :ok <-
+           check_expected_policy(opts, expected_key, current.config[key] || empty, stale_error) do
+      persist_backend_config(current, %{config: %{key => value}}, [{allow_key, true}])
     end
   end
 
@@ -491,12 +536,11 @@ defmodule Logflare.Backends do
     end)
   end
 
-  @spec check_expected_query_policy(Backend.t(), keyword()) :: :ok | {:error, :stale_policy}
-  defp check_expected_query_policy(backend, opts) do
-    current = backend.config[:query_class_settings] || %{}
-
-    case Keyword.fetch(opts, :expected_policy) do
-      {:ok, expected} when expected != current -> {:error, :stale_policy}
+  @spec check_expected_policy(keyword(), atom(), map() | list(), atom()) ::
+          :ok | {:error, atom()}
+  defp check_expected_policy(opts, expected_key, current, stale_error) do
+    case Keyword.fetch(opts, expected_key) do
+      {:ok, expected} when expected != current -> {:error, stale_error}
       _ -> :ok
     end
   end

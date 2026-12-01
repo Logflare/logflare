@@ -223,6 +223,8 @@ static_key=static_value,param_key=@param_name,header_only_key
 2. **Request headers** - `LF-ENDPOINT-LABELS: key=value,key2=value2`
 3. **Static values** - Fixed values in the configuration
 
+For each `key=value` pair, the first `=` separates the key from the value. Additional `=` characters are part of the value. Commas still separate pairs.
+
 ### Example
 
 **Configuration:** `user_id=@user_id,environment=production,session_id`
