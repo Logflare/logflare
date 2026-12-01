@@ -15,6 +15,7 @@ defmodule Logflare.Endpoints.ResultsCache do
   use GenServer, restart: :temporary
 
   @latest_version :latest
+  @isolated_scope :endpoint_isolated_results
 
   defstruct query_tasks: [],
             waiting_callers: [],
@@ -134,9 +135,8 @@ defmodule Logflare.Endpoints.ResultsCache do
   @spec init_cache(EndpointQuery.t(), map(), keyword(), route(), {:via, :syn, {atom(), tuple()}}) ::
           {:ok, t()}
   defp init_cache(query, params, opts, route, cache_name) do
-    endpoint_cache_key = {query_id, version_key} = endpoint_cache_key(query)
-    endpoints = endpoints_part(query_id, version_key)
-    :syn.join(endpoints, endpoint_cache_key, self())
+    {query_id, _} = endpoint_key = endpoint_cache_key(query)
+    :syn.join(cache_scope(route, endpoint_key), endpoint_key, self())
     :syn.join(:core, {__MODULE__, query_id, :all_versions}, self())
 
     shutdown_timer = schedule_shutdown(query.cache_duration_seconds)
@@ -302,7 +302,8 @@ defmodule Logflare.Endpoints.ResultsCache do
   defp leave_cache_groups(%__MODULE__{} = state) do
     query_id = state.endpoint_query_id
     version_key = version_cache_key(state.endpoint_version_number)
-    :syn.leave(endpoints_part(query_id, version_key), {query_id, version_key}, self())
+    endpoint_key = {query_id, version_key}
+    :syn.leave(cache_scope(state.route, endpoint_key), endpoint_key, self())
     :syn.leave(:core, {__MODULE__, query_id, :all_versions}, self())
     :ok
   end
@@ -347,23 +348,22 @@ defmodule Logflare.Endpoints.ResultsCache do
     end
   end
 
-  def endpoints_part(query_id, version_key) do
-    endpoints_part({query_id, version_key})
-  end
+  @spec version_cache_scopes(tuple()) :: [atom()]
+  def version_cache_scopes(endpoint_key),
+    do: [cache_scope(:legacy, endpoint_key), @isolated_scope]
 
-  def endpoints_part(query_id, version_key, params) do
-    endpoints_part({query_id, version_key, params})
-  end
-
-  defp endpoints_part(partition_key) do
+  @spec cache_scope(route(), tuple()) :: atom()
+  defp cache_scope(:legacy, partition_key) do
     part = :erlang.phash2(partition_key, System.schedulers_online())
     "endpoints_#{part}" |> String.to_existing_atom()
   end
 
+  defp cache_scope(_isolated_route, _partition_key), do: @isolated_scope
+
   @spec name(EndpointQuery.t(), map(), route()) :: {:via, :syn, {atom(), tuple()}}
   def name(%EndpointQuery{} = query, params, route \\ :legacy) do
     {query_id, version_key} = endpoint_cache_key(query)
-    scope = endpoints_part(query_id, version_key, params)
+    scope = cache_scope(route, {query_id, version_key, params})
     key = result_key(query_id, version_key, params, route)
     {:via, :syn, {scope, key}}
   end

@@ -18,8 +18,11 @@ defmodule Logflare.Endpoints.Resolver do
     do: members(:core, {ResultsCache, query_id, :all_versions})
 
   def list_caches(%EndpointQuery{} = query, :selected_version) do
-    {query_id, version_key} = cache_key = ResultsCache.endpoint_cache_key(query)
-    members(ResultsCache.endpoints_part(query_id, version_key), cache_key)
+    cache_key = ResultsCache.endpoint_cache_key(query)
+
+    cache_key
+    |> ResultsCache.version_cache_scopes()
+    |> Enum.flat_map(&members(&1, cache_key))
   end
 
   @spec members(atom(), tuple()) :: [pid()]
