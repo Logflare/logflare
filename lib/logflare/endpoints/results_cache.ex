@@ -144,8 +144,8 @@ defmodule Logflare.Endpoints.ResultsCache do
         do: nil,
         else: schedule_refresh(query.proactive_requerying_seconds)
 
-    {route_opt, opts} = Keyword.pop(opts, :result_cache_route)
-    route = normalize_route(route_opt)
+    {route, opts} = Keyword.pop(opts, :result_cache_route)
+    route = route || :legacy
 
     opts =
       case route do
@@ -365,22 +365,9 @@ defmodule Logflare.Endpoints.ResultsCache do
   def name(%EndpointQuery{} = query, params, opts \\ []) do
     {query_id, version_key} = endpoint_cache_key(query)
     scope = endpoints_part(query_id, version_key, params)
-    key = result_key(query_id, version_key, params, normalize_route(opts[:result_cache_route]))
+    key = result_key(query_id, version_key, params, opts[:result_cache_route] || :legacy)
     {:via, :syn, {scope, key}}
   end
-
-  @spec normalize_route(term()) :: route()
-  defp normalize_route(nil), do: :legacy
-
-  defp normalize_route({:quarantine, id, "quarantine", redact_pii}),
-    do: {:quarantine, id, redact_pii}
-
-  defp normalize_route({:routed, id, label, redact_pii}), do: {:routed, {id, label, redact_pii}}
-
-  defp normalize_route({id, label, redact_pii}) when is_integer(id),
-    do: {:routed, {id, label, redact_pii}}
-
-  defp normalize_route(route), do: route
 
   @spec result_key(integer(), tuple(), map(), route()) :: tuple()
   defp result_key(query_id, version_key, params, :legacy),
