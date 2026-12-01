@@ -57,6 +57,9 @@ defmodule Logflare.Endpoints do
   @typep result_cache_route ::
            {integer(), String.t(), boolean()} | {:quarantine, integer(), boolean()} | nil
 
+  @typep cache_error :: %{required(String.t()) => term()}
+  @typep cached_query_return :: run_query_return() | {:error, cache_error()}
+
   defguardp is_integer_or_string(value) when is_integer(value) or is_non_empty_binary(value)
 
   @spec count_endpoints_by_user(User.t()) :: integer()
@@ -935,7 +938,7 @@ defmodule Logflare.Endpoints do
   @doc """
   Runs a cached query.
   """
-  @spec run_cached_query(EndpointQuery.t(), map(), keyword()) :: run_query_return()
+  @spec run_cached_query(EndpointQuery.t(), map(), keyword()) :: cached_query_return()
   def run_cached_query(%EndpointQuery{} = query, params \\ %{}, opts \\ [])
       when is_map(params) and is_list(opts) do
     run_cached_query(query, params, opts, 3)
@@ -943,7 +946,7 @@ defmodule Logflare.Endpoints do
 
   @doc false
   @spec run_cached_query(EndpointQuery.t(), map(), keyword(), non_neg_integer()) ::
-          run_query_return()
+          cached_query_return()
   def run_cached_query(_query, _params, _opts, 0), do: cache_replaced_error()
 
   def run_cached_query(%EndpointQuery{} = query, params, opts, attempts) do
@@ -1009,7 +1012,7 @@ defmodule Logflare.Endpoints do
 
   defp result_cache_route(_route, _query, _opts), do: nil
 
-  @spec cache_replaced_error() :: {:error, map()}
+  @spec cache_replaced_error() :: {:error, cache_error()}
   defp cache_replaced_error do
     {:error,
      %{
@@ -1021,7 +1024,7 @@ defmodule Logflare.Endpoints do
   end
 
   @spec query_results_cache(EndpointQuery.t(), map(), keyword(), pos_integer()) ::
-          run_query_return()
+          cached_query_return()
   defp query_results_cache(query, params, opts, attempts) do
     case Resolver.resolve(query, params, opts) do
       {:error, :cache_replaced} ->
@@ -1062,7 +1065,7 @@ defmodule Logflare.Endpoints do
   end
 
   @spec retry_cached_query(pid(), EndpointQuery.t(), map(), keyword(), non_neg_integer()) ::
-          run_query_return()
+          cached_query_return()
   defp retry_cached_query(_pid, _query, _params, _opts, 0), do: cache_replaced_error()
 
   defp retry_cached_query(pid, query, params, opts, attempts) when node(pid) == node(),
