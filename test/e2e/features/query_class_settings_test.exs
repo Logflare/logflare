@@ -6,7 +6,6 @@ defmodule E2e.Features.QueryClassSettingsTest do
   alias Logflare.SingleTenant
   alias PhoenixTest.Playwright
   alias PlaywrightEx.BrowserContext
-  alias PlaywrightEx.Frame
 
   @cache_key "read_from_filesystem_cache_if_exists_otherwise_bypass_cache"
 
@@ -148,7 +147,9 @@ defmodule E2e.Features.QueryClassSettingsTest do
       |> visit(path)
       |> assert_has(".phx-connected #{threads}[value='12']")
       |> fill_in(priority, "Priority", with: "6")
-      |> evaluate("new Promise(resolve => window.liveSocket.disconnect(() => resolve(true)))")
+      |> evaluate("new Promise(resolve => window.liveSocket.disconnect(() => resolve(true)))",
+        timeout: 5_000
+      )
 
     unwrap(draft, fn %{context_id: context_id} ->
       assert {:ok, page} = BrowserContext.new_page(context_id, timeout: 5_000)
@@ -168,9 +169,9 @@ defmodule E2e.Features.QueryClassSettingsTest do
     end)
 
     draft
-    |> evaluate("document.querySelector(#{Jason.encode!(threads)}).focus()")
+    |> evaluate("document.querySelector(#{Jason.encode!(threads)}).focus()", timeout: 5_000)
     |> assert_has("#{threads}:focus")
-    |> evaluate("window.liveSocket.connect()")
+    |> evaluate("window.liveSocket.connect()", timeout: 5_000)
     |> assert_has(".phx-connected #{threads}[value='4']")
     |> assert_has("#{priority}[value='5']")
     |> click_button("Save query-class settings")
@@ -205,11 +206,4 @@ defmodule E2e.Features.QueryClassSettingsTest do
 
   @spec policy_input(String.t(), String.t()) :: String.t()
   defp policy_input(class, key), do: "input[name='query_class_settings[#{class}][#{key}]']"
-
-  @spec evaluate(PhoenixTest.Playwright.t(), String.t()) :: PhoenixTest.Playwright.t()
-  defp evaluate(session, expression) do
-    unwrap(session, fn %{frame_id: frame_id} ->
-      assert {:ok, _} = Frame.evaluate(frame_id, expression: expression, timeout: 5_000)
-    end)
-  end
 end

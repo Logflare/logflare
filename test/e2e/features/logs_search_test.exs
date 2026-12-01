@@ -309,7 +309,7 @@ defmodule E2e.Features.LogsSearchTest do
         |> visit(~p"/auth/login/single_tenant")
         |> assert_path(~p"/dashboard")
         |> visit(~p"/sources/#{source.id}/search")
-        |> click("span", "DateTime")
+        |> click("#daterangepicker")
         |> click_date_range_preset("Last 15 Minutes")
         |> assert_has(".live-pause", text: "Live")
 
