@@ -484,17 +484,9 @@ defmodule Logflare.Backends do
   end
 
   @spec read_policy_changeset(Backend.t(), atom(), map() | [map()]) :: Changeset.t()
-  defp read_policy_changeset(current, :query_class_settings, settings),
-    do:
-      Backend.changeset(current, %{config: %{query_class_settings: settings}},
-        allow_query_class_settings: true
-      )
-
-  defp read_policy_changeset(current, :read_cluster_overrides, rules),
-    do:
-      Backend.changeset(current, %{config: %{read_cluster_overrides: rules}},
-        allow_read_cluster_overrides: true
-      )
+  defp read_policy_changeset(current, key, value) do
+    Backend.changeset(current, %{config: %{key => value}}, allow_read_policy: key)
+  end
 
   @spec persisted_policy_actor(User.t() | TeamUser.t()) :: User.t() | TeamUser.t() | nil
   defp persisted_policy_actor(%User{id: id}), do: Repo.get(User, id)

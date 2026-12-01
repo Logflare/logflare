@@ -133,19 +133,14 @@ defmodule Logflare.Backends.Backend do
     changing_type? = get_field(changeset, :type) != changeset.data.type
     changing_config? = current != proposed or (current != empty and changing_type?)
 
-    {allow_key, message} =
-      case key do
-        :query_class_settings ->
-          {:allow_query_class_settings,
-           "must be configured through the query-class settings editor"}
+    if changing_config? and opts[:allow_read_policy] != key do
+      {field, editor} =
+        case key do
+          :query_class_settings -> {:"config.query_class_settings", "query-class settings"}
+          :read_cluster_overrides -> {:"config.read_cluster_overrides", "read routing rules"}
+        end
 
-        :read_cluster_overrides ->
-          {:allow_read_cluster_overrides,
-           "must be configured through the read routing rules editor"}
-      end
-
-    if changing_config? and not Keyword.get(opts, allow_key, false) do
-      add_error(changeset, :"config.#{key}", message)
+      add_error(changeset, field, "must be configured through the #{editor} editor")
     else
       changeset
     end
