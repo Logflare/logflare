@@ -136,7 +136,7 @@ defmodule Logflare.Endpoints.ResultsCache do
 
     opts =
       case opts[:result_cache_route] do
-        {:quarantine, redact_pii} -> Keyword.put(opts, :redact_pii, redact_pii)
+        {:quarantine, _backend_id, redact_pii} -> Keyword.put(opts, :redact_pii, redact_pii)
         _route -> opts
       end
 
@@ -231,11 +231,11 @@ defmodule Logflare.Endpoints.ResultsCache do
         %__MODULE__{draining?: false} = state
       )
       when is_reference(ref) do
-    {:via, :syn, {scope, key}} = state.cache_name
-    pid = self()
-    if match?({^pid, _meta}, :syn.lookup(scope, key)), do: :syn.unregister(scope, key)
+    retire_cache(state, ref, response)
+  end
 
-    {:stop, :normal, complete_query(state, ref, {:error, response})}
+  def handle_info({ref, {:error, :stale_cache, _query}}, state) when is_reference(ref) do
+    retire_cache(state, ref, :stale_cache)
   end
 
   def handle_info({ref, {:error, response, _query}}, state) when is_reference(ref) do
@@ -273,6 +273,15 @@ defmodule Logflare.Endpoints.ResultsCache do
   end
 
   defp start_query(state), do: state
+
+  @spec retire_cache(t(), reference(), term()) :: {:stop, :normal, t()}
+  defp retire_cache(state, ref, error) do
+    {:via, :syn, {scope, key}} = state.cache_name
+    pid = self()
+    if match?({^pid, _meta}, :syn.lookup(scope, key)), do: :syn.unregister(scope, key)
+
+    {:stop, :normal, complete_query(state, ref, {:error, error})}
+  end
 
   @spec complete_query(t(), reference(), term()) :: t()
   defp complete_query(state, ref, response) do
@@ -330,8 +339,11 @@ defmodule Logflare.Endpoints.ResultsCache do
 
     key =
       case opts[:result_cache_route] do
-        {:quarantine, _redact_pii} = route -> {query_id, version_key, param_hash, route}
-        nil -> {query_id, version_key, param_hash}
+        {:quarantine, _backend_id, _redact_pii} = route ->
+          {query_id, version_key, param_hash, route}
+
+        nil ->
+          {query_id, version_key, param_hash}
       end
 
     {:via, :syn, {endpoints_part(query_id, version_key, params), key}}
