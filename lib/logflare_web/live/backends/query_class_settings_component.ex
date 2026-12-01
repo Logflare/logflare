@@ -5,6 +5,7 @@ defmodule LogflareWeb.Backends.QueryClassSettingsComponent do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassSettings
+  alias LogflareWeb.Backends.ReadClusterOverridesComponent
 
   @fields [
     {"priority", "Priority"},
@@ -94,6 +95,13 @@ defmodule LogflareWeb.Backends.QueryClassSettingsComponent do
          ) do
       {:ok, backend} ->
         policy = backend.config.query_class_settings
+
+        if Backends.read_routing_writes_enabled?() do
+          send_update(ReadClusterOverridesComponent,
+            id: ReadClusterOverridesComponent.dom_id(backend.id),
+            target_config: backend.config
+          )
+        end
 
         {message, input_revisions} =
           if policy == %{} do

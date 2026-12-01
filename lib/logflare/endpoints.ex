@@ -777,6 +777,72 @@ defmodule Logflare.Endpoints do
   end
 
   @doc """
+  Returns missing labels and conflicting fixed values for a rule scoped to a known endpoint.
+  """
+  @spec read_routing_label_warnings(Backend.t(), map()) ::
+          %{missing: [String.t()], conflicts: [{String.t(), String.t(), String.t()}]}
+  def read_routing_label_warnings(%Backend{user_id: user_id}, %{"match" => conditions}) do
+    with [_ | _] = keys <- ReadClusterOverrides.endpoint_labels(conditions),
+         %EndpointQuery{name: name, labels: labels} <- read_routing_endpoint(user_id, conditions),
+         true <- Map.get(conditions, "endpoint_name", name) == name do
+      defaults = parse_labels(labels, "", %{})
+
+      conflicts =
+        for key <- Enum.sort(keys),
+            expected = conditions[key],
+            fixed = defaults[key],
+            is_binary(fixed) and fixed != expected,
+            do: {key, fixed, expected}
+
+      %{missing: Enum.sort(keys -- Map.keys(defaults)), conflicts: conflicts}
+    else
+      _ -> %{missing: [], conflicts: []}
+    end
+  end
+
+  @spec read_routing_endpoint(pos_integer(), map()) :: EndpointQuery.t() | nil
+  defp read_routing_endpoint(user_id, %{"endpoint_id" => id} = conditions) do
+    with true <- ReadClusterOverrides.valid_endpoint_id?(id),
+         %EndpointQuery{} = endpoint <- get_by(id: id, user_id: user_id) do
+      read_routing_endpoint_version(endpoint, conditions["endpoint_version"])
+    else
+      _ -> nil
+    end
+  end
+
+  defp read_routing_endpoint(_user_id, %{"endpoint_version" => _version}), do: nil
+
+  defp read_routing_endpoint(user_id, %{"endpoint_name" => name}) do
+    query =
+      from(endpoint in EndpointQuery,
+        where: endpoint.user_id == ^user_id and endpoint.name == ^name,
+        limit: 2
+      )
+
+    case Repo.all(query) do
+      [endpoint] -> endpoint
+      _ -> nil
+    end
+  end
+
+  defp read_routing_endpoint(_user_id, _conditions), do: nil
+
+  @spec read_routing_endpoint_version(EndpointQuery.t(), String.t() | nil) ::
+          EndpointQuery.t() | nil
+  defp read_routing_endpoint_version(endpoint, nil), do: endpoint
+
+  defp read_routing_endpoint_version(%EndpointQuery{id: id}, version) do
+    with {number, ""} when number > 0 <- Integer.parse(version),
+         true <- Integer.to_string(number) == version,
+         %Version{meta: %{"endpoint_snapshot" => snapshot}} <-
+           get_endpoint_query_version(id, number) do
+      EndpointQuery.from_version_snapshot(snapshot)
+    else
+      _ -> nil
+    end
+  end
+
+  @doc """
   Runs an endpoint query.
   """
   @spec run_query(EndpointQuery.t(), params :: map(), opts :: Keyword.t()) :: run_query_return()

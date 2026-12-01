@@ -12,6 +12,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
 
   @type match_result :: {String.t(), pos_integer()} | nil
 
+  @spec targets(map()) :: [String.t()]
+  def targets(config),
+    do: targets(config[:read_only_urls] || %{}, config[:query_class_settings] || %{})
+
   @spec targets(map(), map()) :: [String.t()]
   def targets(urls, policies) do
     clusters = Map.keys(urls)
