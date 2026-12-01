@@ -52,8 +52,35 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
 
   def handle_event("save", payload, socket) do
     case form_rows(socket.assigns.rows, payload) do
-      {:ok, rows} -> save(assign(socket, rows: rows, message: nil))
-      :error -> invalid_form(socket)
+      {:ok, rows} ->
+        socket = assign(socket, rows: rows, warnings: %{}, message: nil)
+        if payload["routing_action"] == "check", do: check_rules(socket), else: save(socket)
+
+      :error ->
+        invalid_form(socket)
+    end
+  end
+
+  @spec check_rules(Phoenix.LiveView.Socket.t()) :: {:noreply, Phoenix.LiveView.Socket.t()}
+  defp check_rules(socket) do
+    %{backend: backend, rows: rows} = socket.assigns
+    config = backend.config
+
+    with {:ok, rules} <- parse_rows(rows),
+         :ok <-
+           ReadClusterOverrides.validate(
+             rules,
+             config[:read_only_urls] || %{},
+             config[:query_class_settings] || %{}
+           ) do
+      {:noreply,
+       assign(socket,
+         warnings: label_warnings(backend, rows, rules),
+         error: nil,
+         message: "Draft checked. No changes saved."
+       )}
+    else
+      {:error, reason} -> {:noreply, assign(socket, :error, reason)}
     end
   end
 

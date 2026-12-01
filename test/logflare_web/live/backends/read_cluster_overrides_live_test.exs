@@ -132,24 +132,22 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
 
     view |> element("button", "Add rule") |> render_click()
 
-    for project <- ["beta", "alpha"] do
-      conditions = "project=#{project}\ncaller_agent=datadog\nregion=east"
-
-      view
-      |> form(
-        @form,
+    for {project, previous_project} <- [{"beta", nil}, {"alpha", "beta"}] do
+      draft =
         row_fields(view, 1, %{
           "endpoint_id" => to_string(endpoint.id),
           "read_cluster" => "quarantine",
-          "labels" => conditions
+          "labels" => "project=#{project}\ncaller_agent=datadog\nregion=east"
         })
-      )
-      |> render_submit()
 
-      assert has_element?(view, "[role=status]", "Read routing rules saved")
+      view |> form(@form, draft) |> put_submitter("button[value=check]") |> render_submit()
 
-      assert [%{"match" => %{"project" => ^project}}] =
-               Backends.get_backend(context.backend.id).config.read_cluster_overrides
+      assert has_element?(view, "[role=status]", "Draft checked. No changes saved.")
+
+      persisted = Backends.get_backend(context.backend.id).config[:read_cluster_overrides] || []
+
+      assert Enum.map(persisted, & &1["match"]["project"]) ==
+               Enum.filter([previous_project], & &1)
 
       if project == "beta" do
         assert has_element?(
@@ -163,6 +161,9 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
       else
         refute has_element?(view, "[id$='-warning']")
       end
+
+      view |> form(@form, draft) |> render_submit()
+      assert has_element?(view, "[role=status]", "Read routing rules saved")
     end
   end
 

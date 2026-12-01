@@ -63,6 +63,7 @@
     <button type="submit" class="btn btn-primary" disabled={@rows == [] and @saved_rules == []}>
       {if @rows == [], do: "Clear saved routing rules", else: "Save routing rules"}
     </button>
+    <button type="submit" class="btn btn-outline-secondary" name="routing_action" value="check" disabled={@rows == []}>Check rules</button>
     <p :if={@error} id="read-routing-rules-error" class="text-danger" role="alert">{@error}</p>
     <p :if={@message} role="status">{@message}</p>
   </.form>

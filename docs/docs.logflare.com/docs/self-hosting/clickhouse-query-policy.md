@@ -75,6 +75,8 @@ Historical endpoint versions retain current endpoint-owned limits. Cached snapsh
 
 Ordinary endpoint requests share successful results across query classes. ClickHouse requests that explicitly select `quarantine` use separate caches by backend and PII redaction mode, and requests that match a routing rule share a cache for their effective target and redaction mode. A cache hit does not execute the query. Cached ClickHouse requests still need backend metadata to check for routing rules, even when no rule matches or none are configured. If Logflare cannot load that metadata, it returns an error instead of serving a cached result under an unverified route. Fills and background refreshes enforce the current policy for the effective class, subject to the metadata consistency limitations below. Backend class-policy changes invalidate backend metadata across the cluster, but do not evict reusable successful results, restart ingesters, or tear down active read connections.
 
+If a cached query cannot safely continue after its endpoint or cache changes, the endpoint API returns HTTP `503` with code `CACHE_REPLACED`. Retry the request to load current endpoint metadata.
+
 ## Lower-only settings in endpoint SQL
 
 Endpoint queries, including test runs in the endpoint editor, can request tighter limits directly in the outer `SETTINGS` clause without permission to change administrator-enforced policy:

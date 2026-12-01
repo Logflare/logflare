@@ -234,8 +234,9 @@ defmodule Logflare.Endpoints.ResultsCache do
     retire_cache(state, ref, response)
   end
 
-  def handle_info({ref, {:error, :stale_cache, _query}}, state) when is_reference(ref) do
-    retire_cache(state, ref, :stale_cache)
+  def handle_info({ref, {:error, {:stale_route, _snapshot} = error, _query}}, state)
+      when is_reference(ref) do
+    retire_cache(state, ref, error)
   end
 
   def handle_info({ref, {:error, response, _query}}, state) when is_reference(ref) do
@@ -348,16 +349,19 @@ defmodule Logflare.Endpoints.ResultsCache do
   defp result_key(query_id, version_key, params, opts) do
     case opts[:result_cache_route] do
       {:quarantine, _backend_id, _redact_pii} = route ->
-        {query_id, version_key, :erlang.phash2(params), route}
+        {query_id, version_key, params_digest(params), route}
 
       {_backend_id, _label, _redact_pii} = route ->
-        digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
-        {query_id, version_key, digest, {:routed, route}}
+        {query_id, version_key, params_digest(params), {:routed, route}}
 
       nil ->
         {query_id, version_key, :erlang.phash2(params)}
     end
   end
+
+  @spec params_digest(map()) :: binary()
+  defp params_digest(params),
+    do: :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
 
   @spec cache_partition_key(EndpointQuery.t(), map(), Keyword.t()) :: tuple()
   def cache_partition_key(%EndpointQuery{} = query, params, opts) do
