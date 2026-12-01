@@ -1,6 +1,7 @@
 defmodule Logflare.Endpoints.QuarantineCacheTest do
   use Logflare.DataCase
 
+  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
@@ -46,6 +47,36 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     stub(QueryContext, :get_backend, fn _id -> {:error, :database_unavailable} end)
     assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
     assert [^cache] = Resolver.list_caches(endpoint)
+  end
+
+  test "quarantine does not reuse a warm ordinary result when the explicit backend is gone" do
+    user = insert(:user)
+    backend = insert(:backend, type: :clickhouse, user: user)
+
+    endpoint =
+      insert(:endpoint,
+        user: user,
+        backend: backend,
+        language: :ch_sql,
+        query: "SELECT 1 AS n",
+        cache_duration_seconds: 60,
+        proactive_requerying_seconds: 0
+      )
+
+    expect(ClickHouseAdaptor, :execute_query, fn _, _, _ ->
+      {:ok, QueryResult.new([%{"n" => 1}], %{total_bytes_processed: 0})}
+    end)
+
+    assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
+    assert [cache] = Resolver.list_caches(endpoint)
+
+    in_flight = Cache.get_by(token: endpoint.token)
+    assert %{backend_type_snapshot: {_, :clickhouse, _}} = in_flight
+    assert {:ok, _} = Backends.delete_backend(backend)
+    assert [^cache] = Resolver.list_caches(endpoint)
+
+    assert {:error, "Backend not found"} =
+             Endpoints.run_cached_query(in_flight, %{}, read_cluster: "quarantine")
   end
 
   for first_redacts? <- [false, true] do

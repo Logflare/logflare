@@ -924,14 +924,8 @@ defmodule Logflare.Endpoints do
   defp quarantine_cache_route(%EndpointQuery{} = query, opts) do
     if opts[:read_cluster] == "quarantine" do
       case quarantine_backend_id(query) do
-        id when is_integer(id) ->
-          {:ok, {:quarantine, id, Keyword.get(opts, :redact_pii, query.redact_pii)}}
-
-        {:error, _reason} = error ->
-          error
-
-        nil ->
-          {:ok, nil}
+        {:error, _reason} = error -> error
+        id -> {:ok, quarantine_result_route(id, query, opts)}
       end
     else
       {:ok, nil}
@@ -943,6 +937,7 @@ defmodule Logflare.Endpoints do
        when is_integer(id) do
     case QueryContext.cached_backend_type(id, snapshot) || QueryContext.get_backend_type(id) do
       :clickhouse -> id
+      nil -> {:error, "Backend not found"}
       {:error, _reason} = error -> error
       _type -> nil
     end
@@ -1337,7 +1332,9 @@ defmodule Logflare.Endpoints do
   defp allow_quarantine_cache_execution(backend, query, opts) do
     case Keyword.fetch(opts, :result_cache_route) do
       {:ok, expected_route} ->
-        if expected_route == executed_quarantine_route(backend, query, opts),
+        backend_id = if backend.type == :clickhouse, do: backend.id
+
+        if expected_route == quarantine_result_route(backend_id, query, opts),
           do: :ok,
           else: {:error, {:stale_route, cache_route_snapshot(query)}}
 
@@ -1346,14 +1343,14 @@ defmodule Logflare.Endpoints do
     end
   end
 
-  @spec executed_quarantine_route(Backend.t(), EndpointQuery.t(), keyword()) ::
+  @spec quarantine_result_route(integer() | nil, EndpointQuery.t(), keyword()) ::
           {:quarantine, integer(), boolean()} | nil
-  defp executed_quarantine_route(%Backend{type: :clickhouse, id: id}, query, opts) do
+  defp quarantine_result_route(id, query, opts) when is_integer(id) do
     if opts[:read_cluster] == "quarantine",
       do: {:quarantine, id, Keyword.get(opts, :redact_pii, query.redact_pii)}
   end
 
-  defp executed_quarantine_route(_backend, _query, _opts), do: nil
+  defp quarantine_result_route(nil, _query, _opts), do: nil
 
   @spec cache_route_snapshot(EndpointQuery.t()) :: route_snapshot()
   defp cache_route_snapshot(%EndpointQuery{} = query),
