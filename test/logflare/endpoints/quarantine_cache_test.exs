@@ -185,7 +185,7 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     end
   end
 
-  test "only quarantine entries use the full parameter digest" do
+  test "isolated entries retain their registry keys across route representations" do
     endpoint = insert(:endpoint)
     params = %{"region" => "east", "project" => "north"}
     opts = [result_cache_route: {:quarantine, 1, false}]
@@ -195,6 +195,21 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
              ResultsCache.name(endpoint, params, opts)
 
     assert <<_::256>> = digest
+
+    assert ResultsCache.name(endpoint, params, opts) ==
+             ResultsCache.name(endpoint, params,
+               result_cache_route: {:quarantine, 1, "quarantine", false}
+             )
+
+    routed = {:routed, {1, "quarantine", false}}
+
+    assert {:via, :syn, {_scope, {^id, ^version, ^digest, ^routed}}} =
+             ResultsCache.name(endpoint, params, result_cache_route: routed)
+
+    for prior_route <- [{1, "quarantine", false}, {:routed, 1, "quarantine", false}] do
+      assert ResultsCache.name(endpoint, params, result_cache_route: prior_route) ==
+               ResultsCache.name(endpoint, params, result_cache_route: routed)
+    end
 
     assert ResultsCache.name(endpoint, params, opts) ==
              ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), opts)

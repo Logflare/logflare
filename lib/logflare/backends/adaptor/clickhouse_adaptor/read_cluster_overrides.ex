@@ -81,7 +81,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides do
   @spec match(map(), EndpointQuery.t() | nil, String.t() | nil) :: match_result()
   def match(%{read_cluster_overrides: [_ | _] = rules}, %EndpointQuery{} = endpoint, requested) do
     rules
-    |> Enum.with_index(1)
+    |> Stream.with_index(1)
     |> Enum.find_value(fn {%{"match" => conditions, "read_cluster" => target}, index} ->
       if Enum.all?(conditions, &matches?(&1, endpoint, requested)), do: {target, index}
     end)
