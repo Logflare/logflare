@@ -42,7 +42,15 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   end
 
   def handle_event("remove", %{"id" => id}, socket) do
-    change_draft_rows(socket, List.keydelete(socket.assigns.rows, id, 0))
+    rows = List.keydelete(socket.assigns.rows, id, 0)
+    warnings = socket.assigns.warnings
+
+    warnings =
+      if rows == [],
+        do: @no_warnings,
+        else: %{warnings | by_rule: Map.delete(warnings.by_rule, id)}
+
+    change_draft_rows(assign(socket, :warnings, warnings), rows)
   end
 
   def handle_event("move", %{"id" => id, "direction" => direction}, socket)

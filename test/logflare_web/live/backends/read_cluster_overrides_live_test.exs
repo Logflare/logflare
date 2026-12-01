@@ -508,6 +508,8 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     assert has_element?(reopened, "#read-routing-label-warnings-unavailable")
 
     reopened |> element(~s(button[aria-label="Remove rule 1"])) |> render_click()
+    refute has_element?(reopened, "#read-routing-label-warnings-unavailable")
+
     reopened |> form(@form) |> render_submit()
     refute has_element?(reopened, "#read-routing-label-warnings-unavailable")
     assert Backends.get_backend(backend.id).config.read_cluster_overrides == []
