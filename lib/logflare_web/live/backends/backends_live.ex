@@ -69,14 +69,13 @@ defmodule LogflareWeb.BackendsLive do
   end
 
   def handle_info(
-        {:query_class_settings_saved, id, policy},
-        %{assigns: %{backend: %Backend{id: id} = backend}} = socket
+        {:query_class_settings_saved, %Backend{id: id} = backend},
+        %{assigns: %{backend: %Backend{id: id}}} = socket
       ) do
-    backend = %{backend | config: Map.put(backend.config, :query_class_settings, policy)}
-    {:noreply, assign(socket, :backend, backend)}
+    {:noreply, assign(socket, :read_routing_backend, backend)}
   end
 
-  def handle_info({:query_class_settings_saved, _id, _policy}, socket), do: {:noreply, socket}
+  def handle_info({:query_class_settings_saved, _backend}, socket), do: {:noreply, socket}
 
   defp verify_resource_access(%{assigns: %{user: user, backend: backend}}) when backend != nil do
     if backend.user_id != user.id do
@@ -374,6 +373,7 @@ defmodule LogflareWeb.BackendsLive do
   defp refresh_backend(socket, nil) do
     socket
     |> assign(:backend, nil)
+    |> assign(:read_routing_backend, nil)
     |> assign(:connection_status, nil)
     |> assign(:form_type, nil)
     |> assign(:elastic_transport, "filebeat")
@@ -405,6 +405,7 @@ defmodule LogflareWeb.BackendsLive do
 
     socket
     |> assign(:backend, backend)
+    |> assign(:read_routing_backend, backend)
     |> assign(:connection_status, nil)
     |> assign(:form_type, Atom.to_string(backend.type))
     |> assign(:elastic_transport, elastic_transport)

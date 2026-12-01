@@ -318,23 +318,31 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
            ]
   end
 
-  test "saving a class refreshes suggestions without resetting a draft or its save baseline",
-       context do
-    {:ok, view, _html} =
-      live_with_redirect(context.conn, ~p"/backends/#{context.backend.id}/edit")
+  test "saving a class refreshes all target suggestions without resetting a draft or its save baseline",
+       %{conn: conn, owner: owner, backend: backend} do
+    url = "http://localhost:8123"
 
+    assert {:ok, backend} =
+             Backends.update_backend(backend, %{
+               config: %{read_only_urls: %{"west" => url}, default_read_cluster: "west"}
+             })
+
+    {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+    assert has_element?(view, "datalist option[value='west']")
     refute has_element?(view, "datalist option[value='api_paid']")
+
+    assert {:ok, backend} =
+             Backends.update_backend(backend, %{
+               config: %{read_only_urls: %{"east" => url}, default_read_cluster: "east"}
+             })
+
     view |> element("button", "Add rule") |> render_click()
+    draft = row_fields(view, 1, %{"endpoint_name" => "draft", "read_cluster" => "east"})
+    view |> form(@form, draft) |> put_submitter("button[value=check]") |> render_submit()
+    assert has_element?(view, "datalist option[value='east']")
+    refute has_element?(view, "datalist option[value='west']")
 
-    view
-    |> form(
-      @form,
-      row_fields(view, 1, %{"endpoint_name" => "draft", "read_cluster" => "api_paid"})
-    )
-    |> render_change()
-
-    assert {:ok, _} =
-             Backends.configure_read_cluster_overrides(context.owner, context.backend, [@rule])
+    assert {:ok, _} = Backends.configure_read_cluster_overrides(owner, backend, [@rule])
 
     view
     |> form("#query-class-settings-form",
@@ -349,11 +357,14 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
       assert has_element?(view, "datalist option[value='api_paid']")
     end)
 
+    assert has_element?(view, "datalist option[value='east']")
+    refute has_element?(view, "datalist option[value='west']")
     assert has_element?(view, "#{@form} input[value='draft']")
+    assert has_element?(view, "#{@form} input[value='east']")
 
     view |> form(@form) |> render_submit()
     assert has_element?(view, "#read-routing-rules-error", "Reload this page")
-    assert Backends.get_backend(context.backend.id).config.read_cluster_overrides == [@rule]
+    assert Backends.get_backend(backend.id).config.read_cluster_overrides == [@rule]
   end
 
   test "a stale browser draft cannot overwrite another save", %{
