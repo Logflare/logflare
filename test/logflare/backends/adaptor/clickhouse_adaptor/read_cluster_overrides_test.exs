@@ -145,6 +145,39 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
     assert {:ok, _} = Backends.configure_query_class_settings(owner, backend, %{})
   end
 
+  test "a cluster targeted by a rule cannot be removed unless its class remains configured" do
+    insert(:plan)
+    {_source, backend} = setup_clickhouse_test()
+    owner = Logflare.Users.get(backend.user_id)
+    url = "http://localhost:8123"
+    rule = %{@rule | "read_cluster" => "api_free"}
+
+    assert {:ok, backend} =
+             Backends.update_backend(backend, %{
+               config: %{
+                 read_only_urls: %{"general" => url, "api_free" => url},
+                 default_read_cluster: "general"
+               }
+             })
+
+    assert {:ok, _} = Backends.configure_read_cluster_overrides(owner, backend, [rule])
+    attrs = %{config: %{read_only_urls: %{"general" => url}}}
+    assert {:error, changeset} = Backends.update_backend(backend, attrs)
+
+    assert ["Rule 1: target must have a read cluster or query-class policy"] =
+             errors_on(changeset)[:"config.read_cluster_overrides"]
+
+    assert {:ok, _} =
+             Backends.configure_query_class_settings(owner, backend, %{
+               "default" => %{"priority" => 5},
+               "api_free" => %{"priority" => 10}
+             })
+
+    assert {:ok, updated} = Backends.update_backend(backend, attrs)
+    assert updated.config.read_only_urls == %{"general" => url}
+    assert updated.config.read_cluster_overrides == [rule]
+  end
+
   test "executes matched endpoint reads with the final class on the default cluster" do
     insert(:plan)
     admin = insert(:user, admin: true)

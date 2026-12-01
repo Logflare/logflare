@@ -188,7 +188,7 @@ If a query on a non-default read cluster fails with a connection error, such as 
 
 ### Modifying Read Clusters
 
-Edit the backend and change, add, or remove rows, then save. Removing a label sends its traffic to the default read cluster until the row is restored, so callers do not need to change their headers first.
+Edit the backend and change, add, or remove rows, then save. If a routing rule targets a label you want to remove, first remove or retarget the rule unless the label also has a saved query-class policy or is `quarantine`. Otherwise, Logflare rejects the cluster edit. Requests that still select a removed label use the default read cluster, so callers do not need to change their headers first.
 
 :::note
 Saving a ClickHouse backend's configuration restarts its read connection pools on every Logflare node. Queries running on those pools fail and need to be retried. New pools start on the next query.

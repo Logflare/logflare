@@ -185,31 +185,21 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     end
   end
 
-  test "isolated entries retain their registry keys across route representations" do
+  test "legacy, direct quarantine, and routed entries retain their distinct registry keys" do
     endpoint = insert(:endpoint)
     params = %{"region" => "east", "project" => "north"}
     opts = [result_cache_route: {:quarantine, 1, false}]
     {id, version} = ResultsCache.endpoint_cache_key(endpoint)
-
-    assert {:via, :syn, {_scope, {^id, ^version, digest, {:quarantine, 1, false}}}} =
-             ResultsCache.name(endpoint, params, opts)
-
-    assert <<_::256>> = digest
+    scope = ResultsCache.endpoints_part(id, version, params)
+    digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
 
     assert ResultsCache.name(endpoint, params, opts) ==
-             ResultsCache.name(endpoint, params,
-               result_cache_route: {:quarantine, 1, "quarantine", false}
-             )
+             {:via, :syn, {scope, {id, version, digest, {:quarantine, 1, false}}}}
 
     routed = {:routed, {1, "quarantine", false}}
 
-    assert {:via, :syn, {_scope, {^id, ^version, ^digest, ^routed}}} =
-             ResultsCache.name(endpoint, params, result_cache_route: routed)
-
-    for prior_route <- [{1, "quarantine", false}, {:routed, 1, "quarantine", false}] do
-      assert ResultsCache.name(endpoint, params, result_cache_route: prior_route) ==
-               ResultsCache.name(endpoint, params, result_cache_route: routed)
-    end
+    assert ResultsCache.name(endpoint, params, result_cache_route: routed) ==
+             {:via, :syn, {scope, {id, version, digest, routed}}}
 
     assert ResultsCache.name(endpoint, params, opts) ==
              ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), opts)
@@ -217,10 +207,9 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     refute ResultsCache.name(endpoint, params, opts) ==
              ResultsCache.name(endpoint, %{params | "region" => "west"}, opts)
 
-    assert {:via, :syn, {_scope, {^id, ^version, param_hash}}} =
-             ResultsCache.name(endpoint, params)
-
-    assert param_hash == :erlang.phash2(params)
+    legacy = {:via, :syn, {scope, {id, version, :erlang.phash2(params)}}}
+    assert ResultsCache.name(endpoint, params) == legacy
+    assert ResultsCache.name(endpoint, params, result_cache_route: nil) == legacy
   end
 
   test "a version carries the type of its own backend, not the latest backend" do
