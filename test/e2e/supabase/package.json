@@ -17,6 +17,6 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.90.1",
-    "dotenv": "^17.2.3"
+    "dotenv": "^18.0.10"
   }
 }
