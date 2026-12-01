@@ -418,7 +418,9 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     owner: owner,
     backend: backend
   } do
-    assert {:ok, _} = Backends.configure_read_cluster_overrides(owner, backend, [@rule, @other_rule])
+    assert {:ok, _} =
+             Backends.configure_read_cluster_overrides(owner, backend, [@rule, @other_rule])
+
     {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
     draft = row_fields(view, 1, %{"read_cluster" => "missing"})
 

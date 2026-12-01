@@ -430,6 +430,15 @@ defmodule Logflare.Backends do
     configure_backend_read_policy(actor, backend.id, :read_cluster_overrides, rules, opts)
   end
 
+  @doc "Validates a routing draft against the supplied backend without persisting it."
+  @spec validate_read_cluster_overrides(Backend.t(), [map()]) :: :ok | {:error, Changeset.t()}
+  def validate_read_cluster_overrides(%Backend{} = current, rules) do
+    case read_policy_changeset(current, :read_cluster_overrides, rules) do
+      %{valid?: true} -> :ok
+      changeset -> {:error, changeset}
+    end
+  end
+
   @spec configure_backend_read_policy(
           User.t() | TeamUser.t(),
           integer(),
@@ -459,13 +468,10 @@ defmodule Logflare.Backends do
           keyword()
         ) :: {:ok, Backend.t()} | {:error, term()}
   defp persist_read_policy(actor, backend_id, key, value, opts) do
-    {expected_key, empty, allow_key, stale_error} =
+    {expected_key, empty, stale_error} =
       case key do
-        :query_class_settings ->
-          {:expected_policy, %{}, :allow_query_class_settings, :stale_policy}
-
-        :read_cluster_overrides ->
-          {:expected_rules, [], :allow_read_cluster_overrides, :stale_rules}
+        :query_class_settings -> {:expected_policy, %{}, :stale_policy}
+        :read_cluster_overrides -> {:expected_rules, [], :stale_rules}
       end
 
     with {:ok, current} <- lock_backend(backend_id),
@@ -473,9 +479,22 @@ defmodule Logflare.Backends do
          :ok <- validate_query_policy_backend(current),
          :ok <-
            check_expected_policy(opts, expected_key, current.config[key] || empty, stale_error) do
-      persist_backend_config(current, %{config: %{key => value}}, [{allow_key, true}])
+      current |> read_policy_changeset(key, value) |> Repo.update()
     end
   end
+
+  @spec read_policy_changeset(Backend.t(), atom(), map() | [map()]) :: Changeset.t()
+  defp read_policy_changeset(current, :query_class_settings, settings),
+    do:
+      Backend.changeset(current, %{config: %{query_class_settings: settings}},
+        allow_query_class_settings: true
+      )
+
+  defp read_policy_changeset(current, :read_cluster_overrides, rules),
+    do:
+      Backend.changeset(current, %{config: %{read_cluster_overrides: rules}},
+        allow_read_cluster_overrides: true
+      )
 
   @spec persisted_policy_actor(User.t() | TeamUser.t()) :: User.t() | TeamUser.t() | nil
   defp persisted_policy_actor(%User{id: id}), do: Repo.get(User, id)
@@ -505,7 +524,7 @@ defmodule Logflare.Backends do
     result =
       Repo.transact(fn ->
         with {:ok, current} <- lock_backend(backend.id),
-             {:ok, updated} <- persist_backend_config(current, attrs, []) do
+             {:ok, updated} <- persist_backend_config(current, attrs) do
           {:ok, {current, updated}}
         end
       end)
@@ -563,14 +582,13 @@ defmodule Logflare.Backends do
     end
   end
 
-  @spec persist_backend_config(Backend.t(), map(), keyword()) ::
-          {:ok, Backend.t()} | {:error, Changeset.t()}
-  defp persist_backend_config(current, attrs, opts) do
+  @spec persist_backend_config(Backend.t(), map()) :: {:ok, Backend.t()} | {:error, Changeset.t()}
+  defp persist_backend_config(current, attrs) do
     alerts_modified? = Map.has_key?(attrs, :alert_queries)
     current = if alerts_modified?, do: Repo.preload(current, :alert_queries), else: current
 
     current
-    |> Backend.changeset(attrs, opts)
+    |> Backend.changeset(attrs)
     |> maybe_put_backend_alerts(attrs, alerts_modified?)
     |> Repo.update()
   end

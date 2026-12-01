@@ -90,15 +90,9 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
           {:noreply, Phoenix.LiveView.Socket.t()}
   defp check_current_rules(socket) do
     %{backend: backend, rows: rows} = socket.assigns
-    config = backend.config
 
     with {:ok, rules} <- parse_rows(rows),
-         :ok <-
-           ReadClusterOverrides.validate(
-             rules,
-             config[:read_only_urls] || %{},
-             config[:query_class_settings] || %{}
-           ) do
+         :ok <- Backends.validate_read_cluster_overrides(backend, rules) do
       {:noreply,
        assign(socket,
          warnings: label_warnings(backend, rows, rules),
@@ -106,7 +100,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
          message: "Draft checked. No changes saved."
        )}
     else
-      {:error, reason} -> {:noreply, assign(socket, :error, reason)}
+      {:error, reason} -> {:noreply, assign(socket, :error, save_error(reason))}
     end
   end
 
