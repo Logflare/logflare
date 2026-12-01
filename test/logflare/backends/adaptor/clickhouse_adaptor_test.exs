@@ -3489,9 +3489,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       Process.exit(original_pid, :kill)
 
       TestUtils.retry_assert(fn ->
-        assert {:ok, {[%{"result" => 2}], _bytes}} =
-                 ClickHouseAdaptor.execute_ch_query(backend, "SELECT 2 as result")
+        result =
+          try do
+            ClickHouseAdaptor.execute_ch_query(backend, "SELECT 2 as result")
+          catch
+            :exit, reason -> flunk("pool still restarting: #{inspect(reason)}")
+          end
 
+        assert {:ok, {[%{"result" => 2}], _bytes}} = result
         assert new_pid = GenServer.whereis(via)
         assert new_pid != original_pid
         assert ConnectionManager.pool_active?(backend)
