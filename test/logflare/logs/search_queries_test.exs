@@ -60,7 +60,7 @@ defmodule Logflare.Logs.SearchQueriesTest do
       assert %Ecto.Query{select: select} =
                SearchQueries.select_merge_agg_value(base_query, :count, :timestamp)
 
-      assert select != nil
+      assert %Ecto.Query.SelectExpr{} = select
     end
   end
 
@@ -73,7 +73,7 @@ defmodule Logflare.Logs.SearchQueriesTest do
       assert %Ecto.Query{} = query
 
       # Verify select clause is added
-      assert query.select != nil
+      assert %Ecto.Query.SelectExpr{} = query.select
     end
 
     test "avg aggregation for joined table" do
@@ -85,7 +85,7 @@ defmodule Logflare.Logs.SearchQueriesTest do
       assert %Ecto.Query{} = query
 
       # Verify select clause is added
-      assert query.select != nil
+      assert %Ecto.Query.SelectExpr{} = query.select
     end
 
     test "works with string field names" do
@@ -98,7 +98,7 @@ defmodule Logflare.Logs.SearchQueriesTest do
       assert %Ecto.Query{} = query
 
       # Verify select clause is added
-      assert query.select != nil
+      assert %Ecto.Query.SelectExpr{} = query.select
     end
   end
 

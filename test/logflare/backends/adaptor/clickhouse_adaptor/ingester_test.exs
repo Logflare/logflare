@@ -40,7 +40,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.IngesterTest do
       <<_id::binary-size(16), rest::binary>> = binary
 
       source_uuid_len = byte_size(source_uuid_str)
-      <<^source_uuid_len, encoded_uuid::binary-size(source_uuid_len), _rest::binary>> = rest
+      <<^source_uuid_len, encoded_uuid::binary-size(^source_uuid_len), _rest::binary>> = rest
       assert encoded_uuid == source_uuid_str
     end
 

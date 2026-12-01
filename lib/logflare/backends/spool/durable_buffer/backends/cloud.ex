@@ -22,8 +22,6 @@ defmodule Logflare.Backends.Spool.DurableBuffer.Backends.Cloud do
 
   @behaviour DurableBuffer.Backend
 
-  require Logger
-
   alias Logflare.Backends.Spool.Encoder
   alias Logflare.Backends.Spool.Health
 

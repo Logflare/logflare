@@ -428,7 +428,7 @@ defmodule LogflareWeb.BillingAccountLive.EditTest do
         card: %{brand: "visa", last4: "7777", exp_month: 5, exp_year: 2050}
       }
 
-      expect(Stripe.PaymentMethod, :list, fn %{customer: _, type: "card"} ->
+      expect(Stripe.PaymentMethod, :list, fn %{customer: _, type: :card} ->
         {:ok, %Stripe.List{data: [stripe_pm]}}
       end)
 

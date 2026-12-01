@@ -102,7 +102,8 @@ defmodule Logflare.Backends.Spool.ObjectDeleterTest do
       test_pid = self()
 
       stub(StorageMod, :delete, fn bucket, key ->
-        send(test_pid, {:deleted, bucket, key}) && :ok
+        send(test_pid, {:deleted, bucket, key})
+        :ok
       end)
 
       assert ObjectDeleter.enqueue({StorageMod, "bucket", "0/a.etf"}) == :ok
@@ -150,7 +151,11 @@ defmodule Logflare.Backends.Spool.ObjectDeleterTest do
       TestUtils.attach_forwarder([:logflare, :backends, :spool, :delete_buffer, :dropped])
       put_spool_config(delete_buffer_max: 0)
       test_pid = self()
-      stub(StorageMod, :delete, fn _b, key -> send(test_pid, {:deleted, key}) && :ok end)
+
+      stub(StorageMod, :delete, fn _b, key ->
+        send(test_pid, {:deleted, key})
+        :ok
+      end)
 
       assert ObjectDeleter.enqueue({StorageMod, "bucket", "0/a.etf"}) == :dropped
 
@@ -167,8 +172,12 @@ defmodule Logflare.Backends.Spool.ObjectDeleterTest do
       test_pid = self()
 
       stub(StorageMod, :delete, fn
-        _bucket, "hang" -> Process.sleep(:infinity)
-        _bucket, key -> send(test_pid, {:deleted, key}) && :ok
+        _bucket, "hang" ->
+          Process.sleep(:infinity)
+
+        _bucket, key ->
+          send(test_pid, {:deleted, key})
+          :ok
       end)
 
       ObjectDeleter.enqueue({StorageMod, "bucket", "hang"})

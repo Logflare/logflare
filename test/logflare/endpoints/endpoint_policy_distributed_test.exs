@@ -14,7 +14,6 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
   alias Logflare.Repo
   alias Logflare.TestUtils
 
-  require Logflare.TestUtils
   alias PaperTrail.Version
 
   @moduletag :cluster

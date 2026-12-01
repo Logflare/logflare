@@ -451,13 +451,13 @@ defmodule Logflare.Logs.OtelTraceTest do
       assert converted
              |> Iteraptor.each(
                fn
-                 {k, %_{} = v} = self ->
+                 {_k, %_{}} ->
                    raise "contains struct"
 
-                 {[:values | _], v} = self ->
+                 {[:values | _], _v} ->
                    raise "contains atom"
 
-                 {[:__unknown_fields__ | _], v} = self ->
+                 {[:__unknown_fields__ | _], _v} ->
                    raise "contains atom"
 
                  self ->

@@ -3,8 +3,6 @@ defmodule Logflare.Networking.GrpcPool do
 
   use Supervisor
 
-  require Logger
-
   alias Logflare.Networking.GrpcChannelMonitor
 
   @spec start_link(keyword()) :: Supervisor.on_start()

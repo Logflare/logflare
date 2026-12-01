@@ -24,7 +24,8 @@ defmodule Ecto.RegexTest do
   describe "cast/1" do
     test "casts valid regex string successfully" do
       for string <- @valid_regexes do
-        assert Ecto.Regex.cast(string) == {:ok, Regex.compile!(string)}
+        assert {:ok, %Regex{} = regex} = Ecto.Regex.cast(string)
+        assert Ecto.Regex.equal?(regex, Regex.compile!(string))
       end
     end
 
@@ -125,6 +126,13 @@ defmodule Ecto.RegexTest do
       end
     end
 
+    test "treats separately compiled regexes with the same source and options as equal" do
+      for string <- @valid_regexes do
+        assert Ecto.Regex.equal?(Regex.compile!(string), Regex.compile!(string))
+        assert Ecto.Regex.equal?(Regex.compile!(string, "i"), Regex.compile!(string, "i"))
+      end
+    end
+
     test "returns false for not strictly equal terms" do
       assert Ecto.Regex.equal?(~r/test/, ~r/different/) == false
       assert Ecto.Regex.equal?(~r/test/i, ~r/test/) == false
@@ -145,7 +153,8 @@ defmodule Ecto.RegexTest do
   property "cast -> dump -> load preserves data when initial input is string" do
     check all string <- member_of(@valid_regexes) do
       regex = Regex.compile!(string)
-      assert {:ok, ^regex} = Ecto.Regex.cast(string)
+      assert {:ok, cast_regex} = Ecto.Regex.cast(string)
+      assert Ecto.Regex.equal?(cast_regex, regex)
       assert {:ok, binary} = Ecto.Regex.dump(regex)
       assert {:ok, ^regex} = Ecto.Regex.load(binary)
     end
