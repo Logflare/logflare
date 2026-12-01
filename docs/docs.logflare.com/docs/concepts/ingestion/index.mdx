@@ -285,6 +285,8 @@ Each rule has:
   | `exists`, `not_exists` | none | is present, or missing |
   | `is_empty`, `not_empty` | none | is an empty, or non-empty, string or list |
 
+  Rules see the event after ingestion cleans it, which removes null values, empty strings, and empty lists and maps. A field sent empty is therefore missing by the time rules run: match it with `not_exists`, not `is_empty`.
+
   Add `/i` to a predicate to ignore case when comparing strings, for example `m.level not_in/i error, fatal`. Numeric comparisons also accept strings holding a number, so a status of `"500"` is greater than `499`.
 
   The field `@severity_text` is the event's severity as the ClickHouse log mapping derives it: the first non-empty value of `severity_text`, `severityText`, `metadata.level`, `level` or `metadata.parsed.error_severity`, upper-cased, and `INFO` when none is set or the value is not a known severity.
