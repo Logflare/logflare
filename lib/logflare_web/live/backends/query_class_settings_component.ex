@@ -5,6 +5,7 @@ defmodule LogflareWeb.Backends.QueryClassSettingsComponent do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassSettings
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
 
   @fields [
     {"priority", "Priority"},
@@ -94,7 +95,11 @@ defmodule LogflareWeb.Backends.QueryClassSettingsComponent do
          ) do
       {:ok, backend} ->
         policy = backend.config.query_class_settings
-        send(self(), {:query_class_settings_saved, backend})
+
+        send(
+          self(),
+          {:query_class_settings_saved, backend.id, ReadClusterOverrides.targets(backend.config)}
+        )
 
         {message, input_revisions} =
           if policy == %{} do

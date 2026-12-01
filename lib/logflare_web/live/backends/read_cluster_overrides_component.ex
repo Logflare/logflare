@@ -22,8 +22,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
        label_warnings(assigns.backend, rows, rules)
      end)
      |> assign_new(:error, fn -> nil end)
-     |> assign_new(:message, fn -> nil end)
-     |> assign(:targets, targets(assigns.backend.config))}
+     |> assign_new(:message, fn -> nil end)}
   end
 
   @impl true
@@ -82,7 +81,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
     case Backends.get_backend_for_read_routing(actor, backend.id) do
       {:ok, current} ->
         socket
-        |> assign(backend: current, targets: targets(current.config))
+        |> assign(backend: current, targets: ReadClusterOverrides.targets(current.config))
         |> check_current_rules()
 
       {:error, :forbidden} ->
@@ -126,7 +125,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
       {:noreply,
        assign(socket,
          backend: updated,
-         targets: targets(updated.config),
+         targets: ReadClusterOverrides.targets(updated.config),
          saved_rules: persisted_rules,
          warnings: label_warnings(updated, rows, persisted_rules),
          error: nil,
@@ -154,14 +153,6 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
 
   @spec invalid_form(Phoenix.LiveView.Socket.t()) :: {:noreply, Phoenix.LiveView.Socket.t()}
   defp invalid_form(socket), do: {:noreply, assign(socket, error: @invalid_form, message: nil)}
-
-  @spec targets(map()) :: [String.t()]
-  defp targets(config) do
-    ReadClusterOverrides.targets(
-      config[:read_only_urls] || %{},
-      config[:query_class_settings] || %{}
-    )
-  end
 
   @spec label_warnings(Logflare.Backends.Backend.t(), list(), [map()]) :: %{
           unavailable?: boolean(),

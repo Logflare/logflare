@@ -362,6 +362,15 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
     assert has_element?(view, "#{@form} input[value='draft']")
     assert has_element?(view, "#{@form} input[value='east']")
 
+    view |> element("#query-class-settings-form button[phx-click=clear]") |> render_click()
+
+    TestUtils.retry_assert(fn ->
+      refute has_element?(view, "datalist option[value='api_paid']")
+    end)
+
+    assert has_element?(view, "datalist option[value='east']")
+    assert has_element?(view, "#{@form} input[value='draft']")
+
     view |> form(@form) |> render_submit()
     assert has_element?(view, "#read-routing-rules-error", "Reload this page")
     assert Backends.get_backend(backend.id).config.read_cluster_overrides == [@rule]
