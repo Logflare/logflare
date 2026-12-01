@@ -83,9 +83,9 @@ defmodule Logflare.Ecto.ClickHouse.ParamsTest do
       assert IO.iodata_to_binary(result) == "'it''s'"
     end
 
-    test "escapes backslashes in strings" do
+    test "encodes strings containing backslashes as hex" do
       result = Params.inline_param("path\\to\\file")
-      assert IO.iodata_to_binary(result) == "'path\\\\to\\\\file'"
+      assert IO.iodata_to_binary(result) == "unhex('706174685C746F5C66696C65')"
     end
 
     test "converts regular integer" do

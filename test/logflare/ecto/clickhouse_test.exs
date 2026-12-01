@@ -3,7 +3,9 @@ defmodule Logflare.Ecto.ClickHouseTest do
 
   import Ecto.Query
 
+  alias Ecto.Query.Planner
   alias Logflare.Ecto.ClickHouse
+  alias Logflare.Sql.Parser
 
   describe "to_sql/1" do
     test "converts simple SELECT query to ClickHouse SQL" do
@@ -554,6 +556,75 @@ defmodule Logflare.Ecto.ClickHouseTest do
       assert params == []
       assert String.contains?(sql, "'error.*timeout'")
       refute String.contains?(sql, "{$")
+    end
+
+    test "preserves escaped strings through repeated Rust SQL serialization" do
+      for pattern <- [~S(\d$), ~S(hit'\d$), ~S|\'); DROP TABLE logs; --|] do
+        query =
+          from(t in "logs",
+            select: fragment("countIf(match(?, ?))", t.event_message, ^pattern)
+          )
+
+        assert {:ok, {sql, []}} = ClickHouse.to_sql(query, inline_params: true)
+
+        final_sql =
+          Enum.reduce(1..3, sql, fn _, previous_sql ->
+            assert {:ok, [roundtrip_ast]} = Parser.parse("clickhouse", previous_sql)
+            assert {:ok, serialized_sql} = Parser.to_string(roundtrip_ast)
+            assert serialized_sql == sql
+            serialized_sql
+          end)
+
+        assert final_sql =~ "unhex('#{Base.encode16(pattern)}')"
+        refute final_sql =~ "\\"
+        refute final_sql =~ "DROP TABLE"
+        refute final_sql =~ "{$"
+      end
+    end
+
+    test "keeps ordinary inline literals unchanged through Rust SQL serialization" do
+      for pattern <- ["[0-9]+$", "error.*timeout", "test's message", "", "café"] do
+        query =
+          from(t in "logs",
+            select: fragment("countIf(match(?, ?))", t.event_message, ^pattern)
+          )
+
+        assert {:ok, {sql, []}} = ClickHouse.to_sql(query, inline_params: true)
+        assert sql =~ "'#{String.replace(pattern, "'", "''")}'"
+        refute sql =~ "unhex("
+
+        final_sql =
+          Enum.reduce(1..3, sql, fn _, previous_sql ->
+            assert {:ok, ast} = Parser.parse("clickhouse", previous_sql)
+            assert {:ok, serialized_sql} = Parser.to_string(ast)
+            serialized_sql
+          end)
+
+        assert {:ok, original_ast} = Parser.parse("clickhouse", sql)
+        assert {:ok, final_ast} = Parser.parse("clickhouse", final_sql)
+        assert final_ast == original_ast
+      end
+    end
+
+    test "keeps distinct SELECT and WHERE bindings in raw and planned projections" do
+      query =
+        from(t in "logs",
+          where: t.event_message == ^"keep",
+          select: %{count: fragment("countIf(match(?, ?))", t.event_message, ^"thisisatest")}
+        )
+
+      {planned, _, _} = Planner.plan(query, :all, Ecto.Adapters.Postgres)
+
+      for query <- [query, planned] do
+        assert {:ok, {sql, ["keep", "thisisatest"]}} = ClickHouse.to_sql(query)
+        assert sql =~ ~s|match(l0."event_message", {$1:String})|
+        assert sql =~ ~s|l0."event_message" = {$0:String}|
+
+        assert {:ok, {sql, []}} = ClickHouse.to_sql(query, inline_params: true)
+        assert sql =~ ~s|match(l0."event_message", 'thisisatest')|
+        assert sql =~ ~s|l0."event_message" = 'keep'|
+        refute sql =~ "{$"
+      end
     end
 
     test "inlines multiple parameters when inline_params: true" do
