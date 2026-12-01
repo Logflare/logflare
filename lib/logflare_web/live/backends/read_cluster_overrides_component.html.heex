@@ -43,7 +43,7 @@
         </div>
       </div>
 
-      <div :if={warning = @warnings[id]} id={"routing-rule-#{id}-warning"} class="text-warning" role="status">
+      <div :if={warning = @warnings.by_rule[id]} id={"routing-rule-#{id}-warning"} class="text-warning" role="status">
         <p :if={warning.missing != []}>
           {endpoint_version_name(warning.version)} does not allow these labels: {Enum.join(warning.missing, ", ")}.
         </p>
@@ -66,5 +66,8 @@
     <button type="submit" class="btn btn-outline-secondary" name="routing_action" value="check" disabled={@rows == []}>Check rules</button>
     <p :if={@error} id="read-routing-rules-error" class="text-danger" role="alert">{@error}</p>
     <p :if={@message} role="status">{@message}</p>
+    <p :if={@warnings.unavailable?} id="read-routing-label-warnings-unavailable" class="text-warning" role="status">
+      Endpoint label warnings are unavailable. Retry Check rules to see them.
+    </p>
   </.form>
 </section>

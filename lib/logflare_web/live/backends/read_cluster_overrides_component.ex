@@ -9,6 +9,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   @conditions ~w(endpoint_id endpoint_name label)
   @blank Map.new(@fields, &{&1, ""})
   @invalid_form "Routing rules must contain text fields."
+  @no_warnings %{by_rule: %{}, unavailable?: false}
 
   @impl true
   def update(assigns, socket) do
@@ -29,7 +30,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   def handle_event("edit", payload, socket) do
     case form_rows(socket.assigns.rows, payload) do
       {:ok, rows} ->
-        {:noreply, assign(socket, rows: rows, warnings: %{}, error: nil, message: nil)}
+        {:noreply, assign(socket, rows: rows, warnings: @no_warnings, error: nil, message: nil)}
 
       :error ->
         invalid_form(socket)
@@ -53,7 +54,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   def handle_event("save", payload, socket) do
     case form_rows(socket.assigns.rows, payload) do
       {:ok, rows} ->
-        socket = assign(socket, rows: rows, warnings: %{}, message: nil)
+        socket = assign(socket, rows: rows, warnings: @no_warnings, message: nil)
         if payload["routing_action"] == "check", do: check_rules(socket), else: save(socket)
 
       :error ->
@@ -152,18 +153,26 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesComponent do
   end
 
   @spec label_warnings(Logflare.Backends.Backend.t(), list(), [map()]) :: %{
-          String.t() => %{
-            version: String.t() | nil,
-            missing: [String.t()],
-            conflicts: [{String.t(), String.t(), String.t()}]
+          unavailable?: boolean(),
+          by_rule: %{
+            String.t() => %{
+              version: String.t() | nil,
+              missing: [String.t()],
+              conflicts: [{String.t(), String.t(), String.t()}]
+            }
           }
         }
   defp label_warnings(backend, rows, rules) do
-    for {{id, _fields}, %{"match" => conditions} = rule} <- Enum.zip(rows, rules),
-        warning = Endpoints.read_routing_label_warnings(backend, rule),
-        warning.missing != [] or warning.conflicts != [],
-        into: %{},
-        do: {id, Map.put(warning, :version, conditions["endpoint_version"])}
+    by_rule =
+      for {{id, _fields}, %{"match" => conditions} = rule} <- Enum.zip(rows, rules),
+          warning = Endpoints.read_routing_label_warnings(backend, rule),
+          warning.missing != [] or warning.conflicts != [],
+          into: %{},
+          do: {id, Map.put(warning, :version, conditions["endpoint_version"])}
+
+    %{@no_warnings | by_rule: by_rule}
+  rescue
+    DBConnection.ConnectionError -> %{@no_warnings | unavailable?: true}
   end
 
   @spec endpoint_version_name(String.t() | nil) :: String.t()

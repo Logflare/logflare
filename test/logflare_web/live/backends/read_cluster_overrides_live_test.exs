@@ -2,6 +2,7 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
   use LogflareWeb.ConnCase
 
   alias Logflare.Backends
+  alias Logflare.Endpoints.EndpointQuery
   alias Logflare.Repo
 
   @rule %{"match" => %{"endpoint_id" => 42}, "read_cluster" => "quarantine"}
@@ -402,6 +403,53 @@ defmodule LogflareWeb.Backends.ReadClusterOverridesLiveTest do
 
     assert has_element?(view, "[role=status]", "Draft checked. No changes saved.")
     assert Backends.get_backend(backend.id).config[:read_cluster_overrides] in [nil, []]
+  end
+
+  test "label warning lookup failures do not block saving, checking, or reopening rules", %{
+    conn: conn,
+    owner: owner,
+    backend: backend
+  } do
+    endpoint = insert(:endpoint, user: owner, backend: backend, labels: "project=example")
+    endpoint_id = endpoint.id
+    owner_id = owner.id
+    path = ~p"/backends/#{backend.id}/edit"
+    {:ok, view, _html} = live_with_redirect(conn, path)
+
+    stub(Repo, :get_by, fn
+      EndpointQuery, [id: ^endpoint_id, user_id: ^owner_id] ->
+        raise DBConnection.ConnectionError, message: "label lookup unavailable"
+
+      query, filters ->
+        Mimic.call_original(Repo, :get_by, [query, filters])
+    end)
+
+    view |> element("button", "Add rule") |> render_click()
+
+    draft =
+      row_fields(view, 1, %{
+        "endpoint_id" => Integer.to_string(endpoint_id),
+        "labels" => "project=example",
+        "read_cluster" => "quarantine"
+      })
+
+    view |> form(@form, draft) |> render_submit()
+    assert has_element?(view, "[role=status]", "Read routing rules saved")
+    assert has_element?(view, "#read-routing-label-warnings-unavailable")
+
+    assert [%{"match" => %{"endpoint_id" => ^endpoint_id, "project" => "example"}}] =
+             Backends.get_backend(backend.id).config.read_cluster_overrides
+
+    {:ok, reopened, _html} = live_with_redirect(conn, path)
+    assert has_element?(reopened, "#read-routing-label-warnings-unavailable")
+    reopened |> form(@form) |> put_submitter("button[value=check]") |> render_submit()
+    assert has_element?(reopened, "[role=status]", "Draft checked. No changes saved.")
+    assert has_element?(reopened, "#read-routing-label-warnings-unavailable")
+
+    reopened |> element(~s(button[aria-label="Remove rule 1"])) |> render_click()
+    reopened |> form(@form) |> render_submit()
+    refute has_element?(reopened, "#read-routing-label-warnings-unavailable")
+    assert Backends.get_backend(backend.id).config.read_cluster_overrides == []
   end
 
   defp row_fields(view, index, fields) do
