@@ -281,10 +281,11 @@ config :logflare,
          if(System.get_env("LOGFLARE_LOGGER_BACKEND_URL") != nil,
            do: LogflareLogger.HttpBackend,
            else: nil
-         ),
-         if(Env.get_boolean("LOGFLARE_LOGGER_JSON"), do: LoggerJSON, else: nil)
+         )
        ]
        |> Enum.filter(&(&1 != nil))
+
+config :logflare, :logger_json?, Env.get_boolean("LOGFLARE_LOGGER_JSON")
 
 log_level =
   case String.downcase(System.get_env("LOGFLARE_LOG_LEVEL") || "") do

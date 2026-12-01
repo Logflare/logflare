@@ -91,11 +91,6 @@ config :logger, :default_handler,
     flush_qlen: 20_000
   }
 
-config :logger_json, :backend,
-  metadata: :all,
-  json_encoder: Jason,
-  formatter: LoggerJSON.Formatters.GoogleCloudLogger
-
 config :ueberauth, Ueberauth,
   providers: [
     github: {Ueberauth.Strategy.Github, [default_scope: "user:email"]},
