@@ -229,6 +229,39 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
                     }}
   end
 
+  test "an explicit quarantine request uses the effective class when a rule replaces it" do
+    insert(:plan)
+    {_source, backend} = setup_clickhouse_test()
+    owner = Logflare.Users.get(backend.user_id)
+
+    assert {:ok, backend} =
+             Backends.configure_query_class_settings(owner, backend, %{
+               "default" => %{"priority" => 5},
+               "api_paid" => %{"max_threads" => 4}
+             })
+
+    endpoint =
+      insert(:endpoint,
+        user: owner,
+        backend: backend,
+        language: :ch_sql,
+        query: "SELECT toUInt64(getSetting('max_threads')) AS threads"
+      )
+
+    start_supervised!({ClickHouseAdaptor, backend})
+
+    assert {:ok, %{rows: [%{"threads" => 2}]}} =
+             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "quarantine")
+
+    assert {:ok, _} =
+             Backends.configure_read_cluster_overrides(owner, backend, [
+               %{"match" => %{"endpoint_id" => endpoint.id}, "read_cluster" => "api_paid"}
+             ])
+
+    assert {:ok, %{rows: [%{"threads" => 4}]}} =
+             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "quarantine")
+  end
+
   test "a named override uses its target class both on its own pool and on failover" do
     insert(:plan)
     {_source, original} = setup_clickhouse_test()

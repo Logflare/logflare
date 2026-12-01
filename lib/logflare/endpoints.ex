@@ -53,7 +53,12 @@ defmodule Logflare.Endpoints do
               | {:stale_route, route_snapshot()}
               | Cache.policy_error()}
 
-  @typep query_route :: {:ok, Backend.t(), ReadClusterOverrides.match_result()} | {:error, term()}
+  @typep query_route :: %{
+           backend: Backend.t() | nil,
+           effective_label: String.t() | nil,
+           rule_index: pos_integer() | nil
+         }
+  @typep query_route_result :: {:ok, query_route()} | {:error, term()}
 
   @typep cache_error :: %{required(String.t()) => term()}
   @typep cached_query_return :: run_query_return() | {:error, cache_error()}
@@ -920,25 +925,19 @@ defmodule Logflare.Endpoints do
 
   def run_cached_query(%EndpointQuery{} = query, params, opts, attempts) do
     with :ok <- validate_query_override(query, params),
-         true <- is_pos_integer(query.cache_duration_seconds) do
-      case route_for_cache_lookup(query, opts) do
-        {:error, _reason} = error ->
-          error
-
-        route ->
-          cache_route = result_cache_route(route, query, opts)
-          query_results_cache(query, params, opts, cache_route, attempts)
-      end
+         true <- is_pos_integer(query.cache_duration_seconds),
+         {:ok, route} <- route_for_cache_lookup(query, opts) do
+      query_results_cache(query, params, opts, route, attempts)
     else
       false -> run_query(query, params, opts)
       {:error, _reason} = error -> error
     end
   end
 
-  @spec route_for_cache_lookup(EndpointQuery.t(), keyword()) :: query_route() | :not_clickhouse
-  defp route_for_cache_lookup(%EndpointQuery{language: language, backend_id: nil}, _opts)
+  @spec route_for_cache_lookup(EndpointQuery.t(), keyword()) :: query_route_result()
+  defp route_for_cache_lookup(%EndpointQuery{language: language, backend_id: nil}, opts)
        when language != :ch_sql,
-       do: :not_clickhouse
+       do: {:ok, unmatched_route(nil, opts)}
 
   defp route_for_cache_lookup(%EndpointQuery{backend_id: id} = query, opts) when is_integer(id) do
     type =
@@ -949,36 +948,48 @@ defmodule Logflare.Endpoints do
       :clickhouse -> query_route(query, opts)
       nil -> {:error, "Backend not found"}
       {:error, _reason} = error -> error
-      _type -> :not_clickhouse
+      _type -> {:ok, unmatched_route(nil, opts)}
     end
   end
 
   defp route_for_cache_lookup(query, opts), do: query_route(query, opts)
 
-  @spec query_route(EndpointQuery.t(), keyword()) :: query_route()
+  @spec query_route(EndpointQuery.t(), keyword()) :: query_route_result()
   defp query_route(query, opts) do
     case get_backend_for_query(query) do
       {:ok, %Backend{type: :clickhouse, config: config} = backend} ->
-        {:ok, backend, ReadClusterOverrides.match(config, query, opts[:read_cluster])}
+        case ReadClusterOverrides.match(config, query, opts[:read_cluster]) do
+          {label, index} -> {:ok, %{backend: backend, effective_label: label, rule_index: index}}
+          nil -> {:ok, unmatched_route(backend, opts)}
+        end
 
       {:ok, backend} ->
-        {:ok, backend, nil}
+        {:ok, unmatched_route(backend, opts)}
 
       {:error, _reason} = error ->
         error
     end
   end
 
-  @spec result_cache_route(query_route() | :not_clickhouse, EndpointQuery.t(), keyword()) ::
-          ResultsCache.route()
-  defp result_cache_route({:ok, %Backend{id: id}, {label, _index}}, query, opts),
-    do: {:routed, {id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}}
+  @spec unmatched_route(Backend.t() | nil, keyword()) :: query_route()
+  defp unmatched_route(backend, opts),
+    do: %{backend: backend, effective_label: opts[:read_cluster], rule_index: nil}
 
-  defp result_cache_route({:ok, %Backend{type: :clickhouse, id: id}, nil}, query, opts) do
-    if opts[:read_cluster] == "quarantine",
-      do: {:quarantine, id, Keyword.get(opts, :redact_pii, query.redact_pii)},
-      else: :legacy
-  end
+  @spec result_cache_route(query_route(), EndpointQuery.t(), keyword()) :: ResultsCache.route()
+  defp result_cache_route(
+         %{backend: %Backend{id: id}, effective_label: label, rule_index: index},
+         query,
+         opts
+       )
+       when not is_nil(index),
+       do: {:routed, {id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}}
+
+  defp result_cache_route(
+         %{backend: %Backend{type: :clickhouse, id: id}, effective_label: "quarantine"},
+         query,
+         opts
+       ),
+       do: {:quarantine, id, Keyword.get(opts, :redact_pii, query.redact_pii)}
 
   defp result_cache_route(_route, _query, _opts), do: :legacy
 
@@ -997,22 +1008,18 @@ defmodule Logflare.Endpoints do
           EndpointQuery.t(),
           map(),
           keyword(),
-          ResultsCache.route(),
+          query_route(),
           pos_integer()
         ) ::
           cached_query_return()
-  defp query_results_cache(query, params, opts, cache_route, attempts) do
-    case Resolver.resolve(query, params, opts, cache_route) do
+  defp query_results_cache(query, params, opts, route, attempts) do
+    effective_class = route.effective_label
+
+    case Resolver.resolve(query, params, opts, result_cache_route(route, query, opts)) do
       {:error, :cache_replaced} ->
         cache_replaced_error()
 
       pid when is_pid(pid) ->
-        requested_class =
-          case cache_route do
-            {:routed, {_id, label, _redact_pii}} -> label
-            _route -> opts[:read_cluster]
-          end
-
         snapshot = cache_route_snapshot(query)
 
         case ResultsCache.query(pid) do
@@ -1031,7 +1038,7 @@ defmodule Logflare.Endpoints do
              backend: ClickHouseAdaptor,
              raw_error: {:missing_clickhouse_sql_baseline, executed_class}
            }}
-          when requested_class != executed_class and attempts > 1 ->
+          when effective_class != executed_class and attempts > 1 ->
             retry_cached_query(pid, query, params, opts, attempts - 1)
 
           response ->
@@ -1223,24 +1230,20 @@ defmodule Logflare.Endpoints do
        )
        when language == :ch_sql or is_integer(id) do
     case query_route(endpoint, opts) do
-      {:ok, %Backend{type: :clickhouse} = backend, override} ->
+      {:ok, %{backend: %Backend{type: :clickhouse} = backend, effective_label: label}} ->
         with {:ok, settings} <- endpoint_clickhouse_settings(endpoint, params) do
           policy_opts = [
             query_type: :endpoint,
             allow_clickhouse_sql_settings: true,
-            read_cluster: opts[:read_cluster],
+            read_cluster: label,
             filesystem_cache_settings: settings,
             enforced_clickhouse_settings: endpoint.enforced_clickhouse_settings
           ]
 
-          ClickHouseAdaptor.prepare_query(
-            backend,
-            query,
-            put_read_cluster_override(policy_opts, override)
-          )
+          ClickHouseAdaptor.prepare_query(backend, query, policy_opts)
         end
 
-      {:ok, _backend, nil} ->
+      {:ok, _route} ->
         {:ok, query}
 
       {:error, _reason} = error ->
@@ -1340,7 +1343,7 @@ defmodule Logflare.Endpoints do
               is_list(declared_params) and is_map(input_params) and is_list(opts) do
     {cache_execution_route, opts} = Keyword.pop(opts, :cache_execution_route)
 
-    with {:ok, %Backend{} = backend, override} = route <- query_route(endpoint_query, opts),
+    with {:ok, %{backend: backend} = route} <- query_route(endpoint_query, opts),
          :ok <- allow_cache_execution(cache_execution_route, route, endpoint_query, opts),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
          {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params) do
@@ -1371,9 +1374,9 @@ defmodule Logflare.Endpoints do
         |> Keyword.put(:enforced_clickhouse_settings, endpoint_query.enforced_clickhouse_settings)
         |> Keyword.put(:filesystem_cache_settings, settings)
         |> Keyword.put(:validated_clickhouse_sql, endpoint_query.language == :ch_sql)
-        |> put_read_cluster_override(override)
+        |> put_read_cluster_override(route)
 
-      emit_read_cluster_override(backend, override, opts[:read_cluster])
+      emit_read_cluster_override(route, opts[:read_cluster])
 
       case adaptor.execute_query(backend, query_args, query_opts) do
         {:ok, %QueryResult{rows: rows} = result} ->
@@ -1403,7 +1406,7 @@ defmodule Logflare.Endpoints do
 
   @spec cache_labels_current?(query_route(), EndpointQuery.t(), String.t() | nil) :: boolean()
   defp cache_labels_current?(
-         {:ok, %Backend{type: :clickhouse}, _override},
+         %{backend: %Backend{type: :clickhouse}},
          query,
          label_definition
        ),
@@ -1415,17 +1418,19 @@ defmodule Logflare.Endpoints do
   defp cache_route_snapshot(%EndpointQuery{} = query),
     do: {query.backend_id, query.language, query.name, query.labels}
 
-  @spec put_read_cluster_override(keyword(), ReadClusterOverrides.match_result()) :: keyword()
-  defp put_read_cluster_override(opts, nil), do: opts
+  @spec put_read_cluster_override(keyword(), query_route()) :: keyword()
+  defp put_read_cluster_override(opts, %{rule_index: nil}), do: opts
 
-  defp put_read_cluster_override(opts, {label, _index}),
+  defp put_read_cluster_override(opts, %{effective_label: label}),
     do: Keyword.put(opts, :read_cluster, label)
 
-  @spec emit_read_cluster_override(Backend.t(), ReadClusterOverrides.match_result(), term()) ::
-          :ok
-  defp emit_read_cluster_override(_backend, nil, _requested), do: :ok
+  @spec emit_read_cluster_override(query_route(), String.t() | nil) :: :ok
+  defp emit_read_cluster_override(%{rule_index: nil}, _requested), do: :ok
 
-  defp emit_read_cluster_override(%Backend{id: id}, {label, index}, requested) do
+  defp emit_read_cluster_override(
+         %{backend: %Backend{id: id}, effective_label: label, rule_index: index},
+         requested
+       ) do
     metadata = %{
       backend_id: id,
       requested_label: requested,
