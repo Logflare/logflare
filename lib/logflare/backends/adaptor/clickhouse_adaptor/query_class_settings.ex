@@ -10,13 +10,15 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassSettings do
 
   @quarantine "quarantine"
   @quarantine_priority 20
-  @quarantine_limits %{
-    "max_threads" => 2,
-    "max_execution_time" => 10.0,
-    "max_bytes_to_read" => 1_073_741_824,
-    "timeout_overflow_mode" => "throw",
-    "read_overflow_mode" => "throw"
-  }
+
+  {:ok, quarantine_limits} =
+    ClickHouseSettings.normalize(%{
+      "max_threads" => 2,
+      "max_execution_time" => 10.0,
+      "max_bytes_to_read" => 1_073_741_824
+    })
+
+  @quarantine_limits quarantine_limits
   @classes ~w(dashboard_logs_free dashboard_logs_paid dashboard_reports_free dashboard_reports_paid dashboard_observability mcp api_free api_paid) ++
              [@quarantine]
 
