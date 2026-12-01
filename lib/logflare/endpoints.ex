@@ -42,6 +42,7 @@ defmodule Logflare.Endpoints do
 
   @typep language :: :bq_sql | :ch_sql | :pg_sql | :lql
   @typep origin :: User.t() | TeamUser.t() | OauthAccessToken.t()
+  @typep route_snapshot :: {integer() | nil, language(), String.t() | nil, String.t() | nil}
   @typep run_query_return ::
            {:ok, %{required(:rows) => [term()], optional(atom()) => any()}}
            | {:error,
@@ -49,7 +50,7 @@ defmodule Logflare.Endpoints do
               | QueryError.t()
               | FilesystemCachePolicy.error()
               | :sandboxing_disabled
-              | :stale_cache
+              | {:stale_route, route_snapshot()}
               | Cache.policy_error()}
 
   @typep query_route :: {:ok, Backend.t(), ReadClusterOverrides.match_result()} | {:error, term()}
@@ -1015,7 +1016,7 @@ defmodule Logflare.Endpoints do
        "code" => 503,
        "errors" => [],
        "status" => "CACHE_REPLACED",
-       "message" => "Query cache repeatedly replaced during execution. Retry the request."
+       "message" => "Query cache was replaced during execution. Retry the request."
      }}
   end
 
@@ -1033,7 +1034,15 @@ defmodule Logflare.Endpoints do
             _route -> opts[:read_cluster]
           end
 
+        snapshot = cache_route_snapshot(query)
+
         case ResultsCache.query(pid) do
+          {:error, {:stale_route, ^snapshot}} ->
+            retry_cached_query(pid, query, params, opts, attempts - 1)
+
+          {:error, {:stale_route, _other_snapshot}} ->
+            cache_replaced_error()
+
           {:error, :stale_cache} ->
             retry_cached_query(pid, query, params, opts, attempts - 1)
 
@@ -1397,18 +1406,22 @@ defmodule Logflare.Endpoints do
   end
 
   @spec allow_cache_execution(query_route(), EndpointQuery.t(), keyword()) ::
-          :ok | {:error, :stale_cache}
+          :ok | {:error, {:stale_route, route_snapshot()}}
   defp allow_cache_execution(route, query, opts) do
     case Keyword.fetch(opts, :result_cache_route) do
       {:ok, expected_route} ->
         if expected_route == result_cache_route(route, query, opts),
           do: :ok,
-          else: {:error, :stale_cache}
+          else: {:error, {:stale_route, cache_route_snapshot(query)}}
 
       :error ->
         :ok
     end
   end
+
+  @spec cache_route_snapshot(EndpointQuery.t()) :: route_snapshot()
+  defp cache_route_snapshot(%EndpointQuery{} = query),
+    do: {query.backend_id, query.language, query.name, query.labels}
 
   @spec put_read_cluster_override(keyword(), ReadClusterOverrides.match_result()) :: keyword()
   defp put_read_cluster_override(opts, nil), do: opts
