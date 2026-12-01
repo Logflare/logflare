@@ -17,6 +17,24 @@ defmodule LogflareWeb.BillingAccountLive.EditTest do
       refute has_element?(view, "#billing-chart")
     end
 
+    test "renders the custom fields form with its own id and unchanged field names", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/billing/edit")
+
+      assert has_element?(view, "form#custom-fields-form[phx-submit='add']")
+
+      assert has_element?(
+               view,
+               "form#custom-fields-form input#custom-fields-form_name[name='fields[name]']"
+             )
+
+      assert has_element?(
+               view,
+               "form#custom-fields-form input#custom-fields-form_value[name='fields[value]']"
+             )
+    end
+
     test "pricing comparison identifies AI-assisted queries and their paid-plan availability", %{
       conn: conn
     } do
@@ -410,7 +428,7 @@ defmodule LogflareWeb.BillingAccountLive.EditTest do
         card: %{brand: "visa", last4: "7777", exp_month: 5, exp_year: 2050}
       }
 
-      expect(Stripe.PaymentMethod, :list, fn %{customer: _, type: "card"} ->
+      expect(Stripe.PaymentMethod, :list, fn %{customer: _, type: :card} ->
         {:ok, %Stripe.List{data: [stripe_pm]}}
       end)
 

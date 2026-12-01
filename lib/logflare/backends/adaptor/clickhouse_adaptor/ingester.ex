@@ -125,6 +125,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
   # %Finch.Error{} only ever comes from an HTTP/2 pool. Both ClickHouse ingest pools are
   # HTTP/1, where a pool checkout timeout arrives as :pool_timeout via FinchPoolTimeoutNormalizer.
   def error_class(%Finch.Error{reason: reason}), do: transport_error_class(reason)
+  def error_class(%Finch.TransportError{reason: reason}), do: transport_error_class(reason)
   def error_class(%Mint.TransportError{reason: reason}), do: transport_error_class(reason)
   def error_class(reason), do: transport_error_class(reason)
 
@@ -175,7 +176,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
 
     adapter =
       {Tesla.Adapter.Finch,
-       name: finch_pool(async?), pool_timeout: @pool_timeout, receive_timeout: @receive_timeout}
+       name: finch_pool(async?),
+       pool_timeout: @pool_timeout,
+       receive_timeout: @receive_timeout,
+       request_timeout: @receive_timeout}
 
     Tesla.client(middleware, adapter)
   end
@@ -413,7 +417,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
     ]
   end
 
-  @spec build_connection_opts(Backend.t()) :: {:ok, Keyword.t()} | {:error, String.t()}
+  @spec build_connection_opts(Backend.t()) :: {:ok, Keyword.t()}
   defp build_connection_opts(%Backend{config: config}) do
     %{
       url: url,
@@ -432,10 +436,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
        password: password,
        async_insert_cluster_url: Map.get(config, :async_insert_cluster_url)
      ]}
-  end
-
-  defp build_connection_opts(_backend) do
-    {:error, "Unable to build connection options"}
   end
 
   @spec insert_origin(Keyword.t(), boolean()) ::

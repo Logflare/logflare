@@ -71,8 +71,6 @@ defmodule Logflare.Sql.DialectTranslation do
   @spec do_parameter_positions_mapping(query :: String.t(), params :: [String.t()]) :: %{
           pos_integer() => String.t()
         }
-  defp do_parameter_positions_mapping(_query, []), do: %{}
-
   defp do_parameter_positions_mapping(query, params)
        when is_non_empty_binary(query) and is_list(params) do
     str =
@@ -455,7 +453,7 @@ defmodule Logflare.Sql.DialectTranslation do
   end
 
   # handle InList expressions - convert Arrow to LongArrow for text comparison
-  defp pg_traverse_final_pass({"InList" = k, %{"expr" => expr} = v}) do
+  defp pg_traverse_final_pass({"In" = k, %{"expr" => expr, "target" => %{"List" => _}} = v}) do
     processed_expr =
       case expr do
         %{"Nested" => %{"BinaryOp" => %{"op" => "Arrow"} = bin_op}} ->
@@ -936,7 +934,7 @@ defmodule Logflare.Sql.DialectTranslation do
 
   defp process_array_expression(_, _acc, _table_aliases), do: []
 
-  defp traverse_convert_identifiers({"InList" = k, v}, data) do
+  defp traverse_convert_identifiers({"In" = k, %{"target" => %{"List" => _}} = v}, data) do
     {k, traverse_convert_identifiers(v, Map.put(data, :in_inlist, true))}
   end
 

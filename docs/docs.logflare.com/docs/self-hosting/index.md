@@ -78,6 +78,10 @@ Additional environment variable configurations for the OpenTelemetry libraries u
 
 When upgrading an existing installation, Oban structures are created in the configured schema. Existing jobs and Oban objects in `public` are not copied or removed automatically. Stop all Logflare nodes before manually migrating jobs that must be preserved.
 
+#### Upcoming release
+
+Oban is upgraded to 2.24, which requires PostgreSQL 14 or newer. Upgrade PostgreSQL before upgrading Logflare. The new migration brings the Oban tables in the configured schema to Oban schema version 14, which adds a `suspended` job state. Rolling the migration back restores the previous indexes, but the `suspended` value stays in the `oban_job_state` type, because PostgreSQL cannot remove an enum value.
+
 #### Health Checks
 
 Logflare has a health check endpoint `/health`, which is used to ensure that the system is functioning correctly with sufficient resources for normal functions.
@@ -407,7 +411,7 @@ Using docker compose is the **recommended method** for self-hosting.
 ```yaml
 services:
   db:
-    image: postgres:13.4-alpine
+    image: postgres:15-alpine
     environment:
       POSTGRES_PASSWORD: postgres
       POSTGRES_USER: postgres

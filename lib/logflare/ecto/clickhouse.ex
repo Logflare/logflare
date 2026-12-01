@@ -952,7 +952,7 @@ defmodule Logflare.Ecto.ClickHouse do
         int when is_integer(int) -> [?[, Integer.to_string(int), ?]]
       end)
 
-    ["JSON_QUERY(", expr(expr, sources, params, query), ", '$", path | "')"]
+    ["JSON_QUERY(", expr(expr, sources, params, query), ", '$", path, "')"]
   end
 
   defp expr({:exists, _, [subquery]}, sources, params, query) do

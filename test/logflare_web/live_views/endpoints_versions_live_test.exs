@@ -535,7 +535,8 @@ defmodule LogflareWeb.EndpointsVersionsLiveTest do
 
   defp assert_query_displayed(view, query) do
     {:ok, formatted_query} = Logflare.Sql.format(query)
+    normalized_query = formatted_query |> String.replace(~r/\s+/, " ") |> String.trim()
 
-    assert has_element?(view, "code", formatted_query)
+    assert has_element?(view, "code", normalized_query)
   end
 end

@@ -25,8 +25,8 @@ defmodule Logflare.Sources do
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
   alias Logflare.Users
+  alias Logflare.Utils.NumberFormat
   alias Logflare.LogEvent
-  alias Number.Delimit
 
   require Logger
 
@@ -512,7 +512,7 @@ defmodule Logflare.Sources do
     rates = PubSubRates.Cache.get_cluster_rates(token)
     buffer = PubSubRates.Cache.get_cluster_buffers(source.id)
     inserts = PubSubRates.Cache.get_cluster_inserts(token)
-    inserts_string = Delimit.number_to_delimited(inserts)
+    inserts_string = NumberFormat.delimit(inserts)
 
     rejected_count = RejectedLogEvents.count(source)
     latest = Backends.fetch_latest_timestamp(source)

@@ -41,11 +41,8 @@ defmodule Logflare.Logs.RejectedLogEvents do
 
   @spec get_by_source(Source.t()) :: list(LE.t())
   def get_by_source(%Source{token: token}) do
-    get!(token)
-    |> case do
-      %{log_events: events} -> events
-      other -> other
-    end
+    %{log_events: events} = get!(token)
+    events
   end
 
   def count(%Source{} = s) do

@@ -40,9 +40,9 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for floats, including 0.0" do
-      refute match?(x when is_non_negative_integer(x), 0.0)
-      refute match?(x when is_non_negative_integer(x), 1.0)
-      refute match?(x when is_non_negative_integer(x), 1.5)
+      refute match?(x when is_non_negative_integer(x), opaque(0.0))
+      refute match?(x when is_non_negative_integer(x), opaque(1.0))
+      refute match?(x when is_non_negative_integer(x), opaque(1.5))
     end
 
     test "fails for non-numbers" do
@@ -80,8 +80,8 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for floats" do
-      refute match?(x when is_pos_integer(x), 1.0)
-      refute match?(x when is_pos_integer(x), 1.5)
+      refute match?(x when is_pos_integer(x), opaque(1.0))
+      refute match?(x when is_pos_integer(x), opaque(1.5))
     end
 
     test "fails for non-numbers" do
@@ -104,15 +104,15 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for bitstrings that are not binaries" do
-      refute match?(x when is_non_empty_binary(x), <<1::1>>)
+      refute match?(x when is_non_empty_binary(x), opaque(<<1::1>>))
     end
 
     test "fails for non-binaries" do
-      refute match?(x when is_non_empty_binary(x), :foo)
-      refute match?(x when is_non_empty_binary(x), ~c"foo")
-      refute match?(x when is_non_empty_binary(x), nil)
-      refute match?(x when is_non_empty_binary(x), 1)
-      refute match?(x when is_non_empty_binary(x), [])
+      refute match?(x when is_non_empty_binary(x), opaque(:foo))
+      refute match?(x when is_non_empty_binary(x), opaque(~c"foo"))
+      refute match?(x when is_non_empty_binary(x), opaque(nil))
+      refute match?(x when is_non_empty_binary(x), opaque(1))
+      refute match?(x when is_non_empty_binary(x), opaque([]))
     end
   end
 
@@ -129,7 +129,7 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for the empty list" do
-      refute match?(x when is_non_empty_list(x), [])
+      refute match?(x when is_non_empty_list(x), opaque([]))
     end
 
     test "fails for non-lists" do
@@ -151,7 +151,7 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for the empty map" do
-      refute match?(x when is_non_empty_map(x), %{})
+      refute match?(x when is_non_empty_map(x), opaque(%{}))
     end
 
     test "fails for non-maps" do
@@ -169,15 +169,15 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for booleans and nil" do
-      refute match?(x when is_atom_value(x), true)
-      refute match?(x when is_atom_value(x), false)
-      refute match?(x when is_atom_value(x), nil)
+      refute match?(x when is_atom_value(x), opaque(true))
+      refute match?(x when is_atom_value(x), opaque(false))
+      refute match?(x when is_atom_value(x), opaque(nil))
     end
 
     test "fails for non-atoms" do
-      refute match?(x when is_atom_value(x), "foo")
-      refute match?(x when is_atom_value(x), 1)
-      refute match?(x when is_atom_value(x), [])
+      refute match?(x when is_atom_value(x), opaque("foo"))
+      refute match?(x when is_atom_value(x), opaque(1))
+      refute match?(x when is_atom_value(x), opaque([]))
     end
   end
 
@@ -188,9 +188,9 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for other date/time structs" do
-      refute match?(x when is_date(x), ~U[2026-04-29 12:00:00Z])
-      refute match?(x when is_date(x), ~N[2026-04-29 12:00:00])
-      refute match?(x when is_date(x), ~T[12:00:00])
+      refute match?(x when is_date(x), opaque(~U[2026-04-29 12:00:00Z]))
+      refute match?(x when is_date(x), opaque(~N[2026-04-29 12:00:00]))
+      refute match?(x when is_date(x), opaque(~T[12:00:00]))
     end
 
     test "fails for plain maps and non-structs" do
@@ -207,9 +207,9 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for NaiveDateTime, Date, and Time" do
-      refute match?(x when is_datetime(x), ~N[2026-04-29 12:00:00])
-      refute match?(x when is_datetime(x), ~D[2026-04-29])
-      refute match?(x when is_datetime(x), ~T[12:00:00])
+      refute match?(x when is_datetime(x), opaque(~N[2026-04-29 12:00:00]))
+      refute match?(x when is_datetime(x), opaque(~D[2026-04-29]))
+      refute match?(x when is_datetime(x), opaque(~T[12:00:00]))
     end
 
     test "fails for plain maps and non-structs" do
@@ -234,7 +234,7 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for NaiveDateTime even at second precision" do
-      refute match?(x when is_second_precision(x), ~N[2026-04-29 12:00:00])
+      refute match?(x when is_second_precision(x), opaque(~N[2026-04-29 12:00:00]))
     end
 
     test "fails for non-datetimes" do
@@ -251,9 +251,9 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for DateTime, Date, and Time" do
-      refute match?(x when is_naive_datetime(x), ~U[2026-04-29 12:00:00Z])
-      refute match?(x when is_naive_datetime(x), ~D[2026-04-29])
-      refute match?(x when is_naive_datetime(x), ~T[12:00:00])
+      refute match?(x when is_naive_datetime(x), opaque(~U[2026-04-29 12:00:00Z]))
+      refute match?(x when is_naive_datetime(x), opaque(~D[2026-04-29]))
+      refute match?(x when is_naive_datetime(x), opaque(~T[12:00:00]))
     end
 
     test "fails for non-structs" do
@@ -271,16 +271,16 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for other percentile-like atoms" do
-      refute match?(x when is_percentile_aggregate(x), :p25)
-      refute match?(x when is_percentile_aggregate(x), :p75)
-      refute match?(x when is_percentile_aggregate(x), :p90)
-      refute match?(x when is_percentile_aggregate(x), :avg)
+      refute match?(x when is_percentile_aggregate(x), opaque(:p25))
+      refute match?(x when is_percentile_aggregate(x), opaque(:p75))
+      refute match?(x when is_percentile_aggregate(x), opaque(:p90))
+      refute match?(x when is_percentile_aggregate(x), opaque(:avg))
     end
 
     test "fails for stringified percentiles and other types" do
-      refute match?(x when is_percentile_aggregate(x), "p50")
-      refute match?(x when is_percentile_aggregate(x), 50)
-      refute match?(x when is_percentile_aggregate(x), nil)
+      refute match?(x when is_percentile_aggregate(x), opaque("p50"))
+      refute match?(x when is_percentile_aggregate(x), opaque(50))
+      refute match?(x when is_percentile_aggregate(x), opaque(nil))
     end
   end
 
@@ -298,11 +298,11 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for tuples, strings, atoms, numbers, and nil" do
-      refute match?(x when is_list_or_map(x), {1, 2})
-      refute match?(x when is_list_or_map(x), "list")
-      refute match?(x when is_list_or_map(x), :list)
-      refute match?(x when is_list_or_map(x), 1)
-      refute match?(x when is_list_or_map(x), nil)
+      refute match?(x when is_list_or_map(x), opaque({1, 2}))
+      refute match?(x when is_list_or_map(x), opaque("list"))
+      refute match?(x when is_list_or_map(x), opaque(:list))
+      refute match?(x when is_list_or_map(x), opaque(1))
+      refute match?(x when is_list_or_map(x), opaque(nil))
     end
   end
 
@@ -314,21 +314,23 @@ defmodule Logflare.Utils.GuardsTest do
     end
 
     test "fails for other atoms" do
-      refute match?(x when is_event_type(x), :span)
-      refute match?(x when is_event_type(x), :error)
-      refute match?(x when is_event_type(x), :logs)
+      refute match?(x when is_event_type(x), opaque(:span))
+      refute match?(x when is_event_type(x), opaque(:error))
+      refute match?(x when is_event_type(x), opaque(:logs))
     end
 
     test "fails for booleans and nil (composed via is_atom_value)" do
-      refute match?(x when is_event_type(x), true)
-      refute match?(x when is_event_type(x), false)
-      refute match?(x when is_event_type(x), nil)
+      refute match?(x when is_event_type(x), opaque(true))
+      refute match?(x when is_event_type(x), opaque(false))
+      refute match?(x when is_event_type(x), opaque(nil))
     end
 
     test "fails for stringified event types and other non-atoms" do
-      refute match?(x when is_event_type(x), "log")
-      refute match?(x when is_event_type(x), 1)
-      refute match?(x when is_event_type(x), [])
+      refute match?(x when is_event_type(x), opaque("log"))
+      refute match?(x when is_event_type(x), opaque(1))
+      refute match?(x when is_event_type(x), opaque([]))
     end
   end
+
+  defp opaque(value), do: value |> :erlang.term_to_binary() |> :erlang.binary_to_term()
 end

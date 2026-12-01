@@ -66,10 +66,16 @@ defmodule Logflare.Users.APIIntegrationTest do
     } do
       user = insert(:user, api_quota: 9, sources: [source])
 
+      plan = %Plan{
+        limit_source_rate_limit: 10,
+        limit_rate_limit: 11
+      }
+
       action = %{
         type: {:api_call, :logs_post},
         user: user,
-        source: source
+        source: source,
+        plan: plan
       }
 
       SRC.update_ets_table(src)
