@@ -5,6 +5,7 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
+  alias Logflare.ContextCache.CatalogCache
   alias Logflare.Endpoints
   alias Logflare.Endpoints.Cache
   alias Logflare.Endpoints.Resolver
@@ -38,6 +39,7 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     assert [cache] = Resolver.list_caches(endpoint)
     assert %{backend_type_snapshot: {_, :bigquery, _}} = Cache.get_by(token: endpoint.token)
 
+    Cachex.del!(CatalogCache, {QueryContext.Cache, {:get_backend_type, [backend.id]}})
     stub(QueryContext, :get_backend_type, fn _id -> {:error, :database_unavailable} end)
     endpoint = Cache.get_by(token: endpoint.token)
 
