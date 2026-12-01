@@ -6,15 +6,19 @@ defmodule Logflare.Google.BigQuery.AccessCheck do
   selection of managed service accounts, its project, or its dataset. The check uses the main
   Logflare service account and acts as each selected managed service account. Each account must:
 
-  - read the dataset (`datasets.get`) and list its tables (`tables.list`);
+  - read the dataset (`datasets.get`) and list its tables (`tables.list`). The check reads each
+    page of tables until it finds a table of one of the user's sources;
   - have `bigquery.jobs.create` on the project (`projects.testIamPermissions`);
   - have `bigquery.tables.create` on the project, or a `WRITER` or `OWNER` entry for the account
-    in the access list of the dataset;
-  - have `bigquery.tables.getData` and `bigquery.tables.updateData` on a table of one of the
-    user's sources (`tables.testIamPermissions`). The check skips this step when the dataset has
-    no source table yet.
+    itself in the access list of the dataset. The check does not see an entry for a Google group,
+    a domain, `projectWriters`, or `projectOwners`;
+  - have `bigquery.tables.get`, `bigquery.tables.getData`, `bigquery.tables.update`, and
+    `bigquery.tables.updateData` on a table of one of the user's sources
+    (`tables.testIamPermissions`). The check skips this step when the dataset has no source table
+    yet.
 
   When the dataset does not exist, the check stops and returns `{:error, {:dataset_not_found, id}}`.
+  When Logflare has no service account, the check returns `{:error, :no_service_account}`.
   """
 
   alias GoogleApi.BigQuery.V2.Api.Datasets
@@ -43,22 +47,37 @@ defmodule Logflare.Google.BigQuery.AccessCheck do
     "roles/bigquery.dataOwner",
     "roles/bigquery.admin"
   ]
-  @table_permissions ["bigquery.tables.getData", "bigquery.tables.updateData"]
+  @table_permissions [
+    "bigquery.tables.get",
+    "bigquery.tables.getData",
+    "bigquery.tables.update",
+    "bigquery.tables.updateData"
+  ]
   @list_tables_page_size 1000
   @failures_lead "Logflare cannot use your dataset with these service accounts. Grant the access in Google Cloud IAM, then save again."
+  @dataset_grant_hint "the account needs the role directly: a grant on the project, or a WRITER or OWNER entry on the dataset for the service account itself. A dataset entry for a Google group, a domain, projectWriters, or projectOwners does not count"
 
   @type failure :: {account_email :: String.t(), reason :: String.t()}
-  @type error :: {:dataset_not_found, dataset_id :: String.t()} | [failure()]
+  @type error ::
+          {:dataset_not_found, dataset_id :: String.t()} | :no_service_account | [failure()]
 
   @doc """
   Runs the check for each service account that Logflare uses for the user.
 
   Returns `{:error, failures}` with one `{account_email, reason}` entry for each account that fails.
   Returns `{:error, {:dataset_not_found, dataset_id}}` when the main Logflare service account
-  gets a 404 for the dataset.
+  gets a 404 for the dataset. Returns `{:error, :no_service_account}` when Logflare has no main
+  service account.
   """
   @spec check(User.t()) :: :ok | {:error, error()}
   def check(%User{} = user) do
+    case accounts(user) do
+      [{nil, _conn_type} | _managed] -> {:error, :no_service_account}
+      accounts -> check_accounts(user, accounts)
+    end
+  end
+
+  defp check_accounts(user, [{main_email, main_conn_type} | managed]) do
     dataset_id = user.bigquery_dataset_id || User.generate_bq_dataset_id(user)
 
     target = %{
@@ -66,8 +85,6 @@ defmodule Logflare.Google.BigQuery.AccessCheck do
       dataset_id: dataset_id,
       table_ids: source_table_ids(user)
     }
-
-    [{main_email, main_conn_type} | managed] = accounts(user)
 
     case check_account(main_email, main_conn_type, target) do
       {:error, :dataset_not_found} ->
@@ -88,7 +105,7 @@ defmodule Logflare.Google.BigQuery.AccessCheck do
   The first entry is the main Logflare service account. The other entries are the managed service
   accounts that the user selected and that are still in the pool.
   """
-  @spec accounts(User.t()) :: [{String.t(), GenUtils.conn_type()}]
+  @spec accounts(User.t()) :: [{String.t() | nil, GenUtils.conn_type()}]
   def accounts(%User{} = user) do
     managed =
       for {email, index} <- BigQueryAdaptor.selected_managed_service_accounts(user),
@@ -105,6 +122,10 @@ defmodule Logflare.Google.BigQuery.AccessCheck do
   def describe_error({:dataset_not_found, dataset_id}) do
     {"The dataset #{dataset_id} does not exist yet. Create it in BigQuery, or keep Logflare's access management on until the dataset exists.",
      []}
+  end
+
+  def describe_error(:no_service_account) do
+    {"Logflare has no service account configured. Contact support.", []}
   end
 
   def describe_error(failures) when is_list(failures), do: {@failures_lead, failures}
@@ -148,9 +169,9 @@ defmodule Logflare.Google.BigQuery.AccessCheck do
     conn = GenUtils.get_conn(conn_type)
 
     with {:ok, dataset} <- get_dataset(conn, target),
-         {:ok, tables} <- list_tables(conn, target),
+         {:ok, table_ref} <- find_source_table(conn, target, []),
          {:ok, project_missing} <- missing_project_permissions(conn, target),
-         {:ok, table_missing} <- missing_table_permissions(conn, tables, target) do
+         {:ok, table_missing} <- missing_table_permissions(conn, table_ref) do
       dataset_missing = missing_dataset_permissions(project_missing, dataset, email, target)
 
       project_missing
@@ -178,13 +199,22 @@ defmodule Logflare.Google.BigQuery.AccessCheck do
     end
   end
 
-  defp list_tables(conn, target) do
-    case Tables.bigquery_tables_list(conn, target.project_id, target.dataset_id,
-           maxResults: @list_tables_page_size
-         ) do
-      {:ok, %TableList{tables: tables}} -> {:ok, tables || []}
-      {:ok, _response} -> {:ok, []}
+  defp find_source_table(conn, target, page_opts) do
+    opts = [maxResults: @list_tables_page_size] ++ page_opts
+
+    case Tables.bigquery_tables_list(conn, target.project_id, target.dataset_id, opts) do
+      {:ok, %TableList{} = page} -> next_source_table(conn, target, page)
+      {:ok, _response} -> {:ok, nil}
       {:error, error} -> {:error, "cannot list the tables (#{error_message(error)})"}
+    end
+  end
+
+  defp next_source_table(_conn, %{table_ids: []}, _page), do: {:ok, nil}
+
+  defp next_source_table(conn, target, %TableList{tables: tables, nextPageToken: page_token}) do
+    case {source_table(tables || [], target.table_ids), page_token} do
+      {nil, token} when is_binary(token) -> find_source_table(conn, target, pageToken: token)
+      {ref, _token} -> {:ok, ref}
     end
   end
 
@@ -207,7 +237,7 @@ defmodule Logflare.Google.BigQuery.AccessCheck do
 
   defp missing_dataset_permissions(project_missing, %Dataset{access: access}, email, target) do
     if @dataset_permission in project_missing and not dataset_writer?(access, email) do
-      missing_permissions([@dataset_permission], "the dataset #{target.dataset_id}")
+      ["#{@dataset_permission} on the dataset #{target.dataset_id} (#{@dataset_grant_hint})"]
     else
       []
     end
@@ -225,12 +255,10 @@ defmodule Logflare.Google.BigQuery.AccessCheck do
   defp member?(value, members) when is_binary(value), do: String.downcase(value) in members
   defp member?(_value, _members), do: false
 
-  defp missing_table_permissions(conn, tables, target) do
-    case source_table(tables, target.table_ids) do
-      nil -> {:ok, []}
-      %TableReference{} = ref -> test_table_permissions(conn, ref)
-    end
-  end
+  defp missing_table_permissions(_conn, nil), do: {:ok, []}
+
+  defp missing_table_permissions(conn, %TableReference{} = ref),
+    do: test_table_permissions(conn, ref)
 
   defp source_table(tables, table_ids) do
     Enum.find_value(tables, fn

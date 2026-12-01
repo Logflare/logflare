@@ -109,7 +109,8 @@ defmodule LogflareWeb.UserController do
           updated_user.bigquery_additional_projects != user.bigquery_additional_projects
 
         manage_access_changed =
-          updated_user.bigquery_manage_access != user.bigquery_manage_access
+          updated_user.bigquery_manage_access != user.bigquery_manage_access or
+            Users.manage_bigquery_access?(updated_user) != Users.manage_bigquery_access?(user)
 
         if updated_user.bigquery_enable_managed_service_accounts or iam_projects_changed or
              manage_access_changed do
@@ -117,7 +118,9 @@ defmodule LogflareWeb.UserController do
           BigQueryAdaptor.update_iam_policy(updated_user)
         end
 
-        opted_in = user.bigquery_manage_access == false and updated_user.bigquery_manage_access
+        opted_in =
+          user.bigquery_manage_access == false and updated_user.bigquery_manage_access and
+            User.byob?(updated_user)
 
         if opted_in, do: BigQueryAdaptor.patch_dataset_access(updated_user)
 

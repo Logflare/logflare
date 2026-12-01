@@ -17,5 +17,6 @@ const initManageAccessToggle = () => {
       })
     }
     checkbox.addEventListener("change", update)
+    update()
   })
 }

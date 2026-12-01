@@ -162,7 +162,7 @@ By default, Logflare manages access in your GCP project:
 
 If you manage access yourself, the account owner can turn this off. Go to **Account > BigQuery Backend** and tick **Do not let Logflare change access in my Google Cloud project**. Only the account owner can change this setting. A team member cannot.
 
-You can tick the option before you connect your project. Then Logflare creates the dataset without an access list. If Logflare disconnects your project, for example because BigQuery is not enabled, the option stays on. When you connect a project again, Logflare does not change access in it.
+You can tick the option before you connect your project. Then Logflare creates the dataset without an access list. If Logflare disconnects your project, for example because BigQuery is not enabled, the option stays on. If you click **Reset BigQuery settings**, the option and the selection of managed service accounts also stay. When you connect a project again, Logflare does not change access in it.
 
 When you turn on this option:
 
@@ -180,8 +180,10 @@ When you save the setting, the project, the dataset, or the selection of managed
 
 - read the dataset and list its tables;
 - have `bigquery.jobs.create` on your project;
-- have `bigquery.tables.create` on your project, or the `WRITER` or `OWNER` role in the access list of the dataset;
-- have `bigquery.tables.getData` and `bigquery.tables.updateData` on the table of one of your sources. Logflare skips this step when the dataset has no source table yet.
+- have `bigquery.tables.create` on your project, or a `WRITER` or `OWNER` entry for the service account itself in the access list of the dataset;
+- have `bigquery.tables.get`, `bigquery.tables.getData`, `bigquery.tables.update`, and `bigquery.tables.updateData` on the table of one of your sources. Logflare skips this step when the dataset has no source table yet.
+
+The service account must get `bigquery.tables.create` directly. Grant a role on the project, or add a `WRITER` or `OWNER` entry on the dataset for the service account itself. Logflare does not count a dataset entry for a Google group, a domain, `projectWriters`, or `projectOwners`. Such an entry can give the access, but the test cannot see it, so the test fails.
 
 If the test fails, Logflare does not save the setting. The error message names each service account that failed and the permissions that it does not have. The dataset must exist before you change it with the option on. Create a new dataset in BigQuery first, or connect it while Logflare manages access.
 

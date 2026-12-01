@@ -194,6 +194,40 @@ defmodule Logflare.UserTest do
       assert_received {:dataset_insert, "customer-project-2", nil}
     end
 
+    test "runs the access check before it creates the dataset and creates none on a refusal", %{
+      user: user,
+      email_0: email_0
+    } do
+      user = %{opted_out(user, [email_0]) | bigquery_project_id: nil}
+
+      expect(AccessCheck, :check, fn %User{bigquery_project_id: "customer-project-2"} ->
+        {:error, [{"logflare@example.iam.gserviceaccount.com", "cannot read the dataset"}]}
+      end)
+
+      reject(&BigQuery.create_dataset/5)
+
+      changeset =
+        User.user_allowed_changeset(user, %{"bigquery_project_id" => "customer-project-2"})
+
+      refute changeset.valid?
+      assert {_message, opts} = changeset.errors[:bigquery_manage_access]
+      assert opts[:access_check]
+    end
+
+    test "creates no dataset when another validation fails", %{user: user} do
+      user = %{user | bigquery_project_id: nil}
+      reject(&BigQuery.create_dataset/5)
+
+      changeset =
+        User.user_allowed_changeset(user, %{
+          "bigquery_project_id" => "customer-project-2",
+          "bigquery_dataset_location" => "nowhere"
+        })
+
+      refute changeset.valid?
+      assert changeset.errors[:bigquery_dataset_location]
+    end
+
     test "adds the access check error with its failures", %{user: user} do
       failures = [
         {"logflare@example.iam.gserviceaccount.com", "cannot read the dataset (Denied)"}

@@ -15,9 +15,16 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
   alias Logflare.Google.BigQuery.AccessCheck
   alias Logflare.Google.BigQuery.GCPConfig
 
-  @table_permissions ["bigquery.tables.getData", "bigquery.tables.updateData"]
+  @table_permissions [
+    "bigquery.tables.get",
+    "bigquery.tables.getData",
+    "bigquery.tables.update",
+    "bigquery.tables.updateData"
+  ]
   @project_permissions ["bigquery.jobs.create", "bigquery.tables.create"]
   @tables_prefix "projects/customer-project/datasets/customer_dataset/tables/"
+  @dataset_grant_hint "the account needs the role directly: a grant on the project, or a WRITER or OWNER entry on the dataset for the service account itself. A dataset entry for a Google group, a domain, projectWriters, or projectOwners does not count"
+  @dataset_grant_reason "does not have bigquery.tables.create on the dataset customer_dataset (#{@dataset_grant_hint})"
 
   setup do
     original_pool_size =
@@ -175,11 +182,32 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
 
       assert {:error,
               [
-                {^service_account,
-                 "does not have bigquery.tables.create on the dataset customer_dataset"},
-                {^managed_1,
-                 "does not have bigquery.tables.create on the dataset customer_dataset"}
+                {^service_account, @dataset_grant_reason},
+                {^managed_1, @dataset_grant_reason}
               ]} = AccessCheck.check(user)
+    end
+
+    test "says that the dataset grant must name the account directly", %{user: user} do
+      access = [
+        %DatasetAccess{role: "WRITER", groupByEmail: "admins@example.com"},
+        %DatasetAccess{role: "WRITER", domain: "example.com"},
+        %DatasetAccess{role: "OWNER", specialGroup: "projectOwners"}
+      ]
+
+      stub_access(self(),
+        dataset: %Dataset{access: access},
+        project_permissions: fn _token -> ["bigquery.jobs.create"] end
+      )
+
+      service_account = GCPConfig.service_account()
+
+      assert {:error, [{^service_account, reason} | _managed]} = AccessCheck.check(user)
+
+      assert reason ==
+               "does not have bigquery.tables.create on the dataset customer_dataset " <>
+                 "(the account needs the role directly: a grant on the project, or a WRITER or " <>
+                 "OWNER entry on the dataset for the service account itself. A dataset entry " <>
+                 "for a Google group, a domain, projectWriters, or projectOwners does not count)"
     end
 
     test "accepts a dataset writer entry in place of bigquery.tables.create on the project", %{
@@ -215,8 +243,7 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
 
       assert {:error,
               [
-                {^managed_1,
-                 "does not have bigquery.tables.create on the dataset customer_dataset"}
+                {^managed_1, @dataset_grant_reason}
               ]} = AccessCheck.check(user)
     end
 
@@ -227,7 +254,7 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
       stub_access(self(),
         tables: [table(source_table)],
         project_permissions: fn _token -> [] end,
-        table_permissions: fn _token -> ["bigquery.tables.getData"] end
+        table_permissions: fn _token -> ["bigquery.tables.get", "bigquery.tables.getData"] end
       )
 
       service_account = GCPConfig.service_account()
@@ -236,8 +263,9 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
 
       assert reason ==
                "does not have bigquery.jobs.create on the project customer-project; " <>
-                 "bigquery.tables.create on the dataset customer_dataset; " <>
-                 "bigquery.tables.updateData on the table #{source_table}"
+                 "bigquery.tables.create on the dataset customer_dataset (" <>
+                 @dataset_grant_hint <>
+                 "); bigquery.tables.update, bigquery.tables.updateData on the table #{source_table}"
     end
 
     test "names each managed account that misses a table permission", %{
@@ -252,7 +280,7 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
         tables: [table(source_table)],
         table_permissions: fn
           "main" -> @table_permissions
-          "managed-0" -> ["bigquery.tables.getData"]
+          "managed-0" -> List.delete(@table_permissions, "bigquery.tables.updateData")
           "managed-1" -> []
         end
       )
@@ -263,7 +291,7 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
                {managed_0,
                 "does not have bigquery.tables.updateData on the table #{source_table}"},
                {managed_1,
-                "does not have bigquery.tables.getData, bigquery.tables.updateData on the table #{source_table}"}
+                "does not have bigquery.tables.get, bigquery.tables.getData, bigquery.tables.update, bigquery.tables.updateData on the table #{source_table}"}
              ] == failures
     end
 
@@ -293,6 +321,67 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
       reject(&Tables.bigquery_tables_test_iam_permissions/3)
 
       assert :ok = AccessCheck.check(user)
+    end
+
+    test "reads the next pages of tables to find a source table", %{
+      user: user,
+      source_table: source_table
+    } do
+      pid = self()
+      stub_access(pid)
+
+      stub(Tables, :bigquery_tables_list, fn _conn, project, dataset_id, opts ->
+        send(pid, {:tables_list, opts})
+
+        page =
+          case opts[:pageToken] do
+            nil -> %TableList{tables: [table("customer_table")], nextPageToken: "page-2"}
+            "page-2" -> %TableList{tables: [table("other_table")], nextPageToken: "page-3"}
+            "page-3" -> %TableList{tables: [table(source_table)], nextPageToken: "page-4"}
+          end
+
+        {:ok, %{page | tables: Enum.map(page.tables, &with_reference(&1, project, dataset_id))}}
+      end)
+
+      assert :ok = AccessCheck.check(user)
+
+      resource = @tables_prefix <> source_table
+      assert_received {:table_permissions, "main", ^resource}
+      assert_received {:tables_list, [maxResults: 1000]}
+      assert_received {:tables_list, [maxResults: 1000, pageToken: "page-2"]}
+      assert_received {:tables_list, [maxResults: 1000, pageToken: "page-3"]}
+      refute_received {:tables_list, [maxResults: 1000, pageToken: "page-4"]}
+    end
+
+    test "reads only the first page of tables when the user has no sources", %{user: user} do
+      pid = self()
+      stub_access(pid)
+      Repo.delete_all(Logflare.Sources.Source)
+
+      stub(Tables, :bigquery_tables_list, fn _conn, _project, _dataset_id, opts ->
+        send(pid, {:tables_list, opts})
+        {:ok, %TableList{tables: [table("customer_table")], nextPageToken: "page-2"}}
+      end)
+
+      reject(&Tables.bigquery_tables_test_iam_permissions/3)
+
+      assert :ok = AccessCheck.check(user)
+      refute_received {:tables_list, [maxResults: 1000, pageToken: "page-2"]}
+    end
+
+    test "returns a clear error when Logflare has no service account", %{user: user} do
+      google_config = Application.get_env(:logflare, Logflare.Google)
+
+      Application.put_env(
+        :logflare,
+        Logflare.Google,
+        Keyword.delete(google_config, :service_account)
+      )
+
+      on_exit(fn -> Application.put_env(:logflare, Logflare.Google, google_config) end)
+      reject(&Datasets.bigquery_datasets_get/3)
+
+      assert {:error, :no_service_account} = AccessCheck.check(user)
     end
 
     test "skips the table permission test when the dataset has no tables", %{user: user} do
@@ -331,6 +420,13 @@ defmodule Logflare.Google.BigQuery.AccessCheckTest do
 
       assert lead ==
                "The dataset new_dataset does not exist yet. Create it in BigQuery, or keep Logflare's access management on until the dataset exists."
+    end
+  end
+
+  describe "describe_error/1 for a missing service account" do
+    test "says that Logflare has no service account" do
+      assert {"Logflare has no service account configured. Contact support.", []} =
+               AccessCheck.describe_error(:no_service_account)
     end
   end
 

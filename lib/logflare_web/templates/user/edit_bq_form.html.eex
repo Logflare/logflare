@@ -53,7 +53,6 @@
 <%= hidden_input e, :bigquery_reservation_alerts, value: nil %>
 <%= hidden_input e, :bigquery_processed_bytes_limit, value: 10_000_000_000 %>
 <%= hidden_input e, :bigquery_enable_managed_service_accounts, value: false %>
-<%= hidden_input e, :bigquery_manage_access, value: true %>
 <%= hidden_input e, :bigquery_additional_projects, value: nil %>
 <%= submit "Reset BigQuery settings", class: "btn btn-secondary form-button" %>
 <% end %>
