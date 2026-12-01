@@ -444,6 +444,8 @@ defmodule LogflareWeb.BackendsLive do
     for key <- Map.keys(config), Regex.match?(@header_form_key_regex, key), do: key
   end
 
+  defp header_form_keys(_config), do: []
+
   @spec build_headers(map(), map()) :: map()
   defp build_headers(header_params, existing_headers) do
     for index <- header_form_indexes(header_params),

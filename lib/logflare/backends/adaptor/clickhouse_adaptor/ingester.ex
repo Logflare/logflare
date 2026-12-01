@@ -417,7 +417,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
     ]
   end
 
-  @spec build_connection_opts(Backend.t()) :: {:ok, Keyword.t()}
+  @spec build_connection_opts(Backend.t()) :: {:ok, Keyword.t()} | {:error, String.t()}
   defp build_connection_opts(%Backend{config: config}) do
     %{
       url: url,
@@ -436,6 +436,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
        password: password,
        async_insert_cluster_url: Map.get(config, :async_insert_cluster_url)
      ]}
+  end
+
+  defp build_connection_opts(_backend) do
+    {:error, "Unable to build connection options"}
   end
 
   @spec insert_origin(Keyword.t(), boolean()) ::

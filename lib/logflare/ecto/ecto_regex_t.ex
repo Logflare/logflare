@@ -65,11 +65,6 @@ defmodule Ecto.Regex do
     :self
   end
 
-  @spec equal?(term(), term()) :: boolean()
-  def equal?(%Regex{} = term1, %Regex{} = term2) do
-    Regex.source(term1) == Regex.source(term2) and Regex.opts(term1) == Regex.opts(term2)
-  end
-
   def equal?(term1, term2) do
     term1 === term2
   end

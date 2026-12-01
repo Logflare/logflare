@@ -2760,7 +2760,7 @@ defmodule Logflare.BackendsTest do
     Benchee.run(
       %{
         "with cache" => fn {_input, _resource} ->
-          Backends.cached_local_pending_buffer_len(source.id, backend.id)
+          Backends.cached_local_pending_buffer_len(source, backend)
         end
       },
       inputs: %{
