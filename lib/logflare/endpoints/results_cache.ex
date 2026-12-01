@@ -32,7 +32,10 @@ defmodule Logflare.Endpoints.ResultsCache do
             endpoint_version_number: nil,
             parsed_labels: %{}
 
-  @type route :: :legacy | {:quarantine | :routed, pos_integer(), String.t(), boolean()}
+  @type route ::
+          :legacy
+          | {:quarantine, pos_integer(), boolean()}
+          | {:routed, {pos_integer(), String.t(), boolean()}}
   @type execution_route :: {route(), String.t() | nil}
 
   @type t :: %__MODULE__{
@@ -146,7 +149,7 @@ defmodule Logflare.Endpoints.ResultsCache do
 
     opts =
       case route do
-        {:quarantine, _backend_id, _label, redact_pii} ->
+        {:quarantine, _backend_id, redact_pii} ->
           Keyword.put(opts, :redact_pii, redact_pii)
 
         _route ->
@@ -369,21 +372,22 @@ defmodule Logflare.Endpoints.ResultsCache do
   @spec normalize_route(term()) :: route()
   defp normalize_route(nil), do: :legacy
 
-  defp normalize_route({:quarantine, id, redact_pii}),
-    do: {:quarantine, id, "quarantine", redact_pii}
+  defp normalize_route({:quarantine, id, "quarantine", redact_pii}),
+    do: {:quarantine, id, redact_pii}
 
-  defp normalize_route({id, label, redact_pii}), do: {:routed, id, label, redact_pii}
+  defp normalize_route({:routed, id, label, redact_pii}), do: {:routed, {id, label, redact_pii}}
+
+  defp normalize_route({id, label, redact_pii}) when is_integer(id),
+    do: {:routed, {id, label, redact_pii}}
+
   defp normalize_route(route), do: route
 
   @spec result_key(integer(), tuple(), map(), route()) :: tuple()
   defp result_key(query_id, version_key, params, :legacy),
     do: {query_id, version_key, :erlang.phash2(params)}
 
-  defp result_key(query_id, version_key, params, {:quarantine, id, _label, redact_pii}),
-    do: {query_id, version_key, params_digest(params), {:quarantine, id, redact_pii}}
-
-  defp result_key(query_id, version_key, params, {:routed, id, label, redact_pii}),
-    do: {query_id, version_key, params_digest(params), {:routed, {id, label, redact_pii}}}
+  defp result_key(query_id, version_key, params, route),
+    do: {query_id, version_key, params_digest(params), route}
 
   @spec params_digest(map()) :: binary()
   defp params_digest(params),

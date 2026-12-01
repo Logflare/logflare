@@ -109,10 +109,11 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     refute GenServer.whereis(ResultsCache.name(endpoint, %{}))
   end
 
-  test "quarantine requests coalesce without consuming the warm ordinary cache", context do
+  test "different labels routed to quarantine share a fill only within one redaction mode",
+       context do
     endpoint = cached_endpoint(context)
     test_pid = self()
-    routed_opts = [read_cluster: "api_paid"]
+    routed_labels = ["api_paid", "api_free"]
 
     expect(ClickHouseAdaptor, :execute_query, fn _, _, _ ->
       {:ok, QueryResult.new([%{"n" => 1}], %{total_bytes_processed: 0})}
@@ -121,25 +122,32 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
     assert [ordinary_cache] = Resolver.list_caches(endpoint)
 
-    rules = [%{"match" => %{"label" => "api_paid"}, "read_cluster" => "quarantine"}]
+    rules =
+      for label <- routed_labels,
+          do: %{"match" => %{"label" => label}, "read_cluster" => "quarantine"}
 
     assert {:ok, _} =
              Backends.configure_read_cluster_overrides(context.user, context.backend, rules)
+
+    result = {:ok, QueryResult.new([%{"ip" => "192.0.2.1"}], %{total_bytes_processed: 0})}
 
     expect(ClickHouseAdaptor, :execute_query, fn _, _, opts ->
       assert opts[:read_cluster] == "quarantine"
       send(test_pid, {:filling, self()})
 
       receive do
-        :finish -> {:ok, QueryResult.new([%{"n" => 2}], %{total_bytes_processed: 0})}
+        :finish -> result
       after
         10_000 -> flunk("test did not release the routed fill")
       end
     end)
 
     calls =
-      for _ <- 1..3,
-          do: Task.async(fn -> Endpoints.run_cached_query(endpoint, %{}, routed_opts) end)
+      for label <- routed_labels do
+        Task.async(fn ->
+          Endpoints.run_cached_query(endpoint, %{}, read_cluster: label, redact_pii: false)
+        end)
+      end
 
     assert_receive {:filling, fill}, 5_000
     assert [routed_cache] = Resolver.list_caches(endpoint) -- [ordinary_cache]
@@ -152,11 +160,24 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     send(fill, :finish)
 
     for call <- calls do
-      assert {:ok, %{rows: [%{"n" => 2}]}} = Task.await(call)
+      assert {:ok, %{rows: [%{"ip" => "192.0.2.1"}]}} = Task.await(call)
     end
 
-    assert {:ok, %{rows: [%{"n" => 2}]}} = Endpoints.run_cached_query(endpoint, %{}, routed_opts)
+    expect(ClickHouseAdaptor, :execute_query, fn _, _, opts ->
+      assert opts[:read_cluster] == "quarantine"
+      result
+    end)
+
+    for label <- routed_labels do
+      assert {:ok, %{rows: [%{"ip" => "REDACTED"}]}} =
+               Endpoints.run_cached_query(endpoint, %{}, read_cluster: label, redact_pii: true)
+
+      assert {:ok, %{rows: [%{"ip" => "192.0.2.1"}]}} =
+               Endpoints.run_cached_query(endpoint, %{}, read_cluster: label, redact_pii: false)
+    end
+
     assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
+    assert [_redacted_cache] = Resolver.list_caches(endpoint) -- [ordinary_cache, routed_cache]
   end
 
   test "a routed cache retires after its rule is retargeted", context do

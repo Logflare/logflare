@@ -1038,11 +1038,11 @@ defmodule Logflare.Endpoints do
   @spec result_cache_route(query_route() | :not_clickhouse, EndpointQuery.t(), keyword()) ::
           ResultsCache.route()
   defp result_cache_route({:ok, %Backend{id: id}, {label, _index}}, query, opts),
-    do: {:routed, id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}
+    do: {:routed, {id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}}
 
   defp result_cache_route({:ok, %Backend{type: :clickhouse, id: id}, nil}, query, opts) do
     if opts[:read_cluster] == "quarantine",
-      do: {:quarantine, id, "quarantine", Keyword.get(opts, :redact_pii, query.redact_pii)},
+      do: {:quarantine, id, Keyword.get(opts, :redact_pii, query.redact_pii)},
       else: :legacy
   end
 
@@ -1075,8 +1075,8 @@ defmodule Logflare.Endpoints do
       pid when is_pid(pid) ->
         requested_class =
           case cache_route do
-            {_namespace, _id, label, _redact_pii} -> label
-            :legacy -> opts[:read_cluster]
+            {:routed, {_id, label, _redact_pii}} -> label
+            _route -> opts[:read_cluster]
           end
 
         snapshot = cache_route_snapshot(query)
