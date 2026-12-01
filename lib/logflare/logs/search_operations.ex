@@ -27,6 +27,7 @@ defmodule Logflare.Logs.SearchOperations do
   alias Logflare.Utils.Chart, as: ChartUtils
   alias Logflare.Utils.LoggerMetadata
   alias Logflare.Utils.List, as: ListUtils
+  alias Timex.AmbiguousDateTime
 
   @type chart_period :: :day | :hour | :minute | :second
   @type dt_or_ndt :: DateTime.t() | NaiveDateTime.t()
@@ -717,6 +718,8 @@ defmodule Logflare.Logs.SearchOperations do
 
   @spec apply_local_timestamp_correction(SO.t()) :: SO.t()
   def apply_local_timestamp_correction(%SO{} = so) do
+    timezone = so.search_timezone || "Etc/UTC"
+
     lql_ts_filters =
       so.lql_ts_filters
       |> Enum.map(fn
@@ -724,25 +727,43 @@ defmodule Logflare.Logs.SearchOperations do
           pvo
 
         %{path: "timestamp", values: values, operator: :range} = pvo ->
-          values =
-            for value <- values do
-              value
-              |> Timex.to_datetime(so.search_timezone || "Etc/UTC")
-              |> Timex.Timezone.convert("Etc/UTC")
-            end
+          values = for value <- values, do: local_to_utc(value, timezone)
 
           %{pvo | values: values}
 
         %{path: "timestamp", value: value} = pvo ->
-          value =
-            value
-            |> Timex.to_datetime(so.search_timezone || "Etc/UTC")
-            |> Timex.Timezone.convert("Etc/UTC")
-
-          %{pvo | value: value}
+          %{pvo | value: local_to_utc(value, timezone)}
       end)
 
     %{so | lql_ts_filters: lql_ts_filters}
+  end
+
+  @spec local_to_utc(dt_or_ndt(), String.t()) :: DateTime.t()
+  defp local_to_utc(value, timezone) do
+    case Timex.to_datetime(value, timezone) do
+      %DateTime{} = datetime ->
+        Timex.Timezone.convert(datetime, "Etc/UTC")
+
+      %AmbiguousDateTime{type: :ambiguous, before: first_occurrence} ->
+        Timex.Timezone.convert(first_occurrence, "Etc/UTC")
+
+      %AmbiguousDateTime{type: :gap, before: before_gap} ->
+        shift_through_gap(value, before_gap)
+
+      {:error, reason} ->
+        raise ArgumentError,
+              "cannot convert #{inspect(value)} from #{inspect(timezone)} to UTC: #{inspect(reason)}"
+    end
+  end
+
+  @spec shift_through_gap(dt_or_ndt(), DateTime.t()) :: DateTime.t()
+  defp shift_through_gap(value, %DateTime{} = before_gap) do
+    offset_seconds = before_gap.utc_offset + before_gap.std_offset
+
+    value
+    |> Timex.to_naive_datetime()
+    |> DateTime.from_naive!("Etc/UTC")
+    |> DateTime.add(-offset_seconds, :second)
   end
 
   def apply_numeric_aggs(%SO{query: query, lql_meta_and_msg_filters: filter_rules} = so) do
