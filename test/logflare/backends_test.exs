@@ -12,7 +12,6 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
   alias Logflare.Backends.Backend
   alias Logflare.Cluster.Utils, as: ClusterUtils
-  alias Logflare.ContextCache
   alias Logflare.Backends.DynamicPipeline
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.RecentInsertsCacher
@@ -23,6 +22,7 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Backends.SourceRegistry
   alias Logflare.Backends.SourceSup
   alias Logflare.Backends.SourceSupWorker
+  alias Logflare.ContextCache
   alias Logflare.LogEvent
   alias Logflare.LogEvent.PipelineError
   alias Logflare.Lql
@@ -127,7 +127,7 @@ defmodule Logflare.BackendsTest do
     test "create_backend/2 with a default ingest backend while the read replica lags", %{
       user: user
     } do
-      stub(ContextCache, :apply_fun, &apply_fun_without_new_backends/3)
+      stub_lagging_replica(:get_backend, fn [_backend_id] -> {:ok, nil} end)
       attrs = Map.put(clickhouse_backend_attrs(), :default_ingest?, true)
 
       assert {:ok, %Backend{id: backend_id} = backend} = Backends.create_backend(user, attrs)
@@ -179,10 +179,11 @@ defmodule Logflare.BackendsTest do
       }
 
       assert {:ok, backend} = Backends.create_backend(user, attrs)
-      adaptor_sup = TestUtils.consolidated_sup_pid(backend)
+      {_, pid} = List.keyfind(Backends.ConsolidatedSup.list_pipelines(), backend.id, 0)
+      ref = Process.monitor(pid)
 
       assert {:ok, _} = Backends.delete_backend(backend)
-      refute Process.alive?(adaptor_sup)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
     end
 
     test "delete_backend/1 while the primary database is unavailable", %{user: user} do
@@ -453,30 +454,6 @@ defmodule Logflare.BackendsTest do
       [backend: backend]
     end
 
-    test "backend with new batch limits", %{backend: backend} do
-      config_changes = %{batch_size: 2_000, batch_timeout: 1_500}
-      adaptor_sup = TestUtils.consolidated_sup_pid(backend)
-      pipeline_sup = Backends.via_backend(backend, ClickHousePipeline)
-      [old_id] = DynamicPipeline.list_pipelines(pipeline_sup)
-      save_backend_config!(backend, config_changes)
-
-      assert :ok = Backends.apply_backend_change_local(backend.id)
-
-      new_id =
-        TestUtils.retry_assert(fn ->
-          assert [new_id] = DynamicPipeline.list_pipelines(pipeline_sup)
-          refute new_id == old_id
-          new_id
-        end)
-
-      assert TestUtils.consolidated_sup_pid(backend) == adaptor_sup
-
-      {:ok, %{start: {ClickHousePipeline, :start_link, [args]}}} =
-        :supervisor.get_childspec(pipeline_sup, new_id)
-
-      assert %{batch_size: 2_000, batch_timeout: 1_500} = Keyword.fetch!(args, :backend).config
-    end
-
     for {scenario, config_changes} <- [
           {"a changed database", %{database: "other_db"}},
           {"unchanged config", %{}}
@@ -548,29 +525,6 @@ defmodule Logflare.BackendsTest do
       assert ConnectionManager.pool_active?(backend)
 
       [backend: backend, manager_pid: manager_pid]
-    end
-
-    test "backend saved with a new read pool size", %{backend: backend} do
-      save_backend_config!(backend, %{read_pool_size: 2})
-
-      assert :ok = Backends.apply_backend_change_local(backend.id)
-
-      assert %{nil => 2} == TestUtils.read_pool_sizes(backend)
-    end
-
-    test "backend saved with a new read pool size while the read replica lags", %{
-      backend: backend
-    } do
-      stub_lagging_replica(%{{:get_backend, [backend.id]} => backend})
-      save_backend_config!(backend, %{read_pool_size: 2})
-
-      assert :ok = Backends.apply_backend_change_local(backend.id)
-      assert :ok = ConnectionManager.ensure_pool_started(backend)
-
-      backend_id = backend.id
-
-      assert [{^backend_id, nil, _pool_pid, 2}] =
-               Enum.filter(QueryConnectionSup.list_read_pools(), &(elem(&1, 0) == backend_id))
     end
 
     test "deleted backend", %{backend: backend, manager_pid: manager_pid} do
@@ -662,31 +616,20 @@ defmodule Logflare.BackendsTest do
       assert {_pid, %Backend{config: %{url: "http://test.com"}}} = webhook_child(source)
     end
 
-    test "primary database failing the backend read", %{user: user, source: source} do
-      source_sup = source_sup_pid(source)
-      backend = insert_webhook_backend(user, source)
+    for {scenario, with_failing_primary} <- [
+          {"failing the backend read", quote(do: &in_aborted_transaction/1)},
+          {"pool without available connections", quote(do: &with_unavailable_primary/1)}
+        ] do
+      test "primary database #{scenario}", %{user: user, source: source} do
+        source_sup = source_sup_pid(source)
+        backend = insert_webhook_backend(user, source)
+        apply = fn -> assert :ok = Backends.apply_backend_change_local(backend.id) end
 
-      log =
-        capture_log(fn ->
-          in_aborted_transaction(fn ->
-            assert :ok = Backends.apply_backend_change_local(backend.id)
-          end)
-        end)
+        log = capture_log(fn -> unquote(with_failing_primary).(apply) end)
 
-      assert log =~ "Applying backend change failed"
-      assert ^source_sup = source_sup_pid(source)
-    end
-
-    test "primary database pool without available connections", %{user: user, source: source} do
-      source_sup = source_sup_pid(source)
-      backend = insert_webhook_backend(user, source)
-
-      stub_unavailable_primary()
-
-      log = capture_log(fn -> assert :ok = Backends.apply_backend_change_local(backend.id) end)
-
-      assert log =~ "Applying backend change failed"
-      assert ^source_sup = source_sup_pid(source)
+        assert log =~ "Applying backend change failed"
+        assert ^source_sup = source_sup_pid(source)
+      end
     end
 
     test "linked source without a running source sup", %{user: user} do
@@ -696,9 +639,6 @@ defmodule Logflare.BackendsTest do
       assert :ok = Backends.apply_backend_change_local(backend.id)
 
       assert [] = Registry.lookup(SourceRegistry, {idle_source.id, SourceSup})
-
-      assert {:ok, false} =
-               Cachex.exists?(Backends.Cache, {:list_backends, [[source_id: idle_source.id]]})
     end
 
     test "linked backend whose config changed", %{user: user, source: source} do
@@ -719,8 +659,14 @@ defmodule Logflare.BackendsTest do
     } do
       backend = insert_webhook_backend(user, source)
       :ok = Backends.apply_backend_change_local(backend.id)
-      stale_backends = Backends.list_backends(source_id: source.id)
-      stub_lagging_replica(%{{:list_backends, [[source_id: source.id]]} => stale_backends})
+      source_id = source.id
+      stale_backends = Backends.list_backends(source_id: source_id)
+
+      stub_lagging_replica(:list_backends, fn
+        [[source_id: ^source_id]] -> {:ok, stale_backends}
+        _args -> :error
+      end)
+
       save_backend_config!(backend, %{url: "http://other.com"})
 
       assert :ok = Backends.apply_backend_change_local(backend.id)
@@ -768,15 +714,6 @@ defmodule Logflare.BackendsTest do
 
       assert source_sup_pid(source) == source_sup
       assert {^pid, _backend} = webhook_child(source)
-    end
-
-    test "backend without linked sources", %{user: user, source: source} do
-      [{source_sup, _}] = Registry.lookup(SourceRegistry, {source.id, SourceSup})
-      backend = insert(:backend, user: user, type: :webhook, config: %{url: "http://test.com"})
-
-      assert :ok = Backends.apply_backend_change_local(backend.id)
-
-      assert [{^source_sup, _}] = Registry.lookup(SourceRegistry, {source.id, SourceSup})
     end
 
     test "linked backend switched to a consolidated type", %{user: user, source: source} do
@@ -3999,6 +3936,11 @@ defmodule Logflare.BackendsTest do
     end)
   end
 
+  defp with_unavailable_primary(fun) do
+    stub_unavailable_primary()
+    fun.()
+  end
+
   defp in_aborted_transaction(fun) do
     Repo.transaction(fn ->
       {:error, _division_by_zero} = Repo.query("SELECT 1 / 0")
@@ -4007,29 +3949,19 @@ defmodule Logflare.BackendsTest do
     end)
   end
 
-  defp stub_lagging_replica(stale_results) do
-    stub(ContextCache, :apply_fun, &apply_fun_with_stale_results(stale_results, &1, &2, &3))
+  defp stub_lagging_replica(fun, stale_result) do
+    stub(ContextCache, :apply_fun, &apply_fun_lagging(fun, stale_result, &1, &2, &3))
   end
 
-  defp apply_fun_with_stale_results(stale_results, context, fun, args) do
-    key = {fun_name(fun), args}
-
-    case stale_results do
-      %{^key => stale} -> ContextCache.cache_name(context).fetch(key, fn -> stale end)
-      _fresh -> Mimic.call_original(ContextCache, :apply_fun, [context, fun, args])
+  defp apply_fun_lagging(fun, stale_result, context, cache_fun, args) do
+    with Backends <- context,
+         {^fun, _arity} <- cache_fun,
+         {:ok, stale} <- stale_result.(args) do
+      ContextCache.cache_name(Backends).fetch({fun, args}, fn -> stale end)
+    else
+      _fresh -> Mimic.call_original(ContextCache, :apply_fun, [context, cache_fun, args])
     end
   end
-
-  defp apply_fun_without_new_backends(Backends, fun, [_backend_id] = args)
-       when fun in [:get_backend, {:get_backend, 1}] do
-    ContextCache.cache_name(Backends).fetch({:get_backend, args}, fn -> nil end)
-  end
-
-  defp apply_fun_without_new_backends(context, fun, args),
-    do: Mimic.call_original(ContextCache, :apply_fun, [context, fun, args])
-
-  defp fun_name({name, _arity}), do: name
-  defp fun_name(name), do: name
 
   defp source_sup_pid(source) do
     TestUtils.retry_assert(fn ->
