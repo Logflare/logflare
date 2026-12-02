@@ -12,7 +12,12 @@ defmodule Logflare.Backends.Spool.Health do
   and any success on that scope resets its counter and clears its
   unhealthy state. Emits `[:logflare, :backends, :spool, :write_health]`
   telemetry, tagged with `scope`, on every change.
+
+  Separately, `consumer_ready?/0` tells the spool consumer when it may start fetching. It is not
+  part of `healthy?/1` or the node health check.
   """
+
+  alias Logflare.KeyValues.CacheWarmer
 
   @scopes [:disk, :upload]
   @healthy 1
@@ -20,6 +25,7 @@ defmodule Logflare.Backends.Spool.Health do
   @healthy_index 1
   @failure_count_index 2
   @default_max_spool_health_failures 3
+  @default_consumer_ready_timeout to_timeout(minute: 5)
 
   @spec initialize() :: :ok
   def initialize do
@@ -30,6 +36,24 @@ defmodule Logflare.Backends.Spool.Health do
     end
 
     :ok
+  end
+
+  @doc """
+  Whether the spool consumer may fetch: once the key-value cache warmer has finished its first run
+  on this node, or once the node has been up for the `:spool` config's `:consumer_ready_timeout`
+  (default 5 minutes).
+  """
+  @spec consumer_ready?() :: boolean()
+  def consumer_ready? do
+    CacheWarmer.first_run_done?() or uptime_ms() >= consumer_ready_timeout()
+  end
+
+  defp uptime_ms do
+    System.convert_time_unit(
+      System.monotonic_time() - :erlang.system_info(:start_time),
+      :native,
+      :millisecond
+    )
   end
 
   @doc "Defaults to healthy if initialize/0 was never called (e.g. a node not running the spool producer at all)."
@@ -76,6 +100,11 @@ defmodule Logflare.Backends.Spool.Health do
   defp max_spool_health_failures do
     Application.get_env(:logflare, :spool, [])
     |> Keyword.get(:max_spool_health_failures, @default_max_spool_health_failures)
+  end
+
+  defp consumer_ready_timeout do
+    Application.get_env(:logflare, :spool, [])
+    |> Keyword.get(:consumer_ready_timeout, @default_consumer_ready_timeout)
   end
 
   defp emit_telemetry(scope, state) do
