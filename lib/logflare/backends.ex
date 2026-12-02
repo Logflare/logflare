@@ -849,24 +849,12 @@ defmodule Logflare.Backends do
   end
 
   @doc """
-  Applies the backend's saved state to its processes on the local node.
+  Brings the backend's processes on this node in line with its row in the primary
+  database, and caches that row here. Safe to repeat, and for a deleted backend.
 
-  The backend is read from the primary database and cached on this node, together with
-  the backend lists of each restarted `SourceSup`, so restarted processes don't read an
-  older row from a read replica. Processes are compared with the saved backend, not
-  with a previous version, so applying a change more than once is safe.
-
-  - A consolidated backend has its adaptor notified and, after
-    `pipeline_swap_delay_ms/0`, its running pipelines replaced through
-    `Adaptor.replace_pipelines/1`. A default ingest backend with no running pipeline
-    has one started. Linked sources' children left from a non-consolidated type are
-    stopped.
-  - Any other backend has the `SourceSup` of each linked source restarted if it runs on
-    this node, unless it already runs the backend with its saved type and config.
-  - A deleted backend has its consolidated pipeline stopped and every adaptor notified.
-  - A failed read logs a warning and leaves the backend's processes as they are.
-
-  Blocks for the delay when it replaces pipelines.
+  Restarts the `SourceSup` of each linked source running an outdated copy, and
+  replaces a consolidated backend's pipelines after a random delay, up to 5 s by
+  default, which this call blocks for. A failed read logs a warning and changes nothing.
   """
   @spec apply_backend_change_local(pos_integer()) :: :ok
   def apply_backend_change_local(backend_id) when is_pos_integer(backend_id) do
