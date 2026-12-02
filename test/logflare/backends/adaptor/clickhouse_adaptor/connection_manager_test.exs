@@ -242,13 +242,15 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManagerTest do
       Application.put_env(:logflare, ConnectionManager, drain_check_interval: 10)
       on_exit(fn -> Application.put_env(:logflare, ConnectionManager, config) end)
 
-      {:ok, _manager_pid} = ConnectionManager.start_link(context.backend)
-      assert :ok == ConnectionManager.ensure_pool_started(context.backend)
+      backend = save_backend_config!(context.backend, %{read_pool_size: 1})
+      {:ok, _manager_pid} = ConnectionManager.start_link(backend)
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
 
-      Map.put(context, :pool, ConnectionManager.get_pool_pid(context.backend))
+      Map.merge(context, %{backend: backend, pool: ConnectionManager.get_pool_pid(backend)})
     end
 
     test "connections checked out across two option changes", %{backend: backend, pool: pool} do
+      await_connected(pool, 1)
       first_holder = hold_connection(pool)
       backend = save_backend_config!(backend, %{read_pool_size: 2})
 
@@ -257,6 +259,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManagerTest do
 
       assert :ok == ConnectionManager.ensure_pool_started(backend)
       next_pool = ConnectionManager.get_pool_pid(backend)
+      await_connected(next_pool, 2)
       second_holder = hold_connection(next_pool)
 
       backend = save_backend_config!(backend, %{read_pool_size: 3})
@@ -533,6 +536,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManagerTest do
 
     assert_receive {:checked_out, ^holder}
     holder
+  end
+
+  defp await_connected(pool, pool_size) do
+    TestUtils.retry_assert(fn ->
+      assert [%{ready_conn_count: ^pool_size}] = DBConnection.get_connection_metrics(pool)
+    end)
   end
 
   defp stall_pool(pool, :checkout) do

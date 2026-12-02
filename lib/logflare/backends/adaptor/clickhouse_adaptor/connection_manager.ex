@@ -200,8 +200,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
   connection options than it was started with.
 
   The next query starts a new pool with the new options. The drained pool stops once
-  it has no checked-out connections or queued callers, or is killed when the drain
-  budget runs out, whichever comes first. Queries still running at that point fail.
+  all its connections are ready and idle with no queued callers, or is killed when the
+  drain budget runs out, whichever comes first. Queries still running at that point
+  fail. A connection still connecting or reconnecting counts as busy, so an otherwise
+  idle pool can stay open for the full drain budget.
   """
   @spec refresh_pool(Backend.t(), String.t() | nil) :: :ok
   def refresh_pool(%Backend{} = backend, label \\ nil) do
