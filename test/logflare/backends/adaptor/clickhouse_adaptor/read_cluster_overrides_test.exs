@@ -3,6 +3,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
   alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
@@ -294,20 +295,19 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
         query: "SELECT toUInt64(getSetting('priority')) AS priority"
       )
 
-    target = ClickHouseAdaptor.connection_pool_via(backend, "quarantine")
-    default = ClickHouseAdaptor.connection_pool_via(backend, "general")
     test_pid = self()
 
     stub(Ch, :query, fn pool, sql, params, opts ->
-      if pool in [target, default], do: send(test_pid, {:queried, pool})
+      send(test_pid, {:queried, pool})
       Mimic.call_original(Ch, :query, [pool, sql, params, opts])
     end)
 
     assert {:ok, %{rows: [%{"priority" => 20}]}} =
              Endpoints.run_query(endpoint, %{}, read_cluster: "general")
 
+    target = ConnectionManager.get_pool_pid(backend, "quarantine")
     assert_received {:queried, ^target}
-    refute_received {:queried, ^default}
+    refute_received {:queried, _other_pool}
 
     stub(Ch, :query, fn
       ^target, _sql, _params, _opts ->
@@ -315,13 +315,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
         {:error, %DBConnection.ConnectionError{message: "unreachable"}}
 
       pool, sql, params, opts ->
-        if pool == default, do: send(test_pid, {:queried, pool})
+        send(test_pid, {:queried, pool})
         Mimic.call_original(Ch, :query, [pool, sql, params, opts])
     end)
 
     assert {:ok, %{rows: [%{"priority" => 20}]}} =
              Endpoints.run_query(endpoint, %{}, read_cluster: "general")
 
+    default = ConnectionManager.get_pool_pid(backend, "general")
     assert_received :target_failed
     assert_received {:queried, ^default}
   end
