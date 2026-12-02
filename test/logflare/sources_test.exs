@@ -400,6 +400,49 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "lookups by token string" do
+    setup do
+      insert(:plan)
+      source = insert(:source, user: insert(:user))
+      {:ok, source: source}
+    end
+
+    test "an unknown token returns nil without creating an atom" do
+      token = Ecto.UUID.generate()
+
+      assert Sources.get_by(token: token) == nil
+      assert Sources.Cache.get_by(token: token) == nil
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+    end
+
+    test "a known token returns the source with its atom token", %{source: source} do
+      source_id = source.id
+      token = Atom.to_string(source.token)
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.get_by(token: token)
+      assert token_atom == source.token
+      assert %Source{id: ^source_id} = Sources.Cache.get_by(token: token)
+    end
+
+    test "a stored token with no atom on this node returns the source with an atom token" do
+      token = Ecto.UUID.generate()
+      %Source{id: source_id} = insert(:source, token: token, user: insert(:user))
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.get_by(token: token)
+      assert token_atom == String.to_existing_atom(token)
+    end
+
+    test "a cached lookup of a stored token with no atom on this node returns the source" do
+      token = Ecto.UUID.generate()
+      %Source{id: source_id} = insert(:source, token: token, user: insert(:user))
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.Cache.get_by(token: token)
+      assert token_atom == String.to_existing_atom(token)
+    end
+  end
+
   describe "get_source_by_user_access_and_preload/2" do
     test "get_source_by_user_access_and_preload/2" do
       insert(:plan)
@@ -426,7 +469,7 @@ defmodule Logflare.SourcesTest do
   describe "get_bq_schema/1" do
     setup do
       user = Users.get_by(email: System.get_env("LOGFLARE_TEST_USER_WITH_SET_IAM"))
-      source = insert(:source, token: TestUtils.gen_uuid(), rules: [], user_id: user.id)
+      source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [], user_id: user.id)
       plan = insert(:plan, limit_source_fields_limit: 500)
 
       start_supervised!(Schema,
