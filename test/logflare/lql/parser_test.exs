@@ -1009,6 +1009,17 @@ defmodule Logflare.Lql.ParserTest do
   end
 
   describe "edge cases" do
+    test "supports single-character metadata fields" do
+      for {query, path, operator, value} <- [
+            {"m.x:true", "metadata.x", :=, true},
+            {"metadata.x:false", "metadata.x", :=, false},
+            {"m.n:>5", "metadata.n", :>, 5}
+          ] do
+        assert {:ok, [%FilterRule{path: ^path, operator: ^operator, value: ^value}]} =
+                 Parser.parse(query)
+      end
+    end
+
     test "handles extremely long field names" do
       long_field = String.duplicate("a", 100)
       schema = build_schema(%{"metadata" => %{long_field => "value"}})
