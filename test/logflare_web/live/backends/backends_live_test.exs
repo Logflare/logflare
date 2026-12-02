@@ -839,48 +839,6 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert html =~ "some description"
     end
 
-    test "victoria_metrics header masks are placeholders and values must be re-entered", %{
-      conn: conn,
-      source: source,
-      user: user
-    } do
-      backend =
-        insert(:backend,
-          sources: [source],
-          user: user,
-          type: :victoria_metrics,
-          config: %{
-            url: "https://example.com/api/v1/write",
-            headers: %{"authorization" => "Bearer write-token", "x-tenant" => "acme"}
-          }
-        )
-
-      {:ok, view, html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
-      url = "https://example.org/api/v1/write"
-
-      refute html =~ "write-token"
-      refute has_element?(view, "input[name='backend[config][header1_stored_key]']")
-
-      assert has_element?(
-               view,
-               "input[name='backend[config][header1_value]'][placeholder='REDACTED']"
-             )
-
-      assert view
-             |> form("form", %{backend: %{config: %{url: url, header2_value: "updated"}}})
-             |> render_submit() =~ "re-enter header values"
-
-      view
-      |> form("form", %{
-        backend: %{config: %{url: url, header1_key: "", header2_value: "updated"}}
-      })
-      |> render_submit()
-
-      updated = Backends.get_backend(backend.id)
-      assert updated.config.url == url
-      assert updated.config.headers == %{"x-tenant" => "updated"}
-    end
-
     test "webhook edit renders stored headers and preserves them on submit", %{
       conn: conn,
       source: source,

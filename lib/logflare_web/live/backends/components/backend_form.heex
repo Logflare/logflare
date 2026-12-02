@@ -525,22 +525,16 @@
             </small>
           </div>
         <% "victoria_metrics" -> %>
-          <% url = input_value(f_config, :url) %>
-          <% redacted_url = Logflare.Backends.Adaptor.VictoriaMetricsAdaptor.redact_config(%{url: url}).url %>
           <div class="form-group">
             {label(f_config, :url, "Remote Write URL (Required)")}
-            {text_input(f_config, :url,
-              class: "form-control",
-              value: if(url == redacted_url, do: url, else: ""),
-              placeholder: if(url != redacted_url, do: redacted_url)
-            )}
+            {text_input(f_config, :url, class: "form-control")}
             <small class="form-text text-muted">
               The Prometheus remote write endpoint, e.g. <code>https://victoriametrics.example.com/api/v1/write</code>. Only metric events are sent
             </small>
           </div>
-          <.header_inputs form={f_config} restore_values={false} />
+          <.header_inputs form={f_config} />
           <small class="form-text text-muted">
-            Set the <code>Authorization</code> header for Basic or Bearer auth. Re-enter header values when saving this form. Clear a header key to remove that header.
+            Set the <code>Authorization</code> header for Basic or Bearer auth.
           </small>
         <% "google_secops" -> %>
           <div class="form-group">

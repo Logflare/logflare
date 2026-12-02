@@ -136,7 +136,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     changeset
     |> Ecto.Changeset.validate_required([:url])
     |> Ecto.Changeset.validate_format(:url, ~r/https?\:\/\/.+/)
-    |> validate_credential_input()
     |> WebhookAdaptor.validate_no_ssrf()
   end
 
@@ -153,22 +152,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   def test_connection(%Backend{} = backend) do
     backend = %{backend | config: transform_config(backend)}
     WebhookAdaptor.test_connection(backend, @empty_write_request)
-  end
-
-  defp validate_credential_input(changeset) do
-    mask = Headers.redacted_value()
-
-    changeset
-    |> Ecto.Changeset.validate_change(:headers, fn :headers, headers ->
-      if Enum.any?(Map.values(headers), &(&1 in ["", mask])),
-        do: [headers: "re-enter header values or remove their keys"],
-        else: []
-    end)
-    |> Ecto.Changeset.validate_change(:url, fn :url, url ->
-      if URI.parse(url).userinfo == mask,
-        do: [url: "re-enter the complete URL"],
-        else: []
-    end)
   end
 
   defp encode_write_request(series) do

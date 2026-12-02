@@ -47,20 +47,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              }).valid?
     end
 
-    test "rejects display masks submitted as credential values" do
-      existing = %{
-        url: "https://user:secret@vm.example.com/api/v1/write",
-        headers: %{"authorization" => "Bearer token", "x-tenant" => "acme"}
-      }
-
-      changeset =
-        Adaptor.cast_and_validate_config(@subject, @subject.redact_config(existing), existing)
-
-      refute changeset.valid?
-      assert Keyword.has_key?(changeset.errors, :url)
-      assert Keyword.has_key?(changeset.errors, :headers)
-    end
-
     test "a partial update preserves omitted configuration fields" do
       existing = %{
         url: "https://vm.example.com/api/v1/write",

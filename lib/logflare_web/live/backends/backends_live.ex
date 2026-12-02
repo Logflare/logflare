@@ -489,8 +489,6 @@ defmodule LogflareWeb.BackendsLive do
   end
 
   @spec existing_headers(Backend.t() | nil) :: map()
-  defp existing_headers(%Backend{type: :victoria_metrics}), do: %{}
-
   defp existing_headers(%Backend{config: config}) when is_map(config) do
     Headers.normalize_keys(Map.get(config, :headers) || %{})
   end

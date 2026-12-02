@@ -8,15 +8,13 @@ defmodule LogflareWeb.Backends.Components do
   # TODO: Extract common components (e.g. inputs) from backend_form
 
   attr :form, :any, required: true, doc: "the backend's :config inner form"
-  attr :restore_values, :boolean, default: true
 
   @doc """
   Key/value inputs for a backend's user-supplied HTTP headers.
 
   Renders one blank row beyond the stored headers so another can always be added. Stored
-  values are masked. When restoration is enabled, the hidden `header{i}_stored_key`
-  gives `BackendsLive.header_value/3` the original key. Otherwise the mask is a
-  placeholder and the user supplies a fresh value.
+  values are masked, and the hidden `header{i}_stored_key` carries the original key so
+  `BackendsLive.header_value/3` can restore the real value on submit.
   """
   def header_inputs(assigns) do
     stored = input_value(assigns.form, :headers) || %{}
@@ -34,14 +32,8 @@ defmodule LogflareWeb.Backends.Components do
       {label(@form, "header#{i}_key", "Custom header #{i} - Key")}
       {text_input(@form, "header#{i}_key", value: key, class: "form-control")}
       {label(@form, "header#{i}_value", "Custom header #{i} - Value")}
-      {text_input(@form, "header#{i}_value",
-        value: if(@restore_values, do: Headers.mask_value(value), else: ""),
-        placeholder: if(!@restore_values, do: Headers.mask_value(value)),
-        class: "form-control"
-      )}
-      <%= if @restore_values do %>
-        {hidden_input(@form, "header#{i}_stored_key", value: key)}
-      <% end %>
+      {text_input(@form, "header#{i}_value", value: Headers.mask_value(value), class: "form-control")}
+      {hidden_input(@form, "header#{i}_stored_key", value: key)}
     </div>
     """
   end
