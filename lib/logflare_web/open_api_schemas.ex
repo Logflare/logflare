@@ -1,6 +1,20 @@
 defmodule LogflareWeb.OpenApiSchemas do
   alias OpenApiSpex.Schema
 
+  defmodule ManagedBy do
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :string,
+      nullable: true,
+      maxLength: 64,
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+      description:
+        "The tool that manages this resource, for example `logflare-iac`. When set, the web UI cannot edit or delete the resource. The API is not locked. Set to null to unlock the resource.",
+      example: "logflare-iac"
+    })
+  end
+
   defmodule EndpointQuery do
     @properties %{
       result: %Schema{type: :array, items: %Schema{type: :object}},
@@ -67,7 +81,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       redact_pii: %Schema{type: :boolean},
       enable_dynamic_reservation: %Schema{type: :boolean},
       labels: %Schema{type: :string, nullable: true},
-      backend_id: %Schema{type: :integer, nullable: true}
+      backend_id: %Schema{type: :integer, nullable: true},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy
     }
     use LogflareWeb.OpenApi, properties: @properties, required: [:name, :query]
   end
@@ -87,7 +102,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       redact_pii: %Schema{type: :boolean},
       enable_dynamic_reservation: %Schema{type: :boolean},
       labels: %Schema{type: :string, nullable: true},
-      backend_id: %Schema{type: :integer, nullable: true}
+      backend_id: %Schema{type: :integer, nullable: true},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: [:name, :query]
@@ -189,7 +205,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       suggested_keys: %Schema{type: :string, nullable: true},
       disable_tailing: %Schema{type: :boolean, nullable: true},
       bq_storage_write_api: %Schema{type: :boolean, nullable: true},
-      labels: %Schema{type: :string, nullable: true}
+      labels: %Schema{type: :string, nullable: true},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: [:name]
@@ -230,7 +247,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       disable_tailing: %Schema{type: :boolean, nullable: true},
       enable_spooling: %Schema{type: :boolean, nullable: true},
       bq_storage_write_api: %Schema{type: :boolean, nullable: true},
-      labels: %Schema{type: :string, nullable: true}
+      labels: %Schema{type: :string, nullable: true},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: [:name]
@@ -293,6 +311,7 @@ defmodule LogflareWeb.OpenApiSchemas do
       slack_hook_url: %Schema{type: :string, nullable: true},
       webhook_notification_url: %Schema{type: :string, nullable: true},
       enabled: %Schema{type: :boolean},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
       backend_ids: %Schema{
         type: :array,
         items: %Schema{type: :integer, minimum: 1},
@@ -313,6 +332,7 @@ defmodule LogflareWeb.OpenApiSchemas do
       slack_hook_url: %Schema{type: :string, nullable: true},
       webhook_notification_url: %Schema{type: :string, nullable: true},
       enabled: %Schema{type: :boolean},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
       backend_ids: %Schema{
         type: :array,
         items: %Schema{type: :integer, minimum: 1},
@@ -335,6 +355,7 @@ defmodule LogflareWeb.OpenApiSchemas do
       slack_hook_url: %Schema{type: :string, nullable: true},
       webhook_notification_url: %Schema{type: :string, nullable: true},
       enabled: %Schema{type: :boolean},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
       backends: %Schema{type: :array, items: LogflareWeb.OpenApiSchemas.BackendApiSchema}
     }
 

@@ -8,6 +8,9 @@ defmodule LogflareWeb.Api.SourceControllerTest do
   alias Logflare.Sources
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.TestUtils
+  alias LogflareWeb.OpenApiSchemas.ManagedBy
+  alias LogflareWeb.OpenApiSchemas.Source
+  alias LogflareWeb.OpenApiSchemas.SourceParams
 
   setup do
     start_supervised!(AllLogsLogged)
@@ -707,6 +710,68 @@ defmodule LogflareWeb.Api.SourceControllerTest do
              |> add_access_token(invalid_user, "private")
              |> delete("/api/sources/#{source.token}", %{name: TestUtils.random_string()})
              |> response(404)
+    end
+  end
+
+  describe "managed_by" do
+    test "is documented on the params and response schemas" do
+      for schema <- [SourceParams, Source] do
+        assert schema.schema().properties.managed_by == ManagedBy
+      end
+    end
+
+    test "create sets it and read returns it", %{conn: conn, user: user} do
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/sources", %{name: TestUtils.random_string(), managed_by: "logflare-iac"})
+        |> json_response(201)
+
+      assert response["managed_by"] == "logflare-iac"
+
+      assert %{"managed_by" => "logflare-iac"} =
+               conn
+               |> add_access_token(user, "private")
+               |> get("/api/sources/#{response["token"]}")
+               |> json_response(200)
+    end
+
+    test "update of a managed source succeeds and null clears it", %{conn: conn, user: user} do
+      source = insert(:source, user: user, managed_by: "logflare-iac")
+      name = TestUtils.random_string()
+
+      assert %{"name" => ^name, "managed_by" => "logflare-iac"} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{source.token}", %{name: name})
+               |> json_response(200)
+
+      assert %{"managed_by" => nil} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{source.token}", %{managed_by: nil})
+               |> json_response(200)
+
+      assert Sources.get_by(id: source.id).managed_by == nil
+    end
+
+    test "rejects an invalid value", %{conn: conn, user: user, sources: [source | _]} do
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{source.token}", %{managed_by: "has space"})
+               |> json_response(422)
+    end
+
+    test "delete of a managed source succeeds", %{conn: conn, user: user} do
+      source = insert(:source, user: user, managed_by: "logflare-iac")
+
+      assert conn
+             |> add_access_token(user, "private")
+             |> delete("/api/sources/#{source.token}")
+             |> response(204)
+
+      refute Sources.get_by(id: source.id)
     end
   end
 end

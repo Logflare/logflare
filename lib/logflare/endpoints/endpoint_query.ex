@@ -13,6 +13,7 @@ defmodule Logflare.Endpoints.EndpointQuery do
   alias Logflare.Endpoints
   alias Logflare.Endpoints.ClickHouseSqlSettings
   alias Logflare.Endpoints.FilesystemCachePolicy
+  alias Logflare.ManagedBy
   alias Logflare.SingleTenant
   alias Logflare.Sql
   alias Logflare.User
@@ -53,7 +54,8 @@ defmodule Logflare.Endpoints.EndpointQuery do
              :labels,
              :redact_pii,
              :enable_dynamic_reservation,
-             :backend_id
+             :backend_id,
+             :managed_by
            ]}
   typed_schema "endpoint_queries" do
     field(:token, Ecto.UUID, autogenerate: true)
@@ -72,6 +74,7 @@ defmodule Logflare.Endpoints.EndpointQuery do
     field(:redact_pii, :boolean, default: false)
     field(:enable_dynamic_reservation, :boolean, default: false)
     field(:labels, :string)
+    field(:managed_by, :string)
     field(:parsed_labels, :map, virtual: true)
     field(:metrics, :map, virtual: true)
     field(:version_number, :integer, virtual: true)
@@ -143,10 +146,12 @@ defmodule Logflare.Endpoints.EndpointQuery do
       :language,
       :description,
       :backend_id,
-      :labels
+      :labels,
+      :managed_by
     ])
     |> infer_language_from_backend()
     |> FilesystemCachePolicy.validate()
+    |> ManagedBy.validate()
     |> validate_required([:name, :query, :language])
   end
 
@@ -167,12 +172,14 @@ defmodule Logflare.Endpoints.EndpointQuery do
       :language,
       :description,
       :backend_id,
-      :labels
+      :labels,
+      :managed_by
     ])
     |> infer_language_from_backend()
     |> validate_query(:query)
     |> validate_sandboxable_clickhouse_query()
     |> FilesystemCachePolicy.validate()
+    |> ManagedBy.validate()
     |> default_validations()
     |> update_source_mapping()
   end

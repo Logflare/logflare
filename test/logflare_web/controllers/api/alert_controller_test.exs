@@ -6,6 +6,7 @@ defmodule LogflareWeb.Api.AlertControllerTest do
   alias LogflareWeb.OpenApiSchemas.AlertApiCreateParams
   alias LogflareWeb.OpenApiSchemas.AlertApiSchema
   alias LogflareWeb.OpenApiSchemas.AlertApiUpdateParams
+  alias LogflareWeb.OpenApiSchemas.ManagedBy
   alias OpenApiSpex.Schema
 
   setup %{conn: conn} do
@@ -459,6 +460,70 @@ defmodule LogflareWeb.Api.AlertControllerTest do
       assert conn
              |> get(~p"/api/alerts/#{alert.token}")
              |> json_response(200)
+    end
+  end
+
+  describe "managed_by" do
+    test "is documented on create, update and read schemas" do
+      for schema <- [AlertApiCreateParams, AlertApiUpdateParams, AlertApiSchema] do
+        assert schema.schema().properties.managed_by == ManagedBy
+      end
+
+      assert %Schema{type: :string, nullable: true, maxLength: 64} = ManagedBy.schema()
+    end
+
+    test "create sets it and read returns it", %{conn: conn} do
+      response =
+        conn
+        |> post(~p"/api/alerts", %{
+          name: "managed alert",
+          query: "select current_date() as date",
+          cron: "0 0 1 * *",
+          managed_by: "logflare-iac"
+        })
+        |> json_response(201)
+
+      assert response["managed_by"] == "logflare-iac"
+
+      assert %{"managed_by" => "logflare-iac"} =
+               conn
+               |> get(~p"/api/alerts/#{response["token"]}")
+               |> json_response(200)
+    end
+
+    test "update of a managed alert succeeds and null clears it", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user, name: "initial", managed_by: "logflare-iac")
+
+      assert %{"name" => "adjusted", "managed_by" => "logflare-iac"} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{name: "adjusted"})
+               |> json_response(200)
+
+      assert %{"managed_by" => nil} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{managed_by: nil})
+               |> json_response(200)
+
+      assert Alerting.get_alert_query_by(id: alert.id).managed_by == nil
+    end
+
+    test "rejects an invalid value", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{managed_by: "bad value!"})
+               |> json_response(422)
+    end
+
+    test "delete of a managed alert succeeds", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      conn
+      |> delete(~p"/api/alerts/#{alert.token}")
+      |> text_response(204)
+
+      refute Alerting.get_alert_query_by(id: alert.id)
     end
   end
 end
