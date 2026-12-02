@@ -22,6 +22,8 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Backends.SourceRegistry
   alias Logflare.Backends.SourceSup
   alias Logflare.Backends.SourceSupWorker
+  alias Logflare.KeyValues.CacheWarmer
+  alias Logflare.KeyValues.KeyFilter
   alias Logflare.LogEvent
   alias Logflare.LogEvent.PipelineError
   alias Logflare.Lql
@@ -1904,6 +1906,56 @@ defmodule Logflare.BackendsTest do
 
       assert Counters.get_inserts_since_boot(source.token) == 1
       assert Backends.fetch_latest_timestamp(source) != 0
+    end
+
+    test "ingest_logs/2 applies key values and then drop fields before queueing", %{
+      source: source
+    } do
+      source = with_kv_and_drop_fields(source)
+      pid = self()
+      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      assert {:ok, 1} = Backends.ingest_logs([%{"service" => "router", "msg" => "x"}], source)
+
+      assert_receive {:queued, [%LogEvent{body: body}]}
+      assert body["enriched"] == %{"org_id" => "acme"}
+      refute Map.has_key?(body, "service")
+    end
+
+    test "dispatch_from_spool/3 applies key values and then drop fields before queueing", %{
+      source: source
+    } do
+      source = with_kv_and_drop_fields(source)
+      pid = self()
+      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      record = %{
+        "id" => Ecto.UUID.generate(),
+        "body" => %{"service" => "router", "timestamp" => System.system_time(:microsecond)},
+        "event_type" => "log",
+        "ingested_at" => DateTime.to_iso8601(DateTime.utc_now())
+      }
+
+      assert {:ok, 1} = Backends.dispatch_from_spool([record], source)
+
+      assert_receive {:queued, [%LogEvent{body: body}]}
+      assert body["enriched"] == %{"org_id" => "acme"}
+      refute Map.has_key?(body, "service")
+    end
+
+    defp with_kv_and_drop_fields(source) do
+      insert(:key_value,
+        user: Repo.get!(User, source.user_id),
+        key: "router",
+        value: %{"org_id" => "acme"}
+      )
+
+      {:ok, _} = CacheWarmer.rebuild_filter()
+      on_exit(&KeyFilter.clear/0)
+
+      %{source | transform_key_values: "service:enriched", transform_drop_fields: "service"}
+      |> Source.parse_key_values_config()
+      |> Source.parse_drop_fields_config()
     end
 
     defp fill_queue_over_limit(table_key) do

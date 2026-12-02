@@ -251,11 +251,26 @@ defmodule Logflare.LogEvent do
 
   @spec transform(LE.t(), Source.t()) :: LE.t()
   defp transform(%LE{} = le, %Source{} = source) do
-    with {:ok, le} <- copy_fields(le, source),
-         {:ok, le} <- kv_enrich(le, source),
-         {:ok, le} <- drop_fields(le, source) do
-      le
-    end
+    {:ok, le} = copy_fields(le, source)
+    le
+  end
+
+  @doc """
+  Enriches the event body from the source's key values.
+  """
+  @spec apply_key_values(LE.t(), Source.t()) :: LE.t()
+  def apply_key_values(%LE{} = le, %Source{} = source) do
+    {:ok, le} = kv_enrich(le, source)
+    le
+  end
+
+  @doc """
+  Removes the source's drop fields from the event body.
+  """
+  @spec apply_drop_fields(LE.t(), Source.t()) :: LE.t()
+  def apply_drop_fields(%LE{} = le, %Source{} = source) do
+    {:ok, le} = drop_fields(le, source)
+    le
   end
 
   @spec copy_fields(LE.t(), Source.t()) :: {:ok, LE.t()}

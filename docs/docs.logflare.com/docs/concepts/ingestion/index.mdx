@@ -151,11 +151,15 @@ At ingestion, the pipeline will perform the following in sequence:
 
 3. If set, fields will be copied in sequence. See [field copying](#copy-fields) for more details.
 
-4. If set, key-value enrichment will be applied. See [key-value enrichment](#key-value-enrichment) for more details.
+After ingestion, when events are dispatched to backends and before routing rules are evaluated:
 
-5. If set, configured fields will be dropped from the event body. See [drop fields](#drop-fields) for more details.
+1. If set, key-value enrichment will be applied. See [key-value enrichment](#key-value-enrichment) for more details.
 
-After ingestion, when events are dispatched to backends and before routing rules are evaluated, [enrichment rules](#enrichment-rules) set fields on matching events.
+2. [Enrichment rules](#enrichment-rules) set fields on matching events.
+
+3. If set, configured fields will be dropped from the event body. See [drop fields](#drop-fields) for more details.
+
+The **Drop Log Events** LQL statement and the **Custom Event Message** are applied at ingestion, so they do not see fields added by key-value enrichment or enrichment rules, and they still see fields that drop fields will remove.
 
 ### Key Transformation
 
@@ -334,7 +338,7 @@ becomes:
 { "event_message": "hello" }
 ```
 
-Drop fields runs at the end of the transformation pipeline, so a value can be copied or used for enrichment first and then dropped from its original location:
+Drop fields runs at the end of the transformation pipeline, after enrichment rules, so a value can be copied, used for enrichment or matched by an enrichment rule first and then dropped. Fields set by enrichment rules can be dropped too. For example:
 
 ```text
 # transform_copy_fields

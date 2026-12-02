@@ -22,9 +22,9 @@ defmodule Logflare.Backends do
   alias Logflare.Backends.Spool.Health, as: SpoolHealth
   alias Logflare.ContextCache
   alias Logflare.Cluster
-  alias Logflare.EnrichmentRules
   alias Logflare.IngressGate
   alias Logflare.LogEvent
+  alias Logflare.Logs.DispatchTransforms
   alias Logflare.PubSubRates
   alias Logflare.QueryContext
   alias Logflare.Repo
@@ -930,7 +930,8 @@ defmodule Logflare.Backends do
   end
 
   defp enrich_route_and_dispatch(source, backend, log_events) do
-    log_events = EnrichmentRules.apply_rules(log_events, source)
+    log_events = DispatchTransforms.apply_all(log_events, source)
+
     maybe_broadcast_and_route(source, log_events)
     dispatch_to_backends(source, backend, log_events)
   end

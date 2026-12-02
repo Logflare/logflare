@@ -215,10 +215,14 @@ defmodule Logflare.EnrichmentRules do
     end
   end
 
-  @spec apply_compiled(LogEvent.t(), compiled()) :: LogEvent.t()
-  defp apply_compiled(%LogEvent{via_rule_id: id} = event, _compiled) when id != nil, do: event
+  @doc """
+  Sets the fields of every compiled rule the event matches. Routed events are left unchanged.
+  """
+  @spec apply_compiled(LogEvent.t(), compiled() | nil) :: LogEvent.t()
+  def apply_compiled(%LogEvent{} = event, nil), do: event
+  def apply_compiled(%LogEvent{via_rule_id: id} = event, _compiled) when id != nil, do: event
 
-  defp apply_compiled(%LogEvent{body: body} = event, compiled) do
+  def apply_compiled(%LogEvent{body: body} = event, compiled) do
     %{mapping: mapping, fields: fields, set_fields: set_fields} = compiled
 
     case matched_ids(Mapper.map_result(body, mapping), fields) do
