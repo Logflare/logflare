@@ -142,10 +142,57 @@ defmodule Logflare.BackendsTest do
       }
 
       assert {:ok, backend} = Backends.create_backend(user, attrs)
-      assert Backends.ConsolidatedSup.pipeline_running?(backend)
+      {_, pid} = List.keyfind(Backends.ConsolidatedSup.list_pipelines(), backend.id, 0)
+      ref = Process.monitor(pid)
 
       assert {:ok, _} = Backends.delete_backend(backend)
-      refute Backends.ConsolidatedSup.pipeline_running?(backend.id)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
+    end
+
+    test "delete_user_backends/1 deletes the user's backends and stops their pipelines", %{
+      user: user
+    } do
+      attrs = %{
+        type: :clickhouse,
+        name: "Test ClickHouse",
+        config: %{
+          url: "http://localhost",
+          port: 8123,
+          database: "test_db",
+          username: "user",
+          password: "pass"
+        }
+      }
+
+      assert {:ok, backend} = Backends.create_backend(user, attrs)
+      source = insert(:source, user: user)
+      linked = insert(:backend, user: user, sources: [source])
+      other = insert(:backend, user: insert(:user))
+
+      {_, pid} = List.keyfind(Backends.ConsolidatedSup.list_pipelines(), backend.id, 0)
+      ref = Process.monitor(pid)
+
+      assert {2, _deleted} = Backends.delete_user_backends(user)
+
+      refute Repo.reload(backend)
+      refute Repo.reload(linked)
+      assert Repo.reload(source)
+      assert Repo.reload(other)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
+    end
+
+    test "delete_user_backends/1 runs every backend's hooks when one raises", %{user: user} do
+      [first, second] = insert_pair(:backend, user: user)
+      test_pid = self()
+
+      stub(Adaptor, :on_backend_deleted, fn
+        %{id: id} when id == first.id -> raise "boom"
+        %{id: id} -> send(test_pid, {:deleted, id})
+      end)
+
+      assert {2, _} = Backends.delete_user_backends(user)
+      second_id = second.id
+      assert_receive {:deleted, ^second_id}
     end
 
     test "update_backend/2 keeps consolidated pipeline running", %{user: user} do
@@ -328,6 +375,23 @@ defmodule Logflare.BackendsTest do
       Backends.ConsolidatedSup.stop_pipeline(backend)
     end
 
+    for {scenario, config_changes} <- [
+          {"unchanged config", %{}},
+          {"a changed database", %{database: "other_db"}}
+        ] do
+      test "replace_pipelines_with_latest/1 for a backend saved with #{scenario}", %{user: user} do
+        assert {:ok, backend} = Backends.create_backend(user, clickhouse_backend_attrs())
+        on_exit(fn -> Backends.ConsolidatedSup.stop_pipeline(backend) end)
+        pipeline_sup = Backends.via_backend(backend, ClickHousePipeline)
+        pipelines = DynamicPipeline.list_pipelines(pipeline_sup)
+        save_backend_config!(backend, unquote(Macro.escape(config_changes)))
+
+        assert :ok = Backends.replace_pipelines_with_latest(backend.id)
+
+        assert ^pipelines = DynamicPipeline.list_pipelines(pipeline_sup)
+      end
+    end
+
     test "replace_pipelines_with_latest/1 is a no-op for a deleted backend" do
       assert :ok = Backends.replace_pipelines_with_latest(-1)
     end
@@ -383,7 +447,7 @@ defmodule Logflare.BackendsTest do
                    database: "logflare_test",
                    username: "logflare",
                    password: "logflare",
-                   pool_size: 5
+                   read_pool_size: 5
                  }
                })
 
@@ -394,15 +458,21 @@ defmodule Logflare.BackendsTest do
       Backends.ConsolidatedSup.stop_pipeline(updated)
     end
 
-    test "update_backend/2 leaves read pools running when config is unchanged", %{
-      backend: backend
-    } do
-      assert {:ok, updated} = Backends.update_backend(backend, %{name: "Updated Name"})
+    for {scenario, attrs} <- [
+          {"a new name", %{name: "Updated Name"}},
+          {"new batch limits", %{config: %{batch_size: 1_000, batch_timeout: 1_500}}}
+        ] do
+      test "update_backend/2 with #{scenario}", %{backend: backend} do
+        pool_pid = ConnectionManager.get_pool_pid(backend)
 
-      Process.sleep(200)
-      assert ConnectionManager.pool_active?(backend)
+        assert {:ok, updated} = Backends.update_backend(backend, unquote(Macro.escape(attrs)))
 
-      Backends.ConsolidatedSup.stop_pipeline(updated)
+        Process.sleep(200)
+        assert ^pool_pid = ConnectionManager.get_pool_pid(backend)
+        assert Process.alive?(pool_pid)
+
+        Backends.ConsolidatedSup.stop_pipeline(updated)
+      end
     end
 
     test "delete_backend/1 terminates read connection managers", %{

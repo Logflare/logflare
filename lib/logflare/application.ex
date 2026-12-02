@@ -14,6 +14,7 @@ defmodule Logflare.Application do
   alias Logflare.ContextCache
   alias Logflare.IngressGate
   alias Logflare.IngressGate.Sweeper
+  alias Logflare.JsonLogHandler
   alias Logflare.Logs
   alias Logflare.NaturalLanguageLql.AnthropicClient
   alias Logflare.Shutdown
@@ -36,6 +37,7 @@ defmodule Logflare.Application do
 
     set_global_logger_metadata()
     start_user_log_interceptor()
+    :ok = JsonLogHandler.add()
     add_logger_backends()
     warn_if_stripe_webhook_secret_unset()
     warn_if_anthropic_api_key_unset()
@@ -99,6 +101,7 @@ defmodule Logflare.Application do
   defp get_children(_) do
     topologies = Application.get_env(:libcluster, :topologies, [])
     grpc_port = Application.get_env(:grpc, :port)
+    grpc_max_body_size = Application.get_env(:logflare, :grpc_max_body_size)
     ssl = Application.get_env(:logflare, :ssl)
     grpc_creds = if ssl, do: GRPC.Credential.new(ssl: ssl)
     pool_size = Application.get_env(:logflare, Logflare.PubSub)[:pool_size]
@@ -139,6 +142,7 @@ defmodule Logflare.Application do
          endpoint: LogflareGrpc.Endpoint,
          port: grpc_port,
          start_server: true,
+         max_body_size: grpc_max_body_size,
          adapter_opts: [cred: grpc_creds] ++ LogflareGrpc.Shutdown.protocol_options(),
          exception_log_filter: {LogflareGrpc.ExceptionLogFilter, :emit_log?}},
         # Monitor system level metrics

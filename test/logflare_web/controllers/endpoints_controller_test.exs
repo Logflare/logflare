@@ -94,6 +94,27 @@ defmodule LogflareWeb.EndpointsControllerTest do
       end
     end
 
+    test "an ordinary request with a replaced result cache returns a retryable HTTP 503", %{
+      conn: conn,
+      user: user
+    } do
+      endpoint = insert(:endpoint, user: user, enable_auth: false, query: "SELECT 1")
+
+      expect(Endpoints, :run_cached_query, fn _, _, opts ->
+        assert is_nil(opts[:read_cluster])
+
+        {:error,
+         %{"status" => "CACHE_REPLACED", "message" => "Retry the request.", "code" => 503}}
+      end)
+
+      conn = get(conn, ~p"/endpoints/query/#{endpoint.token}")
+
+      assert %{"code" => "CACHE_REPLACED", "error" => "Retry the request."} =
+               json_response(conn, 503)
+
+      assert get_resp_header(conn, "retry-after") == ["5"]
+    end
+
     test "a referenced endpoint's lower-only settings return an actionable error", %{
       conn: conn,
       user: user
@@ -172,7 +193,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       TestUtils.retry_assert(fn ->
         assert_received {:conn_adapter,
                          {Tesla.Adapter.Finch, :call,
-                          [[name: Logflare.FinchQuery, receive_timeout: _]]}}
+                          [[name: Logflare.FinchQuery, receive_timeout: _, request_timeout: _]]}}
       end)
 
       response =
@@ -1472,6 +1493,41 @@ defmodule LogflareWeb.EndpointsControllerTest do
         )
 
       {:ok, user: user, backend: backend, endpoint: endpoint}
+    end
+
+    test "routes by the complete value of an endpoint label supplied in the header", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          query: "select 1 as test",
+          enable_auth: false,
+          labels: "project"
+        )
+
+      assert {:ok, _} =
+               Backends.configure_read_cluster_overrides(user, backend, [
+                 %{"match" => %{"project" => "example=v2"}, "read_cluster" => "api"}
+               ])
+
+      expected_pool = ClickHouseAdaptor.connection_pool_via(backend, "api")
+
+      expect(Ch, :query, fn ^expected_pool, _statement, _params, _opts ->
+        {:ok, %Ch.Result{rows: [], columns: [], num_rows: 0, headers: []}}
+      end)
+
+      conn =
+        conn
+        |> put_req_header("lf-endpoint-labels", "project=example=v2")
+        |> get(~p"/endpoints/query/#{endpoint.token}")
+
+      assert json_response(conn, 200)
+      refute conn.halted
     end
 
     test "queries the read cluster named by the header", %{

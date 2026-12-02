@@ -1,0 +1,116 @@
+version: 2
+
+updates:
+  - package-ecosystem: mix
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      mix-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # A minor bump must be made in Hex and in the crates in
+      # native/*/Cargo.toml together, which Dependabot cannot do across
+      # ecosystems, so minor and major bumps are made by hand. Patch bumps
+      # stay enabled. GitHub does not document whether a security fix that
+      # needs a minor bump still gets a PR, so watch the Dependabot alerts.
+      - dependency-name: rustler
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-major
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      cargo-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # See the mix entry above.
+      - dependency-name: rustler
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-major
+
+  - package-ecosystem: npm
+    directory: /assets
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      assets-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # These resolve to file:../deps/<name>, which Dependabot cannot fetch,
+      # so they are updated through the Mix ecosystem.
+      - dependency-name: phoenix
+      - dependency-name: phoenix_html
+      - dependency-name: phoenix_live_react
+      - dependency-name: phoenix_live_view
+
+  - package-ecosystem: npm
+    directory: /docs/docs.logflare.com
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      docs-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: npm
+    directory: /examples/cf-worker-otel
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      cf-worker-otel-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: npm
+    directory: /test/e2e/supabase
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      e2e-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      actions-minor-and-patch:
+        update-types:
+          - minor
+          - patch

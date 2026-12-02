@@ -8,9 +8,14 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
   import Mimic
 
   alias Ecto.Adapters.SQL.Sandbox
+  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
+  alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
+  alias Logflare.Endpoints.Resolver
+  alias Logflare.Endpoints.ResultsCache
+  alias Logflare.QueryContext
   alias Logflare.Repo
   alias Logflare.TestUtils
 
@@ -150,7 +155,7 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
 
     assert inspect(error.raw_error) =~ "max_rows_to_read"
 
-    expect(Endpoints.Resolver, :resolve, fn _, _, _ -> cache end)
+    expect(Resolver, :resolve, fn _, _, _, _ -> cache end)
     assert {:error, %QueryError{} = retried_error} = Endpoints.run_cached_query(endpoint)
     assert inspect(retried_error.raw_error) =~ "max_rows_to_read"
 
@@ -160,18 +165,209 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
            ])
   end
 
-  defp start_peer do
-    schedulers = if System.schedulers_online() == 2, do: 1, else: 2
+  test "isolated caches share workers across scheduler counts and retry with each caller's label" do
+    {:ok, {plan, owner, backend, endpoint}} =
+      Repo.transaction(fn ->
+        plan = insert(:plan)
+        owner = insert(:user)
 
+        backend =
+          insert(:backend,
+            user: owner,
+            type: :clickhouse,
+            config: %{
+              url: "http://localhost:8123",
+              port: 8123,
+              database: "logflare_test",
+              username: "logflare",
+              password: "logflare",
+              read_pool_size: 2
+            }
+          )
+
+        endpoint =
+          insert(:endpoint,
+            user: owner,
+            backend: backend,
+            language: :ch_sql,
+            query: "SELECT toUInt64(getSetting('max_threads')) AS threads",
+            cache_duration_seconds: 60,
+            proactive_requerying_seconds: 0
+          )
+
+        {plan, owner, backend, endpoint}
+      end)
+
+    on_exit(fn ->
+      Repo.delete!(endpoint)
+      Repo.delete!(backend)
+      Repo.delete!(owner)
+      Repo.delete!(plan)
+    end)
+
+    assert {:ok, backend} =
+             Backends.configure_query_class_settings(owner, backend, %{
+               "default" => %{"priority" => 1},
+               "api_free" => %{"max_threads" => 3},
+               "api_paid" => %{"max_threads" => 4}
+             })
+
+    assert {:ok, old_backend} =
+             Backends.configure_read_cluster_overrides(owner, backend, [
+               %{"match" => %{"endpoint_id" => endpoint.id}, "read_cluster" => "quarantine"}
+             ])
+
+    peer_node = start_peer()
+    params = params_in_different_legacy_scopes(endpoint, peer_node)
+    quarantine = {:quarantine, backend.id, endpoint.redact_pii}
+    quarantine_opts = [read_cluster: "quarantine"]
+
+    quarantine_cache =
+      :erpc.call(peer_node, Resolver, :resolve, [endpoint, params, quarantine_opts, quarantine])
+
+    TestUtils.retry_assert(fn ->
+      assert GenServer.whereis(ResultsCache.name(endpoint, params, quarantine)) ==
+               quarantine_cache
+
+      assert Resolver.list_caches(endpoint) == [quarantine_cache]
+    end)
+
+    assert Resolver.resolve(endpoint, params, quarantine_opts, quarantine) == quarantine_cache
+    monitor = Process.monitor(quarantine_cache)
+    assert {:ok, :stopped} = ResultsCache.invalidate(quarantine_cache)
+    assert_receive {:DOWN, ^monitor, :process, ^quarantine_cache, :normal}, 5_000
+
+    old_route = {:routed, {backend.id, "quarantine", endpoint.redact_pii}}
+
+    cache =
+      :erpc.call(peer_node, Resolver, :resolve, [
+        endpoint,
+        params,
+        [read_cluster: "free"],
+        old_route
+      ])
+
+    assert node(cache) == peer_node
+
+    TestUtils.retry_assert(fn ->
+      assert GenServer.whereis(ResultsCache.name(endpoint, params, old_route)) == cache
+      assert Resolver.list_caches(endpoint) == [cache]
+    end)
+
+    monitor = Process.monitor(cache)
+    :ok = :sys.suspend(cache)
+
+    callers =
+      try do
+        assert {:ok, _} =
+                 Backends.configure_read_cluster_overrides(owner, backend, [
+                   %{"match" => %{"label" => "free"}, "read_cluster" => "api_free"},
+                   %{"match" => %{"label" => "paid"}, "read_cluster" => "api_paid"}
+                 ])
+
+        expect(QueryContext, :get_backend, 2, fn _id -> old_backend end)
+
+        callers =
+          for {label, threads} <- [{"free", 3}, {"paid", 4}] do
+            {threads,
+             Task.async(fn ->
+               Endpoints.run_cached_query(endpoint, params, read_cluster: label)
+             end)}
+          end
+
+        TestUtils.retry_assert(fn ->
+          assert {:messages, messages} = :erpc.call(peer_node, Process, :info, [cache, :messages])
+          assert length(for {:"$gen_call", _from, :query} <- messages, do: :query) == 2
+        end)
+
+        callers
+      after
+        :sys.resume(cache)
+      end
+
+    assert_receive {:DOWN, ^monitor, :process, ^cache, :normal}, 5_000
+
+    for {threads, caller} <- callers do
+      assert {:ok, %{rows: [%{"threads" => ^threads}]}} = Task.await(caller, 10_000)
+    end
+  end
+
+  test "retries locally when the remote node has no cache retry entry point" do
+    :ok = Sandbox.checkout(Repo)
+    :ok = Sandbox.mode(Repo, {:shared, self()})
+
+    insert(:plan)
+    owner = insert(:user)
+
+    backend =
+      insert(:backend,
+        user: owner,
+        type: :clickhouse,
+        config: %{url: "http://localhost:8123", port: 8123, database: "default"}
+      )
+
+    endpoint =
+      insert(:endpoint,
+        user: owner,
+        backend: backend,
+        language: :ch_sql,
+        query: "SELECT 1 AS n",
+        cache_duration_seconds: 60
+      )
+
+    peer_node = start_bare_peer(other_scheduler_count(), [~c"-hidden"])
+    assert :non_existing = :erpc.call(peer_node, :code, :which, [Endpoints])
+    stale_pid = :erpc.call(peer_node, :erlang, :spawn, [:erlang, :exit, [:normal]])
+    monitor = Process.monitor(stale_pid)
+    assert_receive {:DOWN, ^monitor, :process, ^stale_pid, _reason}, 2_000
+
+    stub(Resolver, :resolve, fn query, params, opts, route ->
+      if Process.put(:resolved, true),
+        do: Mimic.call_original(Resolver, :resolve, [query, params, opts, route]),
+        else: stale_pid
+    end)
+
+    expect(ClickHouseAdaptor, :execute_query, fn _, _, _ ->
+      {:ok, QueryResult.new([%{"n" => 1}], %{total_bytes_processed: 0})}
+    end)
+
+    assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_cached_query(endpoint)
+  end
+
+  defp other_scheduler_count, do: if(System.schedulers_online() == 2, do: 1, else: 2)
+
+  defp start_bare_peer(schedulers, extra_args \\ []) do
     {:ok, peer, peer_node} =
       :peer.start(%{
         name: :endpoint_policy_peer,
         host: ~c"127.0.0.1",
-        args: [~c"+S", String.to_charlist("#{schedulers}:#{schedulers}")],
+        args: [~c"+S", String.to_charlist("#{schedulers}:#{schedulers}") | extra_args],
         env: [{~c"ERL_AFLAGS", ~c"-setcookie #{:erlang.get_cookie()}"}]
       })
 
     on_exit(fn -> if Process.alive?(peer), do: :peer.stop(peer) end)
+    peer_node
+  end
+
+  defp params_in_different_legacy_scopes(endpoint, peer_node) do
+    {id, version} = ResultsCache.endpoint_cache_key(endpoint)
+    local = System.schedulers_online()
+    remote = :erpc.call(peer_node, System, :schedulers_online, [])
+    assert local != remote
+
+    assert %{} =
+             params =
+             Enum.find_value(0..63, fn value ->
+               params = %{"scope_probe" => value}
+               key = {id, version, params}
+               if :erlang.phash2(key, local) != :erlang.phash2(key, remote), do: params
+             end)
+
+    params
+  end
+
+  defp start_peer do
+    peer_node = start_bare_peer(other_scheduler_count())
     :erpc.call(peer_node, :code, :add_paths, [:code.get_path()])
 
     for {app, _, _} <- Application.loaded_applications(),
