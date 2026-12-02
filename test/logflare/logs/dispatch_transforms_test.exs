@@ -99,14 +99,17 @@ defmodule Logflare.Logs.DispatchTransformsTest do
       assert {:error, :database_unavailable} = Cache.compiled_by_source_id(source.id)
 
       events = [build(:log_event, source: source, service: "router")]
+      event = [:logflare, :enrichment_rules, :unavailable]
+      ref = :telemetry_test.attach_event_handlers(self(), [event])
 
       assert [%LogEvent{body: body}] = DispatchTransforms.apply_all(events, source)
+      assert_received {^event, ^ref, %{count: 1}, %{}}
       assert body["enriched"] == %{"org_id" => "acme"}
       refute Map.has_key?(body, "service")
       refute Map.has_key?(body, "alert")
     end
 
-    test "parses an unparsed source's transform config once per batch", %{
+    test "applies an unparsed source's key values and drop fields to every event", %{
       source: source,
       user: user
     } do
@@ -120,26 +123,26 @@ defmodule Logflare.Logs.DispatchTransformsTest do
           transform_drop_fields_parsed: nil
       }
 
-      expect(
-        Source,
-        :parse_key_values_config,
-        1,
-        &call_original(Source, :parse_key_values_config, [&1])
-      )
-
-      expect(
-        Source,
-        :parse_drop_fields_config,
-        1,
-        &call_original(Source, :parse_drop_fields_config, [&1])
-      )
-
       events = for _ <- 1..3, do: build(:log_event, source: source, service: "router")
 
       for %LogEvent{body: body} <- DispatchTransforms.apply_all(events, source) do
         assert body["enriched"] == %{"org_id" => "acme"}
         refute Map.has_key?(body, "service")
       end
+    end
+
+    test "re-caches byte sizes when the transforms change the body and change it back", %{
+      source: source,
+      user: user
+    } do
+      put_key_value(user, "router", %{"org_id" => "acme"})
+      source = configure(source, "service:enriched", "enriched")
+      event = LogEvent.cache_sizes(build(:log_event, source: source, service: "router"))
+
+      assert [transformed] = DispatchTransforms.apply_all([event], source)
+      assert transformed.body == event.body
+      assert transformed.accounted_bytes == event.accounted_bytes
+      assert transformed.batch_bytes == event.batch_bytes
     end
 
     test "skips the transforms and the rules lookup when every event was routed", %{

@@ -19,7 +19,7 @@ defmodule Logflare.Logs.DispatchTransforms do
       events
     else
       source = parse_transforms(source)
-      compiled = compiled_rules(source)
+      compiled = compiled_rules(source, length(events))
       Enum.map(events, &apply_one(&1, source, compiled))
     end
   end
@@ -28,26 +28,36 @@ defmodule Logflare.Logs.DispatchTransforms do
   defp apply_one(%LogEvent{via_rule_id: id} = event, _source, _compiled) when id != nil,
     do: event
 
-  defp apply_one(%LogEvent{body: body} = event, source, compiled) do
+  defp apply_one(%LogEvent{} = event, source, compiled) do
     event
     |> LogEvent.apply_key_values(source)
     |> EnrichmentRules.apply_compiled(compiled)
     |> LogEvent.apply_drop_fields(source)
-    |> recache_sizes(body)
+    |> recache_sizes(event)
   end
 
-  defp recache_sizes(%LogEvent{body: body} = event, original_body) when body === original_body,
-    do: event
+  @spec recache_sizes(LogEvent.t(), LogEvent.t()) :: LogEvent.t()
+  defp recache_sizes(%LogEvent{accounted_bytes: nil} = event, %LogEvent{accounted_bytes: bytes})
+       when is_integer(bytes),
+       do: LogEvent.cache_sizes(event)
 
-  defp recache_sizes(%LogEvent{} = event, _original_body), do: LogEvent.cache_sizes(event)
+  defp recache_sizes(%LogEvent{} = event, _original), do: event
 
+  @spec routed?(LogEvent.t()) :: boolean()
   defp routed?(%LogEvent{via_rule_id: id}), do: id != nil
 
-  @spec compiled_rules(Source.t()) :: EnrichmentRules.compiled() | nil
-  defp compiled_rules(%Source{id: source_id}) do
+  @spec compiled_rules(Source.t(), non_neg_integer()) :: EnrichmentRules.compiled() | nil
+  defp compiled_rules(%Source{id: source_id}, count) do
     case Cache.compiled_by_source_id(source_id) do
-      %{} = compiled -> compiled
-      _none_or_error -> nil
+      %{} = compiled ->
+        compiled
+
+      nil ->
+        nil
+
+      {:error, _reason} ->
+        :telemetry.execute([:logflare, :enrichment_rules, :unavailable], %{count: count}, %{})
+        nil
     end
   end
 
@@ -58,11 +68,13 @@ defmodule Logflare.Logs.DispatchTransforms do
     |> parse_drop_fields()
   end
 
+  @spec parse_key_values(Source.t()) :: Source.t()
   defp parse_key_values(%Source{transform_key_values_parsed: nil} = source),
     do: Source.parse_key_values_config(source)
 
   defp parse_key_values(%Source{} = source), do: source
 
+  @spec parse_drop_fields(Source.t()) :: Source.t()
   defp parse_drop_fields(%Source{transform_drop_fields_parsed: nil} = source),
     do: Source.parse_drop_fields_config(source)
 
