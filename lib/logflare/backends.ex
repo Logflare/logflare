@@ -643,11 +643,14 @@ defmodule Logflare.Backends do
   """
   @spec read_backend_from_primary(integer()) ::
           {:ok, Backend.t() | nil}
-          | {:error, DBConnection.ConnectionError.t() | Postgrex.Error.t()}
+          | {:error,
+             DBConnection.ConnectionError.t() | Postgrex.Error.t() | :database_unavailable}
   def read_backend_from_primary(id) do
     {:ok, Repo.with_primary(fn -> get_backend(id) end)}
   rescue
     error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
+  catch
+    :exit, {_reason, {DBConnection.Holder, :checkout, _args}} -> {:error, :database_unavailable}
   end
 
   @doc """
