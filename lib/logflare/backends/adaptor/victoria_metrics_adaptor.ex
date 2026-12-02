@@ -122,15 +122,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     fields = Map.keys(@config_types)
     existing_config = Map.take(existing_config, fields)
 
-    # A submitted endpoint and its credentials are one replacement. Partial
-    # updates that omit the endpoint still use the stored configuration.
-    existing_config =
-      if Map.has_key?(params, :url) or Map.has_key?(params, "url") do
-        Map.delete(existing_config, :headers)
-      else
-        existing_config
-      end
-
     {existing_config, @config_types}
     |> Ecto.Changeset.cast(params, fields)
     |> Ecto.Changeset.update_change(:headers, fn
