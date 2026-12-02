@@ -6,6 +6,7 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
 
   alias Logflare.EnrichmentRules
   alias Logflare.EnrichmentRules.EnrichmentRule
+  alias Logflare.ManagedBy
   alias Logflare.Sources
 
   def render(assigns) do
@@ -17,14 +18,14 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
           <code>{format_conditions(rule)}</code>
           <span>&rarr;</span>
           <code>{format_set_fields(rule.set_fields)}</code>
-          <.button phx-click="delete" phx-value-id={rule.id} variant="danger" data-confirm="Delete this enrichment rule?">
+          <.button :if={!ManagedBy.managed?(@source)} phx-click="delete" phx-value-id={rule.id} variant="danger" data-confirm="Delete this enrichment rule?">
             Delete
           </.button>
         </li>
       </ul>
       <p :if={@rules == []}>No enrichment rules yet.</p>
 
-      <.form id="enrichment-rule-form" for={%{}} as={:rule} action="#" phx-submit="create">
+      <.form :if={!ManagedBy.managed?(@source)} id="enrichment-rule-form" for={%{}} as={:rule} action="#" phx-submit="create">
         <div class="form-group">
           <label for={"enrichment-rule-match-#{@form_version}"}>Match</label>
           <select id={"enrichment-rule-match-#{@form_version}"} name="rule[match]" class="form-control form-control-margin">
@@ -76,7 +77,8 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
     set_fields_text = Map.get(params, "set_fields", "")
 
     socket =
-      with {:ok, conditions} <- parse_conditions(conditions_text),
+      with :ok <- ManagedBy.check_unmanaged(source),
+           {:ok, conditions} <- parse_conditions(conditions_text),
            {:ok, set_fields} <- parse_set_fields(set_fields_text),
            {:ok, _rule} <-
              EnrichmentRules.create(source, %{
@@ -90,6 +92,9 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
         |> refresh_rules()
         |> put_flash(:info, "Enrichment rule created.")
       else
+        {:error, {:managed, managed_by}} ->
+          put_flash(socket, :error, ManagedBy.notice(managed_by))
+
         {:error, %Ecto.Changeset{} = changeset} ->
           socket
           |> assign_form(match, conditions_text, set_fields_text)
@@ -106,7 +111,8 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
 
   def handle_event("delete", %{"id" => id}, %{assigns: %{source: source}} = socket) do
     socket =
-      with {rule_id, ""} <- Integer.parse(id),
+      with :ok <- ManagedBy.check_unmanaged(source),
+           {rule_id, ""} <- Integer.parse(id),
            %{source_id: source_id} = rule when source_id == source.id <-
              EnrichmentRules.get(rule_id),
            {:ok, _rule} <- EnrichmentRules.delete(rule) do
@@ -114,7 +120,11 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
         |> refresh_rules()
         |> put_flash(:info, "Enrichment rule deleted.")
       else
-        _ -> put_flash(socket, :error, "Enrichment rule not found on this source.")
+        {:error, {:managed, managed_by}} ->
+          put_flash(socket, :error, ManagedBy.notice(managed_by))
+
+        _ ->
+          put_flash(socket, :error, "Enrichment rule not found on this source.")
       end
 
     {:noreply, socket}

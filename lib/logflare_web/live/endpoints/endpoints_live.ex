@@ -14,6 +14,7 @@ defmodule LogflareWeb.EndpointsLive do
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
+  alias Logflare.ManagedBy
   alias Logflare.SingleTenant
   alias Logflare.Sql
   alias Logflare.User
@@ -154,9 +155,14 @@ defmodule LogflareWeb.EndpointsLive do
       ) do
     Logger.debug("Saving endpoint", params: params)
     origin = socket.assigns.team_user || user
-    params = preserve_unset_cache_settings(params, show_endpoint)
 
-    with :ok <- authorize_backend_id(origin, params),
+    params =
+      params
+      |> ManagedBy.drop_param()
+      |> preserve_unset_cache_settings(show_endpoint)
+
+    with :ok <- ManagedBy.check_unmanaged(show_endpoint),
+         :ok <- authorize_backend_id(origin, params),
          {:ok, endpoint} <- upsert_query(show_endpoint, user, origin, params) do
       verb = if show_endpoint, do: "updated", else: "created"
 
@@ -167,6 +173,9 @@ defmodule LogflareWeb.EndpointsLive do
        |> assign(:show_endpoint, endpoint)
        |> assign(:test_result, nil)}
     else
+      {:error, {:managed, managed_by}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
+
       {:error, {:saved, endpoint, :cache_invalidation_failed}} ->
         {:noreply,
          socket
@@ -244,19 +253,22 @@ defmodule LogflareWeb.EndpointsLive do
       ) do
     user = assigns[:team_user] || assigns[:user]
 
-    case Endpoints.get_endpoint_query_by_user_access(user, id) do
+    with %EndpointQuery{} = endpoint <- Endpoints.get_endpoint_query_by_user_access(user, id),
+         :ok <- ManagedBy.check_unmanaged(endpoint) do
+      {:ok, _} = Endpoints.delete_query(endpoint, user)
+
+      {:noreply,
+       socket
+       |> refresh_endpoints()
+       |> assign(:show_endpoint, nil)
+       |> put_flash(:info, "#{endpoint.name} has been deleted")
+       |> push_patch(to: "/endpoints")}
+    else
       nil ->
         {:noreply, put_flash(socket, :error, "You do not have access to that endpoint.")}
 
-      endpoint ->
-        {:ok, _} = Endpoints.delete_query(endpoint, user)
-
-        {:noreply,
-         socket
-         |> refresh_endpoints()
-         |> assign(:show_endpoint, nil)
-         |> put_flash(:info, "#{endpoint.name} has been deleted")
-         |> push_patch(to: "/endpoints")}
+      {:error, {:managed, managed_by}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
     end
   end
 

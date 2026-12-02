@@ -157,4 +157,29 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
       refute Rules.get_rule(rule2.id)
     end
   end
+
+  describe "managed by IaC" do
+    test "shows the notice, hides the form and refuses rule changes", %{conn: conn} do
+      user = insert(:user)
+      source = insert(:source, user: user, managed_by: "logflare-iac")
+      sink = insert(:source, user: user)
+      rule = insert(:rule, source: source, sink: sink.token, lql_string: "testing")
+
+      {:ok, view, html} = conn |> login_user(user) |> live(~p"/sources/#{source.id}/rules")
+
+      assert html =~ "Managed by logflare-iac. Change it in code, not here."
+      refute has_element?(view, "form[phx-submit='fsubmit']")
+      refute has_element?(view, "a[phx-click='delete_rule']")
+
+      assert render_hook(view, "delete_rule", %{"rule_id" => to_string(rule.id)}) =~
+               "Managed by logflare-iac"
+
+      assert render_hook(view, "fsubmit", %{
+               "rule" => %{"lql_string" => "testing", "sink" => to_string(sink.token)}
+             }) =~ "Managed by logflare-iac"
+
+      assert Rules.get_rule(rule.id)
+      assert [_rule] = Rules.list_rules(source)
+    end
+  end
 end

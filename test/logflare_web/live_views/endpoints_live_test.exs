@@ -1930,6 +1930,83 @@ defmodule LogflareWeb.EndpointsLiveTest do
     render(view)
   end
 
+  describe "managed by IaC" do
+    @notice "Managed by logflare-iac. Change it in code, not here."
+
+    setup %{user: user} do
+      {:ok, endpoint: insert(:endpoint, user: user, managed_by: "logflare-iac")}
+    end
+
+    test "index shows who manages the endpoint", %{conn: conn} do
+      {:ok, _view, html} = live_with_redirect(conn, ~p"/endpoints")
+
+      assert html =~ "managed by logflare-iac"
+    end
+
+    test "show page has the notice, no edit link, and keeps the test form", %{
+      conn: conn,
+      endpoint: endpoint
+    } do
+      {:ok, view, html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}")
+
+      assert html =~ @notice
+      refute has_element?(view, "a", "edit")
+      assert has_element?(view, "form[phx-submit='run-query']")
+    end
+
+    test "edit page has the notice and no form or delete button", %{
+      conn: conn,
+      endpoint: endpoint
+    } do
+      {:ok, view, html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      assert html =~ @notice
+      refute has_element?(view, "form#endpoint")
+      refute has_element?(view, "button", "Delete")
+    end
+
+    test "mutating events are refused and change nothing", %{conn: conn, endpoint: endpoint} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      assert render_hook(view, "save-endpoint", %{"endpoint" => %{"name" => "changed"}}) =~
+               @notice
+
+      assert render_hook(view, "delete-endpoint", %{"endpoint_id" => to_string(endpoint.id)}) =~
+               @notice
+
+      reloaded = Endpoints.get_endpoint_query(endpoint.id)
+      assert reloaded.name == endpoint.name
+      assert reloaded.managed_by == "logflare-iac"
+    end
+
+    test "a page loaded before the lock cannot save", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      {:ok, _endpoint} =
+        Endpoints.update_query(user, endpoint, %{"managed_by" => "logflare-iac"}, user)
+
+      assert view
+             |> element("form#endpoint")
+             |> render_submit(%{endpoint: %{name: "changed"}}) =~ @notice
+
+      assert Endpoints.get_endpoint_query(endpoint.id).name == endpoint.name
+    end
+
+    test "the UI form cannot set managed_by", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      view
+      |> element("form#endpoint")
+      |> render_submit(%{endpoint: %{name: "renamed", managed_by: "someone"}})
+
+      reloaded = Endpoints.get_endpoint_query(endpoint.id)
+      assert reloaded.name == "renamed"
+      assert reloaded.managed_by == nil
+    end
+  end
+
   defp postgres_backend_config do
     repo = Application.fetch_env!(:logflare, Logflare.Repo)
 

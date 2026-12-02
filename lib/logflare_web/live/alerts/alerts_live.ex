@@ -13,6 +13,7 @@ defmodule LogflareWeb.AlertsLive do
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
+  alias Logflare.ManagedBy
   alias Logflare.Repo
   alias Logflare.Sql
   alias LogflareWeb.QueryComponents
@@ -127,17 +128,20 @@ defmodule LogflareWeb.AlertsLive do
       ) do
     Logger.debug("Saving alert", params: params)
 
-    case upsert_alert(alert, user, params) do
-      {:ok, updated_alert} ->
-        verb = if alert, do: "updated", else: "created"
+    with :ok <- ManagedBy.check_unmanaged(alert),
+         {:ok, updated_alert} <- upsert_alert(alert, user, ManagedBy.drop_param(params)) do
+      verb = if alert, do: "updated", else: "created"
 
-        {:noreply,
-         socket
-         |> assign(:alert, updated_alert |> Alerting.preload_alert_query())
-         |> put_flash(:info, "Successfully #{verb} alert #{updated_alert.name}")
-         |> push_patch(
-           to: ~p"/alerts/#{updated_alert.id}" |> Utils.with_team_param(socket.assigns.team)
-         )}
+      {:noreply,
+       socket
+       |> assign(:alert, updated_alert |> Alerting.preload_alert_query())
+       |> put_flash(:info, "Successfully #{verb} alert #{updated_alert.name}")
+       |> push_patch(
+         to: ~p"/alerts/#{updated_alert.id}" |> Utils.with_team_param(socket.assigns.team)
+       )}
+    else
+      {:error, {:managed, managed_by}} ->
+        {:noreply, put_managed_flash(socket, managed_by)}
 
       {:error, %Ecto.Changeset{} = changeset} ->
         verb = if alert, do: "update", else: "create"
@@ -158,19 +162,22 @@ defmodule LogflareWeb.AlertsLive do
       ) do
     user = assigns[:team_user] || assigns[:user]
 
-    case Alerting.get_alert_query_by_user_access(user, id) do
+    with %AlertQuery{} = alert <- Alerting.get_alert_query_by_user_access(user, id),
+         :ok <- ManagedBy.check_unmanaged(alert) do
+      {:ok, _} = Alerting.delete_alert_query(alert)
+
+      {:noreply,
+       socket
+       |> refresh()
+       |> assign(:alert, nil)
+       |> put_flash(:info, "#{alert.name} has been deleted")
+       |> push_patch(to: "/alerts")}
+    else
       nil ->
         {:noreply, put_flash(socket, :error, "You do not have access to that alert.")}
 
-      alert ->
-        {:ok, _} = Alerting.delete_alert_query(alert)
-
-        {:noreply,
-         socket
-         |> refresh()
-         |> assign(:alert, nil)
-         |> put_flash(:info, "#{alert.name} has been deleted")
-         |> push_patch(to: "/alerts")}
+      {:error, {:managed, managed_by}} ->
+        {:noreply, put_managed_flash(socket, managed_by)}
     end
   end
 
@@ -181,7 +188,8 @@ defmodule LogflareWeb.AlertsLive do
       ) do
     alert = Alerting.get_alert_query!(alert_id)
 
-    with {:ok, alert} <- Alerting.update_alert_query(alert, %{slack_hook_url: nil}) do
+    with :ok <- ManagedBy.check_unmanaged(alert),
+         {:ok, alert} <- Alerting.update_alert_query(alert, %{slack_hook_url: nil}) do
       alert = Alerting.preload_alert_query(alert)
 
       {:noreply,
@@ -189,6 +197,9 @@ defmodule LogflareWeb.AlertsLive do
        |> assign(:alert, alert)
        |> put_flash(:info, "Slack notifications have been removed.")}
     else
+      {:error, {:managed, managed_by}} ->
+        {:noreply, put_managed_flash(socket, managed_by)}
+
       {:error, %Ecto.Changeset{} = changeset} ->
         error_message =
           stringify_changeset_errors(changeset, "Failed to remove Slack notifications")
@@ -277,25 +288,27 @@ defmodule LogflareWeb.AlertsLive do
         %{"backend" => %{"backend_id" => backend_id}},
         %{assigns: %{alert: alert, user: user}} = socket
       ) do
-    backend = Backends.get_backend_by_user_access(user, backend_id)
-
     socket =
-      if backend do
-        case Alerting.update_alert_query(alert, %{backends: [backend | alert.backends]}) do
-          {:ok, updated_alert} ->
-            updated_alert = Alerting.preload_alert_query(updated_alert)
-
-            socket
-            |> assign(:alert, updated_alert)
-            |> put_flash(:info, "Backend added successfully")
-
-          {:error, %Ecto.Changeset{} = changeset} ->
-            error_message = stringify_changeset_errors(changeset, "Failed to add backend")
-
-            put_flash(socket, :error, error_message)
-        end
+      with :ok <- ManagedBy.check_unmanaged(alert),
+           %_{} = backend <- Backends.get_backend_by_user_access(user, backend_id),
+           {:ok, updated_alert} <-
+             Alerting.update_alert_query(alert, %{backends: [backend | alert.backends]}) do
+        socket
+        |> assign(:alert, Alerting.preload_alert_query(updated_alert))
+        |> put_flash(:info, "Backend added successfully")
       else
-        put_flash(socket, :error, "Backend not found")
+        {:error, {:managed, managed_by}} ->
+          put_managed_flash(socket, managed_by)
+
+        nil ->
+          put_flash(socket, :error, "Backend not found")
+
+        {:error, %Ecto.Changeset{} = changeset} ->
+          put_flash(
+            socket,
+            :error,
+            stringify_changeset_errors(changeset, "Failed to add backend")
+          )
       end
 
     {:noreply, socket}
@@ -306,30 +319,29 @@ defmodule LogflareWeb.AlertsLive do
         %{"backend_id" => backend_id},
         %{assigns: %{alert: alert, user: user}} = socket
       ) do
-    backend = Backends.get_backend_by_user_access(user, backend_id)
-
     socket =
-      if backend do
-        Alerting.update_alert_query(alert, %{
-          backends: Enum.filter(alert.backends, &(&1.id != backend.id))
-        })
-        |> case do
-          {:ok, updated_alert} ->
-            updated_alert = Alerting.preload_alert_query(updated_alert)
-
-            socket
-            |> assign(:alert, updated_alert)
-            |> put_flash(:info, "Backend removed successfully")
-
-          {:error, %Ecto.Changeset{} = changeset} ->
-            error_message = stringify_changeset_errors(changeset, "Failed to remove backend")
-
-            socket
-            |> put_flash(:error, error_message)
-        end
-      else
+      with :ok <- ManagedBy.check_unmanaged(alert),
+           %_{} = backend <- Backends.get_backend_by_user_access(user, backend_id),
+           {:ok, updated_alert} <-
+             Alerting.update_alert_query(alert, %{
+               backends: Enum.filter(alert.backends, &(&1.id != backend.id))
+             }) do
         socket
-        |> put_flash(:error, "Backend not found")
+        |> assign(:alert, Alerting.preload_alert_query(updated_alert))
+        |> put_flash(:info, "Backend removed successfully")
+      else
+        {:error, {:managed, managed_by}} ->
+          put_managed_flash(socket, managed_by)
+
+        nil ->
+          put_flash(socket, :error, "Backend not found")
+
+        {:error, %Ecto.Changeset{} = changeset} ->
+          put_flash(
+            socket,
+            :error,
+            stringify_changeset_errors(changeset, "Failed to remove backend")
+          )
       end
 
     {:noreply, socket}
@@ -403,6 +415,9 @@ defmodule LogflareWeb.AlertsLive do
      |> assign(:modal_job_id, nil)
      |> assign(:modal_node, nil)}
   end
+
+  defp put_managed_flash(socket, managed_by),
+    do: put_flash(socket, :error, ManagedBy.notice(managed_by))
 
   defp format_query_error(%QueryError{} = error) do
     QueryErrorHelpers.query_error_message(error)

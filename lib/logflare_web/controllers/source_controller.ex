@@ -10,6 +10,7 @@ defmodule LogflareWeb.SourceController do
   alias Logflare.Logs.RejectedLogEvents
   alias Logflare.Logs.SearchUtils
   alias Logflare.Lql
+  alias Logflare.ManagedBy
   alias Logflare.Sources.Source
   alias Logflare.Sources.Source.BigQuery.SchemaBuilder
   alias Logflare.Sources.Source.SlackHookServer
@@ -21,6 +22,11 @@ defmodule LogflareWeb.SourceController do
   alias Logflare.Backends
 
   @lql_dialect :routing
+
+  plug :drop_managed_by_param when action in [:create, :update]
+
+  plug :refuse_managed_source
+       when action in [:update, :delete, :del_source_and_redirect, :delete_slack_hook]
 
   def new(conn, _params) do
     changeset =
@@ -465,6 +471,26 @@ defmodule LogflareWeb.SourceController do
     conn
     |> put_flash(:info, "Logs cleared!")
     |> redirect(to: Routes.source_path(conn, :show, source.id))
+  end
+
+  defp drop_managed_by_param(%{params: %{"source" => source_params} = params} = conn, _opts)
+       when is_map(source_params) do
+    %{conn | params: %{params | "source" => ManagedBy.drop_param(source_params)}}
+  end
+
+  defp drop_managed_by_param(conn, _opts), do: conn
+
+  defp refuse_managed_source(%{assigns: %{source: source}} = conn, _opts) do
+    case ManagedBy.check_unmanaged(source) do
+      :ok ->
+        conn
+
+      {:error, {:managed, managed_by}} ->
+        conn
+        |> put_flash(:error, ManagedBy.notice(managed_by))
+        |> redirect(to: Routes.source_path(conn, :edit, source.id))
+        |> halt()
+    end
   end
 
   defp generate_explore_link(

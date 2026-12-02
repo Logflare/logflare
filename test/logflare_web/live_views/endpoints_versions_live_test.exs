@@ -530,6 +530,46 @@ defmodule LogflareWeb.EndpointsVersionsLiveTest do
   defp endpoint_version_row_button(%Version{} = version),
     do: "#{endpoint_version_row(version)} button[phx-click='show-version']"
 
+  describe "managed by IaC" do
+    test "hides restore, shows the notice, and refuses a restore event", %{
+      conn: conn,
+      user: user,
+      team: team
+    } do
+      endpoint = insert(:endpoint, user: user, managed_by: "logflare-iac")
+
+      version_1 =
+        insert(:endpoint_version,
+          endpoint: endpoint,
+          version_number: 1,
+          origin: user.email,
+          item_changes: %{"description" => "first description"},
+          snapshot_overrides: %{
+            "description" => "first description",
+            "query" => "select 1 as restored_version"
+          }
+        )
+
+      insert(:endpoint_version,
+        endpoint: endpoint,
+        version_number: 2,
+        origin: user.email,
+        item_changes: %{"description" => "second description"},
+        snapshot_overrides: %{"description" => "second description"}
+      )
+
+      {:ok, view, html} = live(conn, ~p"/endpoints/#{endpoint.id}/versions?t=#{team}")
+
+      assert html =~ "Managed by logflare-iac. Change it in code, not here."
+      refute has_element?(view, version_restore_button(version_1), "Restore")
+
+      assert render_click(view, "restore-version", %{"version-number" => "1"}) =~
+               "Managed by logflare-iac"
+
+      assert Endpoints.get_endpoint_query(endpoint.id).query == endpoint.query
+    end
+  end
+
   defp version_restore_button(%Version{} = version),
     do: "#{endpoint_version_row(version)} button[phx-click][phx-value-version-number]"
 

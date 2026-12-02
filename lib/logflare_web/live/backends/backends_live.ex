@@ -12,8 +12,10 @@ defmodule LogflareWeb.BackendsLive do
   alias Logflare.Backends.Adaptor.HttpBased.Headers
   alias Logflare.Backends.Adaptor.WebhookAdaptor
   alias Logflare.Backends.Backend
+  alias Logflare.ManagedBy
   alias Logflare.Rules
   alias Logflare.Sources
+  alias Logflare.Sources.Source
   alias LogflareWeb.Backends.ReadClusterUrlsComponent
   alias Logflare.Backends.Adaptor.ElasticAdaptor
 
@@ -147,6 +149,9 @@ defmodule LogflareWeb.BackendsLive do
       backend == nil ->
         {:noreply, put_flash(socket, :error, "You do not have access to that backend.")}
 
+      ManagedBy.managed?(source) ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(source))}
+
       true ->
         do_save_rule(socket, params)
     end
@@ -231,13 +236,7 @@ defmodule LogflareWeb.BackendsLive do
         {:noreply, put_flash(socket, :error, "Rule not found on this backend.")}
 
       true ->
-        Rules.delete_rule(rule)
-
-        {:noreply,
-         socket
-         |> assign(:show_rule_form?, false)
-         |> refresh_backend(current_backend.id)
-         |> put_flash(:info, "Rule has been deleted successfully")}
+        delete_unmanaged_rule(socket, rule, current_backend)
     end
   end
 
@@ -324,21 +323,40 @@ defmodule LogflareWeb.BackendsLive do
   defp opt_in_verb(true), do: "opted in"
   defp opt_in_verb(false), do: "opted out"
 
+  defp delete_unmanaged_rule(socket, rule, backend) do
+    case ManagedBy.check_unmanaged(%Source{id: rule.source_id}) do
+      :ok ->
+        Rules.delete_rule(rule)
+
+        {:noreply,
+         socket
+         |> assign(:show_rule_form?, false)
+         |> refresh_backend(backend.id)
+         |> put_flash(:info, "Rule has been deleted successfully")}
+
+      {:error, {:managed, managed_by}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
+    end
+  end
+
   defp do_remove_alert(socket, alert_id) do
     alert_id = String.to_integer(alert_id)
 
-    alert_queries =
-      socket.assigns.backend.alert_queries
-      |> Enum.reject(&(&1.id == alert_id))
+    {removed, alert_queries} =
+      Enum.split_with(socket.assigns.backend.alert_queries, &(&1.id == alert_id))
 
     socket =
-      case Logflare.Backends.update_backend(socket.assigns.backend, %{
-             alert_queries: alert_queries
-           }) do
-        {:ok, _backend} ->
-          socket
-          |> refresh_backend(socket.assigns.backend.id)
-          |> put_flash(:info, "Alert successfully removed from backend")
+      with :ok <- ManagedBy.check_unmanaged(List.first(removed)),
+           {:ok, _backend} <-
+             Logflare.Backends.update_backend(socket.assigns.backend, %{
+               alert_queries: alert_queries
+             }) do
+        socket
+        |> refresh_backend(socket.assigns.backend.id)
+        |> put_flash(:info, "Alert successfully removed from backend")
+      else
+        {:error, {:managed, managed_by}} ->
+          put_flash(socket, :error, ManagedBy.notice(managed_by))
 
         {:error, changeset} ->
           message = stringify_changeset_errors(changeset)
@@ -542,14 +560,18 @@ defmodule LogflareWeb.BackendsLive do
 
   defp do_add_alert(socket, alert_query) do
     socket =
-      case Logflare.Backends.update_backend(socket.assigns.backend, %{
-             alert_queries: [alert_query | socket.assigns.backend.alert_queries]
-           }) do
-        {:ok, _backend} ->
-          socket
-          |> assign(:show_alert_form?, false)
-          |> refresh_backend(socket.assigns.backend.id)
-          |> put_flash(:info, "Alert successfully added to backend")
+      with :ok <- ManagedBy.check_unmanaged(alert_query),
+           {:ok, _backend} <-
+             Logflare.Backends.update_backend(socket.assigns.backend, %{
+               alert_queries: [alert_query | socket.assigns.backend.alert_queries]
+             }) do
+        socket
+        |> assign(:show_alert_form?, false)
+        |> refresh_backend(socket.assigns.backend.id)
+        |> put_flash(:info, "Alert successfully added to backend")
+      else
+        {:error, {:managed, managed_by}} ->
+          put_flash(socket, :error, ManagedBy.notice(managed_by))
 
         {:error, changeset} ->
           message = stringify_changeset_errors(changeset)

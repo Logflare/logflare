@@ -8,6 +8,7 @@ defmodule LogflareWeb.Sources.RulesLive do
   import LogflareWeb.Utils, only: [stringify_changeset_errors: 1]
 
   alias Logflare.Lql
+  alias Logflare.ManagedBy
   alias Logflare.Rules
   alias Logflare.SourceSchemas
   alias Logflare.Sources
@@ -68,7 +69,8 @@ defmodule LogflareWeb.Sources.RulesLive do
     lqlstring = rule_params["lql_string"]
 
     socket =
-      with source_schema <- SourceSchemas.Cache.get_source_schema_by(source_id: source.id),
+      with :ok <- ManagedBy.check_unmanaged(source),
+           source_schema <- SourceSchemas.Cache.get_source_schema_by(source_id: source.id),
            schema <- Map.get(source_schema, :bigquery_schema),
            {:ok, lql_rules} <- Lql.Parser.parse(lqlstring, schema),
            {:warnings, nil} <-
@@ -86,6 +88,9 @@ defmodule LogflareWeb.Sources.RulesLive do
             put_flash(socket, :error, error_message)
         end
       else
+        {:error, {:managed, managed_by}} ->
+          put_flash(socket, :error, ManagedBy.notice(managed_by))
+
         {:error, error} ->
           put_flash(socket, :error, error)
 
@@ -100,9 +105,8 @@ defmodule LogflareWeb.Sources.RulesLive do
     source = socket.assigns.source
     rule = rule_id |> String.to_integer() |> Rules.get_rule()
 
-    if rule == nil or rule.source_id != source.id do
-      {:noreply, put_flash(socket, :error, "Rule not found on this source.")}
-    else
+    with {:rule, %{source_id: source_id}} when source_id == source.id <- {:rule, rule},
+         :ok <- ManagedBy.check_unmanaged(source) do
       {:ok, _rule} = Rules.delete_rule(rule)
       source = Sources.get_by_and_preload(token: source.token) |> Sources.preload_rules()
 
@@ -110,6 +114,12 @@ defmodule LogflareWeb.Sources.RulesLive do
        socket
        |> assign(:source, source)
        |> assign(:rules, source.rules)}
+    else
+      {:rule, _rule} ->
+        {:noreply, put_flash(socket, :error, "Rule not found on this source.")}
+
+      {:error, {:managed, managed_by}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
     end
   end
 end

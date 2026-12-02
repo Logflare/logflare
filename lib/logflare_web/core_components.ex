@@ -148,6 +148,20 @@ defmodule LogflareWeb.CoreComponents do
     """
   end
 
+  @doc """
+  Renders a notice when an IaC tool manages the resource. Renders nothing otherwise.
+  """
+  attr :resource, :map, required: true
+  attr :class, :string, default: ""
+
+  def managed_notice(assigns) do
+    ~H"""
+    <div :if={Logflare.ManagedBy.managed?(@resource)} class={["alert alert-info", @class]} role="alert" id="managed-notice">
+      <i class="fas fa-lock"></i> {Logflare.ManagedBy.notice(@resource)}
+    </div>
+    """
+  end
+
   @doc "button"
   attr :variant, :string,
     default: nil,

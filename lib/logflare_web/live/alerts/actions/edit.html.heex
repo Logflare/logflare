@@ -8,5 +8,6 @@
 </.subheader>
 
 <section class="mx-auto container">
-  <.alert_form {assigns} />
+  <.managed_notice resource={@alert} class="tw-mt-4" />
+  <.alert_form :if={!Logflare.ManagedBy.managed?(@alert)} {assigns} />
 </section>

@@ -84,6 +84,21 @@ defmodule Logflare.SourcesTest do
       assert Sources.get(already_in.id).default_ingest_backend_enabled? == false
     end
 
+    test "set_default_ingest_opt_in/2 skips sources managed by IaC", %{user: user} do
+      unmanaged = insert(:source, user: user, default_ingest_backend_enabled?: false)
+
+      managed =
+        insert(:source,
+          user: user,
+          default_ingest_backend_enabled?: false,
+          managed_by: "logflare-iac"
+        )
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert Sources.get(unmanaged.id).default_ingest_backend_enabled? == true
+      assert Sources.get(managed.id).default_ingest_backend_enabled? == false
+    end
+
     test "set_default_ingest_opt_in/2 busts the cached source", %{user: user} do
       source = insert(:source, user: user, default_ingest_backend_enabled?: false)
       assert Sources.Cache.get_by_id(source.id).default_ingest_backend_enabled? == false

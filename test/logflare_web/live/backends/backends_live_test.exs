@@ -1714,6 +1714,57 @@ defmodule LogflareWeb.BackendsLiveTest do
     end
   end
 
+  describe "managed by IaC" do
+    setup :log_in_user_with_source
+
+    test "refuses rule changes on a managed source", %{conn: conn, user: user} do
+      source = insert(:source, user: user, managed_by: "logflare-iac")
+      backend = insert(:backend, user: user)
+      rule = insert(:rule, source: source, backend: backend, lql_string: "testing")
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      assert render_hook(view, "save_rule", %{
+               "rule" => %{
+                 "source_id" => to_string(source.id),
+                 "backend_id" => to_string(backend.id),
+                 "lql_string" => "testing"
+               }
+             }) =~ "Managed by logflare-iac"
+
+      assert render_hook(view, "delete_rule", %{"rule_id" => to_string(rule.id)}) =~
+               "Managed by logflare-iac"
+
+      assert [%{id: id}] = Rules.list_by_source_id(source.id)
+      assert id == rule.id
+    end
+
+    test "refuses alert changes on a managed alert", %{conn: conn, user: user} do
+      backend = insert(:backend, user: user, type: :incidentio)
+      attached = insert(:alert, user: user, managed_by: "logflare-iac")
+      detached = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      {:ok, _backend} = Backends.update_backend(backend, %{alert_queries: [attached]})
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      assert render_hook(view, "add_alert", %{"alert" => %{"alert_id" => to_string(detached.id)}}) =~
+               "Managed by logflare-iac"
+
+      assert render_hook(view, "remove_alert", %{"alert_id" => to_string(attached.id)}) =~
+               "Managed by logflare-iac"
+
+      alert_ids =
+        backend.id
+        |> Backends.get_backend()
+        |> Backends.preload_alerts()
+        |> Map.get(:alert_queries)
+        |> Enum.map(& &1.id)
+
+      assert alert_ids == [attached.id]
+    end
+  end
+
   describe "default ingest" do
     setup :log_in_user_with_source
 

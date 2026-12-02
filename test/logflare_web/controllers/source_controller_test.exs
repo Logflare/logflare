@@ -1255,6 +1255,100 @@ defmodule LogflareWeb.SourceControllerTest do
     end
   end
 
+  describe "managed by IaC" do
+    @notice "Managed by logflare-iac. Change it in code, not here."
+
+    setup [:create_plan]
+
+    setup %{conn: conn} do
+      user = insert(:user)
+      insert(:team, user: user)
+
+      source =
+        insert(:source,
+          user: user,
+          managed_by: "logflare-iac",
+          slack_hook_url: "https://hooks.slack.com/test"
+        )
+
+      [conn: login_user(conn, user), user: user, source: source]
+    end
+
+    test "edit page shows the notice, disables the forms and hides delete", %{
+      conn: conn,
+      source: source
+    } do
+      html =
+        conn
+        |> get(~p"/sources/#{source}/edit")
+        |> html_response(200)
+        |> Floki.parse_document!()
+
+      assert html |> Floki.find("#managed-notice") |> Floki.text() =~ @notice
+      assert [_fieldset] = Floki.find(html, "fieldset[disabled]")
+      assert Floki.find(html, "button[data-confirm]") == []
+      assert Floki.find(html, "img[alt='Add to Slack']") == []
+      refute Floki.text(html) =~ "Delete Source"
+      refute Floki.text(html) =~ "Delete Slack webhook"
+    end
+
+    for source_params <- [
+          %{"name" => "changed"},
+          %{"notifications_every" => "60000"},
+          %{"drop_lql_string" => "testing"},
+          %{"default_search_lql" => "testing"},
+          %{"lock_schema" => "true"}
+        ] do
+      test "update with #{inspect(Map.keys(source_params))} is refused", %{
+        conn: conn,
+        source: source
+      } do
+        conn =
+          patch(conn, ~p"/sources/#{source}", %{"source" => unquote(Macro.escape(source_params))})
+
+        assert redirected_to(conn, 302) == ~p"/sources/#{source}/edit"
+        assert Phoenix.Flash.get(conn.assigns.flash, :error) == @notice
+
+        reloaded = Sources.get_by(id: source.id)
+        assert reloaded.name == source.name
+        assert reloaded.notifications_every == source.notifications_every
+        assert reloaded.lock_schema == source.lock_schema
+        assert reloaded.drop_lql_string == source.drop_lql_string
+        assert reloaded.default_search_lql == source.default_search_lql
+      end
+    end
+
+    test "delete and force delete are refused", %{user: user, source: source} do
+      for path <- [~p"/sources/#{source}", ~p"/sources/#{source}/force-delete"] do
+        conn = build_conn() |> login_user(user) |> delete(path)
+
+        assert redirected_to(conn, 302) == ~p"/sources/#{source}/edit"
+        assert Phoenix.Flash.get(conn.assigns.flash, :error) == @notice
+      end
+
+      assert Sources.get(source.id)
+    end
+
+    test "delete Slack hook is refused", %{conn: conn, source: source} do
+      conn = get(conn, ~p"/sources/#{source}/delete-slack-hook")
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) == @notice
+      assert Sources.get_by(id: source.id).slack_hook_url == source.slack_hook_url
+    end
+
+    test "the UI cannot set managed_by on an unmanaged source", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+
+      patch(conn, ~p"/sources/#{source}", %{
+        "source" => %{"name" => "renamed", "managed_by" => "someone"}
+      })
+
+      reloaded = Sources.get_by(id: source.id)
+      assert reloaded.name == "renamed"
+      assert reloaded.managed_by == nil
+    end
+  end
+
   defp create_plan(_) do
     insert(:plan, name: "Free")
 
