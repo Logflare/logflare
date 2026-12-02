@@ -423,6 +423,24 @@ defmodule Logflare.SourcesTest do
       assert token_atom == source.token
       assert %Source{id: ^source_id} = Sources.Cache.get_by(token: token)
     end
+
+    test "a stored token with no atom on this node returns the source with an atom token" do
+      token = Ecto.UUID.generate()
+      %Source{id: source_id} = insert(:source, token: token, user: insert(:user))
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.get_by(token: token)
+      assert token_atom == String.to_existing_atom(token)
+    end
+
+    test "a cached lookup of a stored token with no atom on this node returns the source" do
+      token = Ecto.UUID.generate()
+      %Source{id: source_id} = insert(:source, token: token, user: insert(:user))
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.Cache.get_by(token: token)
+      assert token_atom == String.to_existing_atom(token)
+    end
   end
 
   describe "get_source_by_user_access_and_preload/2" do
