@@ -169,7 +169,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
     changeset
     |> Ecto.Changeset.validate_change(:headers, fn :headers, headers ->
-      if Enum.any?(headers, fn {_name, value} -> value in ["", mask] end),
+      if Enum.any?(Map.values(headers), &(&1 in ["", mask])),
         do: [headers: "re-enter header values or remove their keys"],
         else: []
     end)
