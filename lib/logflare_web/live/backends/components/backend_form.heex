@@ -18,7 +18,10 @@
   class="mt-4"
 >
   <div class="tw-sticky tw-flex tw-justify-between tw-gap-4">
-    <button :if={@backend} data-confirm="Are you sure? This cannot be undone" phx-click="delete" phx-value-backend_id={@backend.id} class="btn btn-outline-danger" type="button">
+    <small :if={@backend && @managed_users != []} id="backend-delete-locked" class="text-muted">
+      <i class="fas fa-lock"></i> {ManagedBy.backend_in_use_notice(@managed_users)}
+    </small>
+    <button :if={@backend && @managed_users == []} data-confirm="Are you sure? This cannot be undone" phx-click="delete" phx-value-backend_id={@backend.id} class="btn btn-outline-danger" type="button">
       <i class="fas fa-trash"></i> Delete
     </button>
     <div>

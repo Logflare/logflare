@@ -35,8 +35,9 @@ The web UI does not let you edit or delete the resource:
 - **Sources:** the settings page is read-only. You cannot delete the source, connect or remove a Slack hook, attach or detach backends, or add or remove routing rules and enrichment rules. "Opt in all sources" and "Opt out all sources" on a backend skip managed sources.
 - **Endpoints:** the edit form and the delete button are not shown. You cannot restore an older version.
 - **Alerts:** the edit form and the delete button are not shown. You cannot connect or remove a Slack hook, or attach or detach backends.
+- **Backends:** you cannot delete a backend while a managed alert sends to it, a managed endpoint queries it, or a managed source has a routing rule to it. The delete button is not shown. The page lists the managed resources that use the backend, so you know what to change in code.
 
-Actions that do not change the resource still work. You can view it, search and query its events, run an endpoint or alert query, trigger an alert, and test a webhook. You can also star a source as a favorite, clear the events of a source, and unsubscribe from source emails.
+Actions that do not change the resource still work. You can view it, search and query its events, run an endpoint or alert query, trigger an alert, and test a webhook. You can also star a source as a favorite, clear the events of a source, copy the public path of a source, and unsubscribe from source emails. An admin can also change the enforced ClickHouse settings of a managed endpoint, because the Management API cannot set them.
 
 The API does not check `managed_by`. A write through the API always works, also when the resource is managed.
 

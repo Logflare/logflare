@@ -338,6 +338,8 @@ defmodule Logflare.Sources do
 
   @doc """
   Counts the user's non-system sources and how many of them participate in default ingest.
+  Leaves out sources that an IaC tool manages (`managed_by` is set), because
+  `set_default_ingest_opt_in/2` skips them.
   """
   @spec count_default_ingest_opt_in(pos_integer()) :: %{
           eligible: non_neg_integer(),
@@ -369,7 +371,6 @@ defmodule Logflare.Sources do
         is_nil(s.default_ingest_backend_enabled?) or
           s.default_ingest_backend_enabled? != ^opt_in?
       )
-      |> where([s], is_nil(s.managed_by))
       |> select([s], s.id)
       |> Repo.update_all(set: [default_ingest_backend_enabled?: opt_in?])
 
@@ -378,9 +379,11 @@ defmodule Logflare.Sources do
     {:ok, count}
   end
 
+  @spec default_ingest_eligible_query(pos_integer()) :: Ecto.Query.t()
   defp default_ingest_eligible_query(user_id) do
     from(s in Source,
-      where: s.user_id == ^user_id and (s.system_source == false or is_nil(s.system_source))
+      where: s.user_id == ^user_id and (s.system_source == false or is_nil(s.system_source)),
+      where: is_nil(s.managed_by)
     )
   end
 

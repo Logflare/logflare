@@ -154,6 +154,7 @@ defmodule LogflareWeb.CoreComponents do
   attr :resource, :map, required: true
   attr :class, :string, default: ""
 
+  @spec managed_notice(map()) :: Phoenix.LiveView.Rendered.t()
   def managed_notice(assigns) do
     ~H"""
     <div :if={Logflare.ManagedBy.managed?(@resource)} class={["alert alert-info", @class]} role="alert" id="managed-notice">

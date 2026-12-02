@@ -473,6 +473,7 @@ defmodule LogflareWeb.SourceController do
     |> redirect(to: Routes.source_path(conn, :show, source.id))
   end
 
+  @spec drop_managed_by_param(Plug.Conn.t(), term()) :: Plug.Conn.t()
   defp drop_managed_by_param(%{params: %{"source" => source_params} = params} = conn, _opts)
        when is_map(source_params) do
     %{conn | params: %{params | "source" => ManagedBy.drop_param(source_params)}}
@@ -480,6 +481,7 @@ defmodule LogflareWeb.SourceController do
 
   defp drop_managed_by_param(conn, _opts), do: conn
 
+  @spec refuse_managed_source(Plug.Conn.t(), term()) :: Plug.Conn.t()
   defp refuse_managed_source(%{assigns: %{source: source}} = conn, _opts) do
     case ManagedBy.check_unmanaged(source) do
       :ok ->

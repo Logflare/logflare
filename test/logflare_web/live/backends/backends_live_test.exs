@@ -1763,6 +1763,134 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       assert alert_ids == [attached.id]
     end
+
+    test "a page loaded before the lock cannot save a rule", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+      backend = insert(:backend, user: user)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      Logflare.Repo.update!(Ecto.Changeset.change(source, managed_by: "logflare-iac"))
+      stub(Sources, :get_by_user_access, fn _user, _id -> source end)
+
+      assert render_hook(view, "save_rule", %{
+               "rule" => %{
+                 "source_id" => to_string(source.id),
+                 "backend_id" => to_string(backend.id),
+                 "lql_string" => "testing"
+               }
+             }) =~ "Managed by logflare-iac"
+
+      assert Rules.list_by_source_id(source.id) == []
+    end
+  end
+
+  describe "deleting a backend that managed resources use" do
+    setup :log_in_user_with_source
+
+    setup %{user: user} do
+      backend =
+        insert(:backend,
+          user: user,
+          type: :webhook,
+          config: %{url: "http://localhost:1234"}
+        )
+
+      [backend: backend]
+    end
+
+    test "is refused while a managed alert sends to it", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      alert =
+        insert(:alert,
+          user: user,
+          name: "prod.errors",
+          managed_by: "logflare-iac",
+          backends: [backend]
+        )
+
+      assert_delete_refused(conn, backend, ~s(alert &quot;prod.errors&quot;))
+
+      alert_ids =
+        backend.id
+        |> Backends.get_backend()
+        |> Backends.preload_alerts()
+        |> Map.get(:alert_queries)
+        |> Enum.map(& &1.id)
+
+      assert alert_ids == [alert.id]
+    end
+
+    test "is refused while a managed endpoint queries it", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          name: "logs.all",
+          managed_by: "logflare-iac",
+          backend: backend
+        )
+
+      assert_delete_refused(conn, backend, ~s(endpoint &quot;logs.all&quot;))
+      assert Logflare.Endpoints.get_endpoint_query(endpoint.id).backend_id == backend.id
+    end
+
+    test "is refused while a managed source has a routing rule to it", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      source = insert(:source, user: user, name: "prod.logs", managed_by: "logflare-iac")
+      rule = insert(:rule, source: source, backend: backend)
+
+      assert_delete_refused(conn, backend, ~s(source &quot;prod.logs&quot;))
+      assert [%{id: id}] = Rules.list_by_source_id(source.id)
+      assert id == rule.id
+    end
+
+    test "is allowed when only unmanaged resources use it", %{
+      conn: conn,
+      user: user,
+      team: team,
+      backend: backend
+    } do
+      insert(:alert, user: user, backends: [backend])
+      insert(:endpoint, user: user, backend: backend)
+      insert(:rule, source: insert(:source, user: user), backend: backend)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+
+      refute has_element?(view, "#backend-delete-locked")
+
+      view
+      |> element("button", "Delete")
+      |> render_click()
+
+      assert_patched(view, ~p"/backends?t=#{team.id}")
+      assert render(view) =~ "Successfully deleted backend"
+      refute Backends.get_backend(backend.id)
+    end
+  end
+
+  defp assert_delete_refused(conn, backend, managed_name) do
+    {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+
+    refute has_element?(view, "button", "Delete")
+
+    assert view |> element("#backend-delete-locked") |> render() =~
+             "Managed resources use this backend: #{managed_name}"
+
+    html = render_hook(view, "delete", %{"backend_id" => to_string(backend.id)})
+
+    assert html =~ "Managed resources use this backend: #{managed_name}"
+    assert html =~ "Change them in code before you delete the backend."
+    assert Backends.get_backend(backend.id)
   end
 
   describe "default ingest" do

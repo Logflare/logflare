@@ -416,6 +416,7 @@ defmodule LogflareWeb.AlertsLive do
      |> assign(:modal_node, nil)}
   end
 
+  @spec put_managed_flash(Phoenix.LiveView.Socket.t(), String.t()) :: Phoenix.LiveView.Socket.t()
   defp put_managed_flash(socket, managed_by),
     do: put_flash(socket, :error, ManagedBy.notice(managed_by))
 

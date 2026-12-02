@@ -15,7 +15,11 @@ defmodule Logflare.ManagedBy do
   import Ecto.Changeset
   import Ecto.Query, only: [from: 2]
 
+  alias Logflare.Alerting.AlertQuery
+  alias Logflare.Endpoints.EndpointQuery
   alias Logflare.Repo
+  alias Logflare.Rules.Rule
+  alias Logflare.Sources.Source
 
   @max_length 64
   @format ~r/\A[A-Za-z0-9][A-Za-z0-9._-]*\z/
@@ -26,6 +30,8 @@ defmodule Logflare.ManagedBy do
           required(:managed_by) => String.t() | nil,
           optional(atom()) => any()
         }
+
+  @type backend_user :: {:alert | :endpoint | :source, String.t()}
 
   @doc """
   Returns `true` when the resource has a `managed_by` value.
@@ -59,6 +65,66 @@ defmodule Logflare.ManagedBy do
       managed_by when is_binary(managed_by) -> {:error, {:managed, managed_by}}
       nil -> :ok
     end
+  end
+
+  @doc """
+  Lists the managed resources that use a backend, read from the primary database.
+
+  A backend delete cascades to the resources that use it. It detaches alerts, clears the
+  backend of endpoints and deletes the routing rules of sources. The UI calls this function
+  before it deletes a backend, and refuses the delete when the list is not empty. The list
+  holds:
+
+    * each managed alert that sends to the backend,
+    * each managed endpoint that queries the backend,
+    * each managed source that has a routing rule to the backend.
+  """
+  @spec managed_users_of_backend(pos_integer()) :: [backend_user()]
+  def managed_users_of_backend(backend_id) when is_integer(backend_id) do
+    alerts =
+      from(a in AlertQuery,
+        join: ab in "alert_queries_backends",
+        on: ab.alert_query_id == a.id,
+        where: ab.backend_id == ^backend_id and not is_nil(a.managed_by),
+        order_by: a.name,
+        select: a.name
+      )
+
+    endpoints =
+      from(e in EndpointQuery,
+        where: e.backend_id == ^backend_id and not is_nil(e.managed_by),
+        order_by: e.name,
+        select: e.name
+      )
+
+    sources =
+      from(s in Source,
+        join: r in Rule,
+        on: r.source_id == s.id,
+        where: r.backend_id == ^backend_id and not is_nil(s.managed_by),
+        distinct: true,
+        order_by: s.name,
+        select: s.name
+      )
+
+    Repo.with_primary(fn ->
+      Enum.map(Repo.all(alerts), &{:alert, &1}) ++
+        Enum.map(Repo.all(endpoints), &{:endpoint, &1}) ++
+        Enum.map(Repo.all(sources), &{:source, &1})
+    end)
+  end
+
+  @doc """
+  Returns the UI message that explains why a backend cannot be deleted.
+
+      iex> Logflare.ManagedBy.backend_in_use_notice([{:alert, "prod.errors"}, {:endpoint, "logs.all"}])
+      ~s(Managed resources use this backend: alert "prod.errors", endpoint "logs.all". Change them in code before you delete the backend.)
+  """
+  @spec backend_in_use_notice([backend_user(), ...]) :: String.t()
+  def backend_in_use_notice([_ | _] = users) do
+    names = Enum.map_join(users, ", ", fn {type, name} -> ~s(#{type} "#{name}") end)
+
+    "Managed resources use this backend: #{names}. Change them in code before you delete the backend."
   end
 
   @doc """

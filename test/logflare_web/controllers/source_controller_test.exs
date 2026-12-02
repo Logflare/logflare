@@ -1285,7 +1285,7 @@ defmodule LogflareWeb.SourceControllerTest do
         |> Floki.parse_document!()
 
       assert html |> Floki.find("#managed-notice") |> Floki.text() =~ @notice
-      assert [_fieldset] = Floki.find(html, "fieldset[disabled]")
+      assert [_, _] = Floki.find(html, "fieldset[disabled]")
       assert Floki.find(html, "button[data-confirm]") == []
       assert Floki.find(html, "img[alt='Add to Slack']") == []
       refute Floki.text(html) =~ "Delete Source"
@@ -1334,6 +1334,20 @@ defmodule LogflareWeb.SourceControllerTest do
 
       assert Phoenix.Flash.get(conn.assigns.flash, :error) == @notice
       assert Sources.get_by(id: source.id).slack_hook_url == source.slack_hook_url
+    end
+
+    test "the copy path button is not disabled", %{conn: conn, user: user} do
+      source = insert(:source, user: user, managed_by: "logflare-iac", public_token: "public")
+
+      html =
+        conn
+        |> get(~p"/sources/#{source}/edit")
+        |> html_response(200)
+        |> Floki.parse_document!()
+
+      assert [_button] = Floki.find(html, "button#copy-path")
+      assert Floki.find(html, "fieldset[disabled] #copy-path") == []
+      assert Floki.find(html, "fieldset[disabled] input[name='source[public_token]']") != []
     end
 
     test "the UI cannot set managed_by on an unmanaged source", %{conn: conn, user: user} do

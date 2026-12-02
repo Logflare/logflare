@@ -14,6 +14,7 @@ defmodule LogflareWeb.BackendsLive do
   alias Logflare.Backends.Backend
   alias Logflare.ManagedBy
   alias Logflare.Rules
+  alias Logflare.Rules.Rule
   alias Logflare.Sources
   alias Logflare.Sources.Source
   alias LogflareWeb.Backends.ReadClusterUrlsComponent
@@ -50,6 +51,7 @@ defmodule LogflareWeb.BackendsLive do
       |> assign(:default_ingest_capable?, false)
       |> assign(:opted_in_count, 0)
       |> assign(:eligible_count, 0)
+      |> assign(:managed_users, [])
       |> assign(:flag_multibackend, Logflare.Utils.flag("multibackend", user))
       |> assign_backend_types()
       |> refresh_backends()
@@ -149,11 +151,8 @@ defmodule LogflareWeb.BackendsLive do
       backend == nil ->
         {:noreply, put_flash(socket, :error, "You do not have access to that backend.")}
 
-      ManagedBy.managed?(source) ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(source))}
-
       true ->
-        do_save_rule(socket, params)
+        save_unmanaged_rule(socket, source, params)
     end
   end
 
@@ -323,6 +322,20 @@ defmodule LogflareWeb.BackendsLive do
   defp opt_in_verb(true), do: "opted in"
   defp opt_in_verb(false), do: "opted out"
 
+  @spec save_unmanaged_rule(Phoenix.LiveView.Socket.t(), Source.t(), map()) ::
+          {:noreply, Phoenix.LiveView.Socket.t()}
+  defp save_unmanaged_rule(socket, source, params) do
+    case ManagedBy.check_unmanaged(source) do
+      :ok ->
+        do_save_rule(socket, params)
+
+      {:error, {:managed, managed_by}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
+    end
+  end
+
+  @spec delete_unmanaged_rule(Phoenix.LiveView.Socket.t(), Rule.t(), Backend.t()) ::
+          {:noreply, Phoenix.LiveView.Socket.t()}
   defp delete_unmanaged_rule(socket, rule, backend) do
     case ManagedBy.check_unmanaged(%Source{id: rule.source_id}) do
       :ok ->
@@ -382,6 +395,7 @@ defmodule LogflareWeb.BackendsLive do
   defp refresh_backend(socket, nil) do
     socket
     |> assign(:backend, nil)
+    |> assign(:managed_users, [])
     |> assign(:connection_status, nil)
     |> assign(:form_type, nil)
     |> assign(:elastic_transport, "filebeat")
@@ -419,6 +433,7 @@ defmodule LogflareWeb.BackendsLive do
     |> assign(:default_ingest_capable?, capable?)
     |> assign(:opted_in_count, opted_in_count)
     |> assign(:eligible_count, eligible_count)
+    |> assign(:managed_users, ManagedBy.managed_users_of_backend(backend.id))
   end
 
   defp default_ingest_counts(%Backend{user_id: user_id, default_ingest?: true}, true),
@@ -581,8 +596,11 @@ defmodule LogflareWeb.BackendsLive do
     {:noreply, socket}
   end
 
+  @spec delete_backend(Phoenix.LiveView.Socket.t(), Backend.t()) ::
+          {:noreply, Phoenix.LiveView.Socket.t()}
   defp delete_backend(socket, backend) do
-    with {:ok, _backend} <- Backends.delete_backend(backend) do
+    with [] <- ManagedBy.managed_users_of_backend(backend.id),
+         {:ok, _backend} <- Backends.delete_backend(backend) do
       socket =
         socket
         |> put_flash(:info, "Successfully deleted backend of type #{backend.type}")
@@ -591,6 +609,9 @@ defmodule LogflareWeb.BackendsLive do
 
       {:noreply, socket}
     else
+      [_ | _] = managed_users ->
+        {:noreply, put_flash(socket, :error, ManagedBy.backend_in_use_notice(managed_users))}
+
       {:error, changeset} ->
         message = stringify_changeset_errors(changeset)
 

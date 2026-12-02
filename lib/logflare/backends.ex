@@ -754,7 +754,7 @@ defmodule Logflare.Backends do
   @doc """
   Deletes a Backend
   """
-  @spec delete_backend(Backend.t()) :: {:ok, Backend.t()}
+  @spec delete_backend(Backend.t()) :: {:ok, Backend.t()} | {:error, Ecto.Changeset.t()}
   def delete_backend(%Backend{} = backend) do
     result =
       backend

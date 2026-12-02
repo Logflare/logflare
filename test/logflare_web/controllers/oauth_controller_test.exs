@@ -222,6 +222,46 @@ defmodule LogflareWeb.OAuthControllerTest do
       assert conn.assigns.flash["error"] =~ "Managed by logflare-iac"
       assert Sources.get(source.id).slack_hook_url == nil
     end
+
+    test "does not save the hook url on an alert loaded before the lock", %{
+      conn: conn,
+      user: user
+    } do
+      alert_query = insert(:alert, user: user)
+      Logflare.Repo.update!(Ecto.Changeset.change(alert_query, managed_by: "logflare-iac"))
+      stub(Logflare.Alerting, :get_alert_query_by_user_access, fn _user, _id -> alert_query end)
+
+      conn =
+        slack_callback(conn, user, %{
+          "action" => "save_hook_url",
+          "alert_query_id" => alert_query.id
+        })
+
+      assert redirected_to(conn) == ~p"/alerts/#{alert_query.id}"
+      assert conn.assigns.flash["error"] =~ "Managed by logflare-iac"
+
+      assert Logflare.Alerting.get_alert_query!(alert_query.id).slack_hook_url ==
+               alert_query.slack_hook_url
+    end
+
+    test "does not save the hook url on a source loaded before the lock", %{
+      conn: conn,
+      user: user
+    } do
+      source = insert(:source, user: user)
+      Logflare.Repo.update!(Ecto.Changeset.change(source, managed_by: "logflare-iac"))
+      stub(Sources, :get_by_user_access, fn _user, _id -> source end)
+
+      conn =
+        slack_callback(conn, user, %{
+          "action" => "save_hook_url",
+          "source" => %{"id" => source.id}
+        })
+
+      assert redirected_to(conn) == ~p"/sources/#{source.id}/edit"
+      assert conn.assigns.flash["error"] =~ "Managed by logflare-iac"
+      assert Sources.get(source.id).slack_hook_url == nil
+    end
   end
 
   defp slack_callback(conn, user, payload) do

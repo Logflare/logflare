@@ -5,8 +5,10 @@ defmodule LogflareWeb.Auth.OauthController do
   plug Ueberauth
 
   alias Logflare.Alerting
+  alias Logflare.Alerting.AlertQuery
   alias Logflare.ManagedBy
   alias Logflare.Sources
+  alias Logflare.Sources.Source
   alias LogflareWeb.Auth.SlackOauthState
   alias LogflareWeb.AuthController
 
@@ -114,45 +116,24 @@ defmodule LogflareWeb.Auth.OauthController do
         slack_hook_url = auth.extra.raw_info.token.other_params["incoming_webhook"]["url"]
         owned_source = current_user && Sources.get_by_user_access(current_user, source["id"])
 
-        cond do
-          owned_source == nil ->
-            conn
-            |> put_flash(:error, "You do not have access to that source.")
-            |> redirect(to: ~p"/dashboard")
-
-          ManagedBy.managed?(owned_source) ->
-            conn
-            |> put_flash(:error, ManagedBy.notice(owned_source))
-            |> redirect(to: Routes.source_path(conn, :edit, owned_source.id))
-
-          match?({:ok, _}, Sources.update_source(owned_source, %{slack_hook_url: slack_hook_url})) ->
-            conn
-            |> put_flash(:info, "Slack connected!")
-            |> redirect(to: Routes.source_path(conn, :edit, owned_source.id))
-
-          true ->
-            conn
-            |> put_flash(:error, "Something went wrong!")
-            |> redirect(to: Routes.source_path(conn, :edit, owned_source.id))
+        if owned_source == nil do
+          conn
+          |> put_flash(:error, "You do not have access to that source.")
+          |> redirect(to: ~p"/dashboard")
+        else
+          source_callback(conn, owned_source, slack_hook_url)
         end
 
       %{"action" => "save_hook_url", "alert_query_id" => id} ->
         url = auth.extra.raw_info.token.other_params["incoming_webhook"]["url"]
         alert_query = current_user && Alerting.get_alert_query_by_user_access(current_user, id)
 
-        cond do
-          alert_query == nil ->
-            conn
-            |> put_flash(:error, "You do not have access to that alert.")
-            |> redirect(to: ~p"/dashboard")
-
-          ManagedBy.managed?(alert_query) ->
-            conn
-            |> put_flash(:error, ManagedBy.notice(alert_query))
-            |> redirect(to: ~p"/alerts/#{id}")
-
-          true ->
-            alert_callback(conn, alert_query, url, id)
+        if alert_query == nil do
+          conn
+          |> put_flash(:error, "You do not have access to that alert.")
+          |> redirect(to: ~p"/dashboard")
+        else
+          unmanaged_alert_callback(conn, alert_query, url, id)
         end
     end
   end
@@ -172,6 +153,42 @@ defmodule LogflareWeb.Auth.OauthController do
       Integer.to_string(auth.uid)
     else
       auth.uid
+    end
+  end
+
+  @spec source_callback(Plug.Conn.t(), Source.t(), String.t()) :: Plug.Conn.t()
+  defp source_callback(conn, source, url) do
+    edit_path = Routes.source_path(conn, :edit, source.id)
+
+    with :ok <- ManagedBy.check_unmanaged(source),
+         {:ok, _source} <- Sources.update_source(source, %{slack_hook_url: url}) do
+      conn
+      |> put_flash(:info, "Slack connected!")
+      |> redirect(to: edit_path)
+    else
+      {:error, {:managed, managed_by}} ->
+        conn
+        |> put_flash(:error, ManagedBy.notice(managed_by))
+        |> redirect(to: edit_path)
+
+      {:error, _changeset} ->
+        conn
+        |> put_flash(:error, "Something went wrong!")
+        |> redirect(to: edit_path)
+    end
+  end
+
+  @spec unmanaged_alert_callback(Plug.Conn.t(), AlertQuery.t(), String.t(), term()) ::
+          Plug.Conn.t()
+  defp unmanaged_alert_callback(conn, alert_query, url, id) do
+    case ManagedBy.check_unmanaged(alert_query) do
+      :ok ->
+        alert_callback(conn, alert_query, url, id)
+
+      {:error, {:managed, managed_by}} ->
+        conn
+        |> put_flash(:error, ManagedBy.notice(managed_by))
+        |> redirect(to: ~p"/alerts/#{id}")
     end
   end
 
