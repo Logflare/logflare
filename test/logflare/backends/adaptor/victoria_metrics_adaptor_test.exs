@@ -47,70 +47,27 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              }).valid?
     end
 
-    test "same-origin updates preserve omitted fields and restore masked credentials" do
+    test "partial updates preserve omitted fields and restore masked credentials" do
       existing = %{
         url: "https://user:secret@vm.example.com/api/v1/write",
         headers: %{"authorization" => "Bearer token"},
         labels: %{"env" => "prod"}
       }
 
-      params = %{
-        @subject.redact_config(existing)
-        | url: "https://REDACTED@VM.EXAMPLE.COM:443/another/write",
-          labels: %{"env" => "test"}
-      }
+      labels = %{"env" => "test"}
+      params = %{@subject.redact_config(existing) | labels: labels}
 
       changeset = Adaptor.cast_and_validate_config(@subject, params, existing)
 
       assert changeset.valid?
 
-      assert %{url: url, headers: headers, labels: %{"env" => "test"}} =
-               Ecto.Changeset.apply_changes(changeset)
-
-      assert %{userinfo: "user:secret", path: "/another/write"} = URI.parse(url)
-      assert headers == existing.headers
-
-      partial = Adaptor.cast_and_validate_config(@subject, %{labels: params.labels}, existing)
-      assert Ecto.Changeset.apply_changes(partial) == %{existing | labels: params.labels}
-    end
-
-    test "a changed endpoint requires explicit headers and rejects credential masks" do
-      headers = %{"authorization" => "Bearer token"}
-      existing = %{url: "https://vm.example.com/api/v1/write", headers: headers}
-
-      for url <- [
-            "http://vm.example.com/api/v1/write",
-            "https://another.example.com/api/v1/write",
-            "https://vm.example.com:8443/api/v1/write"
-          ] do
-        omitted = Adaptor.cast_and_validate_config(@subject, %{url: url}, existing)
-        refute omitted.valid?
-        assert Keyword.has_key?(omitted.errors, :headers)
-      end
-
-      url = "https://REDACTED@another.example.com/api/v1/write"
-      masked = @subject.redact_config(existing) |> Map.put(:url, url)
-      invalid = Adaptor.cast_and_validate_config(@subject, masked, existing)
-      refute invalid.valid?
-      assert Keyword.has_key?(invalid.errors, :url)
-      assert Keyword.has_key?(invalid.errors, :headers)
+      assert Ecto.Changeset.apply_changes(changeset) == %{existing | labels: labels}
 
       url = "https://another.example.com/api/v1/write"
+      partial = Adaptor.cast_and_validate_config(@subject, %{url: url}, existing)
 
-      for headers <- [headers, %{}] do
-        changeset =
-          Adaptor.cast_and_validate_config(@subject, %{url: url, headers: headers}, existing)
-
-        assert changeset.valid?
-        assert Ecto.Changeset.apply_changes(changeset) == %{url: url, headers: headers}
-      end
-    end
-
-    test "different URLs with unparseable origins do not match" do
-      refute @subject.same_origin?(
-               "https://vm.example.com/#[]",
-               "https://another.example.com/#[]"
-             )
+      assert partial.valid?
+      assert Ecto.Changeset.apply_changes(partial) == %{existing | url: url}
     end
   end
 

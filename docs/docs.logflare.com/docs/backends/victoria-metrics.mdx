@@ -16,8 +16,6 @@ The backend can be configured with the following options:
 - `headers` (`map`, optional) - Extra headers attached to each request. For authentication, set `Authorization` to `Basic <base64-encoded username:password>` or `Bearer <token>`. Credential header values are redacted when the backend is read back.
 - `labels` (`map`, optional) - Static labels added to every time series. These take precedence over event attributes with the same name. Labels can be set through the management API.
 
-Changing the URL's scheme, host, or port requires supplying the headers for the new destination. Send an empty map to clear saved headers or remove their keys in the edit form.
-
 ### Implementation Details
 
 Implementation is based on the [webhook backend](/backends/webhook).
