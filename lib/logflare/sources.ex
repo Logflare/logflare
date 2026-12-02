@@ -735,9 +735,14 @@ defmodule Logflare.Sources do
   @spec extract_labels(map(), LogEvent.t()) :: map()
   def extract_labels(mapping, log_event) do
     for {label, path} <- mapping, into: %{} do
-      {label, get_in(log_event.body, path)}
+      {label, label_value(log_event.body, path)}
     end
   end
+
+  @spec label_value(term(), [String.t()]) :: term()
+  defp label_value(value, []), do: value
+  defp label_value(%{} = map, [key | rest]), do: map |> Map.get(key) |> label_value(rest)
+  defp label_value(_value, _path), do: nil
 
   def get_labels_mapping(%{labels: nil}), do: %{}
   def get_labels_mapping(%{labels: ""}), do: %{}

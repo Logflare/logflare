@@ -308,6 +308,20 @@ defmodule LogflareWeb.SourceControllerTest do
       [conn: conn, free_user: free_user]
     end
 
+    test "monitoring labels help describes the exclude bytes directive", %{
+      conn: conn,
+      free_user: user
+    } do
+      user = Repo.update!(Ecto.Changeset.change(user, system_monitoring: true))
+      source = insert(:source, user: user)
+
+      conn
+      |> login_user(user)
+      |> visit(~p"/sources/#{source}/edit")
+      |> assert_has("h5", text: "Monitoring Labels")
+      |> assert_has("small", text: "Directive label __LF_MONITORING_EXCLUDE_BYTES=field.path")
+    end
+
     test "pipeline", %{conn: conn, free_user: user} do
       source = insert(:source, user: user)
 
