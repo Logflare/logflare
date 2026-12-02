@@ -332,6 +332,9 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
   defdelegate insert_log_event(source, backend, log_event), to: PgRepo
   defdelegate insert_log_events(source, backend, log_events), to: PgRepo
 
+  defdelegate delete_log_events_before(source, backend, cutoff, batch_size \\ 10_000),
+    to: PgRepo
+
   # GenServer
   @impl GenServer
   def init({source, backend}) do

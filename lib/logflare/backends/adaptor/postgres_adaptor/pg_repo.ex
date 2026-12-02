@@ -6,6 +6,8 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.PgRepo do
   be able to connect to the configured PSQL URL, run migrations and insert data.
   """
 
+  import Ecto.Query
+
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor.PgLogEvent
@@ -103,5 +105,57 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.PgRepo do
       {count, _} = SharedRepo.insert_all(table, event_params, prefix: schema)
       {:ok, count}
     end)
+  end
+
+  @doc """
+  Deletes the events of the given source with a timestamp before `cutoff`, `batch_size`
+  rows at a time, and returns how many were deleted.
+  """
+  @spec delete_log_events_before(Source.t(), Backend.t(), NaiveDateTime.t(), pos_integer()) ::
+          {:ok, non_neg_integer()} | {:error, :cannot_connect}
+  def delete_log_events_before(source, backend, cutoff, batch_size \\ 10_000) do
+    table = table_name(source)
+    schema = backend.config["schema"] || backend.config[:schema]
+
+    SharedRepo.with_repo(backend, fn ->
+      if events_table_exists?(table, schema) do
+        {:ok, delete_batches(table, schema, cutoff, batch_size, 0)}
+      else
+        {:ok, 0}
+      end
+    end)
+  end
+
+  @spec events_table_exists?(binary(), binary() | nil) :: boolean()
+  defp events_table_exists?(table, schema) do
+    from(t in "tables",
+      prefix: "information_schema",
+      where: t.table_name == ^table,
+      where: t.table_schema == fragment("coalesce(?, current_schema())", type(^schema, :string))
+    )
+    |> SharedRepo.exists?()
+  end
+
+  @spec delete_batches(
+          binary(),
+          binary() | nil,
+          NaiveDateTime.t(),
+          pos_integer(),
+          non_neg_integer()
+        ) :: non_neg_integer()
+  defp delete_batches(table, schema, cutoff, batch_size, deleted) do
+    expired_ids =
+      from(e in table, where: e.timestamp < ^cutoff, select: e.id, limit: ^batch_size)
+      |> put_query_prefix(schema)
+
+    {count, _} =
+      from(e in table, where: e.id in subquery(expired_ids))
+      |> put_query_prefix(schema)
+      |> SharedRepo.delete_all()
+
+    case count do
+      ^batch_size -> delete_batches(table, schema, cutoff, batch_size, deleted + count)
+      _ -> deleted + count
+    end
   end
 end
