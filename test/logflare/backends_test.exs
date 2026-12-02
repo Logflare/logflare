@@ -501,6 +501,19 @@ defmodule Logflare.BackendsTest do
     end
   end
 
+  describe "read_backend_from_primary/1" do
+    test "a saved backend" do
+      %Backend{id: backend_id} = insert(:backend, type: :webhook, config: %{url: "https://x.io"})
+
+      assert {:ok, %Backend{id: ^backend_id, config: %{url: "https://x.io"}}} =
+               Backends.read_backend_from_primary(backend_id)
+    end
+
+    test "a missing backend" do
+      assert {:ok, nil} = Backends.read_backend_from_primary(-1)
+    end
+  end
+
   describe "get_default_backend/1" do
     test "defaults dataset_id even when bigquery_project_id is set but bigquery_dataset_id is nil" do
       user = insert(:user, bigquery_project_id: "some-project", bigquery_dataset_id: nil)
