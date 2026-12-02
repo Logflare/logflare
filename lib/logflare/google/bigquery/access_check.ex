@@ -293,5 +293,5 @@ defmodule Logflare.Google.BigQuery.AccessCheck do
   defp report_missing([]), do: :ok
   defp report_missing(missing), do: {:error, "does not have " <> Enum.join(missing, "; ")}
 
-  defp error_message(error), do: GenUtils.get_tesla_error_message(error) || "unknown error"
+  defp error_message(error), do: GenUtils.get_tesla_error_message(error)
 end
