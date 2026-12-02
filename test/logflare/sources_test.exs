@@ -23,12 +23,32 @@ defmodule Logflare.SourcesTest do
       {:ok, user: user}
     end
 
-    test "new sources are opted out by default", %{user: user} do
-      assert {:ok, %Source{default_ingest_backend_enabled?: false}} =
-               Sources.create_source(%{name: "opted-out"}, user)
+    test "new sources are opted in by default", %{user: user} do
+      assert {:ok, %Source{default_ingest_backend_enabled?: true} = source} =
+               Sources.create_source(%{name: "opted-in"}, user)
+
+      assert Sources.get(source.id).default_ingest_backend_enabled? == true
     end
 
-    test "new sources can be created opted in", %{user: user} do
+    test "new sources can be created opted out", %{user: user} do
+      assert {:ok, %Source{default_ingest_backend_enabled?: false} = source} =
+               Sources.create_source(
+                 %{name: "opted-out", default_ingest_backend_enabled?: false},
+                 user
+               )
+
+      assert Sources.get(source.id).default_ingest_backend_enabled? == false
+    end
+
+    test "new sources can be created opted out with string keys", %{user: user} do
+      assert {:ok, %Source{default_ingest_backend_enabled?: false}} =
+               Sources.create_source(
+                 %{"name" => "opted-out", "default_ingest_backend_enabled?" => "false"},
+                 user
+               )
+    end
+
+    test "new sources opted in explicitly stay opted in", %{user: user} do
       assert {:ok, %Source{default_ingest_backend_enabled?: true}} =
                Sources.create_source(
                  %{name: "opted-in", default_ingest_backend_enabled?: true},
@@ -148,6 +168,19 @@ defmodule Logflare.SourcesTest do
       assert changes == %{labels: "test=some_label"}
     end
 
+    test "source updates cannot change the source token" do
+      source = insert(:source, user: insert(:user))
+      attrs = %{description: "updated description", token: Ecto.UUID.generate()}
+
+      for changeset <- [
+            Source.changeset(source, attrs),
+            Source.update_by_user_changeset(source, attrs)
+          ] do
+        assert Ecto.Changeset.get_change(changeset, :description) == "updated description"
+        assert Ecto.Changeset.get_field(changeset, :token) == source.token
+      end
+    end
+
     test "bug: update_by_user_changeset  empty string should clear labels" do
       source = insert(:source, user: insert(:user), labels: "status=m.level")
 
@@ -214,6 +247,97 @@ defmodule Logflare.SourcesTest do
 
       assert {:ok, %Source{retention_days: 10}} =
                Sources.create_source(%{name: "some name", retention_days: 10}, user)
+    end
+  end
+
+  describe "create_source_with/3" do
+    setup do
+      insert(:plan, name: "Free")
+      %{user: insert(:user)}
+    end
+
+    test "runs the callback on the new source inside the insert's transaction", %{user: user} do
+      name = TestUtils.random_string()
+
+      assert {:ok, %Source{name: ^name} = source} =
+               Sources.create_source_with(%{name: name}, user, fn source ->
+                 assert Repo.in_transaction?()
+                 {:ok, source.id}
+               end)
+
+      assert Sources.get(source.id)
+      assert SourceSchemas.get_source_schema_by(source_id: source.id)
+    end
+
+    test "rolls back the insert and skips the schema and start when the callback fails", %{
+      user: user
+    } do
+      reject(Logflare.Sources.Source.Supervisor, :start_source, 1)
+      name = TestUtils.random_string()
+
+      assert {:error, :rules_failed} =
+               Sources.create_source_with(%{name: name}, user, fn _source ->
+                 {:error, :rules_failed}
+               end)
+
+      refute Repo.get_by(Source, name: name)
+    end
+  end
+
+  describe "update_source_by_user_with/3" do
+    setup do
+      insert(:plan, name: "Free", limit_source_ttl: :timer.hours(24) * 20)
+      user = insert(:user)
+      %{source: insert(:source, user: user, description: "before")}
+    end
+
+    test "commits the update and the callback's writes together", %{source: source} do
+      assert {:ok, %Source{description: "after"}} =
+               Sources.update_source_by_user_with(source, %{"description" => "after"}, fn s ->
+                 assert Repo.in_transaction?()
+                 {:ok, s}
+               end)
+
+      assert Sources.get(source.id).description == "after"
+    end
+
+    test "rolls back the update and skips BigQuery patches when the callback fails", %{
+      source: source
+    } do
+      reject(BigQuery, :patch_table_ttl, 4)
+
+      assert {:error, :rules_failed} =
+               Sources.update_source_by_user_with(
+                 source,
+                 %{"description" => "after", "retention_days" => 12},
+                 fn _source -> {:error, :rules_failed} end
+               )
+
+      assert Sources.get(source.id).description == "before"
+    end
+  end
+
+  describe "delete_source/1" do
+    setup do
+      user = insert(:user)
+      %{user: user}
+    end
+
+    test "deletes a source that has attached backends", %{user: user} do
+      backend = insert(:backend, user: user)
+      source = insert(:source, user: user, backends: [backend])
+
+      assert {:ok, %Source{}} = Sources.delete_source(source)
+      refute Sources.get(source.id)
+      assert link_count("sources_backends", source.id) == 0
+      assert Backends.get_backend(backend.id)
+    end
+
+    test "deletes a source with no backends", %{user: user} do
+      source = insert(:source, user: user)
+
+      assert {:ok, %Source{}} = Sources.delete_source(source)
+      refute Sources.get(source.id)
     end
   end
 
@@ -850,6 +974,15 @@ defmodule Logflare.SourcesTest do
         assert String.starts_with?(source.name, "system.")
       end
     end
+
+    test "loads a traces system source without creating one", %{user: user} do
+      traces = insert(:source, user: user, system_source: true, system_source_type: :traces)
+
+      sources = Sources.create_user_system_sources(user.id)
+
+      assert Sources.get(traces.id).system_source_type == :traces
+      assert Enum.count(sources, &(&1.system_source_type == :traces)) == 1
+    end
   end
 
   describe "labels validation and normalization" do
@@ -970,5 +1103,12 @@ defmodule Logflare.SourcesTest do
       assert is_nil(result),
              "Expected nil when querying for non-existent source name, got: #{inspect(result)}"
     end
+  end
+
+  defp link_count(table, source_id) do
+    %{rows: [[count]]} =
+      Repo.query!("SELECT count(*) FROM #{table} WHERE source_id = $1", [source_id])
+
+    count
   end
 end

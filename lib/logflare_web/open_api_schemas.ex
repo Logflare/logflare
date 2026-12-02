@@ -60,8 +60,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       source_mapping: %Schema{type: :object, nullable: true},
       filesystem_cache_policy: %Schema{type: :object, nullable: true, additionalProperties: true},
       sandboxable: %Schema{type: :boolean, nullable: true},
-      cache_duration_seconds: %Schema{type: :integer},
-      proactive_requerying_seconds: %Schema{type: :integer},
+      cache_duration_seconds: %Schema{type: :integer, nullable: true},
+      proactive_requerying_seconds: %Schema{type: :integer, nullable: true},
       max_limit: %Schema{type: :integer},
       enable_auth: %Schema{type: :boolean},
       redact_pii: %Schema{type: :boolean},
@@ -80,8 +80,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       query: %Schema{type: :string},
       language: %Schema{type: :string},
       sandboxable: %Schema{type: :boolean, nullable: true},
-      cache_duration_seconds: %Schema{type: :integer},
-      proactive_requerying_seconds: %Schema{type: :integer},
+      cache_duration_seconds: %Schema{type: :integer, nullable: true},
+      proactive_requerying_seconds: %Schema{type: :integer, nullable: true},
       max_limit: %Schema{type: :integer},
       enable_auth: %Schema{type: :boolean},
       redact_pii: %Schema{type: :boolean},
@@ -126,6 +126,28 @@ defmodule LogflareWeb.OpenApiSchemas do
     use LogflareWeb.OpenApi, properties: @properties, required: [:token, :name]
   end
 
+  defmodule EnrichmentRule do
+    @properties %{
+      match: %Schema{type: :string, enum: ["all", "any"]},
+      conditions: %Schema{
+        type: :array,
+        items: %Schema{
+          type: :object,
+          properties: %{
+            path: %Schema{type: :string},
+            predicate: %Schema{type: :string},
+            value: %Schema{},
+            case_insensitive: %Schema{type: :boolean}
+          },
+          required: [:path, :predicate]
+        }
+      },
+      set_fields: %Schema{type: :object}
+    }
+
+    use LogflareWeb.OpenApi, properties: @properties, required: [:conditions, :set_fields]
+  end
+
   defmodule Source do
     @properties %{
       name: %Schema{type: :string},
@@ -149,11 +171,15 @@ defmodule LogflareWeb.OpenApiSchemas do
       transform_copy_fields: %Schema{type: :string, nullable: true},
       transform_key_values: %Schema{type: :string, nullable: true},
       transform_drop_fields: %Schema{type: :string, nullable: true},
+      enrichment_rules: %Schema{
+        type: :array,
+        items: LogflareWeb.OpenApiSchemas.EnrichmentRule,
+        description: "The source's enrichment rules, in order. Sending it replaces every rule."
+      },
       bigquery_clustering_fields: %Schema{type: :string, nullable: true},
       default_ingest_backend_enabled?: %Schema{
         type: :boolean,
-        description:
-          "Whether this source sends events to the account's default ingest backends. Defaults to false."
+        description: "Whether this source sends events to the account's default ingest backends."
       },
       notifications_every: %Schema{type: :integer},
       lock_schema: %Schema{type: :boolean},
@@ -184,11 +210,16 @@ defmodule LogflareWeb.OpenApiSchemas do
       transform_copy_fields: %Schema{type: :string, nullable: true},
       transform_key_values: %Schema{type: :string, nullable: true},
       transform_drop_fields: %Schema{type: :string, nullable: true},
+      enrichment_rules: %Schema{
+        type: :array,
+        items: LogflareWeb.OpenApiSchemas.EnrichmentRule,
+        description: "The source's enrichment rules, in order. Sending it replaces every rule."
+      },
       bigquery_clustering_fields: %Schema{type: :string, nullable: true},
       default_ingest_backend_enabled?: %Schema{
         type: :boolean,
         description:
-          "Whether this source sends events to the account's default ingest backends. Defaults to false."
+          "Whether this source sends events to the account's default ingest backends. Defaults to true on creation. Omitting this field on update leaves the current value unchanged."
       },
       notifications_every: %Schema{type: :integer},
       lock_schema: %Schema{type: :boolean},

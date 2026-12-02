@@ -181,7 +181,9 @@ remains best effort and does not provide an immediate cluster-wide barrier.
 
 All endpoint queries by default are set to cache results for 3,600 seconds. The first API request that hits Logflare will create and set the results of the cache for the configured cache duration. Caching is recommended to keep querying costs down while ensuring the fastest possible return of results to the end user.
 
-To disable the cache, set the cached duration to `0`. However, it is not recommended to do so unless you absolutely need up-to-date results. To prevent stale data while keeping the cache warm, use the cache proactive requerying feature.
+To disable the cache, set the cache duration to `0`. The management API also accepts an explicit `null` for `cache_duration_seconds` to disable caching. To prevent stale data while keeping the cache warm, use proactive requerying.
+
+If an existing endpoint has a `null` cache duration or refresh interval, leaving that field blank in the dashboard preserves the setting. Blank fields on a new endpoint still use the defaults.
 
 Caching is performed on a query parameter basis. As such, if there are three API requests sent to an endpoint, `?path=123`, `?path=223`, and `?other=value`, this will result in 3 different caches being created.
 
@@ -191,11 +193,17 @@ ClickHouse scheduling classes do not partition successful result caches. Operato
 
 Queries that do not reference another endpoint or alert skip loading those full query catalogs. Queries with table references use a compact name index cached for up to two minutes; its initial fill can still require a database read. Matching named queries retain the existing expansion behavior, including precedence over same-named sources.
 
+If Logflare cannot recover from a result cache being replaced during a query,
+the endpoint query API returns HTTP `503 Service Unavailable` with
+`"code": "CACHE_REPLACED"` and `Retry-After: 5`. Wait five seconds before retrying.
+This applies to all cached endpoint queries, not just ClickHouse quarantine
+requests, and replaces the previous generic HTTP 200 error for this condition.
+
 ### Proactive Requerying
 
 Logflare endpoints can be proactively requeried to ensure that the cache does not become stale throughout the cache lifetime.
 
-When configured, the cache will be automatically updated at the set interval, performing only one query to update the cached data.
+When configured with a positive interval in seconds, the cache will be automatically updated at that interval, performing only one query to update the cached data. Set Proactive Re-querying to `0` to disable cache warming. The management API also accepts an explicit `null` for `proactive_requerying_seconds`. With a non-positive or `null` interval, no background queries are scheduled; cached results are reused until the cache expires, and the next request runs the query again.
 
 ## Query Tagging with Labels
 
@@ -214,6 +222,8 @@ static_key=static_value,param_key=@param_name,header_only_key
 1. **Query parameters** - `@param_name` references take values from URL parameters
 2. **Request headers** - `LF-ENDPOINT-LABELS: key=value,key2=value2`
 3. **Static values** - Fixed values in the configuration
+
+For each `key=value` pair, the first `=` separates the key from the value. Additional `=` characters are part of the value. Commas still separate pairs.
 
 ### Example
 

@@ -308,6 +308,20 @@ defmodule LogflareWeb.SourceControllerTest do
       [conn: conn, free_user: free_user]
     end
 
+    test "monitoring labels help describes the exclude bytes directive", %{
+      conn: conn,
+      free_user: user
+    } do
+      user = Repo.update!(Ecto.Changeset.change(user, system_monitoring: true))
+      source = insert(:source, user: user)
+
+      conn
+      |> login_user(user)
+      |> visit(~p"/sources/#{source}/edit")
+      |> assert_has("h5", text: "Monitoring Labels")
+      |> assert_has("small", text: "Directive label __LF_MONITORING_EXCLUDE_BYTES=field.path")
+    end
+
     test "pipeline", %{conn: conn, free_user: user} do
       source = insert(:source, user: user)
 
@@ -387,6 +401,75 @@ defmodule LogflareWeb.SourceControllerTest do
       assert %{bigquery_table_ttl: 2} = Sources.get_by(name: "MyApp.Logs")
     end
 
+    test "new sources default to the account's default ingest backend", %{
+      conn: conn,
+      user: user
+    } do
+      conn
+      |> login_user(user)
+      |> visit(~p"/sources/new")
+      |> assert_has(
+        "input[type='checkbox'][name='source[default_ingest_backend_enabled?]'][checked]"
+      )
+      |> fill_in("Source Name", with: "MyApp.DefaultIngest")
+      |> submit()
+      |> assert_path(~p"/sources/*", query_params: %{new: true})
+
+      assert %{default_ingest_backend_enabled?: true} =
+               Sources.get_by(name: "MyApp.DefaultIngest")
+    end
+
+    test "unticking default ingest creates the source opted out", %{conn: conn, user: user} do
+      conn
+      |> login_user(user)
+      |> visit(~p"/sources/new")
+      |> fill_in("Source Name", with: "MyApp.NoDefaultIngest")
+      |> uncheck("Send this source's events to the account's default ingest backend")
+      |> submit()
+      |> assert_path(~p"/sources/*", query_params: %{new: true})
+
+      assert %{default_ingest_backend_enabled?: false} =
+               Sources.get_by(name: "MyApp.NoDefaultIngest")
+    end
+
+    test "keeps an unticked default ingest checkbox when the form is re-rendered with errors", %{
+      conn: conn,
+      user: user
+    } do
+      conn
+      |> login_user(user)
+      |> visit(~p"/sources/new")
+      |> uncheck("Send this source's events to the account's default ingest backend")
+      |> submit()
+      |> assert_path(~p"/sources")
+      |> assert_has(".help-block", text: "can't be blank")
+      |> assert_has("input[type='checkbox'][name='source[default_ingest_backend_enabled?]']")
+      |> refute_has(
+        "input[type='checkbox'][name='source[default_ingest_backend_enabled?]'][checked]"
+      )
+    end
+
+    test "hides the default ingest checkbox without the multibackend flag and still opts in", %{
+      conn: conn,
+      user: user
+    } do
+      stub(Logflare.Utils, :flag, fn
+        "multibackend", _ -> false
+        _feature, _identifier -> true
+      end)
+
+      conn
+      |> login_user(user)
+      |> visit(~p"/sources/new")
+      |> refute_has("input[name='source[default_ingest_backend_enabled?]']")
+      |> fill_in("Source Name", with: "MyApp.HiddenDefaultIngest")
+      |> submit()
+      |> assert_path(~p"/sources/*", query_params: %{new: true})
+
+      assert %{default_ingest_backend_enabled?: true} =
+               Sources.get_by(name: "MyApp.HiddenDefaultIngest")
+    end
+
     test "shows an error when the retention exceeds the plan limit", %{
       conn: conn,
       user: user
@@ -417,7 +500,7 @@ defmodule LogflareWeb.SourceControllerTest do
       |> fill_in("Source Name", with: "MyApp.Logs")
       |> submit()
       |> assert_path(~p"/sources/*", query_params: %{new: true})
-      |> assert_has("a", href: ~p"/dashboard?t=#{team.id}")
+      |> assert_has(~s(a[href="#{~p"/dashboard?t=#{team.id}"}"]))
     end
 
     test "returns 403 for a user not logged in", %{conn: conn} do
@@ -708,7 +791,7 @@ defmodule LogflareWeb.SourceControllerTest do
       conn
       |> login_user(u1)
       |> visit(~p"/dashboard")
-      |> assert_has("a", href: ~p"/sources/#{s1}", text: s1.name)
+      |> assert_has(~s(a[href^="#{~p"/sources/#{s1}"}"]), text: s1.name)
 
       assert conn
              |> login_user(u1)
@@ -720,7 +803,23 @@ defmodule LogflareWeb.SourceControllerTest do
       conn
       |> login_user(u1)
       |> visit(~p"/dashboard")
-      |> refute_has("a", href: ~p"/sources/#{s1}", text: s1.name)
+      |> refute_has(~s(a[href^="#{~p"/sources/#{s1}"}"]), text: s1.name)
+    end
+
+    test "deletes a source attached to a backend", %{
+      conn: conn,
+      sources: [s1 | _],
+      users: [u1 | _]
+    } do
+      backend = insert(:backend, user: u1, sources: [s1])
+
+      assert conn
+             |> login_user(u1)
+             |> delete(~p"/sources/#{s1}/force-delete")
+             |> redirected_to(302) =~ "/dashboard"
+
+      refute Sources.get(s1.id)
+      assert Repo.reload(backend)
     end
   end
 

@@ -3,8 +3,11 @@ defmodule Logflare.Endpoints.ResultsCache do
   Handles the Endpoint query results caching logic.
   """
 
+  import Logflare.Utils.Guards, only: [is_pos_integer: 1]
+
   require Logger
 
+  alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
   alias Logflare.Utils
@@ -12,11 +15,14 @@ defmodule Logflare.Endpoints.ResultsCache do
   use GenServer, restart: :temporary
 
   @latest_version :latest
+  @isolated_scope :endpoint_isolated_results
 
   defstruct query_tasks: [],
             waiting_callers: [],
             params: %{},
             opts: [],
+            route: :legacy,
+            label_definition: nil,
             cached_result: nil,
             cache_name: nil,
             draining?: false,
@@ -27,6 +33,12 @@ defmodule Logflare.Endpoints.ResultsCache do
             endpoint_version_number: nil,
             parsed_labels: %{}
 
+  @type route ::
+          :legacy
+          | {:quarantine, pos_integer(), boolean()}
+          | {:routed, {pos_integer(), String.t(), boolean()}}
+  @type execution_route :: {route(), String.t() | nil}
+
   @type t :: %__MODULE__{
           endpoint_query_id: integer(),
           endpoint_query_token: String.t(),
@@ -34,7 +46,9 @@ defmodule Logflare.Endpoints.ResultsCache do
           query_tasks: list(%Task{}),
           waiting_callers: [GenServer.from()],
           params: map(),
-          opts: list(),
+          opts: keyword(),
+          route: route(),
+          label_definition: String.t() | nil,
           cached_result: map() | nil,
           cache_name: tuple(),
           draining?: boolean(),
@@ -43,8 +57,10 @@ defmodule Logflare.Endpoints.ResultsCache do
           parsed_labels: map()
         }
 
-  def start_link({query, params, opts}) do
-    GenServer.start_link(__MODULE__, {query, params, opts}, hibernate_after: 5_000)
+  def start_link({query, params, opts}), do: start_link({query, params, opts, :legacy})
+
+  def start_link({query, params, opts, route}) do
+    GenServer.start_link(__MODULE__, {query, params, opts, route}, hibernate_after: 5_000)
   end
 
   @doc """
@@ -107,34 +123,49 @@ defmodule Logflare.Endpoints.ResultsCache do
   end
 
   @impl true
-  def init({query, params, opts}) do
-    {:via, :syn, {scope, key}} = name(query, params)
+  def init({query, params, opts, route}) do
+    cache_name = {:via, :syn, {scope, key}} = name(query, params, route)
 
     case :syn.register(scope, key, self()) do
-      :ok -> init_cache(query, params, opts)
+      :ok -> init_cache(query, params, opts, route, cache_name)
       {:error, :taken} -> :ignore
     end
   end
 
-  @spec init_cache(EndpointQuery.t(), map(), keyword()) :: {:ok, t()}
-  defp init_cache(query, params, opts) do
-    endpoint_cache_key = {query_id, version_key} = endpoint_cache_key(query)
-    endpoints = endpoints_part(query_id, version_key)
-    :syn.join(endpoints, endpoint_cache_key, self())
+  @spec init_cache(EndpointQuery.t(), map(), keyword(), route(), {:via, :syn, {atom(), tuple()}}) ::
+          {:ok, t()}
+  defp init_cache(query, params, opts, route, cache_name) do
+    {query_id, _} = endpoint_key = endpoint_cache_key(query)
+    :syn.join(cache_scope(route, endpoint_key), endpoint_key, self())
     :syn.join(:core, {__MODULE__, query_id, :all_versions}, self())
 
-    timer = query |> cache_duration_ms() |> shutdown()
-    refresh_timer = if disable_cache?(query), do: nil, else: refresh(proactive_querying_ms(query))
+    shutdown_timer = schedule_shutdown(query.cache_duration_seconds)
+
+    refresh_timer =
+      if disable_cache?(query),
+        do: nil,
+        else: schedule_refresh(query.proactive_requerying_seconds)
+
+    opts =
+      case route do
+        {:quarantine, _backend_id, redact_pii} ->
+          Keyword.put(opts, :redact_pii, redact_pii)
+
+        _route ->
+          opts
+      end
 
     state =
       %__MODULE__{
-        cache_name: name(query, params),
+        cache_name: cache_name,
         endpoint_query_id: query.id,
         endpoint_query_token: query.token,
         endpoint_version_number: query.version_number,
         params: params,
         opts: opts,
-        shutdown_timer: timer,
+        route: route,
+        label_definition: query.labels,
+        shutdown_timer: shutdown_timer,
         refresh_timer: refresh_timer,
         parsed_labels: query.parsed_labels
       }
@@ -162,11 +193,7 @@ defmodule Logflare.Endpoints.ResultsCache do
     {:via, :syn, {scope, key}} = state.cache_name
     :ok = :syn.unregister(scope, key)
 
-    {query_id, version_key} =
-      cache_key = {state.endpoint_query_id, version_cache_key(state.endpoint_version_number)}
-
-    :syn.leave(endpoints_part(query_id, version_key), cache_key, self())
-    :syn.leave(:core, {__MODULE__, query_id, :all_versions}, self())
+    leave_cache_groups(state)
     cancel_timer(state.refresh_timer)
     cancel_timer(state.shutdown_timer)
 
@@ -205,9 +232,24 @@ defmodule Logflare.Endpoints.ResultsCache do
     if state.draining? or disable_cache?(query) or is_nil(state.shutdown_timer) do
       {:stop, :normal, state}
     else
-      timer = refresh(proactive_querying_ms(query))
-      {:noreply, %{state | cached_result: results, refresh_timer: timer}}
+      refresh_timer = schedule_refresh(query.proactive_requerying_seconds)
+      {:noreply, %{state | cached_result: results, refresh_timer: refresh_timer}}
     end
+  end
+
+  def handle_info(
+        {ref,
+         {:error, %QueryError{raw_error: {:missing_clickhouse_sql_baseline, _class}} = response,
+          _query}},
+        %__MODULE__{draining?: false} = state
+      )
+      when is_reference(ref) do
+    retire_cache(state, ref, response)
+  end
+
+  def handle_info({ref, {:error, {:stale_route, _snapshot} = error, _query}}, state)
+      when is_reference(ref) do
+    retire_cache(state, ref, error)
   end
 
   def handle_info({ref, {:error, response, _query}}, state) when is_reference(ref) do
@@ -246,6 +288,26 @@ defmodule Logflare.Endpoints.ResultsCache do
 
   defp start_query(state), do: state
 
+  @spec retire_cache(t(), reference(), term()) :: {:stop, :normal, t()}
+  defp retire_cache(state, ref, error) do
+    {:via, :syn, {scope, key}} = state.cache_name
+    pid = self()
+    if match?({^pid, _meta}, :syn.lookup(scope, key)), do: :syn.unregister(scope, key)
+    leave_cache_groups(state)
+
+    {:stop, :normal, complete_query(state, ref, {:error, error})}
+  end
+
+  @spec leave_cache_groups(t()) :: :ok
+  defp leave_cache_groups(%__MODULE__{} = state) do
+    query_id = state.endpoint_query_id
+    version_key = version_cache_key(state.endpoint_version_number)
+    endpoint_key = {query_id, version_key}
+    :syn.leave(cache_scope(state.route, endpoint_key), endpoint_key, self())
+    :syn.leave(:core, {__MODULE__, query_id, :all_versions}, self())
+    :ok
+  end
+
   @spec complete_query(t(), reference(), term()) :: t()
   defp complete_query(state, ref, response) do
     Process.demonitor(ref, [:flush])
@@ -271,7 +333,11 @@ defmodule Logflare.Endpoints.ResultsCache do
     with %EndpointQuery{} = query <- endpoint_query(state) do
       query = Map.put(query, :parsed_labels, state.parsed_labels)
 
-      Logflare.Endpoints.run_query(query, state.params, state.opts)
+      Endpoints.run_query(
+        query,
+        state.params,
+        Keyword.put(state.opts, :cache_execution_route, {state.route, state.label_definition})
+      )
       |> Utils.append_to_tuple(query)
     else
       {:error, error} ->
@@ -282,33 +348,42 @@ defmodule Logflare.Endpoints.ResultsCache do
     end
   end
 
-  def endpoints_part(query_id, version_key) do
-    endpoints_part({query_id, version_key})
-  end
+  @spec version_cache_scopes(tuple()) :: [atom()]
+  def version_cache_scopes(endpoint_key),
+    do: [cache_scope(:legacy, endpoint_key), @isolated_scope]
 
-  def endpoints_part(query_id, version_key, params) do
-    endpoints_part({query_id, version_key, params})
-  end
-
-  defp endpoints_part(partition_key) do
+  @spec cache_scope(route(), tuple()) :: atom()
+  defp cache_scope(:legacy, partition_key) do
     part = :erlang.phash2(partition_key, System.schedulers_online())
     "endpoints_#{part}" |> String.to_existing_atom()
   end
 
-  def name(%EndpointQuery{} = query, params) do
-    param_hash = :erlang.phash2(params)
+  defp cache_scope(_isolated_route, _partition_key), do: @isolated_scope
+
+  @spec name(EndpointQuery.t(), map(), route()) :: {:via, :syn, {atom(), tuple()}}
+  def name(%EndpointQuery{} = query, params, route \\ :legacy) do
     {query_id, version_key} = endpoint_cache_key(query)
-
-    key = {query_id, version_key, param_hash}
-
-    {:via, :syn, {endpoints_part(query_id, version_key, params), key}}
+    scope = cache_scope(route, {query_id, version_key, params})
+    key = result_key(query_id, version_key, params, route)
+    {:via, :syn, {scope, key}}
   end
 
-  @spec cache_partition_key(EndpointQuery.t(), map(), Keyword.t()) :: tuple()
-  def cache_partition_key(%EndpointQuery{} = query, params, opts) do
+  @spec result_key(integer(), tuple(), map(), route()) :: tuple()
+  defp result_key(query_id, version_key, params, :legacy),
+    do: {query_id, version_key, :erlang.phash2(params)}
+
+  defp result_key(query_id, version_key, params, route),
+    do: {query_id, version_key, params_digest(params), route}
+
+  @spec params_digest(map()) :: binary()
+  defp params_digest(params),
+    do: :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
+
+  @spec cache_partition_key(EndpointQuery.t(), map(), route()) :: tuple()
+  def cache_partition_key(%EndpointQuery{} = query, params, route) do
     {query_id, version_key} = endpoint_cache_key(query)
 
-    {query_id, version_key, params, opts}
+    {query_id, version_key, params, route}
   end
 
   def endpoint_cache_key(%EndpointQuery{id: id, version_number: version_number}),
@@ -337,23 +412,19 @@ defmodule Logflare.Endpoints.ResultsCache do
     Endpoints.Cache.get_mapped_query_by_token(state.endpoint_query_token)
   end
 
-  defp refresh(every) do
-    Process.send_after(self(), :refresh, every)
+  @spec schedule_refresh(integer() | nil) :: reference() | nil
+  defp schedule_refresh(seconds) when is_pos_integer(seconds) do
+    Process.send_after(self(), :refresh, seconds * 1_000)
   end
 
-  defp shutdown(every) do
-    Process.send_after(self(), :shutdown, every)
-  end
+  defp schedule_refresh(_seconds), do: nil
 
-  defp proactive_querying_ms(query) do
-    query.proactive_requerying_seconds * 1_000
-  end
-
-  defp cache_duration_ms(query) do
-    query.cache_duration_seconds * 1_000
+  @spec schedule_shutdown(non_neg_integer()) :: reference()
+  defp schedule_shutdown(seconds) do
+    Process.send_after(self(), :shutdown, seconds * 1_000)
   end
 
   defp disable_cache?(query) do
-    query.cache_duration_seconds == 0
+    not is_pos_integer(query.cache_duration_seconds)
   end
 end
