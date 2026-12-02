@@ -14,7 +14,6 @@ defmodule Logflare.EnrichmentRules do
 
   require Logger
 
-  alias Logflare.EnrichmentRules.Cache
   alias Logflare.EnrichmentRules.EnrichmentRule
   alias Logflare.LogEvent
   alias Logflare.Mapper
@@ -199,24 +198,8 @@ defmodule Logflare.EnrichmentRules do
     do: %{"match" => rule.match, "conditions" => rule.conditions, "set_fields" => rule.set_fields}
 
   @doc """
-  Sets the fields of every matching rule on each event. Rules are applied in creation order, so
-  a later rule wins when two set the same field. Events routed into the source by another rule
-  are left unchanged, and a list of only routed events skips the rules lookup.
-  """
-  @spec apply_rules([LogEvent.t()], Source.t()) :: [LogEvent.t()]
-  def apply_rules([], _source), do: []
-
-  def apply_rules(events, %Source{id: source_id}) do
-    with true <- Enum.any?(events, &is_nil(&1.via_rule_id)),
-         %{} = compiled <- Cache.compiled_by_source_id(source_id) do
-      Enum.map(events, &apply_compiled(&1, compiled))
-    else
-      _ -> events
-    end
-  end
-
-  @doc """
-  Sets the fields of every compiled rule the event matches. Routed events are left unchanged.
+  Sets the fields of every compiled rule the event matches. Rules are applied in creation order,
+  so a later rule wins when two set the same field. Routed events are left unchanged.
   """
   @spec apply_compiled(LogEvent.t(), compiled() | nil) :: LogEvent.t()
   def apply_compiled(%LogEvent{} = event, nil), do: event

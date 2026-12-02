@@ -1,6 +1,8 @@
 defmodule Logflare.Logs.DispatchTransformsTest do
   use Logflare.DataCase
 
+  alias Logflare.EnrichmentRules
+  alias Logflare.EnrichmentRules.Cache
   alias Logflare.KeyValues.CacheWarmer
   alias Logflare.KeyValues.KeyFilter
   alias Logflare.LogEvent
@@ -75,6 +77,79 @@ defmodule Logflare.Logs.DispatchTransformsTest do
       assert [%LogEvent{body: body}] = DispatchTransforms.apply_all(events, source)
       assert body["alert"] == true
       refute Map.has_key?(body["metadata"], "team")
+    end
+
+    test "applies key values and drop fields when enrichment rules cannot be loaded", %{
+      source: source,
+      user: user
+    } do
+      put_key_value(user, "router", %{"org_id" => "acme"})
+      source = configure(source, "service:enriched", "service")
+
+      insert(:enrichment_rule,
+        source: source,
+        conditions: [%{"path" => "service", "predicate" => "equals", "value" => "router"}],
+        set_fields: %{"alert" => true}
+      )
+
+      stub(EnrichmentRules, :compiled_by_source_id, fn _source_id ->
+        raise DBConnection.ConnectionError, "database down"
+      end)
+
+      assert {:error, :database_unavailable} = Cache.compiled_by_source_id(source.id)
+
+      events = [build(:log_event, source: source, service: "router")]
+
+      assert [%LogEvent{body: body}] = DispatchTransforms.apply_all(events, source)
+      assert body["enriched"] == %{"org_id" => "acme"}
+      refute Map.has_key?(body, "service")
+      refute Map.has_key?(body, "alert")
+    end
+
+    test "parses an unparsed source's transform config once per batch", %{
+      source: source,
+      user: user
+    } do
+      put_key_value(user, "router", %{"org_id" => "acme"})
+
+      source = %{
+        source
+        | transform_key_values: "service:enriched",
+          transform_drop_fields: "service",
+          transform_key_values_parsed: nil,
+          transform_drop_fields_parsed: nil
+      }
+
+      expect(
+        Source,
+        :parse_key_values_config,
+        1,
+        &call_original(Source, :parse_key_values_config, [&1])
+      )
+
+      expect(
+        Source,
+        :parse_drop_fields_config,
+        1,
+        &call_original(Source, :parse_drop_fields_config, [&1])
+      )
+
+      events = for _ <- 1..3, do: build(:log_event, source: source, service: "router")
+
+      for %LogEvent{body: body} <- DispatchTransforms.apply_all(events, source) do
+        assert body["enriched"] == %{"org_id" => "acme"}
+        refute Map.has_key?(body, "service")
+      end
+    end
+
+    test "skips the transforms and the rules lookup when every event was routed", %{
+      source: source
+    } do
+      reject(&EnrichmentRules.compiled_by_source_id/1)
+      source = configure(source, "service:enriched", "service")
+      routed = %{build(:log_event, source: source, service: "router") | via_rule_id: 1}
+
+      assert DispatchTransforms.apply_all([routed, routed], source) == [routed, routed]
     end
 
     test "leaves routed events unchanged", %{source: source, user: user} do

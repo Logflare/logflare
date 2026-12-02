@@ -276,7 +276,7 @@
 
   <%= section_header("Key-Value Enrichment") %>
   <p>
-    Enrich events using key-value lookups at ingestion. For each rule, the source field's value is looked up in your account's key-value store. The stored JSON value (or a sub-value extracted via an accessor path) is set on the destination field. Runs after field copying.
+    Enrich events using key-value lookups when they are dispatched, before routing. For each rule, the source field's value is looked up in your account's key-value store. The stored JSON value (or a sub-value extracted via an accessor path) is set on the destination field. Runs after field copying and before enrichment rules.
   </p>
   <%= form_for @changeset, Routes.source_path(@conn, :update, @source), fn e -> %>
     <div class="form-group">
@@ -291,13 +291,13 @@
 
   <%= section_header("Enrichment Rules") %>
   <p>
-    Set fields on events that meet a rule's conditions. Rules run after ingestion, before routing, so they can match fields added by key-value enrichment. Events routed into this source by a routing rule are not enriched again.
+    Set fields on events that meet a rule's conditions. Rules run when events are dispatched, before routing, after key-value enrichment and before drop fields, so they can match fields added by key-value enrichment. Events routed into this source by a routing rule are not enriched again.
   </p>
   <%= live_render(@conn, LogflareWeb.SourceEnrichmentRulesLive, session: %{"source_id" => @source.id}, id: "source-enrichment-rules") %>
 
   <%= section_header("Drop fields") %>
   <p>
-    Drop specific fields from the event body at ingestion. Useful for removing keys that were only needed upstream (e.g. for routing) before they are persisted. Runs after field copying and key-value enrichment, so values can be copied or used for enrichment first and then dropped.
+    Drop specific fields from the event body when it is dispatched, before routing. Useful for removing keys that were only needed upstream (e.g. for routing) before they are persisted. Runs after field copying, key-value enrichment and enrichment rules, so values can be copied, used for enrichment or matched by a rule first and then dropped.
   </p>
   <%= form_for @changeset, Routes.source_path(@conn, :update, @source), fn e -> %>
     <div class="form-group">

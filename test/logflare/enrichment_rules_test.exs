@@ -9,6 +9,7 @@ defmodule Logflare.EnrichmentRulesTest do
   alias Logflare.EnrichmentRules
   alias Logflare.EnrichmentRules.EnrichmentRule
   alias Logflare.LogEvent
+  alias Logflare.Logs.DispatchTransforms
   alias Logflare.SystemMetrics.AllLogsLogged
 
   setup do
@@ -184,7 +185,7 @@ defmodule Logflare.EnrichmentRulesTest do
 
       log =
         capture_log(fn ->
-          assert [enriched] = EnrichmentRules.apply_rules([event], source)
+          assert [enriched] = DispatchTransforms.apply_all([event], source)
           assert enriched.body["enriched"] == true
           assert enriched.body["timestamp"] == event.body["timestamp"]
         end)
@@ -195,14 +196,14 @@ defmodule Logflare.EnrichmentRulesTest do
     test "are checked once per cache fill, not on every batch", %{source: source} do
       event = build(:log_event, source: source, message: "testing")
 
-      assert capture_log(fn -> EnrichmentRules.apply_rules([event], source) end) =~
+      assert capture_log(fn -> DispatchTransforms.apply_all([event], source) end) =~
                "skipping invalid rule"
 
       assert {:cached, %{}} = cached_rules(source.id)
 
       refute capture_log(fn ->
                assert [%{body: %{"enriched" => true}}] =
-                        EnrichmentRules.apply_rules([event], source)
+                        DispatchTransforms.apply_all([event], source)
              end) =~ "skipping invalid rule"
     end
 
@@ -213,7 +214,7 @@ defmodule Logflare.EnrichmentRulesTest do
       Repo.delete!(valid)
       events = [build(:log_event, source: source, message: "testing")]
 
-      capture_log(fn -> assert EnrichmentRules.apply_rules(events, source) == events end)
+      capture_log(fn -> assert DispatchTransforms.apply_all(events, source) == events end)
 
       assert cached_rules(source.id) == {:cached, nil}
     end
@@ -254,7 +255,7 @@ defmodule Logflare.EnrichmentRulesTest do
       assert after_bust[old.id] == [{["version"], "new"}]
 
       [event] =
-        EnrichmentRules.apply_rules(
+        DispatchTransforms.apply_all(
           [build(:log_event, source: source, message: "testing")],
           source
         )
@@ -267,14 +268,14 @@ defmodule Logflare.EnrichmentRulesTest do
       stub(Logflare.Repo, :apply_with_replica, fn _module, _fun, _args -> nil end)
 
       assert [%{body: %{"enriched" => true}}] =
-               EnrichmentRules.apply_rules(
+               DispatchTransforms.apply_all(
                  [build(:log_event, source: source, message: "testing")],
                  source
                )
     end
   end
 
-  describe "apply_rules/2" do
+  describe "DispatchTransforms.apply_all/2" do
     test "sees the cleaned ingest body, where a field sent empty is missing", %{source: source} do
       for {path, predicate} <- [{"note", "is_empty"}, {"tags", "not_exists"}] do
         insert(:enrichment_rule,
@@ -287,7 +288,7 @@ defmodule Logflare.EnrichmentRulesTest do
       event =
         LogEvent.make(%{"event_message" => "x", "note" => "", "tags" => []}, %{source: source})
 
-      [enriched] = EnrichmentRules.apply_rules([event], source)
+      [enriched] = DispatchTransforms.apply_all([event], source)
 
       refute Map.has_key?(enriched.body, "matched_note_is_empty")
       assert enriched.body["matched_tags_not_exists"] == true
@@ -296,7 +297,7 @@ defmodule Logflare.EnrichmentRulesTest do
     test "leaves events unchanged when the source has no rules", %{source: source} do
       events = [build(:log_event, source: source, message: "testing")]
 
-      assert EnrichmentRules.apply_rules(events, source) == events
+      assert DispatchTransforms.apply_all(events, source) == events
     end
 
     test "sets fields on matching events only", %{source: source} do
@@ -309,7 +310,7 @@ defmodule Logflare.EnrichmentRulesTest do
       matching = build(:log_event, source: source, metadata: %{"level" => "error"})
       other = build(:log_event, source: source, metadata: %{"level" => "info"})
 
-      assert [enriched, unchanged] = EnrichmentRules.apply_rules([matching, other], source)
+      assert [enriched, unchanged] = DispatchTransforms.apply_all([matching, other], source)
       assert enriched.body["alert"] == true
       assert enriched.body["metadata"]["team"] == "core"
       assert enriched.body["metadata"]["level"] == "error"
@@ -335,7 +336,7 @@ defmodule Logflare.EnrichmentRulesTest do
           )
         end
 
-      assert [ok, error, all] = EnrichmentRules.apply_rules(events, source)
+      assert [ok, error, all] = DispatchTransforms.apply_all(events, source)
       assert ok.body["excluded_by_user_config"] == true
       refute Map.has_key?(error.body, "excluded_by_user_config")
       refute Map.has_key?(all.body, "excluded_by_user_config")
@@ -373,7 +374,7 @@ defmodule Logflare.EnrichmentRulesTest do
         end
 
       assert [fatal, unavailable, dev_user, prod_user] =
-               EnrichmentRules.apply_rules(events, source)
+               DispatchTransforms.apply_all(events, source)
 
       assert fatal.body["page"] == true
       assert unavailable.body["page"] == true
@@ -402,7 +403,7 @@ defmodule Logflare.EnrichmentRulesTest do
           build(:log_event, source: source, metadata: %{"level" => level})
         end
 
-      assert [error, mixed, fatal, info, missing] = EnrichmentRules.apply_rules(events, source)
+      assert [error, mixed, fatal, info, missing] = DispatchTransforms.apply_all(events, source)
       refute Map.has_key?(error.body, "excluded")
       refute Map.has_key?(mixed.body, "excluded")
       refute Map.has_key?(fatal.body, "excluded")
@@ -422,7 +423,7 @@ defmodule Logflare.EnrichmentRulesTest do
           build(:log_event, source: source, metadata: %{"status" => status})
         end
 
-      assert [ok, error, int_ok, garbage] = EnrichmentRules.apply_rules(events, source)
+      assert [ok, error, int_ok, garbage] = DispatchTransforms.apply_all(events, source)
       assert ok.body["excluded"] == true
       refute Map.has_key?(error.body, "excluded")
       assert int_ok.body["excluded"] == true
@@ -452,7 +453,7 @@ defmodule Logflare.EnrichmentRulesTest do
           build(:log_event, Map.put(body_fields, :source, source))
         end
 
-      assert EnrichmentRules.apply_rules(events, source)
+      assert DispatchTransforms.apply_all(events, source)
              |> Enum.map(&Map.get(&1.body, "excluded", false)) ==
                [false, false, false, false, true, true, true]
     end
@@ -462,7 +463,7 @@ defmodule Logflare.EnrichmentRulesTest do
       insert(:enrichment_rule, source: source, set_fields: %{"tier" => "second"})
 
       [event] =
-        EnrichmentRules.apply_rules(
+        DispatchTransforms.apply_all(
           [build(:log_event, source: source, message: "testing")],
           source
         )
@@ -477,7 +478,7 @@ defmodule Logflare.EnrichmentRulesTest do
       )
 
       [event] =
-        EnrichmentRules.apply_rules(
+        DispatchTransforms.apply_all(
           [build(:log_event, source: source, message: "testing", metadata: %{"level" => "info"})],
           source
         )
@@ -490,30 +491,31 @@ defmodule Logflare.EnrichmentRulesTest do
       insert(:enrichment_rule, source: source)
       routed = %{build(:log_event, source: source, message: "testing") | via_rule_id: 1}
 
-      assert EnrichmentRules.apply_rules([routed], source) == [routed]
+      assert DispatchTransforms.apply_all([routed], source) == [routed]
     end
 
     test "skips the rules lookup when every event was routed in", %{source: source} do
       insert(:enrichment_rule, source: source)
       routed = %{build(:log_event, source: source, message: "testing") | via_rule_id: 1}
 
-      assert EnrichmentRules.apply_rules([routed, routed], source) == [routed, routed]
+      assert DispatchTransforms.apply_all([routed, routed], source) == [routed, routed]
       assert cached_rules(source.id) == nil
 
       fresh = build(:log_event, source: source, message: "testing")
-      assert [^routed, enriched] = EnrichmentRules.apply_rules([routed, fresh], source)
+      assert [^routed, enriched] = DispatchTransforms.apply_all([routed, fresh], source)
       assert enriched.body["enriched"] == true
       assert {:cached, %{}} = cached_rules(source.id)
     end
 
-    test "resets cached byte sizes so metering measures the enriched body", %{source: source} do
+    test "caches byte sizes of the enriched body so metering measures it", %{source: source} do
       insert(:enrichment_rule, source: source)
 
       event = LogEvent.cache_sizes(build(:log_event, source: source, message: "testing"))
-      [enriched] = EnrichmentRules.apply_rules([event], source)
+      [enriched] = DispatchTransforms.apply_all([event], source)
 
-      assert enriched.accounted_bytes == nil
-      assert LogEvent.accounted_byte_size(enriched) > LogEvent.accounted_byte_size(event)
+      assert enriched.accounted_bytes == LogEvent.body_byte_size(enriched.body)
+      assert enriched.batch_bytes == :erlang.external_size(enriched.body)
+      assert enriched.accounted_bytes > event.accounted_bytes
     end
   end
 
