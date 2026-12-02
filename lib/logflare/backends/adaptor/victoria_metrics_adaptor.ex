@@ -43,9 +43,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   alias Logflare.LogEvent
   alias Logflare.Sources
   alias Logflare.Sources.Source
-  alias Logflare.Utils
 
   @reserved_labels ["__name__", "le", "source", "job", "instance"]
+  @config_types %{url: :string, headers: :map, labels: :map}
   @max_float 1.7_976_931_348_623_157e308
   # Snappy encoding of an empty WriteRequest. snappyer returns "" for empty input,
   # which strict snappy decoders reject.
@@ -104,7 +104,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
         "content-encoding" => "snappy",
         "x-prometheus-remote-write-version" => "0.1.0"
       })
-      |> put_basic_auth(Utils.encode_basic_auth(config))
 
     batch_config = %{labels: Map.get(config, :labels), backend_id: Map.get(backend, :id)}
 
@@ -120,25 +119,20 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   @impl Logflare.Backends.Adaptor
   @spec cast_config(map(), map()) :: Ecto.Changeset.t()
   def cast_config(params, existing_config \\ %{}) do
+    fields = Map.keys(@config_types)
+    existing_config = Map.take(existing_config, fields)
+
     # A submitted endpoint and its credentials are one replacement. Partial
     # updates that omit the endpoint still use the stored configuration.
     existing_config =
       if Map.has_key?(params, :url) or Map.has_key?(params, "url") do
-        Map.drop(existing_config, [
-          :headers,
-          :username,
-          :password,
-          "headers",
-          "username",
-          "password"
-        ])
+        Map.delete(existing_config, :headers)
       else
         existing_config
       end
 
-    {existing_config,
-     %{url: :string, headers: :map, username: :string, password: :string, labels: :map}}
-    |> Ecto.Changeset.cast(params, [:url, :headers, :username, :password, :labels])
+    {existing_config, @config_types}
+    |> Ecto.Changeset.cast(params, fields)
     |> Ecto.Changeset.update_change(:headers, fn
       nil -> nil
       headers -> Headers.normalize_keys(headers)
@@ -152,7 +146,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     |> Ecto.Changeset.validate_required([:url])
     |> Ecto.Changeset.validate_format(:url, ~r/https?\:\/\/.+/)
     |> validate_credential_input()
-    |> validate_user_pass()
     |> WebhookAdaptor.validate_no_ssrf()
   end
 
@@ -160,8 +153,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   @spec redact_config(map()) :: map()
   def redact_config(config) do
     config
+    |> Map.take(Map.keys(@config_types))
     |> WebhookAdaptor.redact_config()
-    |> Map.replace_lazy(:password, &Headers.mask_value/1)
   end
 
   @impl Logflare.Backends.Adaptor
@@ -171,14 +164,10 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     WebhookAdaptor.test_connection(backend, @empty_write_request)
   end
 
-  defp put_basic_auth(headers, nil), do: headers
-  defp put_basic_auth(headers, encoded), do: Map.put(headers, "authorization", "Basic #{encoded}")
-
   defp validate_credential_input(changeset) do
     mask = Headers.redacted_value()
 
     changeset
-    |> Ecto.Changeset.validate_exclusion(:password, [mask], message: "re-enter the password")
     |> Ecto.Changeset.validate_change(:headers, fn :headers, headers ->
       if Enum.any?(headers, fn {_name, value} -> value in ["", mask] end),
         do: [headers: "re-enter header values or remove their keys"],
@@ -479,20 +468,5 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     end
 
     :ok
-  end
-
-  defp validate_user_pass(changeset) do
-    user = Ecto.Changeset.get_field(changeset, :username)
-    pass = Ecto.Changeset.get_field(changeset, :password)
-
-    if [user, pass] != [nil, nil] and Enum.any?([user, pass], &is_nil/1) do
-      msg = "Both username and password must be provided for basic auth"
-
-      changeset
-      |> Ecto.Changeset.add_error(:username, msg)
-      |> Ecto.Changeset.add_error(:password, msg)
-    else
-      changeset
-    end
   end
 end

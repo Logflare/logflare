@@ -604,8 +604,8 @@ defmodule LogflareWeb.BackendsLiveTest do
             type: "victoria_metrics",
             config: %{
               url: "https://example.com/api/v1/write",
-              username: "user",
-              password: "pass"
+              header1_key: "Authorization",
+              header1_value: "Bearer token"
             }
           }
         })
@@ -616,7 +616,7 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       [backend] = Backends.list_backends_by_user_access(user, type: :victoria_metrics)
       assert backend.config.url == "https://example.com/api/v1/write"
-      assert backend.config.username == "user"
+      assert backend.config.headers == %{"authorization" => "Bearer token"}
     end
 
     test "can create a clickhouse backend with a read cluster URL", %{conn: conn, user: user} do

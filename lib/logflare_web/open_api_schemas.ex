@@ -508,8 +508,6 @@ defmodule LogflareWeb.OpenApiSchemas do
     @properties %{
       url: %Schema{type: :string},
       headers: %Schema{type: :object},
-      username: %Schema{type: :string, nullable: true},
-      password: %Schema{type: :string, nullable: true},
       labels: %Schema{type: :object, nullable: true}
     }
 

@@ -40,24 +40,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       refute Adaptor.cast_and_validate_config(@subject, %{"url" => "not-a-url"}).valid?
     end
 
-    test "requires both username and password when either provided" do
-      refute Adaptor.cast_and_validate_config(@subject, %{
-               "url" => "http://vm:8428/api/v1/write",
-               "username" => "user"
-             }).valid?
-
-      refute Adaptor.cast_and_validate_config(@subject, %{
-               "url" => "http://vm:8428/api/v1/write",
-               "password" => "pass"
-             }).valid?
-
-      assert Adaptor.cast_and_validate_config(@subject, %{
-               "url" => "http://vm:8428/api/v1/write",
-               "username" => "user",
-               "password" => "pass"
-             }).valid?
-    end
-
     test "accepts optional labels map" do
       assert Adaptor.cast_and_validate_config(@subject, %{
                "url" => "http://vm:8428/api/v1/write",
@@ -68,8 +50,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     test "rejects display masks submitted as credential values" do
       existing = %{
         url: "https://user:secret@vm.example.com/api/v1/write",
-        username: "user",
-        password: "pass",
         headers: %{"authorization" => "Bearer token", "x-tenant" => "acme"}
       }
 
@@ -78,7 +58,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       refute changeset.valid?
       assert Keyword.has_key?(changeset.errors, :url)
-      assert Keyword.has_key?(changeset.errors, :password)
       assert Keyword.has_key?(changeset.errors, :headers)
     end
 
@@ -91,28 +70,21 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
           type: :victoria_metrics,
           config: %{
             url: "https://vm.example.com/api/v1/write",
-            username: "user",
-            password: "pass",
             headers: %{"authorization" => "Bearer token"},
             labels: %{"env" => "prod"}
           }
         })
 
-      credentials = %{
-        username: "user",
-        password: "pass",
-        headers: %{"authorization" => "Bearer token"}
-      }
-
+      headers = %{"authorization" => "Bearer token"}
       url = "https://example.org/api/v1/write"
 
       assert {:ok, updated} = Backends.update_backend(backend, %{config: %{url: url}})
       assert updated.config == %{url: url, labels: %{"env" => "prod"}}
 
       assert {:ok, _updated} =
-               Backends.update_backend(updated, %{config: Map.put(credentials, :url, url)})
+               Backends.update_backend(updated, %{config: %{url: url, headers: headers}})
 
-      assert Backends.get_backend(backend.id).config == Map.merge(updated.config, credentials)
+      assert Backends.get_backend(backend.id).config == Map.put(updated.config, :headers, headers)
     end
   end
 
@@ -129,7 +101,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   end
 
   describe "redact_config/1" do
-    test "redacts the password, credential headers and url userinfo" do
+    test "redacts credential headers and URL userinfo and omits legacy fields" do
       redacted =
         @subject.redact_config(%{
           url: "https://user:secret@vm.example.com/api/v1/write",
@@ -138,37 +110,39 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
           headers: %{"authorization" => "Bearer token", "x-tenant" => "acme"}
         })
 
-      assert redacted.password == "REDACTED"
-      assert redacted.username == "user"
-      assert redacted.url == "https://REDACTED@vm.example.com/api/v1/write"
-      assert redacted.headers == %{"authorization" => "REDACTED", "x-tenant" => "acme"}
+      assert redacted == %{
+               url: "https://REDACTED@vm.example.com/api/v1/write",
+               headers: %{"authorization" => "REDACTED", "x-tenant" => "acme"}
+             }
     end
 
     test "leaves a config without secrets readable" do
-      assert %{url: "http://vm:8428/api/v1/write", headers: %{}} =
-               redacted = @subject.redact_config(%{url: "http://vm:8428/api/v1/write"})
-
-      refute Map.has_key?(redacted, :password)
+      assert @subject.redact_config(%{url: @vm_remote_write_url}) ==
+               %{url: @vm_remote_write_url, headers: %{}}
     end
   end
 
   describe "transform_config/1" do
     test "sends one canonical copy of each protocol header" do
+      authorization = "Basic " <> Base.encode64("user:pass")
+
       backend =
         build(:backend,
           type: :victoria_metrics,
           config: %{
             url: @vm_remote_write_url,
-            username: "user",
-            password: "pass",
-            headers: %{"Content-Type" => "text/plain", "X-Tenant" => "acme"}
+            headers: %{
+              "Authorization" => authorization,
+              "Content-Type" => "text/plain",
+              "X-Tenant" => "acme"
+            }
           }
         )
 
       assert %{headers: headers, gzip: false, http: "http1"} = @subject.transform_config(backend)
 
       assert headers == %{
-               "authorization" => "Basic " <> Base.encode64("user:pass"),
+               "authorization" => authorization,
                "content-encoding" => "snappy",
                "content-type" => "application/x-protobuf",
                "x-prometheus-remote-write-version" => "0.1.0",
