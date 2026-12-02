@@ -58,6 +58,10 @@ By default, Logflare automatically detects and adds new fields from incoming eve
 
 All source settings can be accessed by clicking the **Edit** or **Settings** button on your source page.
 
+#### Managed by Infrastructure as Code
+
+A source can be [managed by an IaC tool](../managed-resources.md). Set `managed_by` on the source through the Management API. The web UI then shows the source settings as read-only, and you cannot delete the source. To unlock it, set `managed_by` to `null` through the API.
+
 ## API Endpoints
 
 There are two ways in which you can ingest data into Logflare, via specifying the source UUID, or via the source's name.

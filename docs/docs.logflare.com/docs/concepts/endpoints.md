@@ -292,6 +292,10 @@ The underlying base endpoint reference will get expanded at runtime to a subquer
 
 In this case, the `@value` parameter will be required by the final endpoint as well.
 
+## Managed by Infrastructure as Code
+
+An endpoint can be [managed by an IaC tool](./managed-resources.md). Set `managed_by` on the endpoint through the Management API. The web UI then locks the endpoint: you cannot edit it, delete it, or restore an older version. You can still view and run it. To unlock it, set `managed_by` to `null` through the API.
+
 ## Security
 
 Endpoints are unsecure by default. However, you can generate [access tokens](/concepts/access-tokens) to secure the API endpoints.
