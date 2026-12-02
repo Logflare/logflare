@@ -185,6 +185,16 @@ defmodule Logflare.BackendsTest do
       refute Process.alive?(adaptor_sup)
     end
 
+    test "delete_backend/1 while the primary database is unavailable", %{user: user} do
+      assert {:ok, backend} = Backends.create_backend(user, clickhouse_backend_attrs())
+      {_, pid} = List.keyfind(Backends.ConsolidatedSup.list_pipelines(), backend.id, 0)
+      ref = Process.monitor(pid)
+      stub_unavailable_primary()
+
+      assert {:ok, _} = Backends.delete_backend(backend)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
+    end
+
     test "delete_user_backends/1 deletes the user's backends and stops their pipelines", %{
       user: user
     } do
@@ -229,7 +239,7 @@ defmodule Logflare.BackendsTest do
       assert {2, _} = Backends.delete_user_backends(user)
 
       for id <- [first_id, second_id] do
-        assert_received {:multicast, {Backends, :apply_backend_change_local, [^id]}}
+        assert_received {:multicast, {Backends, :apply_backend_deletion_local, [^id]}}
       end
     end
 
@@ -671,9 +681,7 @@ defmodule Logflare.BackendsTest do
       source_sup = source_sup_pid(source)
       backend = insert_webhook_backend(user, source)
 
-      stub(Repo, :with_primary, fn _fun ->
-        exit({:noproc, {DBConnection.Holder, :checkout, [Repo, [self()], []]}})
-      end)
+      stub_unavailable_primary()
 
       log = capture_log(fn -> assert :ok = Backends.apply_backend_change_local(backend.id) end)
 
@@ -3983,6 +3991,12 @@ defmodule Logflare.BackendsTest do
       type: :webhook,
       config: %{url: "http://test.com"}
     )
+  end
+
+  defp stub_unavailable_primary do
+    stub(Repo, :with_primary, fn _fun ->
+      exit({:noproc, {DBConnection.Holder, :checkout, [Repo, [self()], []]}})
+    end)
   end
 
   defp in_aborted_transaction(fun) do

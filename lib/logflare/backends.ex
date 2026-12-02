@@ -801,7 +801,7 @@ defmodule Logflare.Backends do
     QueryContext.invalidate_backend(deleted)
     if deleted.default_ingest?, do: default_ingest_flag_changed(deleted)
 
-    apply_backend_change(deleted.id)
+    multicast_after_commit(:apply_backend_deletion_local, deleted.id)
   end
 
   @doc """
@@ -862,7 +862,7 @@ defmodule Logflare.Backends do
 
     case read_backend_from_primary(backend_id) do
       {:ok, nil} ->
-        stop_backend_local(backend_id)
+        apply_backend_deletion_local(backend_id)
 
       {:ok, backend} ->
         apply_backend_config_local(backend)
@@ -875,21 +875,30 @@ defmodule Logflare.Backends do
     end
   end
 
-  @spec apply_backend_change(pos_integer()) :: :ok
-  defp apply_backend_change(backend_id) do
-    Repo.after_commit(fn ->
-      ContextCache.bust_keys([{__MODULE__, backend_id}])
-      Cluster.Utils.rpc_multicast(__MODULE__, :apply_backend_change_local, [backend_id])
-    end)
-  end
+  @doc """
+  Stops a deleted backend's processes on this node.
+  """
+  @spec apply_backend_deletion_local(pos_integer()) :: :ok
+  def apply_backend_deletion_local(backend_id) when is_pos_integer(backend_id) do
+    ContextCache.bust_keys([{__MODULE__, backend_id}])
 
-  @spec stop_backend_local(pos_integer()) :: :ok
-  defp stop_backend_local(backend_id) do
     with :ok <- ConsolidatedSup.stop_pipeline(backend_id) do
       Logger.info("Stopped consolidated pipeline", backend_id: backend_id)
     end
 
     Adaptor.on_backend_deleted(backend_id)
+  end
+
+  @spec apply_backend_change(pos_integer()) :: :ok
+  defp apply_backend_change(backend_id),
+    do: multicast_after_commit(:apply_backend_change_local, backend_id)
+
+  @spec multicast_after_commit(atom(), pos_integer()) :: :ok
+  defp multicast_after_commit(fun, backend_id) do
+    Repo.after_commit(fn ->
+      ContextCache.bust_keys([{__MODULE__, backend_id}])
+      Cluster.Utils.rpc_multicast(__MODULE__, fun, [backend_id])
+    end)
   end
 
   @spec apply_backend_config_local(Backend.t()) :: :ok
