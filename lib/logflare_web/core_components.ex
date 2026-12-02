@@ -311,7 +311,7 @@ defmodule LogflareWeb.CoreComponents do
   def subheader_link(assigns) do
     ~H"""
     <.dynamic_link to={@to} patch={@live_patch} external={@external} team={@team} class="tw-text-black tw-p-1 tw-flex tw-gap-1 tw-items-center tw-justify-center">
-      <i :if={@fa_icon} class={"inline-block h-3 w-3 fas fa-#{@fa_icon}"}></i><span> <%= @text %></span>
+      <i :if={@fa_icon} class={"inline-block h-3 w-3 fas fa-#{@fa_icon}"}></i><span>{@text}</span>
     </.dynamic_link>
     """
   end

@@ -165,7 +165,8 @@ config :logflare,
          metadata: logflare_metadata,
          health: logflare_health,
          http_connection_pools: http_connection_pools,
-         bq_write_api_pool_size: Env.get_integer("LOGFLARE_BQ_WRITE_API_POOL_SIZE", 10)
+         bq_write_api_pool_size: Env.get_integer("LOGFLARE_BQ_WRITE_API_POOL_SIZE", 10),
+         grpc_max_body_size: Env.get_integer("LOGFLARE_GRPC_MAX_BODY_SIZE", 12_000_000)
        ]
        |> filter_nil_kv_pairs.()
 
@@ -280,10 +281,11 @@ config :logflare,
          if(System.get_env("LOGFLARE_LOGGER_BACKEND_URL") != nil,
            do: LogflareLogger.HttpBackend,
            else: nil
-         ),
-         if(Env.get_boolean("LOGFLARE_LOGGER_JSON"), do: LoggerJSON, else: nil)
+         )
        ]
        |> Enum.filter(&(&1 != nil))
+
+config :logflare, :logger_json?, Env.get_boolean("LOGFLARE_LOGGER_JSON")
 
 log_level =
   case String.downcase(System.get_env("LOGFLARE_LOG_LEVEL") || "") do
@@ -574,7 +576,7 @@ syn_endpoints_partitions =
   for n <- 0..System.schedulers_online(), do: "endpoints_#{n}" |> String.to_atom()
 
 config :syn,
-  scopes: [:core, :ui] ++ syn_endpoints_partitions,
+  scopes: [:core, :ui, :endpoint_isolated_results] ++ syn_endpoints_partitions,
   event_handler: Logflare.SynEventHandler
 
 enable_alerting? = Env.get_boolean("LOGFLARE_ALERTS_ENABLED", true)
@@ -583,11 +585,11 @@ config :logflare, Oban,
   prefix: db_schema || "public",
   queues: [default: 10] ++ if(enable_alerting?, do: [alerts: 5], else: []),
   plugins: [
-    {Oban.Plugins.Pruner, max_age: 86_400},
+    {Oban.Pruner, max_age: 86_400},
     # crontab must be shared across all nodes, in case leader is set on a node/cluster where alerting is disabled
     # oban internal cron scheduler performs scheduling only if is leader and if crontab configuration is present
     # https://github.com/oban-bg/oban/blob/584e86a8515b7cb8d6eff2f148fb880529fc68f8/lib/oban/plugins/cron.ex#L198
-    {Oban.Plugins.Cron,
+    {Oban.Cron,
      crontab: [
        {"* * * * *", Logflare.Alerting.AlertSchedulerWorker},
        {"*/15 * * * *", Logflare.Sources.RecentEventsTouchWorker},
@@ -596,6 +598,10 @@ config :logflare, Oban,
   ]
 
 config :logflare, Logflare.Alerting, enabled: enable_alerting?
+
+config :logflare,
+  clickhouse_read_routing_writes_enabled:
+    Env.get_boolean("LOGFLARE_CLICKHOUSE_READ_ROUTING_WRITES_ENABLED", config_env() == :test)
 
 # LOGFLARE_CACHE_GOSSIP_ENABLED: Enable or disable cache gossip
 default_cache_gossip_enabled = if config_env() == :test, do: "true", else: "false"

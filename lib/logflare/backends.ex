@@ -22,6 +22,7 @@ defmodule Logflare.Backends do
   alias Logflare.Backends.Spool.Health, as: SpoolHealth
   alias Logflare.ContextCache
   alias Logflare.Cluster
+  alias Logflare.EnrichmentRules
   alias Logflare.IngressGate
   alias Logflare.LogEvent
   alias Logflare.PubSubRates
@@ -395,31 +396,108 @@ defmodule Logflare.Backends do
   @spec configure_query_class_settings(User.t() | TeamUser.t(), Backend.t(), map(), keyword()) ::
           {:ok, Backend.t()} | {:error, term()}
   def configure_query_class_settings(actor, %Backend{} = backend, settings, opts \\ []) do
+    configure_backend_read_policy(actor, backend.id, :query_class_settings, settings, opts)
+  end
+
+  @doc "Reports whether this instance accepts writes to ClickHouse read routing rules."
+  @spec read_routing_writes_enabled?() :: boolean()
+  def read_routing_writes_enabled? do
+    Application.get_env(:logflare, :clickhouse_read_routing_writes_enabled, false)
+  end
+
+  @doc """
+  Reads the current ClickHouse backend from the primary for read routing rule validation.
+  """
+  @spec get_backend_for_read_routing(User.t() | TeamUser.t(), integer()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  def get_backend_for_read_routing(actor, backend_id) do
+    Repo.with_primary(fn ->
+      with %Backend{} = current <- get_backend(backend_id),
+           :ok <- authorize_query_policy_actor(persisted_policy_actor(actor), current),
+           :ok <- validate_query_policy_backend(current) do
+        {:ok, current}
+      else
+        nil -> {:error, :not_found}
+        {:error, _reason} = error -> error
+      end
+    end)
+  rescue
+    DBConnection.ConnectionError -> {:error, :database_unavailable}
+  end
+
+  @doc """
+  Saves ordered ClickHouse read routing rules without restarting ingest or read pools.
+  Returns `{:error, :read_routing_writes_disabled}` when rollout has not enabled writes.
+  Pass `:expected_rules` to reject stale edits.
+  """
+  @spec configure_read_cluster_overrides(User.t() | TeamUser.t(), Backend.t(), [map()]) ::
+          {:ok, Backend.t()} | {:error, term()}
+  @spec configure_read_cluster_overrides(User.t() | TeamUser.t(), Backend.t(), [map()], keyword()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  def configure_read_cluster_overrides(actor, %Backend{} = backend, rules, opts \\ []) do
+    if read_routing_writes_enabled?() do
+      configure_backend_read_policy(actor, backend.id, :read_cluster_overrides, rules, opts)
+    else
+      {:error, :read_routing_writes_disabled}
+    end
+  end
+
+  @doc "Validates a routing draft against the supplied backend without persisting it."
+  @spec validate_read_cluster_overrides(Backend.t(), [map()]) :: :ok | {:error, Changeset.t()}
+  def validate_read_cluster_overrides(%Backend{} = current, rules) do
+    case read_policy_changeset(current, :read_cluster_overrides, rules) do
+      %{valid?: true} -> :ok
+      changeset -> {:error, changeset}
+    end
+  end
+
+  @spec configure_backend_read_policy(
+          User.t() | TeamUser.t(),
+          integer(),
+          :query_class_settings | :read_cluster_overrides,
+          map() | [map()],
+          keyword()
+        ) :: {:ok, Backend.t()} | {:error, term()}
+  defp configure_backend_read_policy(actor, backend_id, key, value, opts) do
     Repo.with_primary(fn ->
       result =
-        Repo.transact(fn -> persist_query_class_settings(actor, backend.id, settings, opts) end)
+        Repo.transact(fn -> persist_read_policy(actor, backend_id, key, value, opts) end)
 
       with {:ok, updated} <- result do
-        QueryContext.invalidate_backend(updated)
         invalidate_query_policy(updated)
         {:ok, typecast_config_string_map_to_atom_map(updated)}
       end
     end)
+  rescue
+    DBConnection.ConnectionError -> {:error, :database_unavailable}
   end
 
-  @spec persist_query_class_settings(User.t() | TeamUser.t(), integer(), map(), keyword()) ::
-          {:ok, Backend.t()}
-          | {:error,
-             Changeset.t() | :not_found | :not_clickhouse_backend | :forbidden | :stale_policy}
-  defp persist_query_class_settings(actor, backend_id, settings, opts) do
+  @spec persist_read_policy(
+          User.t() | TeamUser.t(),
+          integer(),
+          :query_class_settings | :read_cluster_overrides,
+          map() | [map()],
+          keyword()
+        ) :: {:ok, Backend.t()} | {:error, term()}
+  defp persist_read_policy(actor, backend_id, key, value, opts) do
+    {expected_key, empty, stale_error} =
+      case key do
+        :query_class_settings -> {:expected_policy, %{}, :stale_policy}
+        :read_cluster_overrides -> {:expected_rules, [], :stale_rules}
+      end
+
     with {:ok, current} <- lock_backend(backend_id),
          :ok <- authorize_query_policy_actor(persisted_policy_actor(actor), current),
          :ok <- validate_query_policy_backend(current),
-         :ok <- check_expected_query_policy(current, opts) do
-      persist_backend_config(current, %{config: %{query_class_settings: settings}},
-        allow_query_class_settings: true
-      )
+         :ok <-
+           check_expected_policy(opts, expected_key, current.config[key] || empty, stale_error) do
+      current |> read_policy_changeset(key, value) |> Repo.update()
     end
+  end
+
+  @spec read_policy_changeset(Backend.t(), atom(), map() | [map()]) :: Changeset.t()
+  defp read_policy_changeset(current, key, value) do
+    Backend.changeset(current, %{config: %{key => value}}, allow_read_policy: key)
   end
 
   @spec persisted_policy_actor(User.t() | TeamUser.t()) :: User.t() | TeamUser.t() | nil
@@ -450,14 +528,17 @@ defmodule Logflare.Backends do
     result =
       Repo.transact(fn ->
         with {:ok, current} <- lock_backend(backend.id),
-             {:ok, updated} <- persist_backend_config(current, attrs, []) do
+             {:ok, updated} <- persist_backend_config(current, attrs) do
           {:ok, {current, updated}}
         end
       end)
 
     case result do
       {:ok, {backend, updated}} ->
-        QueryContext.invalidate_backend(updated)
+        if backend.type == updated.type and backend.user_id == updated.user_id,
+          do: QueryContext.invalidate_backend_config(updated),
+          else: QueryContext.invalidate_backend(updated)
+
         updated = preload_sources(updated)
 
         if backend.default_ingest? != updated.default_ingest? do
@@ -477,7 +558,10 @@ defmodule Logflare.Backends do
 
   @spec invalidate_query_policy(Backend.t()) :: :ok
   defp invalidate_query_policy(%Backend{id: id, user_id: user_id}) do
-    keys = [{__MODULE__, id}, {QueryContext, [backend_id: id, owner_id: user_id]}]
+    keys = [
+      {__MODULE__, id},
+      {QueryContext, [backend_id: id, owner_id: user_id, keep_backend_type: true]}
+    ]
 
     Repo.after_commit(fn ->
       Logflare.ContextCache.bust_keys(keys)
@@ -485,12 +569,11 @@ defmodule Logflare.Backends do
     end)
   end
 
-  @spec check_expected_query_policy(Backend.t(), keyword()) :: :ok | {:error, :stale_policy}
-  defp check_expected_query_policy(backend, opts) do
-    current = backend.config[:query_class_settings] || %{}
-
-    case Keyword.fetch(opts, :expected_policy) do
-      {:ok, expected} when expected != current -> {:error, :stale_policy}
+  @spec check_expected_policy(keyword(), atom(), map() | list(), atom()) ::
+          :ok | {:error, atom()}
+  defp check_expected_policy(opts, expected_key, current, stale_error) do
+    case Keyword.fetch(opts, expected_key) do
+      {:ok, expected} when expected != current -> {:error, stale_error}
       _ -> :ok
     end
   end
@@ -503,14 +586,13 @@ defmodule Logflare.Backends do
     end
   end
 
-  @spec persist_backend_config(Backend.t(), map(), keyword()) ::
-          {:ok, Backend.t()} | {:error, Changeset.t()}
-  defp persist_backend_config(current, attrs, opts) do
+  @spec persist_backend_config(Backend.t(), map()) :: {:ok, Backend.t()} | {:error, Changeset.t()}
+  defp persist_backend_config(current, attrs) do
     alerts_modified? = Map.has_key?(attrs, :alert_queries)
     current = if alerts_modified?, do: Repo.preload(current, :alert_queries), else: current
 
     current
-    |> Backend.changeset(attrs, opts)
+    |> Backend.changeset(attrs)
     |> maybe_put_backend_alerts(attrs, alerts_modified?)
     |> Repo.update()
   end
@@ -684,13 +766,54 @@ defmodule Logflare.Backends do
       |> Repo.delete()
 
     with {:ok, deleted} <- result do
-      QueryContext.invalidate_backend(deleted)
-      if deleted.default_ingest?, do: default_ingest_flag_changed(deleted)
-
-      maybe_stop_consolidated_pipeline(deleted)
-      Adaptor.on_backend_deleted(deleted)
+      after_backend_deleted(deleted)
       {:ok, deleted}
     end
+  end
+
+  @doc """
+  Deletes all backends owned by a user, along with their source links.
+
+  Must run inside a transaction: the user and backend rows are locked with `FOR UPDATE`, and the links and backends are deleted in separate statements.
+  """
+  @spec delete_user_backends(User.t()) :: {non_neg_integer(), [Backend.t()]}
+  def delete_user_backends(%User{id: user_id}) do
+    from(u in User, where: u.id == ^user_id, select: u.id, lock: "FOR UPDATE") |> Repo.all()
+
+    backend_ids =
+      from(b in Backend, where: b.user_id == ^user_id, select: b.id, lock: "FOR UPDATE")
+      |> Repo.all()
+
+    from(sb in "sources_backends", where: sb.backend_id in ^backend_ids) |> Repo.delete_all()
+
+    {count, deleted} =
+      from(b in Backend, where: b.id in ^backend_ids, select: b) |> Repo.delete_all()
+
+    deleted = Enum.map(deleted, &typecast_config_string_map_to_atom_map/1)
+
+    Repo.after_commit(fn -> Enum.each(deleted, &safe_after_backend_deleted/1) end)
+
+    {count, deleted}
+  end
+
+  @spec safe_after_backend_deleted(Backend.t()) :: :ok
+  defp safe_after_backend_deleted(%Backend{id: id} = backend) do
+    after_backend_deleted(backend)
+  catch
+    kind, reason ->
+      Logger.error(
+        "backends: after-delete hooks failed for backend #{id}: " <>
+          Exception.format(kind, reason, __STACKTRACE__)
+      )
+  end
+
+  @spec after_backend_deleted(Backend.t()) :: :ok
+  defp after_backend_deleted(deleted) do
+    QueryContext.invalidate_backend(deleted)
+    if deleted.default_ingest?, do: default_ingest_flag_changed(deleted)
+
+    maybe_stop_consolidated_pipeline(deleted)
+    Adaptor.on_backend_deleted(deleted)
   end
 
   @doc """
@@ -821,9 +944,14 @@ defmodule Logflare.Backends do
   end
 
   defp dispatch_to_backend_path(source, backend, log_events) do
+    enrich_route_and_dispatch(source, backend, log_events)
+    :ok
+  end
+
+  defp enrich_route_and_dispatch(source, backend, log_events) do
+    log_events = EnrichmentRules.apply_rules(log_events, source)
     maybe_broadcast_and_route(source, log_events)
     dispatch_to_backends(source, backend, log_events)
-    :ok
   end
 
   @default_spool_append_timeout 15_000
@@ -919,8 +1047,7 @@ defmodule Logflare.Backends do
       %{}
     )
 
-    maybe_broadcast_and_route(source, log_events)
-    dispatch_to_backends(source, nil, log_events)
+    enrich_route_and_dispatch(source, nil, log_events)
     {:ok, count}
   end
 
