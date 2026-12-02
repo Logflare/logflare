@@ -82,3 +82,15 @@ Examples:
 - `region=region` extracts top-level `region`
 
 Only string values are extracted. Nested maps and lists are excluded.
+
+### Excluded Bytes
+
+The directive label `__LF_MONITORING_EXCLUDE_BYTES` names a field that marks an event as excluded:
+
+```
+__LF_MONITORING_EXCLUDE_BYTES=excluded_by_user_config
+```
+
+When that field is the boolean `true`, the default BigQuery backend counts the event's bytes as `excluded_bytes` instead of `ingested_bytes`. Any other value, including the string `"true"`, counts as ingested. Directive labels are not added to metrics, so it never appears in the `attributes` field.
+
+`excluded_bytes` is exported on the `logflare.backends.ingest.ingested_bytes` event, under `metadata`, and is left out when it is zero. Excluded events still count towards `logflare.backends.ingest.ingested_count`.

@@ -135,6 +135,12 @@ defmodule LogflareWeb.EndpointsController do
         |> put_status(:internal_server_error)
         |> json(%{error: message})
 
+      {:error, %{"status" => "CACHE_REPLACED", "message" => message}} ->
+        conn
+        |> put_status(:service_unavailable)
+        |> put_resp_header("retry-after", "5")
+        |> json(%{error: message, code: "CACHE_REPLACED"})
+
       {:error, error = %QueryError{}} ->
         render(conn, "query.json", error: QueryErrorHelpers.query_error_message(error))
 

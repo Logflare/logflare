@@ -152,7 +152,12 @@ defmodule Logflare.Endpoints.Cache do
   def get_endpoint_query_at_version(query_id, version_number),
     do: apply_repo_fun(:get_endpoint_query_at_version, [query_id, version_number])
 
-  def get_by(kw), do: apply_repo_fun(:get_by, [kw])
+  def get_by(kw) do
+    fetch({:get_by, [kw]}, fn ->
+      Repo.apply_with_replica(Endpoints, :get_by, [kw])
+      |> Endpoints.snapshot_backend_type()
+    end)
+  end
 
   @spec get_mapped_query_by_token(String.t()) ::
           EndpointQuery.t() | nil | {:error, String.t() | :database_unavailable}

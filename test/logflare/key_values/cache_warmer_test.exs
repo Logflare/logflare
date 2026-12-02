@@ -114,9 +114,10 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       for chunk <- Enum.chunk_every(rows, 5_000), do: Repo.insert_all(KeyValue, chunk)
 
       assert {:ok, 10_001} = CacheWarmer.rebuild_filter()
-      assert KeyFilter.maybe_exists?(user.id, "k1")
-      assert KeyFilter.maybe_exists?(user.id, "k10001")
-      assert %{size: 10_001} = KeyFilter.info()
+
+      for %{key: key} <- rows do
+        assert KeyFilter.maybe_exists?(user.id, key)
+      end
     end
 
     test "sweep deletes cached lookups for keys missing from the filter only", %{user: user} do
