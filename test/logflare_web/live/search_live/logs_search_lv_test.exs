@@ -1621,6 +1621,67 @@ defmodule LogflareWeb.Source.SearchLVTest do
       end
     end
 
+    test "dismisses a flash message with its close button", %{conn: conn, source: source} do
+      {:ok, view, _html} =
+        live_with_redirect(
+          conn,
+          Routes.live_path(conn, SearchLV, source, querystring: "t:20022", tailing?: false)
+        )
+
+      assert has_element?(view, ".message [role='alert']", "Error while parsing timestamp filter")
+
+      view
+      |> element(".message a[phx-click='close']")
+      |> render_click()
+
+      refute has_element?(view, ".message [role='alert']")
+    end
+
+    test "ignores a close event with an unknown flash key without creating an atom", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} =
+        live_with_redirect(
+          conn,
+          Routes.live_path(conn, SearchLV, source, querystring: "t:20022", tailing?: false)
+        )
+
+      key = "unknown_flash_#{System.unique_integer([:positive])}"
+
+      view
+      |> element(".message a[phx-click='close']")
+      |> render_click(%{"flash_key" => key})
+
+      assert has_element?(view, ".message [role='alert']", "Error while parsing timestamp filter")
+      assert_raise ArgumentError, fn -> String.to_existing_atom(key) end
+    end
+
+    test "jump buttons shift the timestamp range backwards and forwards", %{
+      conn: conn,
+      source: source
+    } do
+      for {direction, expected_range} <- [
+            {"backwards", "t:2026-11-04T04:{35..40}:00"},
+            {"forwards", "t:2026-11-04T04:{45..50}:00"}
+          ] do
+        {:ok, view, _html} =
+          live_with_redirect(
+            conn,
+            ~p"/sources/#{source.id}/search?#{%{querystring: "t:2026-11-04T04:{40..45}:00", tailing?: false, tz: "Etc/UTC"}}"
+          )
+
+        view
+        |> element("a[phx-click='#{direction}']")
+        |> render_click()
+
+        %URI{query: query} = view |> assert_patch() |> URI.parse()
+
+        assert %{"querystring" => querystring} = URI.decode_query(query)
+        assert String.starts_with?(querystring, expected_range <> " ")
+      end
+    end
+
     test "shows flash error for query exceeding processed bytes limit", %{
       conn: conn,
       source: source
