@@ -149,6 +149,22 @@ defmodule Logflare.RulesTest do
       assert [_ | _rest] = rule.lql_filters
     end
 
+    test "ignores a source_id in the params" do
+      user = insert(:user)
+      source = insert(:source, user: user)
+      other = insert(:source, user: user)
+
+      insert(:source_schema,
+        source: source,
+        bigquery_schema: TestUtils.build_bq_schema(%{"level" => "string"})
+      )
+
+      params = %{"lql_string" => "level:error", "source_id" => other.id}
+
+      assert {:ok, %Rule{} = rule} = Rules.create_rule(params, source)
+      assert rule.source_id == source.id
+    end
+
     test "creates a rule with backend_id when provided" do
       user = insert(:user)
       source = insert(:source, user: user)

@@ -338,6 +338,8 @@ defmodule Logflare.Sources do
 
   @doc """
   Counts the user's non-system sources and how many of them participate in default ingest.
+  Leaves out sources that an IaC tool manages (`managed_by` is set), because
+  `set_default_ingest_opt_in/2` skips them.
   """
   @spec count_default_ingest_opt_in(pos_integer()) :: %{
           eligible: non_neg_integer(),
@@ -355,7 +357,8 @@ defmodule Logflare.Sources do
 
   @doc """
   Flips default-ingest participation for every non-system source owned by the user.
-  Returns the number of sources updated.
+  Skips sources that an IaC tool manages (`managed_by` is set), because only the UI
+  calls this function. Returns the number of sources updated.
   """
   @spec set_default_ingest_opt_in(pos_integer(), boolean()) :: {:ok, non_neg_integer()}
   def set_default_ingest_opt_in(user_id, opt_in?)
@@ -376,9 +379,11 @@ defmodule Logflare.Sources do
     {:ok, count}
   end
 
+  @spec default_ingest_eligible_query(pos_integer()) :: Ecto.Query.t()
   defp default_ingest_eligible_query(user_id) do
     from(s in Source,
-      where: s.user_id == ^user_id and (s.system_source == false or is_nil(s.system_source))
+      where: s.user_id == ^user_id and (s.system_source == false or is_nil(s.system_source)),
+      where: is_nil(s.managed_by)
     )
   end
 
