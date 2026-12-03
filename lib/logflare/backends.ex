@@ -50,6 +50,7 @@ defmodule Logflare.Backends do
   @max_pipeline_swap_delay_ms 5_000
 
   @type one_or_list_or_nil :: Backend.t() | [Backend.t()] | nil
+  @typep dispatch_result() :: {:ok, non_neg_integer(), [String.t()]} | {:error, term()}
 
   @doc """
   Retrieves the hardcoded max pending buffer length of an individual queue
@@ -912,8 +913,6 @@ defmodule Logflare.Backends do
   end
 
   defp count_dispatched(error, _source), do: error
-
-  @typep dispatch_result() :: {:ok, non_neg_integer(), [String.t()]} | {:error, term()}
 
   @spec dispatch_client_logs(Source.t(), [LogEvent.t()]) :: dispatch_result()
   defp dispatch_client_logs(source, log_events) do

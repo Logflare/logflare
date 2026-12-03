@@ -6,11 +6,11 @@ defmodule Logflare.Logs.DispatchTransformsTest do
   alias Logflare.KeyValues.CacheWarmer
   alias Logflare.KeyValues.KeyFilter
   alias Logflare.LogEvent
+  alias Logflare.Logs.DispatchTransforms
   alias Logflare.Logs.Validators.BigQuerySchemaChange
   alias Logflare.Lql.Rules.FilterRule
-  alias Logflare.SourceSchemas
-  alias Logflare.Logs.DispatchTransforms
   alias Logflare.Sources.Source
+  alias Logflare.SourceSchemas
 
   setup do
     insert(:plan)

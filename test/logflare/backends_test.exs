@@ -28,9 +28,8 @@ defmodule Logflare.BackendsTest do
   alias Logflare.LogEvent.PipelineError
   alias Logflare.Logs.RejectedLogEvents
   alias Logflare.Logs.Validators.BigQuerySchemaChange
-  alias Logflare.Lql.Rules.FilterRule
-  alias Logflare.SourceSchemas
   alias Logflare.Lql
+  alias Logflare.Lql.Rules.FilterRule
   alias Logflare.PubSubRates
   alias Logflare.Repo
   alias Logflare.Rules
@@ -43,6 +42,7 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Sources.Source.RateCounterServer
   alias Logflare.Sources.Source.RateSampler
   alias Logflare.Sources.SourceRouter
+  alias Logflare.SourceSchemas
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.User
 
