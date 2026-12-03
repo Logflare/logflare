@@ -67,6 +67,14 @@ defmodule LogflareWeb.UserSocketTest do
       assert {:error, %{reason: "Not authorized!"}} =
                subscribe_and_join(socket, SourceChannel, "source:not-a-uuid")
     end
+
+    test "a signed empty public token cannot subscribe to a source with an empty public token" do
+      source = insert(:source, user: insert(:user), public_token: "")
+      socket = connect_public_socket(source)
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{source.token}")
+    end
   end
 
   describe "SourceChannel user token authorization" do
