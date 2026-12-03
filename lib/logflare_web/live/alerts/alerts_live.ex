@@ -309,6 +309,10 @@ defmodule LogflareWeb.AlertsLive do
     end
   end
 
+  def handle_event("add-backend", %{"backend" => %{"backend_id" => ""}}, socket) do
+    {:noreply, put_flash(socket, :error, "Backend not found")}
+  end
+
   def handle_event(
         "add-backend",
         %{"backend" => %{"backend_id" => backend_id}},
@@ -316,7 +320,7 @@ defmodule LogflareWeb.AlertsLive do
       ) do
     socket =
       with :ok <- ManagedBy.check_unmanaged(alert),
-           %_{} = backend <- Backends.get_backend_by_user_access(user, backend_id),
+           {:ok, backend} <- Backends.fetch_backend_by(id: backend_id, user_id: user.id),
            {:ok, updated_alert} <-
              Alerting.update_alert_query(alert, %{backends: [backend | alert.backends]}) do
         socket
@@ -326,7 +330,7 @@ defmodule LogflareWeb.AlertsLive do
         {:error, {:managed, lock}} ->
           ManagedByHelpers.put_managed_flash(socket, lock)
 
-        nil ->
+        {:error, :not_found} ->
           put_flash(socket, :error, "Backend not found")
 
         {:error, %Ecto.Changeset{} = changeset} ->
