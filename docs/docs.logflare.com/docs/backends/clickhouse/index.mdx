@@ -112,7 +112,7 @@ Read clusters are added in the **Reads** section of the ClickHouse backend form.
 2. Scroll to the **Reads** section.
 3. In the empty row, enter a label (_for example `general`_) and the URL of the read cluster, including the port.
 4. Click **Add read cluster** to add another row, and repeat for each cluster you want to route to.
-5. In **Default Read Cluster**, enter the label of the cluster that should serve all other requests. This field is required once any read cluster is added, and must match one of the labels from the previous steps. The default read cluster also takes over queries from any other read cluster that fails with a connection error, so size it for that extra load. See [Failover](#failover) below.
+5. In **Default Read Cluster**, enter the label of the cluster that should serve all other requests. This field is required once any read cluster is added, and must match one of the labels from the previous steps. The default read cluster also handles failover from other read clusters, so size it for that extra load. See [Failover](#failover) below.
 6. Optionally adjust **Read Cluster Pool Size**.
 7. Click **Save changes**.
 
@@ -188,7 +188,7 @@ Logflare logs a warning when the effective label is not configured, unless the l
 
 ### Failover
 
-If a query on a non-default read cluster fails with a connection error, such as the cluster refusing connections or a connection dropping mid-query, Logflare retries it once on the default read cluster. Other failures are returned to the caller without a retry, including ClickHouse query errors, query timeouts, and an exhausted connection pool. Queries that already run on the default read cluster are not retried, and there is no failover when no default read cluster is set.
+Logflare tries the default read cluster once if it can tell that the query was not sent to the selected read cluster, for example if that cluster's connection pool could not start. It does not retry if the query may already have been sent, including when a connection drops during the response. ClickHouse query errors, query timeouts, and connection pool exhaustion are returned without a retry. There is no failover if the selected cluster is already the default or no default is configured.
 
 ### Modifying Read Clusters
 

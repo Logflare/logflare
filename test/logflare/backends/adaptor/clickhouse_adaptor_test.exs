@@ -1352,51 +1352,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       :ok
     end
 
-    test "falls back to the default cluster when the requested cluster is unhealthy" do
-      {_source, backend} =
-        setup_clickhouse_test(
-          config: %{
-            read_only_urls: %{
-              "api" => "http://localhost:8123",
-              "dashboard_logs" => "http://localhost:8123"
-            },
-            default_read_cluster: "dashboard_logs"
-          }
-        )
-
-      start_supervised!({ClickHouseAdaptor, backend})
-      stub_read_cluster_connection_error(backend, "api")
-
-      log =
-        ExUnit.CaptureLog.capture_log(
-          [format: "$metadata$message", metadata: [:user_id]],
-          fn ->
-            assert {:ok, {[%{"test" => 1}], _bytes}} =
-                     ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
-                       read_cluster: "api"
-                     )
-          end
-        )
-
-      assert log =~ "read cluster unhealthy"
-      assert log =~ "user_id=#{backend.user_id}"
-      assert ConnectionManager.pool_active?(backend, "dashboard_logs")
-    end
-
-    test "does not emit query error telemetry when the failover retry succeeds" do
-      {_source, backend} =
-        setup_clickhouse_test(
-          config: %{
-            read_only_urls: %{
-              "api" => "http://localhost:8123",
-              "dashboard_logs" => "http://localhost:8123"
-            },
-            default_read_cluster: "dashboard_logs"
-          }
-        )
-
-      start_supervised!({ClickHouseAdaptor, backend})
-      stub_read_cluster_connection_error(backend, "api")
+    test "falls back after a checkout exit without emitting query error telemetry" do
+      backend = start_read_failover_backend()
+      stub_read_cluster_checkout_exit(backend, "api")
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :query_error])
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
 
@@ -1414,22 +1372,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
 
       assert metadata.backend_id == backend.id
       assert metadata.read_cluster == "api"
+      assert ConnectionManager.pool_active?(backend, "dashboard_logs")
     end
 
-    test "emits a single query error when the failover retry also fails" do
-      {_source, backend} =
-        setup_clickhouse_test(
-          config: %{
-            read_only_urls: %{
-              "api" => "http://localhost:8123",
-              "dashboard_logs" => "http://localhost:8123"
-            },
-            default_read_cluster: "dashboard_logs"
-          }
-        )
-
-      start_supervised!({ClickHouseAdaptor, backend})
-      stub_read_cluster_connection_error(backend, ["api", "dashboard_logs"])
+    test "emits a single query error when the failover attempt also fails before sending" do
+      backend = start_read_failover_backend()
+      stub_read_cluster_checkout_exit(backend, ["api", "dashboard_logs"])
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :query_error])
 
       ExUnit.CaptureLog.capture_log(fn ->
@@ -1450,19 +1398,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
     end
 
     test "preserves the endpoint limit when falling back to the default cluster" do
-      {_source, backend} =
-        setup_clickhouse_test(
-          config: %{
-            read_only_urls: %{
-              "api" => "http://localhost:8123",
-              "dashboard_logs" => "http://localhost:8123"
-            },
-            default_read_cluster: "dashboard_logs"
-          }
-        )
-
-      start_supervised!({ClickHouseAdaptor, backend})
-      stub_read_cluster_connection_error(backend, "api", self())
+      backend = start_read_failover_backend()
+      stub_read_cluster_checkout_exit(backend, "api", notify: self())
 
       assert {:ok, %QueryResult{rows: rows}} =
                ClickHouseAdaptor.execute_query(
@@ -1505,37 +1442,20 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       refute ConnectionManager.pool_active?(backend, "dashboard_logs")
     end
 
-    test "does not fall back when the unhealthy cluster is already the default" do
-      {_source, backend} =
-        setup_clickhouse_test(
-          config: %{
-            read_only_urls: %{"dashboard_logs" => "http://localhost:8123"},
-            default_read_cluster: "dashboard_logs"
-          }
-        )
+    test "does not fall back when the checkout exits during shutdown" do
+      backend = start_read_failover_backend()
+      stub_read_cluster_checkout_exit(backend, "api", reason: :shutdown)
 
-      start_supervised!({ClickHouseAdaptor, backend})
-      stub_read_cluster_connection_error(backend, "dashboard_logs")
-
-      assert {:error, %QueryError{}} =
+      assert {:error, %QueryError{kind: :connection_error, raw_error: :shutdown}} =
                ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
-                 read_cluster: "dashboard_logs"
+                 read_cluster: "api"
                )
+
+      refute ConnectionManager.pool_active?(backend, "dashboard_logs")
     end
 
     test "falls back to the default cluster when the requested cluster pool cannot start" do
-      {_source, backend} =
-        setup_clickhouse_test(
-          config: %{
-            read_only_urls: %{
-              "api" => "http://localhost:8123",
-              "dashboard_logs" => "http://localhost:8123"
-            },
-            default_read_cluster: "dashboard_logs"
-          }
-        )
-
-      start_supervised!({ClickHouseAdaptor, backend})
+      backend = start_read_failover_backend()
       stub_read_cluster_pool_start_error(backend, "api")
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :query_error])
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
@@ -1596,7 +1516,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
         )
 
       start_supervised!({ClickHouseAdaptor, backend})
-      stub_read_cluster_connection_error(backend, "adhoc")
+      stub_read_cluster_checkout_exit(backend, "adhoc")
 
       log =
         ExUnit.CaptureLog.capture_log(
@@ -1614,67 +1534,39 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       refute log =~ "host=localhost"
     end
 
-    test "does not fail over when the connection closes after the query ran past the limit" do
-      put_adaptor_env(failover_max_elapsed_ms: 50)
+    test "does not fall back on an ambiguous driver connection error" do
+      backend = start_read_failover_backend()
+      error = %DBConnection.ConnectionError{message: "connection lost"}
+      expect(Ch, :query, fn _pool, _statement, _params, _opts -> {:error, error} end)
 
-      {_source, backend} =
-        setup_clickhouse_test(
-          config: %{
-            read_only_urls: %{
-              "api" => "http://localhost:8123",
-              "dashboard_logs" => "http://localhost:8123"
-            },
-            default_read_cluster: "dashboard_logs"
-          }
-        )
+      assert {:error, %QueryError{kind: :connection_error, raw_error: ^error}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
+                 read_cluster: "api"
+               )
 
-      start_supervised!({ClickHouseAdaptor, backend})
-      stub_read_cluster_socket_closed(backend, "api", 100)
-      TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
-
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          assert {:error, %QueryError{kind: :connection_error}} =
-                   ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
-                     read_cluster: "api"
-                   )
-        end)
-
-      assert log =~ "not retrying on the default read cluster"
-      refute log =~ "falling back to default read cluster"
-      refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover], _, _}
+      refute ConnectionManager.pool_active?(backend, "dashboard_logs")
     end
 
-    test "still fails over when the connection closes before the query has run long" do
-      put_adaptor_env(failover_max_elapsed_ms: 60_000)
-
-      {_source, backend} =
-        setup_clickhouse_test(
-          config: %{
-            read_only_urls: %{
-              "api" => "http://localhost:8123",
-              "dashboard_logs" => "http://localhost:8123"
-            },
-            default_read_cluster: "dashboard_logs"
-          }
-        )
-
-      start_supervised!({ClickHouseAdaptor, backend})
-      stub_read_cluster_socket_closed(backend, "api", 0)
+    test "does not replay a read after the HTTP response starts" do
+      api_url = start_truncating_clickhouse_server(4)
+      backend = start_read_failover_backend(api_url, %{labeled_read_pool_size: 4})
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :query_error])
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          assert {:ok, {[%{"test" => 1}], _bytes}} =
-                   ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
-                     read_cluster: "api"
-                   )
-        end)
+      assert {:error,
+              %QueryError{
+                kind: :connection_error,
+                raw_error: %Mint.TransportError{reason: :closed}
+              }} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 42", [], read_cluster: "api")
 
-      assert log =~ "falling back to default read cluster"
+      assert_received {:query_post, "SELECT 42"}
+      refute_received {:query_post, _}
+      refute ConnectionManager.pool_active?(backend, "dashboard_logs")
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover], _, _}
 
-      assert_receive {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover],
-                      %{count: 1}, %{read_cluster: "api"}}
+      assert_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :query_error],
+                       %{count: 1}, %{read_cluster: "api", error_kind: :connection_error}}
     end
   end
 
@@ -2879,8 +2771,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
         send(parent, {:ch_query, label, Keyword.get(opts, :headers, [])})
 
         case label do
-          "api" -> {:error, %DBConnection.ConnectionError{message: "unreachable"}}
-          _ -> Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+          "api" ->
+            exit({:killed, {DBConnection.Holder, :checkout, [pool, opts]}})
+
+          "dashboard_logs" ->
+            assert opts[:checkout_retries] == 0
+            Mimic.call_original(Ch, :query, [pool, statement, params, opts])
         end
       end)
 
@@ -3865,64 +3761,95 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
     backend
   end
 
-  defp put_adaptor_env(opts) do
-    original = Application.get_env(:logflare, ClickHouseAdaptor)
+  defp start_read_failover_backend(api_url \\ "http://localhost:8123", extra_config \\ %{}) do
+    config = %{
+      read_only_urls: %{"api" => api_url, "dashboard_logs" => "http://localhost:8123"},
+      default_read_cluster: "dashboard_logs"
+    }
 
-    on_exit(fn ->
-      if original do
-        Application.put_env(:logflare, ClickHouseAdaptor, original)
-      else
-        Application.delete_env(:logflare, ClickHouseAdaptor)
-      end
-    end)
-
-    Application.put_env(:logflare, ClickHouseAdaptor, Keyword.merge(original || [], opts))
+    {_source, backend} = setup_clickhouse_test(config: Map.merge(config, extra_config))
+    start_supervised!({ClickHouseAdaptor, backend})
+    backend
   end
 
-  # A ClickHouse timeout after the response has started reaches the client as a closed
-  # socket, after the query has been running.
-  defp stub_read_cluster_socket_closed(%Backend{id: backend_id}, label, delay_ms) do
-    stub(Ch, :query, fn pool, statement, params, opts ->
-      case read_pool_label(backend_id, pool) do
-        {:ok, ^label} ->
-          Process.sleep(delay_ms)
-          {:error, %Mint.TransportError{reason: :closed}}
+  defp start_truncating_clickhouse_server(pool_size) do
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false, packet: :http_bin])
 
-        _ ->
-          Mimic.call_original(Ch, :query, [pool, statement, params, opts])
-      end
-    end)
+    {:ok, port} = :inet.port(listener)
+    test_pid = self()
+    supervisor = start_supervised!(Task.Supervisor)
+
+    for _ <- 1..pool_size do
+      {:ok, _pid} =
+        Task.Supervisor.start_child(supervisor, fn ->
+          {:ok, socket} = :gen_tcp.accept(listener)
+          serve_truncated_clickhouse_response(socket, test_pid)
+        end)
+    end
+
+    "http://127.0.0.1:#{port}"
   end
 
-  defp stub_read_cluster_connection_error(backend, label_or_labels, notify \\ nil)
+  defp serve_truncated_clickhouse_response(socket, test_pid) do
+    assert read_clickhouse_post(socket) == "select 1, version()"
 
-  defp stub_read_cluster_connection_error(%Backend{id: backend_id}, labels, notify)
-       when is_list(labels) do
+    types = [:u8, :string]
+
+    handshake = [
+      Ch.RowBinary.encode_names_and_types(["1", "version()"], types),
+      Ch.RowBinary.encode_rows([[1, "26.2.1.1"]], types)
+    ]
+
+    :ok =
+      :gen_tcp.send(socket, [
+        "HTTP/1.1 200 OK\r\nx-clickhouse-format: RowBinaryWithNamesAndTypes\r\ncontent-length: ",
+        Integer.to_string(IO.iodata_length(handshake)),
+        "\r\n\r\n",
+        handshake
+      ])
+
+    :ok = :inet.setopts(socket, packet: :http_bin)
+    send(test_pid, {:query_post, read_clickhouse_post(socket)})
+    :ok = :gen_tcp.send(socket, "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial")
+    :ok = :gen_tcp.close(socket)
+  end
+
+  defp read_clickhouse_post(socket) do
+    {:ok, {:http_request, :POST, _path, _version}} = :gen_tcp.recv(socket, 0)
+
+    content_length =
+      Stream.repeatedly(fn ->
+        {:ok, header} = :gen_tcp.recv(socket, 0)
+        header
+      end)
+      |> Enum.reduce_while(nil, fn
+        {:http_header, _, :"Content-Length", _, length}, _ -> {:cont, String.to_integer(length)}
+        :http_eoh, length -> {:halt, length}
+        _header, length -> {:cont, length}
+      end)
+
+    :ok = :inet.setopts(socket, packet: :raw)
+    {:ok, statement} = :gen_tcp.recv(socket, content_length)
+    statement
+  end
+
+  defp stub_read_cluster_checkout_exit(%Backend{id: backend_id}, labels, opts \\ []) do
+    notify = Keyword.get(opts, :notify)
+    reason = Keyword.get(opts, :reason, :killed)
+    failed_pools = Enum.map(List.wrap(labels), &{:ok, &1})
+
     stub(Ch, :query, fn pool, statement, params, opts ->
       if is_pid(notify) do
         send(notify, {:ch_query, pool, IO.iodata_to_binary(statement)})
       end
 
-      case read_pool_label(backend_id, pool) do
-        {:ok, label} ->
-          stubbed_read_cluster_response(label in labels, pool, statement, params, opts)
-
-        :error ->
-          Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      if read_pool_label(backend_id, pool) in failed_pools do
+        exit({reason, {DBConnection.Holder, :checkout, [pool, opts]}})
+      else
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
       end
     end)
-  end
-
-  defp stub_read_cluster_connection_error(%Backend{} = backend, label, notify) do
-    stub_read_cluster_connection_error(backend, [label], notify)
-  end
-
-  defp stubbed_read_cluster_response(true, _pool, _statement, _params, _opts) do
-    {:error, %DBConnection.ConnectionError{message: "unreachable"}}
-  end
-
-  defp stubbed_read_cluster_response(false, pool, statement, params, opts) do
-    Mimic.call_original(Ch, :query, [pool, statement, params, opts])
   end
 
   defp stub_read_cluster_pool_start_error(%Backend{id: backend_id}, label) do
