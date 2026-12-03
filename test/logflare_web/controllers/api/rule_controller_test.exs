@@ -206,6 +206,35 @@ defmodule LogflareWeb.Api.RuleControllerTest do
                |> json_response(400)
     end
 
+    test "returns 400 when a batched rule's sink source does not exist", %{
+      conn: conn,
+      source: source
+    } do
+      assert %{"errors" => ["sink does not exist"], "results" => []} =
+               conn
+               |> Plug.Conn.put_req_header("content-type", "application/json")
+               |> post(
+                 ~p"/api/rules",
+                 Jason.encode!([
+                   %{source_id: source.id, sink: Ecto.UUID.generate(), lql_string: "test"}
+                 ])
+               )
+               |> json_response(400)
+    end
+
+    test "returns 422 when updating a rule to a sink source that does not exist", %{
+      conn: conn,
+      backend: backend,
+      source: source
+    } do
+      rule = insert(:rule, lql_string: "initial", source: source, backend: backend)
+
+      assert %{"errors" => %{"sink" => ["does not exist"]}} =
+               conn
+               |> put(~p"/api/rules/#{rule.token}", %{sink: Ecto.UUID.generate()})
+               |> json_response(422)
+    end
+
     test "update rule", %{conn: conn, backend: backend, source: source} do
       rule = insert(:rule, lql_string: "initial", source: source, backend: backend)
 
