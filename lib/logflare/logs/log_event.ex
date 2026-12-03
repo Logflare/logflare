@@ -133,13 +133,14 @@ defmodule Logflare.LogEvent do
   end
 
   @doc """
-  Used to make log event from user-provided parameters, for ingestion.
+  Used to make log event from user-provided parameters, for ingestion. Only maps the event; the
+  source's transforms and validation run at dispatch, in `Logflare.Logs.DispatchTransforms`.
   """
   @spec make(%{optional(String.t()) => term}, %{source: Source.t()}) :: LE.t()
   def make(
         params,
         %{
-          source: %Source{id: source_id, token: source_uuid, name: source_name} = source
+          source: %Source{id: source_id, token: source_uuid, name: source_name}
         }
       ) do
     event_type = TypeDetection.detect(params)
@@ -165,8 +166,6 @@ defmodule Logflare.LogEvent do
       timestamp_inferred: timestamp_inferred,
       day_bucket: day_bucket
     }
-    |> transform(source)
-    |> validate(source)
   end
 
   @spec mapper_from_db(map(), TypeDetection.event_type()) :: %{String.t() => term}
@@ -223,8 +222,12 @@ defmodule Logflare.LogEvent do
     }
   end
 
+  @doc """
+  Runs the validators on a valid event, marking it invalid with a pipeline error on the first
+  failure.
+  """
   @spec validate(LE.t(), Source.t()) :: LE.t()
-  defp validate(%LE{valid: true} = le, source) do
+  def validate(%LE{valid: true} = le, source) do
     @validators
     |> Enum.reduce_while(true, fn validator, _acc ->
       case validator.validate(le, source) do
@@ -246,11 +249,16 @@ defmodule Logflare.LogEvent do
     end)
   end
 
+  def validate(%LE{} = le, _source), do: le
+
   @spec clean_ingest_body(map()) :: {map(), non_neg_integer()}
   defp clean_ingest_body(params), do: IngestTransformers.transform_with_byte_size(params)
 
-  @spec transform(LE.t(), Source.t()) :: LE.t()
-  defp transform(%LE{} = le, %Source{} = source) do
+  @doc """
+  Copies the source's copy fields within the event body.
+  """
+  @spec apply_copy_fields(LE.t(), Source.t()) :: LE.t()
+  def apply_copy_fields(%LE{} = le, %Source{} = source) do
     {:ok, le} = copy_fields(le, source)
     le
   end

@@ -6,6 +6,9 @@ defmodule Logflare.Logs.DispatchTransformsTest do
   alias Logflare.KeyValues.CacheWarmer
   alias Logflare.KeyValues.KeyFilter
   alias Logflare.LogEvent
+  alias Logflare.Logs.Validators.BigQuerySchemaChange
+  alias Logflare.Lql.Rules.FilterRule
+  alias Logflare.SourceSchemas
   alias Logflare.Logs.DispatchTransforms
   alias Logflare.Sources.Source
 
@@ -22,7 +25,7 @@ defmodule Logflare.Logs.DispatchTransformsTest do
     test "leaves events unchanged when the source has no transforms or rules", %{source: source} do
       events = [build(:log_event, source: source, service: "router")]
 
-      assert DispatchTransforms.apply_all(events, source) == events
+      assert dispatch(events, source) == Enum.map(events, &LogEvent.cache_sizes/1)
     end
 
     test "enriches and then drops fields on a spooled event", %{source: source, user: user} do
@@ -37,7 +40,7 @@ defmodule Logflare.Logs.DispatchTransformsTest do
       }
 
       assert [%LogEvent{body: body}] =
-               DispatchTransforms.apply_all([LogEvent.make_from_spool(record, source)], source)
+               dispatch([LogEvent.make_from_spool(record, source)], source)
 
       assert body["enriched"] == %{"org_id" => "acme"}
       refute Map.has_key?(body, "service")
@@ -58,7 +61,7 @@ defmodule Logflare.Logs.DispatchTransformsTest do
 
       events = [build(:log_event, source: source, project: "proj")]
 
-      assert [%LogEvent{body: body}] = DispatchTransforms.apply_all(events, source)
+      assert [%LogEvent{body: body}] = dispatch(events, source)
       assert body["excluded_by_user_config"] == true
       refute Map.has_key?(body, "debug_mode")
     end
@@ -74,7 +77,7 @@ defmodule Logflare.Logs.DispatchTransformsTest do
 
       events = [build(:log_event, source: source, metadata: %{"level" => "error"})]
 
-      assert [%LogEvent{body: body}] = DispatchTransforms.apply_all(events, source)
+      assert [%LogEvent{body: body}] = dispatch(events, source)
       assert body["alert"] == true
       refute Map.has_key?(body["metadata"], "team")
     end
@@ -102,7 +105,7 @@ defmodule Logflare.Logs.DispatchTransformsTest do
       event = [:logflare, :enrichment_rules, :unavailable]
       ref = :telemetry_test.attach_event_handlers(self(), [event])
 
-      assert [%LogEvent{body: body}] = DispatchTransforms.apply_all(events, source)
+      assert [%LogEvent{body: body}] = dispatch(events, source)
       assert_received {^event, ^ref, %{count: 1}, %{}}
       assert body["enriched"] == %{"org_id" => "acme"}
       refute Map.has_key?(body, "service")
@@ -125,37 +128,161 @@ defmodule Logflare.Logs.DispatchTransformsTest do
 
       events = for _ <- 1..3, do: build(:log_event, source: source, service: "router")
 
-      for %LogEvent{body: body} <- DispatchTransforms.apply_all(events, source) do
+      for %LogEvent{body: body} <- dispatch(events, source) do
         assert body["enriched"] == %{"org_id" => "acme"}
         refute Map.has_key?(body, "service")
       end
     end
 
-    test "re-caches byte sizes when the transforms change the body and change it back", %{
-      source: source,
-      user: user
-    } do
+    test "caches the sizes of each kept event's final body", %{source: source, user: user} do
       put_key_value(user, "router", %{"org_id" => "acme"})
-      source = configure(source, "service:enriched", "enriched")
-      event = LogEvent.cache_sizes(build(:log_event, source: source, service: "router"))
+      source = configure(source, "service:enriched", "service")
 
-      assert [transformed] = DispatchTransforms.apply_all([event], source)
-      assert transformed.body == event.body
-      assert transformed.accounted_bytes == event.accounted_bytes
-      assert transformed.batch_bytes == event.batch_bytes
+      record = %{
+        id: "spooled",
+        body: %{"service" => "router", "timestamp" => System.system_time(:microsecond)},
+        event_type: :log,
+        ingested_at: System.system_time(:microsecond)
+      }
+
+      ingested = LogEvent.cache_sizes(build(:log_event, source: source, service: "router"))
+      spooled = LogEvent.make_from_spool(record, source)
+
+      for event <- dispatch([ingested, spooled], source) do
+        assert event.accounted_bytes == LogEvent.body_byte_size(event.body)
+        assert event.batch_bytes == :erlang.external_size(event.body)
+      end
     end
 
-    test "skips the transforms and the rules lookup when every event was routed", %{
+    test "re-caches the batch size after only the custom event message changes", %{
+      source: source
+    } do
+      source = %{source | custom_event_message_keys: "metadata.level"}
+
+      event =
+        LogEvent.cache_sizes(build(:log_event, source: source, metadata: %{"level" => "warn"}))
+
+      assert [transformed] = dispatch([event], source)
+      refute transformed.body == event.body
+      assert transformed.batch_bytes == :erlang.external_size(transformed.body)
+    end
+
+    test "skips the rules lookup when every event was routed", %{
       source: source
     } do
       reject(&EnrichmentRules.compiled_by_source_id/1)
       source = configure(source, "service:enriched", "service")
       routed = %{build(:log_event, source: source, service: "router") | via_rule_id: 1}
 
-      assert DispatchTransforms.apply_all([routed, routed], source) == [routed, routed]
+      routed = LogEvent.cache_sizes(routed)
+
+      assert dispatch([routed, routed], source) == [routed, routed]
     end
 
-    test "leaves routed events unchanged", %{source: source, user: user} do
+    test "copies fields before key values, so a copied field can be looked up", %{
+      source: source,
+      user: user
+    } do
+      put_key_value(user, "router", %{"org_id" => "acme"})
+
+      source =
+        %{source | transform_copy_fields: "service:lookup"}
+        |> Source.parse_copy_fields_config()
+        |> configure("lookup:enriched", "lookup")
+
+      events = [build(:log_event, source: source, service: "router")]
+
+      assert [%LogEvent{body: body}] = dispatch(events, source)
+      assert body["enriched"] == %{"org_id" => "acme"}
+      assert body["service"] == "router"
+      refute Map.has_key?(body, "lookup")
+    end
+
+    test "the drop LQL filter sees fields added by key values", %{source: source, user: user} do
+      put_key_value(user, "router", %{"org_id" => "acme"})
+
+      source = %{
+        configure(source, "service:enriched", nil)
+        | drop_lql_string: "enriched.org_id:acme",
+          drop_lql_filters: [
+            %FilterRule{path: "enriched.org_id", operator: :=, value: "acme", modifiers: %{}}
+          ]
+      }
+
+      kept = build(:log_event, source: source, service: "other")
+      dropped = build(:log_event, source: source, service: "router")
+
+      assert {[%LogEvent{id: id}], []} = DispatchTransforms.apply_all([dropped, kept], source)
+      assert id == kept.id
+    end
+
+    test "the custom event message reads fields added by key values", %{
+      source: source,
+      user: user
+    } do
+      put_key_value(user, "router", %{"org_id" => "acme"})
+
+      source = %{
+        configure(source, "service:enriched", nil)
+        | custom_event_message_keys: "enriched.org_id"
+      }
+
+      events = [build(:log_event, source: source, service: "router")]
+
+      assert [%LogEvent{body: body}] = dispatch(events, source)
+      assert body["event_message"] =~ "acme"
+    end
+
+    test "validates the body after drop fields and returns failures separately", %{
+      source: source
+    } do
+      enable_schema_validation(source, %{"service" => :string})
+      kept_source = configure(source, nil, "service")
+      rejected_source = configure(source, nil, nil)
+      event = build(:log_event, source: source, service: %{"nested" => 1})
+
+      assert {[%LogEvent{}], []} = DispatchTransforms.apply_all([event], kept_source)
+
+      assert {[], [%LogEvent{valid: false, pipeline_error: %{message: message}}]} =
+               DispatchTransforms.apply_all([event], rejected_source)
+
+      assert message =~ "service"
+    end
+
+    test "drops a routed event matching the drop LQL filter", %{source: source} do
+      source = %{
+        source
+        | drop_lql_string: "m.level:error",
+          drop_lql_filters: [
+            %FilterRule{path: "metadata.level", operator: :=, value: "error", modifiers: %{}}
+          ]
+      }
+
+      kept = %{build(:log_event, source: source, metadata: %{"level" => "info"}) | via_rule_id: 1}
+
+      dropped = %{
+        build(:log_event, source: source, metadata: %{"level" => "error"})
+        | via_rule_id: 1
+      }
+
+      assert {[%LogEvent{id: id}], []} = DispatchTransforms.apply_all([dropped, kept], source)
+      assert id == kept.id
+    end
+
+    test "sets the custom event message on a routed event", %{source: source} do
+      source = %{source | custom_event_message_keys: "metadata.level"}
+
+      routed =
+        %{build(:log_event, source: source, metadata: %{"level" => "warn"}) | via_rule_id: 1}
+
+      assert [%LogEvent{body: body}] = dispatch([routed], source)
+      assert body["event_message"] =~ "warn"
+    end
+
+    test "skips copy fields, key values, rules and drop fields for routed events", %{
+      source: source,
+      user: user
+    } do
       put_key_value(user, "router", %{"org_id" => "acme"})
       source = configure(source, "service:enriched", "service")
 
@@ -165,9 +292,13 @@ defmodule Logflare.Logs.DispatchTransformsTest do
         set_fields: %{"alert" => true}
       )
 
-      routed = %{build(:log_event, source: source, service: "router") | via_rule_id: 1}
+      routed =
+        LogEvent.cache_sizes(%{
+          build(:log_event, source: source, service: "router")
+          | via_rule_id: 1
+        })
 
-      assert DispatchTransforms.apply_all([routed], source) == [routed]
+      assert dispatch([routed], source) == [routed]
     end
   end
 
@@ -176,9 +307,26 @@ defmodule Logflare.Logs.DispatchTransformsTest do
     {:ok, _} = CacheWarmer.rebuild_filter()
   end
 
+  defp enable_schema_validation(source, schema_flat_map) do
+    config = Application.get_env(:logflare, BigQuerySchemaChange, [])
+    Application.put_env(:logflare, BigQuerySchemaChange, Keyword.put(config, :enabled, true))
+    on_exit(fn -> Application.put_env(:logflare, BigQuerySchemaChange, config) end)
+
+    {:ok, _} =
+      SourceSchemas.create_or_update_source_schema(source, %{
+        bigquery_schema: TestUtils.default_bq_schema(),
+        schema_flat_map: schema_flat_map
+      })
+  end
+
   defp configure(source, key_values, drop_fields) do
     %{source | transform_key_values: key_values, transform_drop_fields: drop_fields}
     |> Source.parse_key_values_config()
     |> Source.parse_drop_fields_config()
+  end
+
+  defp dispatch(events, source) do
+    {kept, []} = DispatchTransforms.apply_all(events, source)
+    kept
   end
 end

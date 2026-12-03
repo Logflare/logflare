@@ -223,7 +223,7 @@
   <% end %>
 
   <%= section_header("Schema Validation") %>
-  <p>Disable schema validation on ingest. Use this for high volume sources. Typically schema validation should be disabled for sources seeing >1,000 log events per second.
+  <p>Disable schema validation. Use this for high volume sources. Typically schema validation should be disabled for sources seeing >1,000 log events per second.
   </p>
   <%= form_for @changeset, ~p"/sources/#{@source}/#schema-validation", [method: :patch], fn f -> %>
     <%= hidden_input f, :validate_schema, value: !@source.validate_schema %>
@@ -235,7 +235,7 @@
   <h3>Pipeline Rules</h3>
 
   <%= section_header("Drop Log Events") %>
-  <p>Use an LQL statement to drop log events on ingest.</p>
+  <p>Use an LQL statement to drop log events. It runs after field copying, key-value enrichment, enrichment rules and drop fields, so it can match fields they add.</p>
   <%= form_for @changeset, Routes.source_path(@conn, :update, @source), fn drop -> %>
   <div class="form-group">
     <%= text_input drop, :drop_lql_string, placeholder: "", class: "form-control form-control-margin" %>
@@ -261,7 +261,7 @@
 
   <%= section_header("Copy fields") %>
   <p>
-    Copy fields to different paths at ingestion.  Rules are executed sequentailly. Invalid rules are ignored.
+    Copy fields to different paths when events are dispatched, before key-value enrichment. Rules are executed sequentially. Invalid rules are ignored.
   </p>
   <%= form_for @changeset, Routes.source_path(@conn, :update, @source), fn e -> %>
     <div class="form-group">

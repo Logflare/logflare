@@ -25,6 +25,7 @@ defmodule Logflare.Backends do
   alias Logflare.IngressGate
   alias Logflare.LogEvent
   alias Logflare.Logs.DispatchTransforms
+  alias Logflare.Logs.RejectedLogEvents
   alias Logflare.PubSubRates
   alias Logflare.QueryContext
   alias Logflare.Repo
@@ -854,9 +855,10 @@ defmodule Logflare.Backends do
   @spec ingest_logs([log_param()], Source.t(), Backend.t() | nil) ::
           {:ok, count :: pos_integer()} | {:error, term()}
   def ingest_logs(event_params, source, backend \\ nil) do
-    ingest(event_params, source, fn events, count ->
-      increment_counters(source, count)
-      dispatch_to_backend_path(source, backend, events)
+    ingest(event_params, source, fn events ->
+      source
+      |> dispatch_to_backend_path(backend, events)
+      |> count_dispatched(source)
     end)
   end
 
@@ -868,10 +870,11 @@ defmodule Logflare.Backends do
   @spec ingest_client_logs([log_param()], Source.t()) ::
           {:ok, non_neg_integer()} | {:error, term()}
   def ingest_client_logs(event_params, source) do
-    ingest(event_params, source, fn events, count ->
+    ingest(event_params, source, fn events ->
       IngressGate.with_write(fn ->
-        increment_counters(source, count)
-        dispatch_client_logs(source, events)
+        source
+        |> dispatch_client_logs(events)
+        |> count_dispatched(source)
       end)
     end)
   end
@@ -893,9 +896,8 @@ defmodule Logflare.Backends do
 
   defp ingest(event_params, source, handoff) do
     with :ok <- start_for_ingest(source),
-         {events, errors} = split_valid_events(source, event_params),
-         count = length(events),
-         :ok <- handoff.(events, count) do
+         events = split_valid_events(source, event_params),
+         {:ok, count, errors} <- handoff.(events) do
       case errors do
         [] -> {:ok, count}
         errors -> {:error, errors}
@@ -903,10 +905,21 @@ defmodule Logflare.Backends do
     end
   end
 
+  @spec count_dispatched(dispatch_result(), Source.t()) :: dispatch_result()
+  defp count_dispatched({:ok, count, _errors} = result, source) do
+    increment_counters(source, count)
+    result
+  end
+
+  defp count_dispatched(error, _source), do: error
+
+  @typep dispatch_result() :: {:ok, non_neg_integer(), [String.t()]} | {:error, term()}
+
+  @spec dispatch_client_logs(Source.t(), [LogEvent.t()]) :: dispatch_result()
   defp dispatch_client_logs(source, log_events) do
     if spoolable?(log_events, source) do
       case dispatch_to_spool_producer(log_events) do
-        :ok -> :ok
+        :ok -> {:ok, length(log_events), []}
         {:error, reason} -> handle_spool_dispatch_error(source, log_events, reason)
       end
     else
@@ -924,16 +937,21 @@ defmodule Logflare.Backends do
     end
   end
 
+  @spec dispatch_to_backend_path(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
+          dispatch_result()
   defp dispatch_to_backend_path(source, backend, log_events) do
-    enrich_route_and_dispatch(source, backend, log_events)
-    :ok
+    {kept, rejected} = enrich_route_and_dispatch(source, backend, log_events)
+    {:ok, length(kept), Enum.map(rejected, & &1.pipeline_error.message)}
   end
 
+  @spec enrich_route_and_dispatch(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
+          {[LogEvent.t()], [LogEvent.t()]}
   defp enrich_route_and_dispatch(source, backend, log_events) do
-    log_events = DispatchTransforms.apply_all(log_events, source)
+    {kept, rejected} = DispatchTransforms.apply_all(log_events, source)
 
-    maybe_broadcast_and_route(source, log_events)
-    dispatch_to_backends(source, backend, log_events)
+    maybe_broadcast_and_route(source, kept)
+    dispatch_to_backends(source, backend, kept)
+    {kept, rejected}
   end
 
   @default_spool_append_timeout 15_000
@@ -1029,36 +1047,29 @@ defmodule Logflare.Backends do
       %{}
     )
 
-    enrich_route_and_dispatch(source, nil, log_events)
+    {_kept, rejected} = enrich_route_and_dispatch(source, nil, log_events)
+    Enum.each(rejected, &RejectedLogEvents.ingest/1)
     {:ok, count}
   end
 
   defp split_valid_events(source, event_params) do
     max_allowed = System.system_time(:microsecond) + @max_future_event_us
 
-    {events, errors, total, tally} =
-      for param <- event_params, reduce: {[], [], 0, %{}} do
-        {events, errors, total, tally} ->
+    {events, total, dropped_future} =
+      for param <- event_params, reduce: {[], 0, 0} do
+        {events, total, dropped_future} ->
           case param_to_log_event(param, source) do
-            %{drop: true} ->
-              {events, errors, total + 1, bump(tally, :drop_lql)}
-
-            %{pipeline_error: %_{message: message}, valid: false} ->
-              {events, [message | errors], total + 1, bump(tally, :rejected)}
-
             %{body: %{"timestamp" => timestamp}} when timestamp > max_allowed ->
-              {events, errors, total + 1, bump(tally, :drop_future)}
+              {events, total + 1, dropped_future + 1}
 
             le ->
-              {[LogEvent.cache_sizes(le) | events], errors, total + 1, tally}
+              {[le | events], total + 1, dropped_future}
           end
       end
 
-    emit_ingest_telemetry(tally, source)
-
-    dropped_future = Map.get(tally, :drop_future, 0)
-
     if dropped_future > 0 do
+      emit_ingest_telemetry(%{drop_future: dropped_future}, source)
+
       Logger.warning(
         "Dropping #{dropped_future} of #{total} event(s): timestamps more than 1h in the future",
         source_id: source.token,
@@ -1067,39 +1078,15 @@ defmodule Logflare.Backends do
       )
     end
 
-    {events, errors}
+    events
   end
 
   @spec param_to_log_event(LogEvent.t() | map(), Source.t()) :: LogEvent.t()
-  defp param_to_log_event(%LogEvent{source_id: nil} = le, source) do
-    %{le | source_id: source.id}
-    |> maybe_mark_le_dropped_by_lql(source)
-    |> LogEvent.apply_custom_event_message(source)
-  end
+  defp param_to_log_event(%LogEvent{source_id: nil} = le, source),
+    do: %{le | source_id: source.id}
 
-  defp param_to_log_event(%LogEvent{} = le, source) do
-    le
-    |> maybe_mark_le_dropped_by_lql(source)
-    |> LogEvent.apply_custom_event_message(source)
-  end
-
-  defp param_to_log_event(param, source) do
-    LogEvent.make(param, %{source: source})
-    |> maybe_mark_le_dropped_by_lql(source)
-    |> LogEvent.apply_custom_event_message(source)
-  end
-
-  defp maybe_mark_le_dropped_by_lql(%LogEvent{} = le, %Source{drop_lql_string: nil}), do: le
-  defp maybe_mark_le_dropped_by_lql(%LogEvent{} = le, %Source{drop_lql_string: ""}), do: le
-  defp maybe_mark_le_dropped_by_lql(%LogEvent{} = le, %Source{drop_lql_filters: []}), do: le
-
-  defp maybe_mark_le_dropped_by_lql(%LogEvent{} = le, %Source{drop_lql_filters: filters}) do
-    if SourceRouter.Sequential.route_with_lql_rules?(le, %Rule{lql_filters: filters}) do
-      %{le | drop: true}
-    else
-      le
-    end
-  end
+  defp param_to_log_event(%LogEvent{} = le, _source), do: le
+  defp param_to_log_event(param, source), do: LogEvent.make(param, %{source: source})
 
   defp increment_counters(source, count) do
     Sources.Counters.increment(source.token, count)
@@ -1873,8 +1860,6 @@ defmodule Logflare.Backends do
         state.pipeline_count
     end
   end
-
-  defp bump(tally, reason), do: Map.update(tally, reason, 1, &(&1 + 1))
 
   defp emit_ingest_telemetry(tally, source) do
     for {reason, count} <- tally do
