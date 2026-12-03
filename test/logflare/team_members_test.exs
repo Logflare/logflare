@@ -142,6 +142,24 @@ defmodule Logflare.TeamMembersTest do
     end
   end
 
+  describe "member?/2" do
+    test "matches an active member by provider uid or email", %{team: team} do
+      insert(:team_user, team: team, email: "a@example.com", provider_uid: "uid-a")
+
+      assert TeamMembers.member?(team, %{email: "other@example.com", provider_uid: "uid-a"})
+      assert TeamMembers.member?(team, %{email: "A@example.com", provider_uid: "uid-x"})
+      refute TeamMembers.member?(team, %{email: "b@example.com", provider_uid: "uid-b"})
+      refute TeamMembers.member?(insert(:team), %{email: "a@example.com", provider_uid: "uid-a"})
+      refute TeamMembers.member?(team, %{email: "a@example.com"})
+    end
+
+    test "ignores a pending member", %{team: team} do
+      {:ok, :created, _} = TeamMembers.add_member(team, %{"email" => "a@example.com"})
+
+      refute TeamMembers.member?(team, %{email: "a@example.com", provider_uid: "uid-a"})
+    end
+  end
+
   describe "claim_invites/1" do
     test "turns a pending member into an active member for a verified email", %{team: team} do
       {:ok, :created, _} = TeamMembers.add_member(team, %{"email" => "a@example.com"})

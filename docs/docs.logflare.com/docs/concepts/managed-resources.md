@@ -6,8 +6,6 @@ sidebar_position: 7
 
 An infrastructure as code (IaC) tool, such as `logflare-iac`, can manage sources, endpoints, alerts and the account through the Management API. Mark these resources as managed. The web UI then locks them, so a change in the UI does not drift from the code.
 
-Manage team access with the management API. See [Team Members](./team-members.md).
-
 ## Mark a resource as managed
 
 Set these optional fields with a `POST` or `PUT` request to `/api/sources`, `/api/endpoints` or `/api/alerts`. The `GET` responses return them.
@@ -53,8 +51,9 @@ While the account is managed, the web UI:
 
 - cannot create sources, endpoints or alerts,
 - cannot change these account settings or the team name,
-- cannot delete the account.
+- cannot delete the account,
+- cannot invite or remove team members. Manage them with the [team members API](./team-members.md).
 
-Existing resources keep their own lock. Team members, access tokens and billing stay editable.
+Existing resources keep their own lock. Access tokens and billing stay editable. A member can still leave the team.
 
 To unlock the account, the account owner clicks **Unlock** on the account page. Or set `managed_by` and `managed_by_url` to `null` through the API.

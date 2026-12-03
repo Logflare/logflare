@@ -434,4 +434,20 @@ defmodule LogflareWeb.DashboardLiveTest do
       refute has_element?(view, "#managed-account-notice")
     end
   end
+
+  describe "managed team members" do
+    test "hides the invite link while the account is managed", %{conn: conn, user: user} do
+      Repo.update!(Ecto.Changeset.change(user, managed_by: "logflare-iac"))
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      refute has_element?(view, "#members a", "Invite more team members.")
+    end
+
+    test "shows the invite link when the account is not managed", %{conn: conn} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      assert has_element?(view, "#members a", "Invite more team members.")
+    end
+  end
 end

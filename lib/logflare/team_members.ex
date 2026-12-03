@@ -99,6 +99,25 @@ defmodule Logflare.TeamMembers do
   end
 
   @doc """
+  Returns true when the signed-in person is an active member of the team. It matches the
+  provider uid or the email, the same as `Logflare.TeamUsers.insert_or_update_team_user/2`.
+  """
+  @spec member?(Team.t(), map()) :: boolean()
+  def member?(%Team{id: team_id}, %{email: email, provider_uid: provider_uid})
+      when is_binary(email) and is_binary(provider_uid) do
+    email = TeamInvite.normalize_email(email)
+
+    from(tu in TeamUser,
+      where:
+        tu.team_id == ^team_id and
+          (tu.provider_uid == ^provider_uid or fragment("lower(?)", tu.email) == ^email)
+    )
+    |> Repo.exists?()
+  end
+
+  def member?(_team, _auth_params), do: false
+
+  @doc """
   Turns the pending invites for the signed-in email into active members.
 
   Claims only when `auth_params` has `email_verified: true`, set by the sign-in callback when
