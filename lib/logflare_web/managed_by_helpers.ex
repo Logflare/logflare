@@ -58,6 +58,23 @@ defmodule LogflareWeb.ManagedByHelpers do
   end
 
   @doc """
+  Returns the UI notice for the team members of a managed account. It names the tool, and
+  links to `managed_by_url` when it is set.
+
+      iex> %{managed_by: "logflare-iac", managed_by_url: nil}
+      ...> |> LogflareWeb.ManagedByHelpers.team_members_notice()
+      ...> |> Phoenix.HTML.safe_to_string()
+      "This account is managed by logflare-iac. Add and remove team members in code, not here."
+  """
+  @spec team_members_notice(ManagedBy.lock()) :: Phoenix.HTML.safe()
+  def team_members_notice(%{managed_by: managed_by} = lock) when is_binary(managed_by) do
+    notice_html(
+      ["This account is managed by ", managed_by, ". Add and remove team members in code"],
+      lock
+    )
+  end
+
+  @doc """
   Returns the confirm text of the Unlock button.
 
       iex> LogflareWeb.ManagedByHelpers.unlock_confirm(%{managed_by: "logflare-iac"})
