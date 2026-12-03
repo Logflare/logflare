@@ -1550,13 +1550,24 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
     test "retries on the same cluster when the previous response closed the connection" do
       api_url = start_clickhouse_http_server(1, &serve_closing_clickhouse_responses/2)
       backend = start_read_failover_backend(api_url, %{labeled_read_pool_size: 1})
-      TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
+      failover_event = [:logflare, :clickhouse, :read_pool, :failover]
+      checkout_event = [:logflare, :clickhouse, :read_pool, :checkout]
+      TestUtils.attach_forwarder(failover_event)
+      TestUtils.attach_forwarder(checkout_event)
+      metadata = %{backend_id: backend.id, read_cluster: "api"}
 
       assert {:ok, {[%{"value" => 1}], _bytes}} =
                ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1", [], read_cluster: "api")
 
+      assert_received {:telemetry_event, ^checkout_event, %{connection_time: _}, ^metadata}
+
       assert {:ok, {[%{"value" => 2}], _bytes}} =
                ClickHouseAdaptor.execute_ch_query(backend, "SELECT 2", [], read_cluster: "api")
+
+      assert_received {:telemetry_event, ^checkout_event, %{pool_time: _} = pre_send, ^metadata}
+      refute Map.has_key?(pre_send, :connection_time)
+      assert_received {:telemetry_event, ^checkout_event, %{connection_time: _}, ^metadata}
+      refute_received {:telemetry_event, ^checkout_event, _, ^metadata}
 
       assert_received {:query_post, "SELECT 1"}
       assert_received {:query_post, "SELECT 2"}

@@ -1145,12 +1145,18 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
     measurements =
       entry
-      |> Map.take([:pool_time, :idle_time, :connection_time])
+      |> Map.take(read_pool_measurement_keys(entry.result))
       |> Map.filter(fn {_key, value} -> is_integer(value) end)
 
     emit_checkout_telemetry(measurements, metadata)
     warn_on_slow_checkout(measurements, metadata)
   end
+
+  @spec read_pool_measurement_keys(tuple()) :: [atom()]
+  defp read_pool_measurement_keys({:error, %Mint.HTTPError{module: Mint.HTTP1, reason: :closed}}),
+    do: [:pool_time, :idle_time]
+
+  defp read_pool_measurement_keys(_result), do: [:pool_time, :idle_time, :connection_time]
 
   @spec emit_checkout_telemetry(map(), map()) :: :ok
   defp emit_checkout_telemetry(measurements, metadata) when map_size(measurements) > 0 do

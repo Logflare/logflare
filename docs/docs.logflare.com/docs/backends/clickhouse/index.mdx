@@ -188,7 +188,7 @@ Logflare logs a warning when the effective label is not configured, unless the l
 
 ### Failover
 
-If a pooled HTTP connection is already marked closed before Logflare sends the query, Logflare retries once on the same read cluster. If the replacement is also marked closed, Logflare can fail over to the default read cluster. It can also fail over if the selected cluster's pool could not start or stopped unexpectedly before the query was sent. There is no failover if the selected cluster is already the default or no default is configured.
+If a pooled HTTP connection is already marked closed before Logflare sends the query, Logflare retries once on the same read cluster. If the replacement is also marked closed, Logflare can fail over to the default read cluster. Failover can also occur if pool startup returns an error or the selected pool exits unexpectedly during connection checkout. A connection manager shutting down before checkout is not a failover trigger. There is no failover if the selected cluster is already the default or no default is configured.
 
 Logflare does not retry if it cannot tell whether the query was sent. This includes a connection that drops during the response or an idle socket closed by the server without notice. ClickHouse query errors, query timeouts, and connection checkout timeouts are returned without a retry. A checkout can time out when all connections are busy or when a pool starts but cannot connect to ClickHouse.
 
