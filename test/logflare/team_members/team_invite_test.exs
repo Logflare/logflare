@@ -18,6 +18,14 @@ defmodule Logflare.TeamMembers.TeamInviteTest do
     end
   end
 
+  test "expired?/1 is true for an invite older than 30 days" do
+    now = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
+
+    assert TeamInvite.expired?(%TeamInvite{inserted_at: NaiveDateTime.add(now, -31, :day)})
+    refute TeamInvite.expired?(%TeamInvite{inserted_at: NaiveDateTime.add(now, -29, :day)})
+    assert NaiveDateTime.diff(now, TeamInvite.valid_since(), :day) == 30
+  end
+
   test "normalize_email/1 trims and downcases" do
     assert TeamInvite.normalize_email(" A@B.Com ") == "a@b.com"
   end

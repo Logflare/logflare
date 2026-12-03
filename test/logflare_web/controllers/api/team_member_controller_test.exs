@@ -105,6 +105,36 @@ defmodule LogflareWeb.Api.TeamMemberControllerTest do
       assert Repo.aggregate(TeamUser, :count) == 1
     end
 
+    test "lists an expired member, and a new add renews it with 201", %{
+      conn: conn,
+      owner: owner,
+      team: team
+    } do
+      inserted_at =
+        NaiveDateTime.utc_now() |> NaiveDateTime.add(-31, :day) |> NaiveDateTime.truncate(:second)
+
+      Repo.insert!(%TeamInvite{
+        team_id: team.id,
+        email: "old@example.com",
+        inserted_at: inserted_at
+      })
+
+      conn = add_access_token(conn, owner, "private")
+
+      assert %{"status" => "expired"} =
+               conn
+               |> get(~p"/api/teams/#{team.token}/members")
+               |> json_response(200)
+               |> Enum.find(&(&1["email"] == "old@example.com"))
+
+      assert %{"email" => "old@example.com", "status" => "pending"} =
+               conn
+               |> recycle()
+               |> add_access_token(owner, "private")
+               |> post(~p"/api/teams/#{team.token}/members", %{email: "old@example.com"})
+               |> json_response(201)
+    end
+
     test "rejects an invalid email", %{conn: conn, team: team} do
       assert %{"errors" => %{"email" => [_]}} =
                conn

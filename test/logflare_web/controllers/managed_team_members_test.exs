@@ -8,6 +8,7 @@ defmodule LogflareWeb.ManagedTeamMembersTest do
   alias Logflare.TeamMembers
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
+  alias LogflareWeb.Auth.OauthController
 
   @managed [managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"]
 
@@ -118,6 +119,7 @@ defmodule LogflareWeb.ManagedTeamMembersTest do
                Floki.find(doc, "#managed-owner-notice a[href='https://github.com/acme/infra']")
 
       assert [] = Floki.find(doc, "form[action='/account/edit/owner']")
+      refute html =~ "change the account owner here"
 
       conn =
         build_conn()
@@ -191,6 +193,23 @@ defmodule LogflareWeb.ManagedTeamMembersTest do
       assert get_session(conn, :current_email) == owner.email
     end
 
+    test "does not sign in a member by an unverified email while managed", %{team: team} do
+      conn = google_invite_signin(team, "Member@example.com", false)
+
+      assert redirected_to(conn, 302) == ~p"/auth/login"
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "logflare-iac manages the members"
+      refute get_session(conn, :current_email)
+      assert Repo.aggregate(TeamUser, :count) == 1
+    end
+
+    test "signs in a member by a verified email of another case while managed", %{team: team} do
+      conn = google_invite_signin(team, "Member@example.com", true)
+
+      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert get_session(conn, :current_email) == "member@example.com"
+      assert Repo.aggregate(TeamUser, :count) == 1
+    end
+
     test "adds a new member when not managed", %{conn: conn, team: team, owner: owner} do
       unlock(owner)
 
@@ -226,6 +245,23 @@ defmodule LogflareWeb.ManagedTeamMembersTest do
     conn
     |> init_test_session(%{invite_token: Auth.gen_email_token(team.id)})
     |> get("/auth/email/callback/#{Auth.gen_email_token(email)}")
+  end
+
+  defp google_invite_signin(team, email, email_verified) do
+    auth = %Ueberauth.Auth{
+      uid: "google-uid-#{System.unique_integer([:positive])}",
+      provider: :google,
+      info: %Ueberauth.Auth.Info{email: email, name: "Member"},
+      credentials: %Ueberauth.Auth.Credentials{token: "test-token"},
+      extra: %Ueberauth.Auth.Extra{raw_info: %{user: %{"email_verified" => email_verified}}}
+    }
+
+    build_conn()
+    |> Map.put(:secret_key_base, LogflareWeb.Endpoint.config(:secret_key_base))
+    |> init_test_session(%{invite_token: Auth.gen_email_token(team.id)})
+    |> assign(:flash, %{})
+    |> assign(:ueberauth_auth, auth)
+    |> OauthController.callback(%{"provider" => "google"})
   end
 
   defp unlock(owner) do

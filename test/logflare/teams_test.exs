@@ -2,6 +2,7 @@ defmodule Logflare.TeamsTest do
   @moduledoc false
   use Logflare.DataCase
 
+  alias Logflare.Repo
   alias Logflare.Teams
   alias Logflare.Teams.Team
   alias Logflare.User
@@ -12,6 +13,13 @@ defmodule Logflare.TeamsTest do
     result = Teams.list_teams() |> Enum.map(& &1.id) |> Enum.sort()
 
     assert expected == result
+  end
+
+  test "lock_team/1 locks the team row in a transaction" do
+    team = insert(:team)
+
+    assert {:ok, :ok} = Repo.transaction(fn -> Teams.lock_team(team) end)
+    assert_raise Ecto.NoResultsError, fn -> Teams.lock_team(%Team{id: -1}) end
   end
 
   test "get_team/1 fetches data correctly" do

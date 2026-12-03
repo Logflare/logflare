@@ -5,9 +5,9 @@ defmodule LogflareWeb.Api.TeamMemberController do
   alias Logflare.TeamMembers
   alias Logflare.Teams
 
-  alias LogflareWeb.OpenApi.Accepted
   alias LogflareWeb.OpenApi.Created
   alias LogflareWeb.OpenApi.List
+  alias LogflareWeb.OpenApi.NoContent
   alias LogflareWeb.OpenApi.NotFound
   alias LogflareWeb.OpenApi.One
   alias LogflareWeb.OpenApi.UnprocessableEntity
@@ -30,6 +30,7 @@ defmodule LogflareWeb.Api.TeamMemberController do
     }
   )
 
+  @spec index(Plug.Conn.t(), map()) :: Plug.Conn.t() | {:error, :not_found}
   def index(%{assigns: %{user: user}} = conn, %{"token" => token}) do
     with {:ok, team} <- Teams.fetch_team_by(token: token, user_id: user.id) do
       json(conn, TeamMembers.list_members(team))
@@ -50,6 +51,7 @@ defmodule LogflareWeb.Api.TeamMemberController do
     }
   )
 
+  @spec create(Plug.Conn.t(), map()) :: Plug.Conn.t() | {:error, :not_found | Ecto.Changeset.t()}
   def create(%{assigns: %{user: user}, body_params: body_params} = conn, %{"token" => token}) do
     with {:ok, team} <- Teams.fetch_team_by(token: token, user_id: user.id),
          {:ok, result, member} <- TeamMembers.add_member(team, body_params) do
@@ -65,12 +67,13 @@ defmodule LogflareWeb.Api.TeamMemberController do
       "Removes an active or pending member. An active member loses access at once. The account owner cannot be removed.",
     parameters: @token_param ++ [email: [in: :path, description: "Member Email", type: :string]],
     responses: %{
-      204 => Accepted.response(),
+      204 => NoContent.response(),
       404 => NotFound.response(),
       422 => UnprocessableEntity.response()
     }
   )
 
+  @spec delete(Plug.Conn.t(), map()) :: Plug.Conn.t() | {:error, :not_found | Ecto.Changeset.t()}
   def delete(%{assigns: %{user: user}} = conn, %{"token" => token, "email" => email}) do
     with {:ok, team} <- Teams.fetch_team_by(token: token, user_id: user.id),
          :ok <- TeamMembers.remove_member(team, email) do
@@ -78,6 +81,7 @@ defmodule LogflareWeb.Api.TeamMemberController do
     end
   end
 
+  @spec create_status(:created | :exists) :: 200 | 201
   defp create_status(:created), do: 201
   defp create_status(:exists), do: 200
 end

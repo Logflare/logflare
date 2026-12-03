@@ -119,10 +119,10 @@
   <%= render(LogflareWeb.UserView, "edit_bq_form.html", conn: @conn, changeset: @changeset) %>
   </fieldset>
   <%= section_header("Change Account Owner") %>
-  <p>To change the main login of your Logflare account you must change the account owner. Add another team member first and then change the account owner here.</p>
   <%= if ManagedBy.managed?(@user) do %>
   <%= managed_account_notice(%{account: @user, id: "managed-owner-notice"}) %>
   <% else %>
+  <p>To change the main login of your Logflare account you must change the account owner. Add another team member first and then change the account owner here.</p>
   <div class="form-group">
     <%= form_for @changeset, Routes.user_path(@conn, :change_owner), fn owner -> %>
     <%= select owner, :team_user_id, Enum.map(@team.team_users, &{&1.email, &1.id}), prompt: "Select a team member", class: "form-control" %>

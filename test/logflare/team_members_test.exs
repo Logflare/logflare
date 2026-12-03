@@ -2,10 +2,13 @@ defmodule Logflare.TeamMembersTest do
   use Logflare.DataCase, async: true
   use Mimic
 
+  import ExUnit.CaptureLog
+
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Repo
   alias Logflare.TeamMembers
   alias Logflare.TeamMembers.TeamInvite
+  alias Logflare.TeamUsers
   alias Logflare.TeamUsers.TeamUser
 
   setup do
@@ -36,6 +39,25 @@ defmodule Logflare.TeamMembersTest do
       Repo.insert!(%TeamInvite{team_id: team.id, email: "a@example.com"})
 
       assert [%{email: "a@example.com", status: :active}] = TeamMembers.list_members(team)
+    end
+
+    test "compares emails case-insensitively", %{team: team} do
+      insert(:team_user, team: team, email: "Ann@x.com", name: "Ann")
+      insert(:team_user, team: team, email: "ann@X.com", name: "Ann 2")
+      Repo.insert!(%TeamInvite{team_id: team.id, email: "ann@x.com"})
+
+      assert [%{email: "ann@x.com", name: "Ann", status: :active}] =
+               TeamMembers.list_members(team)
+    end
+
+    test "shows an invite older than 30 days as expired", %{team: team} do
+      Repo.insert!(%TeamInvite{team_id: team.id, email: "old@x.com", inserted_at: days_ago(31)})
+      Repo.insert!(%TeamInvite{team_id: team.id, email: "new@x.com", inserted_at: days_ago(29)})
+
+      assert [
+               %{email: "new@x.com", status: :pending},
+               %{email: "old@x.com", status: :expired}
+             ] = TeamMembers.list_members(team)
     end
   end
 
@@ -94,6 +116,70 @@ defmodule Logflare.TeamMembersTest do
       assert errors_on(changeset) == %{email: ["is the account owner"]}
     end
 
+    test "returns the active member for an email of another case", %{team: team} do
+      insert(:team_user, team: team, email: "Ann@x.com", name: "Ann")
+
+      assert {:ok, :exists, %{email: "ann@x.com", status: :active}} =
+               TeamMembers.add_member(team, %{"email" => "ann@x.com"})
+
+      assert Repo.aggregate(TeamInvite, :count) == 0
+    end
+
+    test "renews an expired invite", %{team: team} do
+      Repo.insert!(%TeamInvite{team_id: team.id, email: "old@x.com", inserted_at: days_ago(31)})
+
+      assert {:ok, :created, %{email: "old@x.com", status: :pending}} =
+               TeamMembers.add_member(team, %{"email" => "old@x.com"})
+
+      assert [%TeamInvite{} = invite] = Repo.all(TeamInvite)
+      refute TeamInvite.expired?(invite)
+    end
+
+    test "an expired invite does not hold a slot", %{team: team} do
+      for email <- ["old1@x.com", "old2@x.com"] do
+        Repo.insert!(%TeamInvite{team_id: team.id, email: email, inserted_at: days_ago(31)})
+      end
+
+      assert {:ok, :created, _} = TeamMembers.add_member(team, %{"email" => "a@example.com"})
+    end
+
+    test "takes the team row lock before it counts and inserts", %{team: team} do
+      handler_id = {__MODULE__, make_ref()}
+      pid = self()
+
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :repo, :query],
+        fn _event, _measurements, %{query: query}, _config -> send(pid, {:query, query}) end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      {:ok, :created, _} = TeamMembers.add_member(team, %{"email" => "a@example.com"})
+
+      queries = collect_queries()
+      lock_index = Enum.find_index(queries, &(&1 =~ ~r/FROM "teams".* FOR UPDATE/s))
+      insert_index = Enum.find_index(queries, &(&1 =~ ~s(INSERT INTO "team_invites")))
+
+      assert lock_index
+      assert insert_index
+      assert lock_index < insert_index
+    end
+
+    test "concurrent adds of the same email all succeed with one invite", %{team: team} do
+      results =
+        1..5
+        |> Task.async_stream(fn _n ->
+          TeamMembers.add_member(team, %{"email" => "same@x.com"})
+        end)
+        |> Enum.map(fn {:ok, result} -> result end)
+
+      assert Enum.count(results, &match?({:ok, :created, _}, &1)) == 1
+      assert Enum.count(results, &match?({:ok, :exists, _}, &1)) == 4
+      assert Repo.aggregate(TeamInvite, :count) == 1
+    end
+
     test "rejects a member over the plan limit", %{team: team} do
       insert(:team_user, team: team)
       {:ok, :created, _} = TeamMembers.add_member(team, %{"email" => "a@example.com"})
@@ -143,20 +229,64 @@ defmodule Logflare.TeamMembersTest do
   end
 
   describe "member?/2" do
-    test "matches an active member by provider uid or email", %{team: team} do
-      insert(:team_user, team: team, email: "a@example.com", provider_uid: "uid-a")
+    test "matches an active member by provider and provider uid", %{team: team} do
+      insert(:team_user,
+        team: team,
+        email: "a@example.com",
+        provider: "google",
+        provider_uid: "a"
+      )
 
-      assert TeamMembers.member?(team, %{email: "other@example.com", provider_uid: "uid-a"})
-      assert TeamMembers.member?(team, %{email: "A@example.com", provider_uid: "uid-x"})
-      refute TeamMembers.member?(team, %{email: "b@example.com", provider_uid: "uid-b"})
-      refute TeamMembers.member?(insert(:team), %{email: "a@example.com", provider_uid: "uid-a"})
+      assert TeamMembers.member?(team, google("other@example.com", "a"))
+      refute TeamMembers.member?(team, google("b@example.com", "b"))
+      refute TeamMembers.member?(insert(:team), google("a@example.com", "a"))
       refute TeamMembers.member?(team, %{email: "a@example.com"})
+    end
+
+    test "does not match a provider uid of another provider", %{team: team} do
+      insert(:team_user,
+        team: team,
+        email: "a@example.com",
+        provider: "google",
+        provider_uid: "a"
+      )
+
+      refute TeamMembers.member?(team, %{
+               email: "other@example.com",
+               provider: "github",
+               provider_uid: "a",
+               email_verified: true
+             })
+    end
+
+    test "matches an email of any case only when the provider verified it", %{team: team} do
+      insert(:team_user,
+        team: team,
+        email: "a@example.com",
+        provider: "google",
+        provider_uid: "a"
+      )
+
+      assert TeamMembers.member?(
+               team,
+               Map.put(google("A@example.com", "x"), :email_verified, true)
+             )
+
+      refute TeamMembers.member?(
+               team,
+               Map.put(google("a@example.com", "x"), :email_verified, false)
+             )
+
+      refute TeamMembers.member?(team, google("a@example.com", "x"))
     end
 
     test "ignores a pending member", %{team: team} do
       {:ok, :created, _} = TeamMembers.add_member(team, %{"email" => "a@example.com"})
 
-      refute TeamMembers.member?(team, %{email: "a@example.com", provider_uid: "uid-a"})
+      refute TeamMembers.member?(
+               team,
+               Map.put(google("a@example.com", "a"), :email_verified, true)
+             )
     end
   end
 
@@ -191,6 +321,63 @@ defmodule Logflare.TeamMembersTest do
       assert [%{status: :pending}] = TeamMembers.list_members(team)
     end
 
+    test "does not claim an expired invite", %{team: team} do
+      Repo.insert!(%TeamInvite{
+        team_id: team.id,
+        email: "a@example.com",
+        inserted_at: days_ago(31)
+      })
+
+      assert [] = TeamMembers.claim_invites(auth_params("a@example.com", true))
+      refute Repo.get_by(TeamUser, team_id: team.id)
+    end
+
+    test "updates an active member of another email case and removes the invite", %{
+      team: team
+    } do
+      team_user =
+        insert(:team_user,
+          team: team,
+          email: "A@example.com",
+          provider: "github",
+          provider_uid: "g"
+        )
+
+      Repo.insert!(%TeamInvite{team_id: team.id, email: "a@example.com"})
+
+      assert [%TeamUser{id: id}] = TeamMembers.claim_invites(auth_params("a@example.com", true))
+      assert id == team_user.id
+      assert Repo.aggregate(TeamUser, :count) == 1
+      assert Repo.aggregate(TeamInvite, :count) == 0
+    end
+
+    test "a claim does not fail for the slot that its invite holds", %{team: team} do
+      {:ok, :created, _} = TeamMembers.add_member(team, %{"email" => "a@example.com"})
+      insert(:team_user, team: team)
+
+      assert {:error, :limit_reached} =
+               TeamUsers.insert_or_update_team_user(team, google("link@example.com", "link"))
+
+      assert [%TeamUser{email: "a@example.com"}] =
+               TeamMembers.claim_invites(auth_params("a@example.com", true))
+    end
+
+    test "logs a failed claim", %{team: team} do
+      {:ok, :created, _} = TeamMembers.add_member(team, %{"email" => "a@example.com"})
+      insert(:team_user, team: team)
+      insert(:team_user, team: team)
+
+      log =
+        capture_log(fn ->
+          assert [] = TeamMembers.claim_invites(auth_params("a@example.com", true))
+        end)
+
+      assert log =~ "pending team member claim failed"
+
+      assert [%{status: :pending}] =
+               Enum.filter(TeamMembers.list_members(team), &(&1.email == "a@example.com"))
+    end
+
     test "drops the invite when the email now owns the team", %{team: team} do
       Repo.insert!(%TeamInvite{team_id: team.id, email: "a@example.com"})
       Repo.update!(Ecto.Changeset.change(team.user, email: "a@example.com"))
@@ -198,6 +385,22 @@ defmodule Logflare.TeamMembersTest do
       assert [] = TeamMembers.claim_invites(auth_params("a@example.com", true))
       assert Repo.aggregate(TeamInvite, :count) == 0
       assert Repo.aggregate(TeamUser, :count) == 0
+    end
+  end
+
+  defp google(email, provider_uid) do
+    %{email: email, provider: "google", provider_uid: provider_uid}
+  end
+
+  defp days_ago(days) do
+    NaiveDateTime.utc_now() |> NaiveDateTime.add(-days, :day) |> NaiveDateTime.truncate(:second)
+  end
+
+  defp collect_queries(acc \\ []) do
+    receive do
+      {:query, query} -> collect_queries([query | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 

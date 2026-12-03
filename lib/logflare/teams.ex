@@ -58,6 +58,18 @@ defmodule Logflare.Teams do
     end
   end
 
+  @doc """
+  Locks the team row until the end of the current transaction. Member changes take this lock,
+  so a count and an insert of members cannot interleave.
+  """
+  @spec lock_team(Team.t()) :: :ok
+  def lock_team(%Team{id: team_id}) do
+    from(t in Team, where: t.id == ^team_id, lock: "FOR UPDATE", select: t.id)
+    |> Repo.one!()
+
+    :ok
+  end
+
   @doc "Preloads the `:user` assoc"
   @spec preload_user(nil | Team.t()) :: Team.t() | nil
   def preload_user(team), do: Repo.preload(team, :user)
