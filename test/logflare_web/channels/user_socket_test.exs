@@ -57,6 +57,16 @@ defmodule LogflareWeb.UserSocketTest do
       assert {:error, %{reason: "Not authorized!"}} =
                subscribe_and_join(socket, SourceChannel, "source:#{victim_source.token}")
     end
+
+    test "a signed public token is refused for a token that is not a UUID" do
+      source =
+        insert(:source, user: insert(:user), public_token: Logflare.TestUtils.random_string())
+
+      socket = connect_public_socket(source)
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:not-a-uuid")
+    end
   end
 
   describe "SourceChannel user token authorization" do
@@ -161,5 +171,15 @@ defmodule LogflareWeb.UserSocketTest do
                "token" => "undefined",
                "public_token" => "undefined"
              })
+  end
+
+  defp connect_public_socket(source) do
+    {:ok, socket} =
+      Phoenix.ChannelTest.connect(UserSocket, %{
+        "token" => "undefined",
+        "public_token" => Auth.gen_public_source_token(source.public_token)
+      })
+
+    socket
   end
 end
