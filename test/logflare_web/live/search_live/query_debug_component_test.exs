@@ -12,15 +12,7 @@ defmodule LogflareWeb.Search.QueryDebugComponentTest do
         {"modal_debug_log_aggregates_link", 303}
       ] do
     test "#{modal_id} renders the matching search operation" do
-      html =
-        render_component(QueryDebugComponent,
-          id: unquote(modal_id),
-          user: %{admin: false},
-          team: nil,
-          search_op_error: search_op(101),
-          search_op_log_events: search_op(202),
-          search_op_log_aggregates: search_op(303)
-        )
+      html = render_debug(unquote(modal_id))
 
       assert [rows] = Regex.run(~r/Total rows: <span[^>]*>(\d+)</, html, capture: :all_but_first)
       assert rows == Integer.to_string(unquote(total_rows))
@@ -28,18 +20,21 @@ defmodule LogflareWeb.Search.QueryDebugComponentTest do
   end
 
   test "an unknown id renders no search operation" do
-    html =
-      render_component(QueryDebugComponent,
-        id: "modal_debug_unknown_link",
-        user: %{admin: false},
-        team: nil,
-        search_op_error: search_op(101),
-        search_op_log_events: search_op(202),
-        search_op_log_aggregates: search_op(303)
-      )
+    html = render_debug("modal_debug_unknown_link")
 
     assert html =~ ~s|id="search-query-debug"|
     refute html =~ "Total rows"
+  end
+
+  defp render_debug(modal_id) do
+    render_component(QueryDebugComponent,
+      id: modal_id,
+      user: %{admin: false},
+      team: nil,
+      search_op_error: search_op(101),
+      search_op_log_events: search_op(202),
+      search_op_log_aggregates: search_op(303)
+    )
   end
 
   defp search_op(total_rows) do
