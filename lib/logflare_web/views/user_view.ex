@@ -3,4 +3,5 @@ defmodule LogflareWeb.UserView do
   use LogflareWeb, :view
 
   alias Logflare.ManagedBy
+  alias LogflareWeb.ManagedByHelpers
 end

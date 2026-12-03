@@ -9,7 +9,7 @@ defmodule LogflareWeb.UserController do
   plug LogflareWeb.Plugs.AuthMustBeOwner
 
   plug :refuse_managed_settings when action in [:update]
-  plug :refuse_managed_account when action in [:delete]
+  plug :refuse_managed_account when action in [:delete, :change_owner]
 
   alias Logflare.Billing.Stripe
   alias Logflare.Google.BigQuery.GCPConfig

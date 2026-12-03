@@ -52,7 +52,7 @@ While the account is managed, the web UI:
 - cannot create sources, endpoints or alerts,
 - cannot change these account settings or the team name,
 - cannot delete the account,
-- cannot invite or remove team members. Manage them with the [team members API](./team-members.md).
+- cannot invite or remove team members or change the account owner. Manage the members with the [team members API](./team-members.md).
 
 Existing resources keep their own lock. Access tokens and billing stay editable. A member can still leave the team.
 

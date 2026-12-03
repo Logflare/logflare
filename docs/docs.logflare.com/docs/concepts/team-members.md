@@ -29,4 +29,4 @@ The request returns `201` for a new member. It returns `200` with the member whe
 
 ## Managed accounts
 
-While the account has `managed_by` set (see [Managed Resources](./managed-resources.md)), the web UI cannot invite or remove members, and an invite link cannot add a new member. The API still works.
+While the account has `managed_by` set (see [Managed Resources](./managed-resources.md)), the web UI cannot invite or remove members or change the account owner, and an invite link cannot add a new member. The API still works.

@@ -99,8 +99,8 @@
 <%= section_header("Team Members") %>
 <%= render(LogflareWeb.SharedView, "team_members.html", assigns) %>
 <%= section_header("Invite Team Members") %>
-<%= if Logflare.ManagedBy.managed?(@user) do %>
-<div class="alert alert-info" role="alert" id="managed-team-members-notice"><i class="fas fa-lock"></i> <%= LogflareWeb.ManagedByHelpers.team_members_notice(@user) %></div>
+<%= if ManagedBy.managed?(@user) do %>
+<div class="alert alert-info" role="alert" id="managed-team-members-notice"><i class="fas fa-lock"></i> <%= ManagedByHelpers.team_members_notice(@user) %></div>
 <% else %>
 <div class="form-group">
   <p>Team members can delete and edit sources. They cannot edit account settings or manage team members. Use this link to invite team members. This link will expire 24 hours from now.</p>
@@ -120,11 +120,15 @@
   </fieldset>
   <%= section_header("Change Account Owner") %>
   <p>To change the main login of your Logflare account you must change the account owner. Add another team member first and then change the account owner here.</p>
+  <%= if ManagedBy.managed?(@user) do %>
+  <%= managed_account_notice(%{account: @user, id: "managed-owner-notice"}) %>
+  <% else %>
   <div class="form-group">
     <%= form_for @changeset, Routes.user_path(@conn, :change_owner), fn owner -> %>
     <%= select owner, :team_user_id, Enum.map(@team.team_users, &{&1.email, &1.id}), prompt: "Select a team member", class: "form-control" %>
   </div>
   <%= submit "Change owner", class: "btn btn-danger form-button" %>
+  <% end %>
   <% end %>
 
   <%= unless ManagedBy.managed?(@user) do %>
