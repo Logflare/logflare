@@ -141,10 +141,9 @@ defmodule LogflareWeb.BackendsLive do
   def handle_event("save_rule", %{"rule" => params}, socket) do
     %{assigns: %{user: user}} = socket
 
-    source = params["source_id"] && Sources.get_by_user_access(user, params["source_id"])
+    source = params["source_id"] && Sources.get_by(id: params["source_id"], user_id: user.id)
 
-    backend =
-      params["backend_id"] && Backends.get_backend_by_user_access(user, params["backend_id"])
+    backend = params["backend_id"] && current_team_backend(user, params["backend_id"])
 
     cond do
       source == nil ->
@@ -243,7 +242,7 @@ defmodule LogflareWeb.BackendsLive do
 
   def handle_event("delete", %{"backend_id" => id}, socket) do
     Logger.debug("Removing backend id: #{id}")
-    backend = Backends.get_backend_by_user_access(socket.assigns.user, id)
+    backend = current_team_backend(socket.assigns.user, id)
 
     if backend == nil do
       {:noreply, put_flash(socket, :error, "You do not have access to that backend.")}
@@ -275,7 +274,7 @@ defmodule LogflareWeb.BackendsLive do
     if backend == nil or backend.user_id != user.id do
       {:noreply, put_flash(socket, :error, "You do not have access to this backend.")}
     else
-      case Logflare.Alerting.get_alert_query_by_user_access(user, alert_id) do
+      case Logflare.Alerting.get_alert_query_by(id: alert_id, user_id: user.id) do
         nil ->
           {:noreply, put_flash(socket, :error, "You do not have access to that alert.")}
 
@@ -359,7 +358,7 @@ defmodule LogflareWeb.BackendsLive do
   defp do_remove_alert(%{assigns: %{user: user, backend: backend}} = socket, alert_id) do
     socket =
       with %AlertQuery{} = alert_query <-
-             Logflare.Alerting.get_alert_query_by_user_access(user, alert_id),
+             Logflare.Alerting.get_alert_query_by(id: alert_id, user_id: user.id),
            :ok <- Backends.remove_alert_query(backend, alert_query, guard_managed: true) do
         socket
         |> refresh_backend(backend.id)
@@ -377,6 +376,14 @@ defmodule LogflareWeb.BackendsLive do
       end
 
     {:noreply, socket}
+  end
+
+  @spec current_team_backend(Logflare.User.t(), integer() | String.t()) :: Backend.t() | nil
+  defp current_team_backend(user, id) do
+    case Backends.fetch_backend_by(id: id, user_id: user.id) do
+      {:ok, backend} -> backend
+      {:error, :not_found} -> nil
+    end
   end
 
   defp assign_backend_types(socket) do

@@ -48,6 +48,44 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
     assert Rules.get_rule(rule.id)
   end
 
+  describe "team member access" do
+    setup %{conn: conn} do
+      team = insert(:team)
+      team_source = insert(:source, user: team.user, name: "team-source")
+      member = insert(:team_user, team: team)
+
+      owner_invited_team = insert(:team)
+      insert(:team_user, team: owner_invited_team, email: team.user.email)
+      invited_source = insert(:source, user: owner_invited_team.user)
+
+      conn = Plug.Test.init_test_session(conn, %{current_email: member.email})
+
+      [conn: conn, team: team, team_source: team_source, invited_source: invited_source]
+    end
+
+    test "can open a team source's rules page", %{
+      conn: conn,
+      team: team,
+      team_source: team_source
+    } do
+      {:ok, _view, html} = live(conn, ~p"/sources/#{team_source.id}/rules?t=#{team.id}")
+
+      assert html =~ "team-source"
+    end
+
+    test "cannot mount the rules page for a source only the team owner can access", %{
+      conn: conn,
+      team: team,
+      team_source: team_source,
+      invited_source: invited_source
+    } do
+      conn = get(conn, ~p"/sources/#{team_source.id}/rules?t=#{team.id}")
+      conn = %{conn | request_path: ~p"/sources/#{invited_source.id}/rules"}
+
+      assert {%{status: 404}, _call} = catch_exit(live(conn))
+    end
+  end
+
   describe "Authenticated User" do
     setup %{conn: conn} do
       user = insert(:user)

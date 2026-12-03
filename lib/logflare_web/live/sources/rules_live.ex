@@ -25,7 +25,8 @@ defmodule LogflareWeb.Sources.RulesLive do
     source = Sources.get_by_and_preload(id: source_id) |> Sources.preload_rules()
 
     if source == nil or
-         (not user.admin and Sources.get_by_user_access(user, source.id) == nil) do
+         (not user.admin and
+            Sources.get_by_user_access(socket.assigns[:team_user] || user, source.id) == nil) do
       raise LogflareWeb.ErrorsLive.InvalidResourceError
     end
 
