@@ -8,6 +8,24 @@ defmodule LogflareWeb.SearchLive.FormComponentsTest do
   alias LogflareWeb.SearchLive.AiAssist
   alias LogflareWeb.SearchLive.FormComponents
 
+  describe "create_menu/1" do
+    test "hides endpoint and alert items while the account is managed" do
+      html =
+        render_component(&FormComponents.create_menu/1, user: %User{managed_by: "logflare-iac"})
+
+      refute html =~ "Endpoint"
+      refute html =~ "Alert"
+      assert html =~ "Query"
+    end
+
+    test "shows endpoint and alert items when the account is not managed" do
+      html = render_component(&FormComponents.create_menu/1, user: %User{})
+
+      assert html =~ "Endpoint"
+      assert html =~ "Alert"
+    end
+  end
+
   describe "search_controls/1" do
     test "shows the platform shortcut when AI assist is enabled" do
       for {macintosh?, shortcut} <- [{true, "⌘ Enter"}, {false, "Ctrl+Enter"}] do

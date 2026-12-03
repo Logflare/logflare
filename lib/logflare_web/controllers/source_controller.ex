@@ -24,6 +24,8 @@ defmodule LogflareWeb.SourceController do
 
   @lql_dialect :routing
 
+  plug :refuse_managed_account when action in [:new, :create]
+
   plug :drop_managed_by_param when action in [:create, :update]
 
   plug :refuse_managed_source
@@ -502,6 +504,20 @@ defmodule LogflareWeb.SourceController do
   end
 
   defp drop_managed_by_param(conn, _opts), do: conn
+
+  @spec refuse_managed_account(Plug.Conn.t(), term()) :: Plug.Conn.t()
+  defp refuse_managed_account(%{assigns: %{user: user}} = conn, _opts) do
+    case ManagedBy.check_account_unmanaged(user) do
+      :ok ->
+        conn
+
+      {:error, {:managed_account, lock}} ->
+        conn
+        |> put_flash(:error, ManagedByHelpers.account_notice(lock))
+        |> redirect(to: ~p"/dashboard")
+        |> halt()
+    end
+  end
 
   @spec refuse_managed_source(Plug.Conn.t(), term()) :: Plug.Conn.t()
   defp refuse_managed_source(%{assigns: %{source: source}} = conn, _opts) do

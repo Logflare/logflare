@@ -12,9 +12,10 @@
     With Alerts, you can set up complex queries to notify you of specific events or criteria.
   </p>
 
+  <.managed_account_notice account={@user} />
   <div class="tw-flex tw-gap-4 tw-items-center">
     <a href="https://docs.logflare.app/alerts" target="_blank">Documentation</a>
-    <.team_link patch={~p"/alerts/new"} team={@team}>
+    <.team_link :if={not Logflare.ManagedBy.managed?(@user)} patch={~p"/alerts/new"} team={@team}>
       <.button variant="primary">
         New alert
       </.button>

@@ -1306,4 +1306,74 @@ defmodule LogflareWeb.AlertsLiveTest do
       refute has_element?(view, "#managed-unlock")
     end
   end
+
+  describe "managed account" do
+    @account_notice "This account is managed by logflare-iac."
+
+    setup %{user: user} do
+      [user: Logflare.Repo.update!(Ecto.Changeset.change(user, managed_by: "logflare-iac"))]
+    end
+
+    test "index hides New alert and shows the notice", %{conn: conn} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts")
+
+      assert has_element?(view, "#managed-account-notice", @account_notice)
+      refute has_element?(view, "button", "New alert")
+    end
+
+    test "the new page is refused with the notice", %{conn: conn, team: team} do
+      assert {:error, {:live_redirect, %{to: to, flash: flash}}} =
+               live(conn, ~p"/alerts/new?t=#{team.id}")
+
+      assert to =~ "/alerts"
+      assert Phoenix.HTML.safe_to_string(flash["error"]) =~ @account_notice
+    end
+
+    test "a page loaded before the lock cannot create", %{conn: conn, user: user} do
+      user = Logflare.Repo.update!(Ecto.Changeset.change(user, managed_by: nil))
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/new")
+
+      Logflare.Repo.update!(Ecto.Changeset.change(user, managed_by: "logflare-iac"))
+
+      assert view
+             |> element("form#alert")
+             |> render_submit(%{
+               alert: %{
+                 name: "stale alert",
+                 query: "select current_timestamp() as my_time",
+                 cron: "0 0 * * * *",
+                 language: "bq_sql"
+               }
+             }) =~ @account_notice
+
+      refute Logflare.Repo.get_by(Logflare.Alerting.AlertQuery, name: "stale alert")
+    end
+
+    test "an existing unmanaged alert stays editable", %{conn: conn, user: user} do
+      alert = insert(:alert, user_id: user.id)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}/edit")
+
+      view
+      |> element("form#alert")
+      |> render_submit(%{alert: %{name: "still editable"}})
+
+      assert Alerting.get_alert_query!(alert.id).name == "still editable"
+    end
+
+    test "after unlock the account can create", %{conn: conn, user: user} do
+      {:ok, _user} = Logflare.ManagedBy.unlock(user)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/new")
+
+      assert view
+             |> element("form#alert")
+             |> render_submit(%{
+               alert: %{
+                 name: "unlocked alert",
+                 query: "select current_timestamp() as my_time",
+                 cron: "0 0 * * * *",
+                 language: "bq_sql"
+               }
+             }) =~ "Successfully created alert"
+    end
+  end
 end

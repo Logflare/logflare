@@ -8,30 +8,24 @@ defmodule LogflareWeb.UserController do
 
   plug LogflareWeb.Plugs.AuthMustBeOwner
 
-  alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  plug :refuse_managed_settings when action in [:update]
+  plug :refuse_managed_account when action in [:delete]
+
+  alias Logflare.Billing
+  alias Logflare.Billing.Plan
   alias Logflare.Billing.Stripe
   alias Logflare.Google.BigQuery.GCPConfig
-  alias Logflare.Sources.Source.Supervisor
+  alias Logflare.ManagedBy
   alias Logflare.TeamUsers
   alias Logflare.User
   alias Logflare.Users
-  alias LogflareWeb.OpenApi.NoContent
+  alias LogflareWeb.ManagedByHelpers
+  alias LogflareWeb.OpenApi.Accepted
   alias LogflareWeb.OpenApi.One
   alias LogflareWeb.OpenApi.Unauthorized
   alias LogflareWeb.OpenApi.UnprocessableEntity
   alias LogflareWeb.OpenApiSchemas.AccountParams
   alias LogflareWeb.OpenApiSchemas.User, as: UserSchema
-
-  @bq_fields ~w(
-    bigquery_project_id
-    bigquery_dataset_location
-    bigquery_dataset_id
-    bigquery_reservation_alerts
-    bigquery_reservation_search
-    bigquery_processed_bytes_limit
-    bigquery_enable_managed_service_accounts
-    bigquery_additional_projects
-  )a
 
   action_fallback(LogflareWeb.Api.FallbackController)
 
@@ -57,8 +51,8 @@ defmodule LogflareWeb.UserController do
     """,
     request_body: AccountParams.params(),
     responses: %{
-      200 => One.response(UserSchema),
-      204 => NoContent.response(),
+      200 => Accepted.response(UserSchema),
+      204 => Accepted.response(),
       401 => Unauthorized.response(),
       422 => UnprocessableEntity.response()
     }
@@ -67,31 +61,31 @@ defmodule LogflareWeb.UserController do
   operation(:new_api_key, false)
   operation(:edit, false)
   operation(:update, false)
+  operation(:unlock, false)
   operation(:change_owner, false)
   operation(:delete, false)
 
-  @spec api_show(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def api_show(%{assigns: %{user: %User{id: id}}} = conn, _params) do
-    json(conn, Users.get_api_view(id))
+    json(conn, Users.get(id))
   end
 
-  @spec api_update(Plug.Conn.t(), map()) :: Plug.Conn.t() | {:error, Ecto.Changeset.t()}
   def api_update(%{body_params: params} = conn, _params) do
-    case unknown_fields(params) do
-      errors when map_size(errors) == 0 ->
+    case Map.keys(params) -- api_fields() do
+      [] ->
         update_account_by_api(conn, params)
 
-      errors ->
+      unknown ->
         conn
         |> put_status(422)
-        |> json(%{errors: errors})
+        |> json(%{errors: Map.new(unknown, &{&1, ["is not allowed"]})})
     end
   end
 
   @spec update_account_by_api(Plug.Conn.t(), map()) ::
           Plug.Conn.t() | {:error, Ecto.Changeset.t()}
   defp update_account_by_api(%{assigns: %{user: user}} = conn, params) do
-    with {:ok, _updated} <- Users.update_account_by_api(user, params) do
+    with :ok <- check_bigquery_plan(user, params),
+         {:ok, _updated} <- Users.update_account_by_api(user, params) do
       Logger.info("user audit: user account updated through the API",
         action: "user.api_update",
         user_id: user.id,
@@ -101,40 +95,34 @@ defmodule LogflareWeb.UserController do
 
       case conn.method do
         "PATCH" -> send_resp(conn, 204, "")
-        "PUT" -> json(conn, Users.get_api_view(user.id))
+        "PUT" -> json(conn, Users.get(user.id))
       end
     end
   end
 
-  @spec unknown_fields(map()) :: map()
-  defp unknown_fields(params) do
-    params
-    |> Map.keys()
-    |> Kernel.--(api_fields())
-    |> Map.new(&{&1, ["is not allowed"]})
-    |> put_unknown_team_fields(params)
+  @spec api_fields() :: [String.t()]
+  defp api_fields do
+    Enum.map(User.account_settings_fields() ++ [:managed_by, :managed_by_url], &Atom.to_string/1)
   end
 
-  @spec put_unknown_team_fields(map(), map()) :: map()
-  defp put_unknown_team_fields(errors, %{"team" => team_params}) when is_map(team_params) do
-    case Map.keys(team_params) -- ["name"] do
-      [] -> errors
-      unknown -> Map.put(errors, "team", Map.new(unknown, &{&1, ["is not allowed"]}))
+  @spec check_bigquery_plan(User.t(), map()) :: :ok | {:error, Ecto.Changeset.t()}
+  defp check_bigquery_plan(%User{bigquery_project_id: current} = user, %{
+         "bigquery_project_id" => project_id
+       })
+       when is_binary(project_id) and project_id != current do
+    case Billing.get_plan_by_user(user) do
+      %Plan{name: "Free"} ->
+        {:error,
+         user
+         |> Ecto.Changeset.change()
+         |> Ecto.Changeset.add_error(:bigquery_project_id, "requires a paid plan")}
+
+      _plan ->
+        :ok
     end
   end
 
-  defp put_unknown_team_fields(errors, %{"team" => _team_params}),
-    do: Map.put(errors, "team", ["must be an object"])
-
-  defp put_unknown_team_fields(errors, _params), do: errors
-
-  @spec api_fields() :: [String.t()]
-  defp api_fields do
-    Enum.map(
-      User.account_settings_fields() ++ [:managed_by, :managed_by_url, :team],
-      &Atom.to_string/1
-    )
-  end
+  defp check_bigquery_plan(_user, _params), do: :ok
 
   def edit(%{assigns: %{user: user}} = conn, _params) do
     changeset = User.user_allowed_changeset(user, %{})
@@ -169,36 +157,14 @@ defmodule LogflareWeb.UserController do
   end
 
   def update(%{assigns: %{user: user}} = conn, %{"user" => params}) do
-    case Users.update_user_allowed(user, params) do
-      {:ok, updated_user} ->
+    case Users.update_account(user, params) do
+      {:ok, _updated_user} ->
         Logger.info("user audit: user account updated",
           action: "user.update",
           user_id: user.id,
           user_email: user.email,
           params: inspect(params)
         )
-
-        bq_changes = bq_field_changes(user, updated_user)
-
-        if bq_changes != %{} do
-          Logger.info("user audit: BigQuery backend settings changed",
-            action: "user.bq_settings_updated",
-            user_id: user.id,
-            user_email: user.email,
-            changes: inspect(bq_changes)
-          )
-        end
-
-        if updated_user.bigquery_project_id != user.bigquery_project_id,
-          do: Supervisor.reset_all_user_sources(user)
-
-        iam_projects_changed =
-          updated_user.bigquery_additional_projects != user.bigquery_additional_projects
-
-        if updated_user.bigquery_enable_managed_service_accounts or iam_projects_changed do
-          # update iam policy for primary and additional projects
-          BigQueryAdaptor.update_iam_policy(updated_user)
-        end
 
         conn
         |> put_flash(:info, "Account updated!")
@@ -434,16 +400,54 @@ defmodule LogflareWeb.UserController do
     end
   end
 
-  defp bq_field_changes(old_user, new_user) do
-    Enum.reduce(@bq_fields, %{}, fn field, acc ->
-      old_val = Map.get(old_user, field)
-      new_val = Map.get(new_user, field)
+  def unlock(%{assigns: %{user: user}} = conn, _params) do
+    case ManagedBy.unlock(user) do
+      {:ok, _user} ->
+        Logger.info("user audit: account unlocked",
+          action: "user.unlock",
+          user_id: user.id,
+          user_email: user.email
+        )
 
-      if old_val != new_val do
-        Map.put(acc, field, %{from: old_val, to: new_val})
-      else
-        acc
-      end
-    end)
+        conn
+        |> put_flash(:info, "Account unlocked. You can change it here now.")
+        |> redirect(to: ~p"/account/edit")
+
+      {:error, _changeset} ->
+        conn
+        |> put_flash(:error, "Could not unlock the account.")
+        |> redirect(to: ~p"/account/edit")
+    end
+  end
+
+  @spec refuse_managed_settings(Plug.Conn.t(), term()) :: Plug.Conn.t()
+  defp refuse_managed_settings(
+         %{assigns: %{user: user}, params: %{"user" => params}} = conn,
+         _opts
+       )
+       when is_map(params) do
+    user
+    |> ManagedBy.check_account_settings(params)
+    |> refuse_when_managed(conn)
+  end
+
+  defp refuse_managed_settings(conn, _opts), do: conn
+
+  @spec refuse_managed_account(Plug.Conn.t(), term()) :: Plug.Conn.t()
+  defp refuse_managed_account(%{assigns: %{user: user}} = conn, _opts) do
+    user
+    |> ManagedBy.check_account_unmanaged()
+    |> refuse_when_managed(conn)
+  end
+
+  @spec refuse_when_managed(:ok | {:error, {:managed_account, ManagedBy.lock()}}, Plug.Conn.t()) ::
+          Plug.Conn.t()
+  defp refuse_when_managed(:ok, conn), do: conn
+
+  defp refuse_when_managed({:error, {:managed_account, lock}}, conn) do
+    conn
+    |> put_flash(:error, ManagedByHelpers.account_notice(lock))
+    |> redirect(to: ~p"/account/edit")
+    |> halt()
   end
 end

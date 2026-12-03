@@ -37,6 +37,27 @@ defmodule LogflareWeb.ManagedByHelpers do
   end
 
   @doc """
+  Returns the UI notice for a managed account. It names the tool, and links to
+  `managed_by_url` when it is set.
+
+      iex> %{managed_by: "logflare-iac", managed_by_url: nil}
+      ...> |> LogflareWeb.ManagedByHelpers.account_notice()
+      ...> |> Phoenix.HTML.safe_to_string()
+      "This account is managed by logflare-iac. Create sources, endpoints and alerts and change the account settings in code, not here."
+  """
+  @spec account_notice(ManagedBy.lock()) :: Phoenix.HTML.safe()
+  def account_notice(%{managed_by: managed_by} = lock) when is_binary(managed_by) do
+    notice_html(
+      [
+        "This account is managed by ",
+        managed_by,
+        ". Create sources, endpoints and alerts and change the account settings in code"
+      ],
+      lock
+    )
+  end
+
+  @doc """
   Returns the confirm text of the Unlock button.
 
       iex> LogflareWeb.ManagedByHelpers.unlock_confirm(%{managed_by: "logflare-iac"})
@@ -45,6 +66,17 @@ defmodule LogflareWeb.ManagedByHelpers do
   @spec unlock_confirm(ManagedBy.lock()) :: String.t()
   def unlock_confirm(%{managed_by: managed_by}) when is_binary(managed_by) do
     "Unlock this resource? The web UI can then edit it. If #{managed_by} still manages it, its next apply locks the resource again and replaces your changes."
+  end
+
+  @doc """
+  Returns the confirm text of the Unlock button of the account.
+
+      iex> LogflareWeb.ManagedByHelpers.account_unlock_confirm(%{managed_by: "logflare-iac"})
+      "Unlock this account? The web UI can then create sources, endpoints and alerts and change the account settings. If logflare-iac still manages the account, its next apply locks it again."
+  """
+  @spec account_unlock_confirm(ManagedBy.lock()) :: String.t()
+  def account_unlock_confirm(%{managed_by: managed_by}) when is_binary(managed_by) do
+    "Unlock this account? The web UI can then create sources, endpoints and alerts and change the account settings. If #{managed_by} still manages the account, its next apply locks it again."
   end
 
   @doc """
