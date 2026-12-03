@@ -140,6 +140,8 @@ defmodule Logflare.User do
     :system_monitoring
   ]
 
+  @personal_fields [:phone, :company]
+
   @account_settings_fields [
     :name,
     :email_preferred,
@@ -200,7 +202,8 @@ defmodule Logflare.User do
   end
 
   @doc """
-  Returns `true` when the web UI params change an account setting or the team name.
+  Returns `true` when the web UI params change any field other than `phone` and `company`,
+  or the team name.
 
   The user must have its team preloaded.
   """
@@ -209,7 +212,7 @@ defmodule Logflare.User do
     changeset =
       user
       |> hide_bigquery_defaults()
-      |> cast(params, @account_settings_fields)
+      |> cast(params, @user_allowed_fields -- @personal_fields)
 
     changeset.changes != %{} or changeset.errors != [] or changes_team_name?(user.team, params)
   end

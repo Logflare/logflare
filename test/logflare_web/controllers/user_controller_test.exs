@@ -418,7 +418,10 @@ defmodule LogflareWeb.UserControllerTest do
       for params <- [
             %{"name" => "Changed", "phone" => "2"},
             %{"system_monitoring" => "true"},
-            %{"bigquery_dataset_location" => "EU"}
+            %{"bigquery_dataset_location" => "EU"},
+            %{"email" => "attacker@example.com"},
+            %{"provider" => "github", "provider_uid" => "999"},
+            %{"partner_upgraded" => "true"}
           ] do
         conn =
           conn |> recycle() |> login_user(user) |> put(~p"/account/edit", %{"user" => params})
@@ -430,7 +433,11 @@ defmodule LogflareWeb.UserControllerTest do
                |> Phoenix.HTML.safe_to_string() =~ "This account is managed by logflare-iac."
       end
 
-      assert %{name: "Acme", phone: "1", system_monitoring: false} = Users.get(user.id)
+      assert %{name: "Acme", phone: "1", system_monitoring: false, partner_upgraded: false} =
+               stored = Users.get(user.id)
+
+      assert stored.email == user.email
+      assert stored.provider_uid == user.provider_uid
     end
 
     test "a page loaded before the lock cannot save a setting", %{conn: conn, user: user} do
