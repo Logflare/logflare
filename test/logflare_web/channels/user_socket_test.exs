@@ -60,9 +60,9 @@ defmodule LogflareWeb.UserSocketTest do
   end
 
   describe "SourceChannel user token authorization" do
-    setup do
+    setup context do
       user = insert(:user)
-      source = insert(:source, user: user)
+      source = insert(:source, Keyword.merge([user: user], Map.get(context, :source_attrs, [])))
 
       {:ok, socket} =
         Phoenix.ChannelTest.connect(UserSocket, %{
@@ -97,8 +97,10 @@ defmodule LogflareWeb.UserSocketTest do
       assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
     end
 
+    @tag source_attrs: [token: "c0ffee00-abcd-4ef0-9abc-def012345678"]
     test "a user's own source token in uppercase is refused", %{socket: socket, source: source} do
       token = source.token |> to_string() |> String.upcase()
+      refute token == to_string(source.token)
 
       assert {:error, %{reason: "Not authorized!"}} =
                subscribe_and_join(socket, SourceChannel, "source:#{token}")
