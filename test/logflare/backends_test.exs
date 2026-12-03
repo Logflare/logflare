@@ -1994,6 +1994,25 @@ defmodule Logflare.BackendsTest do
       assert id == record["id"]
     end
 
+    test "dispatch_from_spool/3 counts no inserts, the producer counted them when it spooled them",
+         %{source: source} do
+      enable_schema_validation(source, %{"service" => :string})
+      on_exit(fn -> RejectedLogEvents.delete_by_source(source) end)
+
+      records =
+        for service <- [%{"a" => 1}, "router"] do
+          %{
+            "id" => Ecto.UUID.generate(),
+            "body" => %{"service" => service, "timestamp" => System.system_time(:microsecond)},
+            "event_type" => "log",
+            "ingested_at" => DateTime.to_iso8601(DateTime.utc_now())
+          }
+        end
+
+      assert {:ok, 2} = Backends.dispatch_from_spool(records, source)
+      assert {:ok, 0} = Counters.get_inserts(source.token)
+    end
+
     defp enable_schema_validation(source, schema_flat_map) do
       config = Application.get_env(:logflare, BigQuerySchemaChange, [])
       Application.put_env(:logflare, BigQuerySchemaChange, Keyword.put(config, :enabled, true))
@@ -3369,6 +3388,16 @@ defmodule Logflare.BackendsTest do
       assert {:ok, 0} = Backends.ingest_client_logs(params, source)
 
       assert pending_entry_count() == 0
+    end
+
+    test "in :producer mode, counts the spooled events at ingest, since the API rate limiter reads this node's counter",
+         %{source: source} do
+      merge_spool_config!(mode: :producer)
+
+      params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
+
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
+      assert {:ok, 1} = Counters.get_inserts(source.token)
     end
 
     test "in :both mode, does not dispatch to the spool producer once :wal mode's disk health is unhealthy, even if everything else is enabled",
