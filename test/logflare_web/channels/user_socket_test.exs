@@ -59,6 +59,59 @@ defmodule LogflareWeb.UserSocketTest do
     end
   end
 
+  describe "SourceChannel user token authorization" do
+    setup do
+      user = insert(:user)
+      source = insert(:source, user: user)
+
+      {:ok, socket} =
+        Phoenix.ChannelTest.connect(UserSocket, %{
+          "token" => Auth.gen_user_socket_token(user.id),
+          "public_token" => "undefined"
+        })
+
+      [socket: socket, source: source]
+    end
+
+    test "a user can join their own source channel", %{socket: socket, source: source} do
+      assert {:ok, _, socket} =
+               subscribe_and_join(socket, SourceChannel, "source:#{source.token}")
+
+      leave(socket)
+    end
+
+    test "a user cannot join another user's source channel", %{socket: socket} do
+      other_source = insert(:source, user: insert(:user))
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{other_source.token}")
+    end
+
+    test "an unknown source token is refused without creating an atom", %{socket: socket} do
+      token = Ecto.UUID.generate()
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{token}")
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+    end
+
+    test "a user's own source token in uppercase is refused", %{socket: socket, source: source} do
+      token = source.token |> to_string() |> String.upcase()
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{token}")
+    end
+
+    test "a token that is not a UUID is refused", %{socket: socket} do
+      token = "not-a-uuid-#{System.unique_integer([:positive])}"
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{token}")
+    end
+  end
+
   describe "user token salt namespacing" do
     test "a signed invite token cannot be replayed as a user socket token" do
       victim_user = insert(:user)

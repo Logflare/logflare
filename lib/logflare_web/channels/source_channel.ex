@@ -31,8 +31,7 @@ defmodule LogflareWeb.SourceChannel do
         true
 
       socket.assigns[:user] ->
-        Enum.map(socket.assigns[:user].sources, & &1.token)
-        |> Enum.member?(String.to_existing_atom(source_token))
+        Enum.any?(socket.assigns[:user].sources, &(to_string(&1.token) == source_token))
 
       true ->
         false
