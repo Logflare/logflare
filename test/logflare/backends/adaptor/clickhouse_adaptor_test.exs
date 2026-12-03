@@ -552,6 +552,13 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
   end
 
   describe "cast_and_validate_config" do
+    test "accepts a boolean opt-in for read query comments" do
+      changeset = cast_and_validate_config(log_read_query_comments: true)
+
+      assert changeset.valid?
+      assert Ecto.Changeset.get_field(changeset, :log_read_query_comments)
+    end
+
     test "casts read_only_urls map when provided" do
       urls = %{
         "dashboard_logs" => "http://logs-read.local:8123",
@@ -1379,12 +1386,66 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       refute Map.has_key?(read_metadata, :outcome)
     end
 
+    test "allows reads in a readonly session when query comments are not enabled", %{
+      backend: backend
+    } do
+      session_settings = [session_id: Ecto.UUID.generate(), session_timeout: 5]
+
+      readonly_with_driver_settings = """
+      SET input_format_binary_read_json_as_string = 1,
+          output_format_binary_write_json_as_string = 1,
+          readonly = 1
+      """
+
+      stub(Ch, :query, fn pool, statement, params, opts ->
+        assert {:ok, _} =
+                 Mimic.call_original(Ch, :query, [
+                   pool,
+                   readonly_with_driver_settings,
+                   [],
+                   [settings: session_settings]
+                 ])
+
+        opts = Keyword.update(opts, :settings, session_settings, &(&1 ++ session_settings))
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      end)
+
+      assert {:ok, {[%{"test" => 1}], _bytes}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 AS test")
+    end
+
+    test "sanitizes and byte-bounds the requested label in enabled query comments", %{
+      backend: backend
+    } do
+      backend = %{backend | config: Map.put(backend.config, :log_read_query_comments, true)}
+      caller = self()
+
+      stub(Ch, :query, fn pool, statement, params, opts ->
+        send(caller, {:query_comment, Jason.decode!(opts[:settings][:log_comment])})
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      end)
+
+      for {requested, sanitized} <- [
+            {"legacy-" <> <<0xE9>>, "legacy-\uFFFD"},
+            {"e" <> String.duplicate("\u0301", 64), "e" <> String.duplicate("\u0301", 31)}
+          ] do
+        assert {:ok, {[%{"test" => 1}], _bytes}} =
+                 ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 AS test", [],
+                   read_cluster: "api_paid",
+                   requested_read_cluster: requested
+                 )
+
+        assert_received {:query_comment, %{"class" => "api_paid", "requested" => ^sanitized}}
+      end
+    end
+
     test "reports a ClickHouse timeout as the timeout outcome", %{backend: backend} do
       stub(Ch, :query, fn _pool, _statement, _params, _opts ->
         {:error, %Ch.Error{code: 159, message: "Code: 159. DB::Exception: Timeout exceeded"}}
       end)
 
       TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :read])
 
       ExUnit.CaptureLog.capture_log(fn ->
         assert {:error, %QueryError{}} =
@@ -1445,12 +1506,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       assert ConnectionManager.pool_active?(backend, "dashboard_logs")
     end
 
-    test "does not emit query error telemetry when the failover retry succeeds" do
+    test "records both pool calls without a query error when the failover retry succeeds" do
       {_source, backend} =
         setup_clickhouse_test(
           config: %{
             read_only_urls: %{
-              "api" => "http://localhost:8123",
+              "api_paid" => "http://localhost:8123",
               "dashboard_logs" => "http://localhost:8123"
             },
             default_read_cluster: "dashboard_logs"
@@ -1458,25 +1519,43 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
         )
 
       start_supervised!({ClickHouseAdaptor, backend})
-      stub_read_cluster_connection_error(backend, "api")
+      stub_read_cluster_connection_error(backend, "api_paid")
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :query_error])
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
 
       ExUnit.CaptureLog.capture_log(fn ->
         assert {:ok, {[%{"test" => 1}], _bytes}} =
                  ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
-                   read_cluster: "api"
+                   read_cluster: "api_paid"
                  )
       end)
 
       refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :query_error], _, _}
 
-      assert_receive {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover],
-                      %{count: 1}, metadata}
+      backend_id = backend.id
 
-      assert metadata.backend_id == backend.id
-      assert metadata.read_cluster == "api"
-      assert metadata.class == "other"
+      assert_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover],
+                       %{count: 1},
+                       %{backend_id: ^backend_id, read_cluster: "api_paid", class: "api_paid"}}
+
+      assert_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], %{count: 1},
+                       %{
+                         backend_id: ^backend_id,
+                         read_cluster: "api_paid",
+                         class: "api_paid",
+                         outcome: :connection_error
+                       }}
+
+      assert_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], %{count: 1},
+                       %{
+                         backend_id: ^backend_id,
+                         read_cluster: "dashboard_logs",
+                         class: "api_paid",
+                         outcome: :ok
+                       }}
+
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], _, _}
     end
 
     test "emits a single query error when the failover retry also fails" do

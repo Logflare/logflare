@@ -331,9 +331,20 @@ defmodule Logflare.EndpointsTest do
     assert {:ok, %{rows: [_ | _]}} = Endpoints.run_query(endpoint)
   end
 
-  test "records the query class and routing in ClickHouse log_comment" do
+  test "records the query class and routing in ClickHouse log_comment when enabled" do
     owner = insert(:user)
-    {_source, backend} = setup_clickhouse_test(user: owner)
+
+    {_source, backend} =
+      setup_clickhouse_test(
+        user: owner,
+        config: %{
+          log_read_query_comments: true,
+          read_cluster_overrides: [
+            %{"match" => %{"label" => "api_free"}, "read_cluster" => "quarantine"}
+          ]
+        }
+      )
+
     start_supervised!({ClickHouseAdaptor, backend})
 
     endpoint =
@@ -344,25 +355,40 @@ defmodule Logflare.EndpointsTest do
         query: "SELECT 1 AS n"
       )
 
-    assert {:ok, %{rows: [%{"n" => 1}]}} =
-             Endpoints.run_query(endpoint, %{}, read_cluster: "api_free")
+    for requested <- ["api_paid", "api_free"] do
+      assert {:ok, %{rows: [%{"n" => 1}]}} =
+               Endpoints.run_query(endpoint, %{}, read_cluster: requested)
+    end
 
     assert {:ok, _} = ClickHouseAdaptor.execute_ch_query(backend, "SYSTEM FLUSH LOGS")
 
-    assert {:ok, {[%{"log_comment" => log_comment}], _bytes}} =
+    assert {:ok, {rows, _bytes}} =
              ClickHouseAdaptor.execute_ch_query(
                backend,
-               "SELECT log_comment FROM system.query_log " <>
+               "SELECT DISTINCT log_comment FROM system.query_log " <>
                  "WHERE type = 'QueryFinish' AND JSONExtractInt(log_comment, 'endpoint_id') = #{endpoint.id} " <>
-                 "AND query LIKE 'SELECT 1 AS n%' LIMIT 1"
+                 "AND query LIKE 'SELECT 1 AS n%'"
              )
 
-    assert Jason.decode!(log_comment) == %{
-             "class" => "api_free",
-             "requested" => "api_free",
-             "endpoint_id" => endpoint.id,
-             "rule" => nil
-           }
+    comments =
+      rows
+      |> Enum.map(fn %{"log_comment" => comment} -> Jason.decode!(comment) end)
+      |> Enum.sort_by(& &1["class"])
+
+    assert comments == [
+             %{
+               "class" => "api_paid",
+               "requested" => "api_paid",
+               "endpoint_id" => endpoint.id,
+               "rule" => nil
+             },
+             %{
+               "class" => "quarantine",
+               "requested" => "api_free",
+               "endpoint_id" => endpoint.id,
+               "rule" => 1
+             }
+           ]
   end
 
   test "enforced read limits are observed by ClickHouse execution" do

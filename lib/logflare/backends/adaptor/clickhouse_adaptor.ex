@@ -65,6 +65,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     :default_read_cluster,
     :query_class_settings,
     :read_cluster_overrides,
+    :log_read_query_comments,
     :query_user,
     :query_password,
     :replica_routing_param
@@ -91,7 +92,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @default_max_event_age_hours 24
   @unlabeled_read_cluster_tag "(unlabeled)"
   @other_query_class_tag "other"
-  @max_log_comment_label_length 64
+  @max_log_comment_label_bytes 64
   # ClickHouse error codes reported as their own query outcome; every other error is
   # `other_error` or `connection_error`.
   @query_outcome_codes %{
@@ -204,6 +205,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
         :labeled_read_pool_size,
         :read_only_urls,
         :default_read_cluster,
+        :log_read_query_comments,
         :use_async_inserts_for_small_batches,
         :use_async_inserts_only,
         :async_insert_cluster_url,
@@ -368,6 +370,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
        default_read_cluster: :string,
        query_class_settings: :map,
        read_cluster_overrides: {:array, :map},
+       log_read_query_comments: :boolean,
        use_async_inserts_for_small_batches: :boolean,
        use_async_inserts_only: :boolean,
        async_insert_cluster_url: :string,
@@ -393,6 +396,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       :default_read_cluster,
       :query_class_settings,
       :read_cluster_overrides,
+      :log_read_query_comments,
       :use_async_inserts_for_small_batches,
       :use_async_inserts_only,
       :async_insert_cluster_url,
@@ -821,7 +825,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     with {:ok, statement} <- prepare_query_result(backend, statement, opts) do
       warn_on_unconfigured_read_cluster(backend, requested, label)
       headers = Keyword.get(opts, :headers, [])
-      context = query_context(opts)
+      context = query_context(backend, opts)
 
       {result, queried_label} =
         case do_ch_query_on_label(backend, statement, params, label, headers, context) do
@@ -986,20 +990,16 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     backend_id = backend.id
     log_fun = fn entry -> handle_read_pool_log(entry, backend_id, label) end
 
-    ch_opts = [
-      decode: false,
-      timeout: timeout,
-      log: log_fun,
-      headers: headers,
-      settings: [log_comment: context.log_comment]
-    ]
+    ch_opts =
+      [decode: false, timeout: timeout, log: log_fun, headers: headers]
+      |> put_query_log_comment(context.log_comment)
 
     query = fn pool -> Ch.query(pool, statement, params, ch_opts) end
 
     started_at = System.monotonic_time()
     pool_result = query_pool(backend, label, query)
 
-    emit_query_attempt_telemetry(
+    emit_read_pool_call_telemetry(
       backend,
       label,
       context,
@@ -1700,7 +1700,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     Enum.find_value(headers, fn {k, v} -> if k == name, do: v end)
   end
 
-  @typep query_context :: %{class: String.t(), log_comment: String.t()}
+  @typep query_context :: %{class: String.t(), log_comment: String.t() | nil}
 
   @doc """
   Returns the query class tag for metrics: a known query class, `"other"` for any other
@@ -1714,41 +1714,53 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   def query_class_tag(_label), do: @unlabeled_read_cluster_tag
 
-  # The class and its routing are recorded in ClickHouse's `system.query_log.log_comment`,
-  # so query history can be split by class on every read cluster. `log_comment` is sent as
-  # a URL setting, not in the SQL, so it never touches user SQL or the SQL settings allowlist.
-  @spec query_context(keyword()) :: query_context()
-  defp query_context(opts) do
-    effective = Keyword.get(opts, :read_cluster)
-    class = query_class_tag(effective)
+  @spec query_context(Backend.t(), keyword()) :: query_context()
+  defp query_context(%Backend{config: config}, opts) do
+    class = query_class_tag(Keyword.get(opts, :read_cluster))
 
     log_comment =
-      Jason.encode!(%{
-        "class" => class,
-        "requested" =>
-          truncate_label(Keyword.get_lazy(opts, :requested_read_cluster, fn -> effective end)),
-        "endpoint_id" => Keyword.get(opts, :endpoint_id),
-        "rule" => Keyword.get(opts, :read_cluster_rule)
-      })
+      if Map.get(config, :log_read_query_comments) == true do
+        query_log_comment(class, opts)
+      end
 
     %{class: class, log_comment: log_comment}
   end
 
-  defp truncate_label(label) when is_binary(label),
-    do: String.slice(label, 0, @max_log_comment_label_length)
+  @spec query_log_comment(String.t(), keyword()) :: String.t()
+  defp query_log_comment(class, opts) do
+    requested = Keyword.get_lazy(opts, :requested_read_cluster, fn -> opts[:read_cluster] end)
 
-  defp truncate_label(_label), do: nil
+    Jason.encode!(%{
+      "class" => class,
+      "requested" => sanitize_log_comment_label(requested),
+      "endpoint_id" => Keyword.get(opts, :endpoint_id),
+      "rule" => Keyword.get(opts, :read_cluster_rule)
+    })
+  end
 
-  # One event per attempt, tagged with the cluster the attempt ran on, so a failover
-  # retry is counted on the default cluster it ran on.
-  @spec emit_query_attempt_telemetry(
+  @spec sanitize_log_comment_label(term()) :: String.t() | nil
+  defp sanitize_log_comment_label(label) when is_binary(label) do
+    label
+    |> String.replace_invalid()
+    |> String.byte_slice(0, @max_log_comment_label_bytes)
+  end
+
+  defp sanitize_log_comment_label(_label), do: nil
+
+  @spec put_query_log_comment([Ch.query_option()], String.t() | nil) :: [Ch.query_option()]
+  defp put_query_log_comment(opts, nil), do: opts
+
+  defp put_query_log_comment(opts, comment),
+    do: Keyword.put(opts, :settings, log_comment: comment)
+
+  @spec emit_read_pool_call_telemetry(
           Backend.t(),
           String.t() | nil,
           query_context(),
           term(),
           integer()
         ) :: :ok
-  defp emit_query_attempt_telemetry(%Backend{} = backend, label, context, result, duration) do
+  defp emit_read_pool_call_telemetry(%Backend{} = backend, label, context, result, duration) do
     metadata = %{
       backend_id: backend.id,
       class: context.class,

@@ -476,14 +476,14 @@ defmodule Logflare.Telemetry do
         tags: [:backend_id, :class, :read_cluster],
         reporter_options: [buckets: @ch_query_duration_buckets_ms],
         description:
-          "ClickHouse read query attempt duration by query class and the read cluster that ran it; a failover retry is a separate attempt"
+          "ClickHouse read-pool call duration by query class and read cluster; Logflare failover is a separate call, while retries inside the driver are included in the same call"
       ),
       sum("logflare.clickhouse.query.count",
         event_name: [:logflare, :clickhouse, :query, :stop],
         measurement: :count,
         tags: [:backend_id, :class, :read_cluster, :outcome],
         description:
-          "ClickHouse read query attempts by query class, read cluster and outcome (ok, timeout, too_many_bytes, memory_limit, cancelled, connection_error, other_error)"
+          "ClickHouse read-pool calls by query class, read cluster and client-observed outcome; a socket closure can be a connection_error even when ClickHouse logged a timeout"
       ),
       distribution("logflare.clickhouse.query.read_bytes",
         event_name: [:logflare, :clickhouse, :query, :read],
@@ -491,28 +491,28 @@ defmodule Logflare.Telemetry do
         tags: [:backend_id, :class, :read_cluster],
         reporter_options: [buckets: @ch_query_read_bytes_buckets],
         description:
-          "Bytes read per successful ClickHouse read query, from X-ClickHouse-Summary, by query class and read cluster"
+          "Bytes reported by X-ClickHouse-Summary per successful read-pool call, by query class and read cluster; streaming responses can report partial counts"
       ),
       sum("logflare.clickhouse.query.read_bytes.total",
         event_name: [:logflare, :clickhouse, :query, :read],
         measurement: :read_bytes,
         tags: [:backend_id, :class, :read_cluster],
         description:
-          "Total bytes read by successful ClickHouse read queries, by query class and read cluster"
+          "Sum of bytes reported by X-ClickHouse-Summary for successful reads, by query class and read cluster; streaming responses can undercount"
       ),
       sum("logflare.clickhouse.query.read_rows.total",
         event_name: [:logflare, :clickhouse, :query, :read],
         measurement: :read_rows,
         tags: [:backend_id, :class, :read_cluster],
         description:
-          "Total rows read by successful ClickHouse read queries, by query class and read cluster"
+          "Sum of rows reported by X-ClickHouse-Summary for successful reads, by query class and read cluster; streaming responses can undercount"
       ),
       sum("logflare.clickhouse.read_cluster_override.count",
         event_name: [:logflare, :clickhouse, :read_cluster_override],
         measurement: :count,
         tags: [:backend_id, :final_label, :rule_index],
         description:
-          "Endpoint query executions changed by a read routing rule, by the rule's one-based position and the label it selected"
+          "Endpoint query executions that matched a read routing rule, by the rule's one-based position and the label it selected"
       ),
       sum("logflare.clickhouse.read_pool.connected.count",
         event_name: [:db_connection, :connected],
