@@ -509,6 +509,12 @@ defmodule Logflare.Telemetry do
         measurement: :count,
         description: "Sum of events dropped (timestamp more than 1h in the future)"
       ),
+      sum("logflare.enrichment_rules.unavailable.count",
+        event_name: [:logflare, :enrichment_rules, :unavailable],
+        measurement: :count,
+        description:
+          "Count of events dispatched without enrichment rules because the source's rules could not be loaded from the database"
+      ),
       sum("logflare.sources.source_router.dropped.count",
         event_name: [:logflare, :sources, :source_router, :dropped],
         measurement: :count,
