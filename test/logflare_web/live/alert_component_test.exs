@@ -28,17 +28,10 @@ defmodule LogflareWeb.AlertComponentTest do
     assert_raise ArgumentError, fn -> String.to_existing_atom(key) end
   end
 
-  test "close event with an empty flash key sends it through as an empty string" do
-    {:noreply, _socket} =
-      AlertComponent.handle_event("close", %{"flash_key" => ""}, %Phoenix.LiveView.Socket{})
-
-    assert_received {:clear_flash, ""}
-  end
-
-  test "close event without a string flash key is ignored" do
+  test "close event with a missing, empty or non-string flash key is ignored" do
     socket = %Phoenix.LiveView.Socket{}
 
-    for params <- [%{}, %{"flash_key" => 123}] do
+    for params <- [%{}, %{"flash_key" => ""}, %{"flash_key" => 123}] do
       assert {:noreply, ^socket} = AlertComponent.handle_event("close", params, socket)
       refute_received {:clear_flash, _}
     end

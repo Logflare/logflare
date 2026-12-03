@@ -1657,7 +1657,7 @@ defmodule LogflareWeb.Source.SearchLVTest do
       assert_raise ArgumentError, fn -> String.to_existing_atom(key) end
     end
 
-    test "keeps the flash message on a close event without a string flash key", %{
+    test "keeps the flash message on a close event without a usable flash key", %{
       conn: conn,
       source: source
     } do
@@ -1667,7 +1667,7 @@ defmodule LogflareWeb.Source.SearchLVTest do
           Routes.live_path(conn, SearchLV, source, querystring: "t:20022", tailing?: false)
         )
 
-      for params <- [%{}, %{"flash_key" => 123}] do
+      for params <- [%{}, %{"flash_key" => ""}, %{"flash_key" => 123}] do
         view
         |> with_target(".message")
         |> render_click("close", params)
