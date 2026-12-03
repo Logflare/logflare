@@ -3,6 +3,7 @@ defmodule Logflare.TeamUsersTest do
   use Logflare.DataCase, async: true
 
   alias Logflare.Repo
+  alias Logflare.TeamMembers.TeamInvite
   alias Logflare.TeamUsers
   alias Logflare.Teams.Team
   alias Logflare.TeamUsers.TeamUser
@@ -292,5 +293,67 @@ defmodule Logflare.TeamUsersTest do
 
       assert {:error, :limit_reached} = TeamUsers.insert_or_update_team_user(team, @valid_attrs)
     end
+
+    test "matches the email case-insensitively and creates no duplicate", %{team: team} do
+      team_user =
+        insert(:team_user, team: team, email: "Ann@x.com", provider: "github", provider_uid: "gh")
+
+      attrs = %{email: "ann@x.com", provider: "google", provider_uid: "google-uid"}
+
+      assert {:ok, %TeamUser{id: id}} = TeamUsers.insert_or_update_team_user(team, attrs)
+      assert id == team_user.id
+      assert Repo.aggregate(TeamUser, :count) == 1
+    end
+
+    test "does not match a provider uid of another provider", %{team: team} do
+      team_user =
+        insert(:team_user, team: team, email: "a@x.com", provider: "google", provider_uid: "123")
+
+      Repo.update_all(Logflare.Billing.Plan, set: [limit_team_users_limit: 5])
+      attrs = %{email: "b@x.com", provider: "github", provider_uid: "123"}
+
+      assert {:error, %Ecto.Changeset{}} = TeamUsers.insert_or_update_team_user(team, attrs)
+      assert %TeamUser{email: "a@x.com", provider: "google"} = Repo.reload!(team_user)
+      assert Repo.aggregate(TeamUser, :count) == 1
+    end
+
+    test "a pending invite holds a slot, and its own claim does not count it", %{team: team} do
+      Repo.insert!(%TeamInvite{team_id: team.id, email: "pending@x.com"})
+
+      assert {:error, :limit_reached} = TeamUsers.insert_or_update_team_user(team, @valid_attrs)
+
+      assert {:ok, %TeamUser{email: "pending@x.com"}} =
+               TeamUsers.insert_or_update_team_user(team, %{
+                 email: "Pending@x.com",
+                 provider: "google",
+                 provider_uid: "pending-uid"
+               })
+
+      assert Repo.aggregate(TeamInvite, :count) == 0
+    end
+
+    test "an expired invite holds no slot", %{team: team} do
+      Repo.insert!(%TeamInvite{team_id: team.id, email: "old@x.com", inserted_at: days_ago(31)})
+
+      assert {:ok, %TeamUser{}} = TeamUsers.insert_or_update_team_user(team, @valid_attrs)
+    end
+  end
+
+  describe "count_members/2" do
+    test "counts distinct lowercased emails of team users and unexpired invites" do
+      team = insert(:team)
+      insert(:team_user, team: team, email: "Ann@x.com")
+      insert(:team_user, team: insert(:team), email: "other@x.com")
+      Repo.insert!(%TeamInvite{team_id: team.id, email: "ann@x.com"})
+      Repo.insert!(%TeamInvite{team_id: team.id, email: "bob@x.com"})
+      Repo.insert!(%TeamInvite{team_id: team.id, email: "old@x.com", inserted_at: days_ago(31)})
+
+      assert TeamUsers.count_members(team) == 2
+      assert TeamUsers.count_members(team, "BOB@x.com") == 1
+    end
+  end
+
+  defp days_ago(days) do
+    NaiveDateTime.utc_now() |> NaiveDateTime.add(-days, :day) |> NaiveDateTime.truncate(:second)
   end
 end

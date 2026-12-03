@@ -4,8 +4,10 @@ defmodule LogflareWeb.TeamUserController do
   plug LogflareWeb.Plugs.AuthMustBeOwner when action in [:delete]
 
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.ManagedBy
   alias Logflare.TeamUsers
   alias Logflare.Users
+  alias LogflareWeb.ManagedByHelpers
 
   def edit(%{assigns: %{team_user: team_user}} = conn, _params) do
     changeset = TeamUsers.TeamUser.profile_changeset(team_user, %{})
@@ -36,20 +38,29 @@ defmodule LogflareWeb.TeamUserController do
       |> put_flash(:error, "Not authorized to delete this team member")
       |> redirect(to: Routes.user_path(conn, :edit))
     else
-      case TeamUsers.delete_team_user(team_user) do
-        {:ok, _team_user} ->
-          BigQueryAdaptor.update_iam_policy()
-          BigQueryAdaptor.patch_dataset_access(user)
+      delete_unmanaged_member(conn, team_user, user)
+    end
+  end
 
-          conn
-          |> put_flash(:info, "Member profile deleted!")
-          |> redirect(to: Routes.user_path(conn, :edit))
+  defp delete_unmanaged_member(conn, team_user, user) do
+    with :ok <- ManagedBy.check_account_unmanaged(user),
+         {:ok, _team_user} <- TeamUsers.delete_team_user(team_user) do
+      BigQueryAdaptor.update_iam_policy()
+      BigQueryAdaptor.patch_dataset_access(user)
 
-        {:error, _changeset} ->
-          conn
-          |> put_flash(:error, "Something went wrong!")
-          |> redirect(to: Routes.user_path(conn, :edit))
-      end
+      conn
+      |> put_flash(:info, "Member profile deleted!")
+      |> redirect(to: Routes.user_path(conn, :edit))
+    else
+      {:error, {:managed_account, lock}} ->
+        conn
+        |> put_flash(:error, ManagedByHelpers.team_members_notice(lock))
+        |> redirect(to: Routes.user_path(conn, :edit))
+
+      {:error, _changeset} ->
+        conn
+        |> put_flash(:error, "Something went wrong!")
+        |> redirect(to: Routes.user_path(conn, :edit))
     end
   end
 

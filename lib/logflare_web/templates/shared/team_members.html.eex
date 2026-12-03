@@ -8,18 +8,14 @@
       <li>
         <img class="rounded-circle" width=35 height=35 src="<%= member.image || Logflare.Auth.gen_gravatar_link(member.email) %>" alt="<%= member.name || member.email %>">
         <%= link(member.name || member.email, to: "mailto:#{member.email}")%>
-        <%= if assigns[:team_user] do %>
-          <%= if member.provider_uid == @team_user.provider_uid do %>
+        <%= cond do %>
+          <% assigns[:team_user] && member.provider_uid == @team_user.provider_uid -> %>
             <small>you</small>
-          <% else %>
+          <% ManagedBy.managed?(@user) -> %>
+          <% true -> %>
             <%= link to: Routes.team_user_path(@conn, :delete, member.id), class: "dashboard-links", method: :delete do %>
               <i class="fa fa-trash"></i>
             <% end %>
-          <% end %>
-        <% else %>
-          <%= link to: Routes.team_user_path(@conn, :delete, member.id), class: "dashboard-links", method: :delete do %>
-            <i class="fa fa-trash"></i>
-          <% end %>
         <% end %>
       </li>
     <% end %>

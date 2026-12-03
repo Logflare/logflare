@@ -4,6 +4,7 @@ defmodule LogflareWeb.DashboardLive.DashboardComponents do
   use Phoenix.Component
 
   alias Logflare.Auth
+  alias Logflare.ManagedBy
   alias Phoenix.LiveView.JS
 
   attr :user, Logflare.User, required: true
@@ -140,7 +141,7 @@ defmodule LogflareWeb.DashboardLive.DashboardComponents do
           <span :if={current_team_user?(member, @team_user)}>you</span>
         </li>
       </ul>
-      <.team_link :if={is_nil(@team_user)} team={@team} href={~p"/account/edit#team-members"} class="tw-text-white tw-mt-2">
+      <.team_link :if={is_nil(@team_user) and not ManagedBy.managed?(@user)} team={@team} href={~p"/account/edit#team-members"} class="tw-text-white tw-mt-2">
         Invite more team members.
       </.team_link>
     </div>

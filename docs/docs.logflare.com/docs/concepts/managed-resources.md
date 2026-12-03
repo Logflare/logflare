@@ -51,8 +51,9 @@ While the account is managed, the web UI:
 
 - cannot create sources, endpoints or alerts,
 - cannot change these account settings or the team name,
-- cannot delete the account.
+- cannot delete the account,
+- cannot invite or remove team members or change the account owner. Manage the members with the [team members API](./team-members.md).
 
-Existing resources keep their own lock. Team members, access tokens and billing stay editable.
+Existing resources keep their own lock. Access tokens and billing stay editable. A member can still leave the team.
 
 To unlock the account, the account owner clicks **Unlock** on the account page. Or set `managed_by` and `managed_by_url` to `null` through the API.

@@ -52,7 +52,8 @@ defmodule LogflareWeb.Auth.EmailController do
           email_preferred: email,
           provider: "email",
           provider_uid: email,
-          image: Auth.gen_gravatar_link(email)
+          image: Auth.gen_gravatar_link(email),
+          email_verified: true
         }
 
         AuthController.check_invite_token_and_signin(conn, auth_params)
