@@ -1598,6 +1598,38 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :query_error], _, _}
     end
 
+    test "shares one same-cluster retry between a normal checkout exit and a known-closed socket" do
+      api_url = start_clickhouse_http_server(1, &serve_closing_clickhouse_handshake/2)
+      backend = start_read_failover_backend(api_url, %{labeled_read_pool_size: 1})
+      failover_event = [:logflare, :clickhouse, :read_pool, :failover]
+      TestUtils.attach_forwarder(failover_event)
+
+      expect(Ch, :query, fn pool, _statement, _params, opts ->
+        assert read_pool_label(backend.id, pool) == {:ok, "api"}
+        exit({:normal, {DBConnection.Holder, :checkout, [pool, opts]}})
+      end)
+
+      expect(Ch, :query, fn pool, statement, params, opts ->
+        assert read_pool_label(backend.id, pool) == {:ok, "api"}
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      end)
+
+      expect(Ch, :query, fn pool, statement, params, opts ->
+        assert read_pool_label(backend.id, pool) == {:ok, "dashboard_logs"}
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      end)
+
+      assert {:ok, {[%{"value" => 1}], _bytes}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 AS value", [],
+                 read_cluster: "api"
+               )
+
+      assert_receive :closed_before_query
+      metadata = %{backend_id: backend.id, read_cluster: "api"}
+      assert_received {:telemetry_event, ^failover_event, %{count: 1}, ^metadata}
+      refute_received {:telemetry_event, ^failover_event, _, _}
+    end
+
     test "preserves the known-closed error when already on the default cluster" do
       backend = start_read_failover_backend()
       error = %Mint.HTTPError{module: Mint.HTTP1, reason: :closed}
