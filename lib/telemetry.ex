@@ -478,7 +478,7 @@ defmodule Logflare.Telemetry do
         description:
           "ClickHouse read-pool call duration by query class and read cluster; Logflare failover is a separate call, while retries inside the driver are included in the same call"
       ),
-      sum("logflare.clickhouse.query.count",
+      counter("logflare.clickhouse.query.count",
         event_name: [:logflare, :clickhouse, :query, :stop],
         measurement: :count,
         tags: [:backend_id, :class, :read_cluster, :outcome],
@@ -507,7 +507,7 @@ defmodule Logflare.Telemetry do
         description:
           "Sum of rows reported by X-ClickHouse-Summary for successful reads, by query class and read cluster; streaming responses can undercount"
       ),
-      sum("logflare.clickhouse.read_cluster_override.count",
+      counter("logflare.clickhouse.read_cluster_override.count",
         event_name: [:logflare, :clickhouse, :read_cluster_override],
         measurement: :count,
         tags: [:backend_id, :final_label, :rule_index],

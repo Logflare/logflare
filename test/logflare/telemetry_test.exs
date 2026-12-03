@@ -442,8 +442,12 @@ defmodule Logflare.TelemetryTest do
       assert duration.tags == [:backend_id, :class, :read_cluster]
       assert 28_000 in duration.reporter_options[:buckets]
 
+      assert %Elixir.Telemetry.Metrics.Counter{} = count
       assert count.event_name == [:logflare, :clickhouse, :query, :stop]
       assert count.tags == [:backend_id, :class, :read_cluster, :outcome]
+
+      assert %Elixir.Telemetry.Metrics.Sum{} = read_bytes_total
+      assert %Elixir.Telemetry.Metrics.Sum{} = read_rows_total
 
       for metric <- [read_bytes, read_bytes_total, read_rows_total] do
         assert metric.event_name == [:logflare, :clickhouse, :query, :read]
@@ -452,6 +456,7 @@ defmodule Logflare.TelemetryTest do
 
       assert 1_073_741_824 in read_bytes.reporter_options[:buckets]
 
+      assert %Elixir.Telemetry.Metrics.Counter{} = override
       assert override.event_name == [:logflare, :clickhouse, :read_cluster_override]
       assert override.tags == [:backend_id, :final_label, :rule_index]
     end
