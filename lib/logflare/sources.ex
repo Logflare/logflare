@@ -445,7 +445,7 @@ defmodule Logflare.Sources do
     |> put_retention_days()
   end
 
-  @spec get_by_user_access(User.t() | TeamUser.t(), atom()) :: Source.t() | nil
+  @spec get_by_user_access(User.t() | TeamUser.t(), integer() | String.t()) :: Source.t() | nil
   def get_by_user_access(user, id) do
     Source
     |> Logflare.Teams.filter_by_user_access(user)
