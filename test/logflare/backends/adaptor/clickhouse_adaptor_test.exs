@@ -1825,7 +1825,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
                )
 
       assert_receive :closed_before_query
-      metadata = %{backend_id: backend.id, read_cluster: "api"}
+      metadata = %{backend_id: backend.id, read_cluster: "api", class: "other"}
       assert_received {:telemetry_event, ^failover_event, %{count: 1}, ^metadata}
       refute_received {:telemetry_event, ^failover_event, _, _}
     end
