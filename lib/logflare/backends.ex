@@ -865,7 +865,9 @@ defmodule Logflare.Backends do
         apply_backend_deletion_local(backend_id)
 
       {:ok, backend} ->
-        apply_backend_config_local(backend)
+        __MODULE__.Cache.put({:get_backend, [backend.id]}, backend)
+        Adaptor.on_backend_config_changed(backend)
+        apply_ingest_change_local(backend)
 
       {:error, error} ->
         Logger.warning("Applying backend change failed",
@@ -901,13 +903,6 @@ defmodule Logflare.Backends do
     end)
   end
 
-  @spec apply_backend_config_local(Backend.t()) :: :ok
-  defp apply_backend_config_local(%Backend{} = backend) do
-    __MODULE__.Cache.put({:get_backend, [backend.id]}, backend)
-    Adaptor.on_backend_config_changed(backend)
-    apply_ingest_change_local(backend)
-  end
-
   @spec apply_ingest_change_local(Backend.t()) :: :ok
   defp apply_ingest_change_local(%Backend{consolidated_ingest?: true} = backend) do
     for source <- Sources.list_sources(backend_id: backend.id), source_sup_started?(source) do
@@ -916,7 +911,8 @@ defmodule Logflare.Backends do
 
     cond do
       ConsolidatedSup.pipeline_running?(backend) ->
-        _ = replace_pipelines_after_delay(backend.id)
+        Process.sleep(pipeline_swap_delay_ms())
+        _ = replace_pipelines_with_latest(backend.id)
         :ok
 
       backend.default_ingest? ->
@@ -1654,12 +1650,6 @@ defmodule Logflare.Backends do
     end
 
     :ok
-  end
-
-  @spec replace_pipelines_after_delay(pos_integer()) :: :ok | {:error, term()}
-  defp replace_pipelines_after_delay(backend_id) do
-    Process.sleep(pipeline_swap_delay_ms())
-    replace_pipelines_with_latest(backend_id)
   end
 
   @doc false
