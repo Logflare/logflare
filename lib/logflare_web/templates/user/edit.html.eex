@@ -10,14 +10,10 @@
   </div>
 </div>
 <div class="content container mx-auto">
-  <%= if Logflare.ManagedBy.managed?(@user) do %>
-  <div class="alert alert-info" role="alert" id="managed-account-notice"><i class="fas fa-lock"></i> <%= LogflareWeb.ManagedByHelpers.account_notice(@user) %>
-    <%= button to: Routes.user_path(@conn, :unlock), method: :post, id: "managed-unlock", class: "btn btn-sm btn-outline-dark tw-ml-2", data: [confirm: LogflareWeb.ManagedByHelpers.account_unlock_confirm(@user)] do %><i class="fas fa-lock-open"></i> Unlock<% end %>
-  </div>
-  <% end %>
+  <%= managed_account_notice(%{account: @user, unlock_to: Routes.user_path(@conn, :unlock)}) %>
   <h4 class="header-margin">System monitoring</h4>
   <div class="sub-form">
-    <fieldset<%= if Logflare.ManagedBy.managed?(@user), do: " disabled" %>>
+    <fieldset<%= if ManagedBy.managed?(@user), do: " disabled" %>>
     <%= form_for @changeset, Routes.user_path(@conn, :update), fn user -> %>
       <div class="form-group">
         <%= checkbox user, :system_monitoring %>
@@ -39,13 +35,13 @@
     <%= form_for @changeset, Routes.user_path(@conn, :update), fn f -> %>
     <div class="form-group">
       <%= label f, :name, class: "label-padding"  %>
-      <%= text_input f, :name, placeholder: "Name", class: "form-control form-control-margin", disabled: Logflare.ManagedBy.managed?(@user) %>
+      <%= text_input f, :name, placeholder: "Name", class: "form-control form-control-margin", disabled: ManagedBy.managed?(@user) %>
       <%= error_tag f, :name %>
       <%= label f, :company, "Company", class: "label-padding" %>
       <%= text_input f, :company, placeholder: "Company", class: "form-control form-control-margin"%>
       <%= error_tag f, :company %>
       <%= label f, :email_preferred, "Preferred email", class: "label-padding" %>
-      <%= email_input f, :email_preferred, placeholder: "Preferred email", class: "form-control form-control-margin", disabled: Logflare.ManagedBy.managed?(@user) %>
+      <%= email_input f, :email_preferred, placeholder: "Preferred email", class: "form-control form-control-margin", disabled: ManagedBy.managed?(@user) %>
       <small class="form-text text-muted">
         Can be different from the account you authorized with. We'll only send you important product or account related emails.
       </small>
@@ -56,7 +52,7 @@
         Used to send you SMS alerts if enabled on a source.
       </small>
       <%= label f, :email_me_product, "Email me product updates", class: "label-padding" %>
-      <%= checkbox f, :email_me_product, disabled: Logflare.ManagedBy.managed?(@user) %>
+      <%= checkbox f, :email_me_product, disabled: ManagedBy.managed?(@user) %>
     </div>
     <%= submit "Update preferences", class: "btn btn-primary form-button" %>
   <% end %>
@@ -92,11 +88,11 @@
   <%= form_for @changeset, Routes.user_path(@conn, :update), fn a -> %>
   <div class="form-group">
     <%= inputs_for a, :team, fn team -> %>
-    <%= text_input team, :name, placeholder: "Wobbly Wombats", class: "form-control form-control-margin", disabled: Logflare.ManagedBy.managed?(@user) %>
+    <%= text_input team, :name, placeholder: "Wobbly Wombats", class: "form-control form-control-margin", disabled: ManagedBy.managed?(@user) %>
     <%= error_tag team, :name %>
   <% end %>
 </div>
-<%= unless Logflare.ManagedBy.managed?(@user) do %>
+<%= unless ManagedBy.managed?(@user) do %>
 <%= submit "Update team", class: "btn btn-primary form-button" %>
 <% end %>
 <% end %>
@@ -115,7 +111,7 @@
 <div class="sub-form">
   <%= section_header("BigQuery Backend") %>
   <p>Set your Google Cloud Platform project id to setup your own BigQuery tables. Make sure to add our service account (<code><%= @service_account %></code>) to IAM with BigQuery Data Owner and BigQuery Job User permissions. See <%= link "this guide", to: Routes.marketing_path(@conn, :big_query_setup) %> for more info.</p>
-  <fieldset<%= if Logflare.ManagedBy.managed?(@user), do: " disabled" %>>
+  <fieldset<%= if ManagedBy.managed?(@user), do: " disabled" %>>
   <%= render(LogflareWeb.UserView, "edit_bq_form.html", conn: @conn, changeset: @changeset) %>
   </fieldset>
   <%= section_header("Change Account Owner") %>
@@ -127,7 +123,7 @@
   <%= submit "Change owner", class: "btn btn-danger form-button" %>
   <% end %>
 
-  <%= unless Logflare.ManagedBy.managed?(@user) do %>
+  <%= unless ManagedBy.managed?(@user) do %>
   <%= section_header("Delete Your Account") %>
   <p>This will immediately delete everything associated with your account. There is no undo.</p>
   <%= link "Delete now", to: Routes.user_path(@conn, :delete), class: "btn btn-danger form-button", method: :delete %>

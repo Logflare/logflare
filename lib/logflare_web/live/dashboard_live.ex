@@ -3,6 +3,7 @@ defmodule LogflareWeb.DashboardLive do
   use LogflareWeb, :live_view
 
   alias Logflare.Billing
+  alias Logflare.ManagedBy
   alias Logflare.Sources
   alias Logflare.Sources.UserMetricsPoller
   alias Logflare.Teams
@@ -169,7 +170,7 @@ defmodule LogflareWeb.DashboardLive do
         <.team_link team={@team} href={~p"/query"} class="btn btn-primary btn-sm">
           Run a query
         </.team_link>
-        <.team_link :if={not Logflare.ManagedBy.managed?(@account)} team={@team} href={~p"/sources/new"} class="btn btn-primary btn-sm">
+        <.team_link :if={not ManagedBy.managed?(@account)} team={@team} href={~p"/sources/new"} class="btn btn-primary btn-sm">
           New source
         </.team_link>
       </div>

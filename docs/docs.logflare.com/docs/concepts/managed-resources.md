@@ -41,7 +41,7 @@ If the IaC tool still manages the resource, its next apply locks the resource ag
 
 ## Manage an account
 
-The account has the same `managed_by` and `managed_by_url` fields. Set them with a `PUT` or `PATCH` request to `/api/account`. The `GET` response returns them.
+The account has the same `managed_by` and `managed_by_url` fields, with the same rules. Set them with a `PUT` or `PATCH` request to `/api/account`. The `GET` response returns them.
 
 The request can also set these account settings: `name`, `email_preferred`, `email_me_product`, `system_monitoring` and the `bigquery_*` settings. Any other field returns an error.
 
@@ -53,4 +53,4 @@ While the account is managed, the web UI:
 
 Existing resources keep their own lock. Team members, access tokens and billing stay editable.
 
-To unlock the account, the account owner clicks **Unlock** on the account page. Or set `managed_by` to `null` through the API.
+To unlock the account, the account owner clicks **Unlock** on the account page. Or set `managed_by` and `managed_by_url` to `null` through the API.

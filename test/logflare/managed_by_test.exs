@@ -447,6 +447,20 @@ defmodule Logflare.ManagedByTest do
       assert changeset.errors[:managed_by]
     end
 
+    test "api_changeset/2 needs managed_by for managed_by_url and accepts http" do
+      account = insert(:user)
+
+      changeset = User.api_changeset(account, %{"managed_by_url" => "https://github.com/acme"})
+
+      refute changeset.valid?
+      assert {"is required when managed_by_url is set", _} = changeset.errors[:managed_by]
+
+      assert User.api_changeset(account, %{
+               "managed_by" => "logflare-iac",
+               "managed_by_url" => "http://git.internal/infra"
+             }).valid?
+    end
+
     test "user_allowed_changeset/2 cannot set the lock fields" do
       changeset =
         User.user_allowed_changeset(insert(:user), %{"managed_by" => "x", "name" => "Acme"})

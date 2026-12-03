@@ -104,7 +104,7 @@ defmodule LogflareWeb.EndpointsLive do
 
       {:error, {:managed_account, lock}} ->
         socket
-        |> put_flash(:error, ManagedByHelpers.account_notice(lock))
+        |> ManagedByHelpers.put_managed_account_flash(lock)
         |> push_navigate(
           to: LogflareWeb.Utils.with_team_param(~p"/endpoints", socket.assigns.team)
         )
@@ -194,7 +194,7 @@ defmodule LogflareWeb.EndpointsLive do
         {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
 
       {:error, {:managed_account, lock}} ->
-        {:noreply, put_flash(socket, :error, ManagedByHelpers.account_notice(lock))}
+        {:noreply, ManagedByHelpers.put_managed_account_flash(socket, lock)}
 
       {:error, {:saved, endpoint, :cache_invalidation_failed}} ->
         {:noreply,

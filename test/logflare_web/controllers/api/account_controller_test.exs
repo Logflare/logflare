@@ -124,9 +124,9 @@ defmodule LogflareWeb.Api.AccountControllerTest do
     test "returns 422 for an empty or a bad lock field", %{conn: conn, user: user} do
       for params <- [
             %{managed_by: ""},
-            %{managed_by_url: ""},
+            %{managed_by: "logflare-iac", managed_by_url: ""},
             %{managed_by: "has space"},
-            %{managed_by_url: "http://example.com"}
+            %{managed_by: "logflare-iac", managed_by_url: "ftp://example.com"}
           ] do
         conn
         |> recycle()
@@ -136,6 +136,28 @@ defmodule LogflareWeb.Api.AccountControllerTest do
       end
 
       assert %{managed_by: nil, managed_by_url: nil} = Repo.get!(User, user.id)
+    end
+
+    test "returns 422 for managed_by_url without managed_by", %{conn: conn, user: user} do
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> put(~p"/api/account", %{managed_by_url: @url})
+        |> json_response(422)
+
+      assert %{"managed_by" => [_ | _]} = response["errors"]
+      assert %{managed_by: nil, managed_by_url: nil} = Repo.get!(User, user.id)
+    end
+
+    test "accepts an http managed_by_url", %{conn: conn, user: user} do
+      assert %{"managed_by_url" => "http://git.internal/infra"} =
+               conn
+               |> add_access_token(user, "private")
+               |> put(~p"/api/account", %{
+                 managed_by: "logflare-iac",
+                 managed_by_url: "http://git.internal/infra"
+               })
+               |> json_response(200)
     end
 
     test "a BigQuery project change creates the dataset and resets the sources", %{

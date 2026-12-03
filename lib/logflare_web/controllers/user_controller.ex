@@ -435,7 +435,7 @@ defmodule LogflareWeb.UserController do
 
   defp refuse_when_managed({:error, {:managed_account, lock}}, conn) do
     conn
-    |> put_flash(:error, ManagedByHelpers.account_notice(lock))
+    |> ManagedByHelpers.put_managed_account_flash(lock)
     |> redirect(to: ~p"/account/edit")
     |> halt()
   end
