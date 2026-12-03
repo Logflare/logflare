@@ -449,6 +449,25 @@ defmodule LogflareWeb.DashboardLiveTest do
       refute render(view) =~ "other_user_saved_query"
     end
 
+    test "deleting an unknown saved search shows a not found message", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#saved-searches-empty")
+
+      view
+      |> with_target("#saved-searches-modal")
+      |> render_click("delete_saved_search", %{"id" => -1})
+
+      assert render(view) =~ "Saved search not found"
+    end
+
     test "deleting a saved search does not list another user's saved searches", %{
       conn: conn,
       source: source,
