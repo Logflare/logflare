@@ -1286,7 +1286,9 @@ defmodule LogflareWeb.SourceControllerTest do
 
       assert html |> Floki.find("#managed-notice") |> Floki.text() =~ @notice
       assert [_, _] = Floki.find(html, "fieldset[disabled]")
-      assert Floki.find(html, "button[data-confirm]") == []
+      assert [unlock] = Floki.find(html, "button[data-confirm]")
+      assert Floki.attribute(unlock, "id") == ["managed-unlock"]
+      assert Floki.find(html, "fieldset[disabled] #managed-unlock") == []
       assert Floki.find(html, "img[alt='Add to Slack']") == []
       refute Floki.text(html) =~ "Delete Source"
       refute Floki.text(html) =~ "Delete Slack webhook"
@@ -1307,7 +1309,7 @@ defmodule LogflareWeb.SourceControllerTest do
           patch(conn, ~p"/sources/#{source}", %{"source" => unquote(Macro.escape(source_params))})
 
         assert redirected_to(conn, 302) == ~p"/sources/#{source}/edit"
-        assert Phoenix.Flash.get(conn.assigns.flash, :error) == @notice
+        assert error_flash(conn) == @notice
 
         reloaded = Sources.get_by(id: source.id)
         assert reloaded.name == source.name
@@ -1323,7 +1325,7 @@ defmodule LogflareWeb.SourceControllerTest do
         conn = build_conn() |> login_user(user) |> delete(path)
 
         assert redirected_to(conn, 302) == ~p"/sources/#{source}/edit"
-        assert Phoenix.Flash.get(conn.assigns.flash, :error) == @notice
+        assert error_flash(conn) == @notice
       end
 
       assert Sources.get(source.id)
@@ -1332,7 +1334,7 @@ defmodule LogflareWeb.SourceControllerTest do
     test "delete Slack hook is refused", %{conn: conn, source: source} do
       conn = get(conn, ~p"/sources/#{source}/delete-slack-hook")
 
-      assert Phoenix.Flash.get(conn.assigns.flash, :error) == @notice
+      assert error_flash(conn) == @notice
       assert Sources.get_by(id: source.id).slack_hook_url == source.slack_hook_url
     end
 
@@ -1350,6 +1352,102 @@ defmodule LogflareWeb.SourceControllerTest do
       assert Floki.find(html, "fieldset[disabled] input[name='source[public_token]']") != []
     end
 
+    test "the notice links managed_by_url", %{conn: conn, user: user} do
+      source =
+        insert(:source,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      html =
+        conn
+        |> get(~p"/sources/#{source}/edit")
+        |> html_response(200)
+        |> Floki.parse_document!()
+
+      assert [link] = Floki.find(html, "#managed-notice a")
+      assert Floki.attribute(link, "href") == ["https://github.com/acme/infra"]
+      assert Floki.attribute(link, "rel") == ["noopener noreferrer"]
+    end
+
+    test "unlock clears the fields, then the source can be edited", %{conn: conn, user: user} do
+      source =
+        insert(:source,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      conn = post(conn, ~p"/sources/#{source}/unlock")
+
+      assert redirected_to(conn, 302) == ~p"/sources/#{source}/edit"
+      assert %{managed_by: nil, managed_by_url: nil} = Sources.get_by(id: source.id)
+
+      html =
+        build_conn()
+        |> login_user(user)
+        |> get(~p"/sources/#{source}/edit")
+        |> html_response(200)
+        |> Floki.parse_document!()
+
+      assert Floki.find(html, "#managed-notice") == []
+      assert Floki.find(html, "fieldset[disabled]") == []
+
+      build_conn()
+      |> login_user(user)
+      |> patch(~p"/sources/#{source}", %{"source" => %{"name" => "renamed"}})
+
+      assert Sources.get_by(id: source.id).name == "renamed"
+    end
+
+    test "unlock is refused for a source of another user", %{source: source} do
+      other = insert(:user)
+      insert(:team, user: other)
+
+      conn = build_conn() |> login_user(other) |> post(~p"/sources/#{source}/unlock")
+
+      assert conn.status == 404
+      assert Sources.get_by(id: source.id).managed_by == "logflare-iac"
+    end
+
+    test "an unmanaged source has no Unlock button", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+
+      html =
+        conn
+        |> get(~p"/sources/#{source}/edit")
+        |> html_response(200)
+        |> Floki.parse_document!()
+
+      assert Floki.find(html, "#managed-notice") == []
+      assert Floki.find(html, "#managed-unlock") == []
+    end
+
+    test "delete of an unmanaged sink is refused while a managed source routes into it", %{
+      user: user,
+      source: managed
+    } do
+      Repo.update!(
+        Ecto.Changeset.change(managed, managed_by_url: "https://github.com/acme/infra")
+      )
+
+      sink = insert(:source, user: user)
+      rule = insert(:rule, source: managed, sink: sink.token, lql_string: "testing")
+
+      for path <- [~p"/sources/#{sink}", ~p"/sources/#{sink}/force-delete"] do
+        conn = build_conn() |> login_user(user) |> delete(path)
+
+        assert redirected_to(conn, 302) == ~p"/sources/#{sink}/edit"
+        message = error_flash(conn)
+        assert message =~ "Managed resources use this source: source &quot;#{managed.name}&quot;"
+        assert message =~ ~s(<a href="https://github.com/acme/infra")
+      end
+
+      assert Sources.get(sink.id)
+      assert Logflare.Rules.get_rule(rule.id)
+    end
+
     test "the UI cannot set managed_by on an unmanaged source", %{conn: conn, user: user} do
       source = insert(:source, user: user)
 
@@ -1361,6 +1459,12 @@ defmodule LogflareWeb.SourceControllerTest do
       assert reloaded.name == "renamed"
       assert reloaded.managed_by == nil
     end
+  end
+
+  defp error_flash(conn) do
+    conn.assigns.flash
+    |> Phoenix.Flash.get(:error)
+    |> HTML.safe_to_string()
   end
 
   defp create_plan(_) do

@@ -1098,11 +1098,70 @@ defmodule LogflareWeb.AlertsLiveTest do
 
       view
       |> element("form#alert")
-      |> render_submit(%{alert: %{name: "renamed", managed_by: "someone"}})
+      |> render_submit(%{
+        alert: %{name: "renamed", managed_by: "someone", managed_by_url: "https://example.com"}
+      })
 
       reloaded = Alerting.get_alert_query!(alert.id)
       assert reloaded.name == "renamed"
       assert reloaded.managed_by == nil
+      assert reloaded.managed_by_url == nil
+    end
+
+    test "the notice links managed_by_url and the lock error flash does too", %{
+      conn: conn,
+      user: user
+    } do
+      alert =
+        insert(:alert,
+          user_id: user.id,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}")
+
+      assert has_element?(
+               view,
+               "#managed-notice a[href='https://github.com/acme/infra'][target='_blank'][rel='noopener noreferrer']"
+             )
+
+      render_hook(view, "remove-slack", %{})
+
+      assert has_element?(view, ".alert-danger a[href='https://github.com/acme/infra']")
+    end
+
+    test "unlock clears the fields, then the alert can be edited", %{conn: conn, user: user} do
+      alert =
+        insert(:alert,
+          user_id: user.id,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}/edit")
+
+      assert view |> element("#managed-unlock") |> render() =~
+               "next apply locks the resource again"
+
+      view |> element("#managed-unlock") |> render_click()
+
+      assert %{managed_by: nil, managed_by_url: nil} = Alerting.get_alert_query!(alert.id)
+      refute has_element?(view, "#managed-notice")
+
+      view
+      |> element("form#alert")
+      |> render_submit(%{alert: %{name: "renamed"}})
+
+      assert Alerting.get_alert_query!(alert.id).name == "renamed"
+    end
+
+    test "an unmanaged alert has no Unlock button", %{conn: conn, user: user} do
+      alert = insert(:alert, user_id: user.id)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}")
+
+      refute has_element?(view, "#managed-notice")
+      refute has_element?(view, "#managed-unlock")
     end
   end
 end

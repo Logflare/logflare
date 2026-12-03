@@ -88,8 +88,8 @@ defmodule LogflareWeb.Sources.RulesLive do
             put_flash(socket, :error, error_message)
         end
       else
-        {:error, {:managed, managed_by}} ->
-          put_flash(socket, :error, ManagedBy.notice(managed_by))
+        {:error, {:managed, lock}} ->
+          put_flash(socket, :error, ManagedBy.notice(lock))
 
         {:error, error} ->
           put_flash(socket, :error, error)
@@ -118,8 +118,8 @@ defmodule LogflareWeb.Sources.RulesLive do
       {:rule, _rule} ->
         {:noreply, put_flash(socket, :error, "Rule not found on this source.")}
 
-      {:error, {:managed, managed_by}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
+      {:error, {:managed, lock}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
     end
   end
 end

@@ -34,7 +34,7 @@ The Upcoming Jobs list reflects the saved schedule immediately after changing th
 
 ### Managed by Infrastructure as Code
 
-An alert can be [managed by an IaC tool](../concepts/managed-resources.md). Set `managed_by` on the alert through the Management API. The web UI then locks the alert: you cannot edit it, delete it, or change its Slack hook or backends. You can still run its query and trigger it. To unlock it, set `managed_by` to `null` through the API.
+An infrastructure as code (IaC) tool can manage an alert. The web UI then locks the alert. See [Managed Resources](../concepts/managed-resources.md).
 
 ### Testing
 

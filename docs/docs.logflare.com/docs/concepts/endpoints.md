@@ -294,7 +294,7 @@ In this case, the `@value` parameter will be required by the final endpoint as w
 
 ## Managed by Infrastructure as Code
 
-An endpoint can be [managed by an IaC tool](./managed-resources.md). Set `managed_by` on the endpoint through the Management API. The web UI then locks the endpoint: you cannot edit it, delete it, or restore an older version. You can still view and run it. To unlock it, set `managed_by` to `null` through the API.
+An infrastructure as code (IaC) tool can manage an endpoint. The web UI then locks the endpoint. See [Managed Resources](./managed-resources.md).
 
 ## Security
 

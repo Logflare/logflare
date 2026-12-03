@@ -46,7 +46,8 @@ defmodule Logflare.Sources.Source do
              :disable_tailing,
              :bq_storage_write_api,
              :labels,
-             :managed_by
+             :managed_by,
+             :managed_by_url
            ]}
 
   defmodule Metrics do
@@ -165,6 +166,7 @@ defmodule Logflare.Sources.Source do
     field :system_source_type, Ecto.Enum, values: @system_source_type_values
     field :labels, :string
     field :managed_by, :string
+    field :managed_by_url, :string
 
     field :default_ingest_backend_enabled?, :boolean,
       source: :default_ingest_backend_enabled,
@@ -263,10 +265,10 @@ defmodule Logflare.Sources.Source do
       :enable_spooling,
       :default_ingest_backend_enabled?,
       :bq_storage_write_api,
-      :labels,
-      :managed_by
+      :labels
     ])
     |> cast_embed(:notifications, with: &Notifications.changeset/2)
+    |> ManagedBy.cast_and_validate(attrs)
     |> default_validations(source)
   end
 
@@ -283,7 +285,6 @@ defmodule Logflare.Sources.Source do
     |> validate_transform_rules(:transform_copy_fields, &copy_rule_error/1)
     |> validate_transform_rules(:transform_key_values, &key_value_rule_error/1)
     |> normalize_and_validate_labels()
-    |> ManagedBy.validate()
   end
 
   @spec validate_transform_rules(Ecto.Changeset.t(), atom(), (String.t() -> String.t() | nil)) ::

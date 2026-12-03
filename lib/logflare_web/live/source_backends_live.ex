@@ -63,8 +63,8 @@ defmodule LogflareWeb.SourceBackendsLive do
         |> refresh_data()
         |> put_flash(:info, "Successfully updated attached backends!")
       else
-        {:error, {:managed, managed_by}} ->
-          put_flash(socket, :error, ManagedBy.notice(managed_by))
+        {:error, {:managed, lock}} ->
+          put_flash(socket, :error, ManagedBy.notice(lock))
 
         {:error, changeset} ->
           message = stringify_changeset_errors(changeset)

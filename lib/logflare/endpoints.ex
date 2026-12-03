@@ -25,6 +25,7 @@ defmodule Logflare.Endpoints do
   alias Logflare.Lql
   alias Logflare.Lql.Rules
   alias Logflare.Lql.Rules.FromRule
+  alias Logflare.ManagedBy
   alias Logflare.OauthAccessTokens.OauthAccessToken
   alias Logflare.QueryContext
   alias Logflare.Repo
@@ -344,17 +345,29 @@ defmodule Logflare.Endpoints do
     |> EndpointQuery.update_by_user_changeset(attrs)
   end
 
-  @spec update_query(User.t() | TeamUser.t(), EndpointQuery.t(), map(), origin()) ::
+  @doc """
+  Updates an endpoint under a row lock and records a version.
+
+  Pass `guard_managed: true` from the web UI. The update then checks `managed_by` on the
+  locked row and returns `{:error, {:managed, lock}}` when an IaC tool manages the endpoint.
+  The management API does not pass it, so it can always write.
+  """
+  @spec update_query(User.t() | TeamUser.t(), EndpointQuery.t(), map(), origin(), keyword()) ::
           {:ok, EndpointQuery.t()}
-          | {:error, Ecto.Changeset.t() | {:saved, EndpointQuery.t(), :cache_invalidation_failed}}
-  def update_query(user_or_team_user, %EndpointQuery{} = query, params, origin)
+          | {:error,
+             Ecto.Changeset.t()
+             | {:saved, EndpointQuery.t(), :cache_invalidation_failed}
+             | {:managed, ManagedBy.lock()}}
+  def update_query(user_or_team_user, %EndpointQuery{} = query, params, origin, opts \\ [])
       when is_map(params) do
     Repo.transact(fn ->
       with {:ok, query} <- authorize_update(user_or_team_user, query, params),
            query = lock_endpoint_query(query),
+           :ok <- check_managed(query, opts),
            changeset = EndpointQuery.update_by_user_changeset(query, params),
-           opts = paper_trail_opts(changeset, origin, next_endpoint_version_number(query.id)),
-           {:ok, %{model: updated_query}} <- PaperTrail.update(changeset, opts) do
+           version_opts =
+             paper_trail_opts(changeset, origin, next_endpoint_version_number(query.id)),
+           {:ok, %{model: updated_query}} <- PaperTrail.update(changeset, version_opts) do
         {:ok, {updated_query, changeset.changes}}
       end
     end)
@@ -372,14 +385,34 @@ defmodule Logflare.Endpoints do
     end
   end
 
-  @spec restore_query_version(User.t() | TeamUser.t(), EndpointQuery.t(), integer(), origin()) ::
+  @spec check_managed(EndpointQuery.t(), keyword()) ::
+          :ok | {:error, {:managed, ManagedBy.lock()}}
+  defp check_managed(query, opts) do
+    if Keyword.get(opts, :guard_managed, false), do: ManagedBy.check_loaded(query), else: :ok
+  end
+
+  @doc """
+  Restores an older version of an endpoint through `update_query/5`. Takes the same
+  `guard_managed` option.
+  """
+  @spec restore_query_version(
+          User.t() | TeamUser.t(),
+          EndpointQuery.t(),
+          integer(),
+          origin(),
+          keyword()
+        ) ::
           {:ok, EndpointQuery.t(), integer()}
-          | {:error, Ecto.Changeset.t() | {:saved, EndpointQuery.t(), :cache_invalidation_failed}}
+          | {:error,
+             Ecto.Changeset.t()
+             | {:saved, EndpointQuery.t(), :cache_invalidation_failed}
+             | {:managed, ManagedBy.lock()}}
   def restore_query_version(
         user_or_team_user,
         %EndpointQuery{id: endpoint_id} = query,
         version_number,
-        origin
+        origin,
+        opts \\ []
       )
       when is_integer(version_number) do
     with {:version, %Version{id: version_id, meta: meta}} <-
@@ -389,7 +422,7 @@ defmodule Logflare.Endpoints do
          {:snapshot, snapshot} when is_map(snapshot) and map_size(snapshot) > 0 <-
            {:snapshot, endpoint_snapshot(meta)},
          attrs = EndpointQuery.version_snapshot_attrs(snapshot),
-         {:ok, endpoint} <- update_query(user_or_team_user, query, attrs, origin) do
+         {:ok, endpoint} <- update_query(user_or_team_user, query, attrs, origin, opts) do
       {:ok, endpoint, version_number}
     else
       {:error, _reason} = error ->

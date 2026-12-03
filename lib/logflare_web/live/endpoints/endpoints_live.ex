@@ -158,7 +158,7 @@ defmodule LogflareWeb.EndpointsLive do
 
     params =
       params
-      |> ManagedBy.drop_param()
+      |> ManagedBy.drop_params()
       |> preserve_unset_cache_settings(show_endpoint)
 
     with :ok <- ManagedBy.check_unmanaged(show_endpoint),
@@ -173,8 +173,8 @@ defmodule LogflareWeb.EndpointsLive do
        |> assign(:show_endpoint, endpoint)
        |> assign(:test_result, nil)}
     else
-      {:error, {:managed, managed_by}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
+      {:error, {:managed, lock}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
 
       {:error, {:saved, endpoint, :cache_invalidation_failed}} ->
         {:noreply,
@@ -267,9 +267,39 @@ defmodule LogflareWeb.EndpointsLive do
       nil ->
         {:noreply, put_flash(socket, :error, "You do not have access to that endpoint.")}
 
-      {:error, {:managed, managed_by}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
+      {:error, {:managed, lock}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
     end
+  end
+
+  def handle_event(
+        "unlock",
+        _params,
+        %{assigns: %{show_endpoint: %EndpointQuery{id: id} = endpoint, can_edit_endpoint?: true}} =
+          socket
+      ) do
+    user = socket.assigns.team_user || socket.assigns.user
+
+    with %EndpointQuery{} = stored <- Endpoints.get_endpoint_query_by_user_access(user, id),
+         {:ok, _unlocked} <- ManagedBy.unlock(stored) do
+      endpoint = %{endpoint | managed_by: nil, managed_by_url: nil}
+
+      {:noreply,
+       socket
+       |> assign(:show_endpoint, endpoint)
+       |> assign(:endpoint_changeset, Endpoints.change_query(endpoint, %{}))
+       |> put_flash(:info, "Endpoint unlocked. You can edit it here now.")}
+    else
+      nil ->
+        {:noreply, put_flash(socket, :error, "You do not have access to that endpoint.")}
+
+      {:error, %Ecto.Changeset{}} ->
+        {:noreply, put_flash(socket, :error, "Could not unlock the endpoint.")}
+    end
+  end
+
+  def handle_event("unlock", _params, socket) do
+    {:noreply, put_flash(socket, :error, "You do not have access to that endpoint.")}
   end
 
   def handle_event(
@@ -627,6 +657,10 @@ defmodule LogflareWeb.EndpointsLive do
     |> assign(:enforced_settings_error, nil)
   end
 
+  @spec enforced_settings_panel?(boolean(), EndpointQuery.t()) :: boolean()
+  defp enforced_settings_panel?(admin?, endpoint),
+    do: admin? and (endpoint.language == :ch_sql or endpoint.enforced_clickhouse_settings != %{})
+
   @spec enforced_settings_form(map()) :: Phoenix.HTML.Form.t()
   defp enforced_settings_form(settings) do
     values =
@@ -718,7 +752,7 @@ defmodule LogflareWeb.EndpointsLive do
   defp upsert_query(show_endpoint, user, origin, params) do
     case show_endpoint do
       nil -> Endpoints.create_query(user, params, origin)
-      %_{} -> Endpoints.update_query(origin, show_endpoint, params, origin)
+      %_{} -> Endpoints.update_query(origin, show_endpoint, params, origin, guard_managed: true)
     end
   end
 

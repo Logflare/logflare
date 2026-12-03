@@ -1993,17 +1993,116 @@ defmodule LogflareWeb.EndpointsLiveTest do
       assert Endpoints.get_endpoint_query(endpoint.id).name == endpoint.name
     end
 
+    test "unlock clears the fields, then the endpoint can be edited", %{conn: conn, user: user} do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      assert has_element?(view, "#managed-notice a[href='https://github.com/acme/infra']")
+
+      [confirm] =
+        view
+        |> element("#managed-unlock")
+        |> render()
+        |> Floki.parse_fragment!()
+        |> Floki.attribute("data-confirm")
+
+      assert confirm =~
+               "If logflare-iac still manages it, its next apply locks the resource again"
+
+      view |> element("#managed-unlock") |> render_click()
+
+      assert %{managed_by: nil, managed_by_url: nil} = Endpoints.get_endpoint_query(endpoint.id)
+      refute has_element?(view, "#managed-notice")
+
+      view
+      |> element("form#endpoint")
+      |> render_submit(%{endpoint: %{name: "renamed"}})
+
+      assert Endpoints.get_endpoint_query(endpoint.id).name == "renamed"
+    end
+
+    test "an unmanaged endpoint has no Unlock button", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}")
+
+      refute has_element?(view, "#managed-notice")
+      refute has_element?(view, "#managed-unlock")
+    end
+
+    test "an admin gets a settings-only link on a managed endpoint and can save limits", %{
+      conn: conn
+    } do
+      admin = insert(:user, admin: true, endpoints_beta: true)
+      backend = insert(:backend, user: admin, type: :clickhouse)
+
+      endpoint =
+        insert(:endpoint,
+          user: admin,
+          backend: backend,
+          language: :ch_sql,
+          managed_by: "logflare-iac"
+        )
+
+      {:ok, view, _html} =
+        conn |> login_user(admin) |> live_with_redirect(~p"/endpoints/#{endpoint.id}")
+
+      refute has_element?(view, "a", "edit")
+
+      view |> element("a", "enforced settings") |> render_click()
+      assert assert_patch(view) =~ "/endpoints/#{endpoint.id}/edit"
+
+      refute has_element?(view, "form#endpoint")
+
+      view
+      |> element("#enforced-settings-form")
+      |> render_submit(%{settings: %{max_rows_to_read: "100"}})
+
+      saved = Endpoints.get_endpoint_query(endpoint.id)
+      assert saved.enforced_clickhouse_settings["max_rows_to_read"] == 100
+      assert saved.managed_by == "logflare-iac"
+    end
+
+    test "a non-admin gets no settings link on a managed endpoint", %{conn: conn, user: user} do
+      backend = insert(:backend, user: user, type: :clickhouse)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          managed_by: "logflare-iac"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}")
+
+      refute has_element?(view, "a", "enforced settings")
+    end
+
     test "the UI form cannot set managed_by", %{conn: conn, user: user} do
       endpoint = insert(:endpoint, user: user)
       {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
 
       view
       |> element("form#endpoint")
-      |> render_submit(%{endpoint: %{name: "renamed", managed_by: "someone"}})
+      |> render_submit(%{
+        endpoint: %{
+          name: "renamed",
+          managed_by: "someone",
+          managed_by_url: "https://example.com"
+        }
+      })
 
       reloaded = Endpoints.get_endpoint_query(endpoint.id)
       assert reloaded.name == "renamed"
       assert reloaded.managed_by == nil
+      assert reloaded.managed_by_url == nil
     end
   end
 

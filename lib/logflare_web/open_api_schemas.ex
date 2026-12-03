@@ -10,8 +10,23 @@ defmodule LogflareWeb.OpenApiSchemas do
       maxLength: 64,
       pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$",
       description:
-        "The tool that manages this resource, for example `logflare-iac`. When set, the web UI cannot edit or delete the resource. The API is not locked. Set to null to unlock the resource.",
+        "The tool that manages this resource, for example `logflare-iac`. When set, the web UI cannot edit or delete the resource. The API is not locked. Set to null to unlock the resource. An empty string is rejected.",
       example: "logflare-iac"
+    })
+  end
+
+  defmodule ManagedByUrl do
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :string,
+      format: :uri,
+      nullable: true,
+      maxLength: 2048,
+      pattern: "^https://",
+      description:
+        "An absolute https URL where the resource is managed, for example the repository of its IaC definition. The web UI links to it in the notice of a managed resource. Set to null to clear it. An empty string is rejected.",
+      example: "https://github.com/acme/logflare-infra"
     })
   end
 
@@ -82,7 +97,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       enable_dynamic_reservation: %Schema{type: :boolean},
       labels: %Schema{type: :string, nullable: true},
       backend_id: %Schema{type: :integer, nullable: true},
-      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl
     }
     use LogflareWeb.OpenApi, properties: @properties, required: [:name, :query]
   end
@@ -103,7 +119,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       enable_dynamic_reservation: %Schema{type: :boolean},
       labels: %Schema{type: :string, nullable: true},
       backend_id: %Schema{type: :integer, nullable: true},
-      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: [:name, :query]
@@ -206,7 +223,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       disable_tailing: %Schema{type: :boolean, nullable: true},
       bq_storage_write_api: %Schema{type: :boolean, nullable: true},
       labels: %Schema{type: :string, nullable: true},
-      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: [:name]
@@ -248,7 +266,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       enable_spooling: %Schema{type: :boolean, nullable: true},
       bq_storage_write_api: %Schema{type: :boolean, nullable: true},
       labels: %Schema{type: :string, nullable: true},
-      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: [:name]
@@ -312,6 +331,7 @@ defmodule LogflareWeb.OpenApiSchemas do
       webhook_notification_url: %Schema{type: :string, nullable: true},
       enabled: %Schema{type: :boolean},
       managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl,
       backend_ids: %Schema{
         type: :array,
         items: %Schema{type: :integer, minimum: 1},
@@ -333,6 +353,7 @@ defmodule LogflareWeb.OpenApiSchemas do
       webhook_notification_url: %Schema{type: :string, nullable: true},
       enabled: %Schema{type: :boolean},
       managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl,
       backend_ids: %Schema{
         type: :array,
         items: %Schema{type: :integer, minimum: 1},
@@ -356,6 +377,7 @@ defmodule LogflareWeb.OpenApiSchemas do
       webhook_notification_url: %Schema{type: :string, nullable: true},
       enabled: %Schema{type: :boolean},
       managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl,
       backends: %Schema{type: :array, items: LogflareWeb.OpenApiSchemas.BackendApiSchema}
     }
 

@@ -166,9 +166,9 @@ defmodule LogflareWeb.Auth.OauthController do
       |> put_flash(:info, "Slack connected!")
       |> redirect(to: edit_path)
     else
-      {:error, {:managed, managed_by}} ->
+      {:error, {:managed, lock}} ->
         conn
-        |> put_flash(:error, ManagedBy.notice(managed_by))
+        |> put_flash(:error, ManagedBy.notice(lock))
         |> redirect(to: edit_path)
 
       {:error, _changeset} ->
@@ -185,9 +185,9 @@ defmodule LogflareWeb.Auth.OauthController do
       :ok ->
         alert_callback(conn, alert_query, url, id)
 
-      {:error, {:managed, managed_by}} ->
+      {:error, {:managed, lock}} ->
         conn
-        |> put_flash(:error, ManagedBy.notice(managed_by))
+        |> put_flash(:error, ManagedBy.notice(lock))
         |> redirect(to: ~p"/alerts/#{id}")
     end
   end

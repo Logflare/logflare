@@ -19,7 +19,7 @@
 >
   <div class="tw-sticky tw-flex tw-justify-between tw-gap-4">
     <small :if={@backend && @managed_users != []} id="backend-delete-locked" class="text-muted">
-      <i class="fas fa-lock"></i> {ManagedBy.backend_in_use_notice(@managed_users)}
+      <i class="fas fa-lock"></i> {ManagedBy.in_use_notice(@managed_users, "backend")}
     </small>
     <button :if={@backend && @managed_users == []} data-confirm="Are you sure? This cannot be undone" phx-click="delete" phx-value-backend_id={@backend.id} class="btn btn-outline-danger" type="button">
       <i class="fas fa-trash"></i> Delete

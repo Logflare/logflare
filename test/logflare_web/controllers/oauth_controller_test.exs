@@ -195,7 +195,12 @@ defmodule LogflareWeb.OAuthControllerTest do
     end
 
     test "does not save the hook url on a managed alert", %{conn: conn, user: user} do
-      alert_query = insert(:alert, user: user, managed_by: "logflare-iac")
+      alert_query =
+        insert(:alert,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
 
       conn =
         slack_callback(conn, user, %{
@@ -204,7 +209,9 @@ defmodule LogflareWeb.OAuthControllerTest do
         })
 
       assert redirected_to(conn) == ~p"/alerts/#{alert_query.id}"
-      assert conn.assigns.flash["error"] =~ "Managed by logflare-iac"
+
+      assert Phoenix.HTML.safe_to_string(conn.assigns.flash["error"]) =~
+               ~s(Managed by logflare-iac. Change it in code: <a href="https://github.com/acme/infra")
 
       assert Logflare.Alerting.get_alert_query!(alert_query.id).slack_hook_url ==
                alert_query.slack_hook_url
@@ -219,7 +226,7 @@ defmodule LogflareWeb.OAuthControllerTest do
           "source" => %{"id" => source.id}
         })
 
-      assert conn.assigns.flash["error"] =~ "Managed by logflare-iac"
+      assert Phoenix.HTML.safe_to_string(conn.assigns.flash["error"]) =~ "Managed by logflare-iac"
       assert Sources.get(source.id).slack_hook_url == nil
     end
 
@@ -238,7 +245,7 @@ defmodule LogflareWeb.OAuthControllerTest do
         })
 
       assert redirected_to(conn) == ~p"/alerts/#{alert_query.id}"
-      assert conn.assigns.flash["error"] =~ "Managed by logflare-iac"
+      assert Phoenix.HTML.safe_to_string(conn.assigns.flash["error"]) =~ "Managed by logflare-iac"
 
       assert Logflare.Alerting.get_alert_query!(alert_query.id).slack_hook_url ==
                alert_query.slack_hook_url
@@ -259,7 +266,7 @@ defmodule LogflareWeb.OAuthControllerTest do
         })
 
       assert redirected_to(conn) == ~p"/sources/#{source.id}/edit"
-      assert conn.assigns.flash["error"] =~ "Managed by logflare-iac"
+      assert Phoenix.HTML.safe_to_string(conn.assigns.flash["error"]) =~ "Managed by logflare-iac"
       assert Sources.get(source.id).slack_hook_url == nil
     end
   end

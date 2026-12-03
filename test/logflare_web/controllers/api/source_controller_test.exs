@@ -9,6 +9,7 @@ defmodule LogflareWeb.Api.SourceControllerTest do
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.TestUtils
   alias LogflareWeb.OpenApiSchemas.ManagedBy
+  alias LogflareWeb.OpenApiSchemas.ManagedByUrl
   alias LogflareWeb.OpenApiSchemas.Source
   alias LogflareWeb.OpenApiSchemas.SourceParams
 
@@ -717,6 +718,7 @@ defmodule LogflareWeb.Api.SourceControllerTest do
     test "is documented on the params and response schemas" do
       for schema <- [SourceParams, Source] do
         assert schema.schema().properties.managed_by == ManagedBy
+        assert schema.schema().properties.managed_by_url == ManagedByUrl
       end
     end
 
@@ -761,6 +763,92 @@ defmodule LogflareWeb.Api.SourceControllerTest do
                |> add_access_token(user, "private")
                |> put("/api/sources/#{source.token}", %{managed_by: "has space"})
                |> json_response(422)
+    end
+
+    test "managed_by_url is set on create, read, updated and cleared with null", %{
+      conn: conn,
+      user: user
+    } do
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/sources", %{
+          name: TestUtils.random_string(),
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        })
+        |> json_response(201)
+
+      assert response["managed_by_url"] == "https://github.com/acme/infra"
+
+      assert %{"managed_by_url" => "https://github.com/acme/infra"} =
+               conn
+               |> add_access_token(user, "private")
+               |> get("/api/sources/#{response["token"]}")
+               |> json_response(200)
+
+      assert %{"managed_by_url" => "https://github.com/acme/other"} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{response["token"]}", %{
+                 managed_by_url: "https://github.com/acme/other"
+               })
+               |> json_response(200)
+
+      assert %{"managed_by" => "logflare-iac", "managed_by_url" => nil} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{response["token"]}", %{managed_by_url: nil})
+               |> json_response(200)
+    end
+
+    test "an empty string returns 422 and keeps the stored values", %{conn: conn, user: user} do
+      source =
+        insert(:source,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      for field <- [:managed_by, :managed_by_url] do
+        assert %{"errors" => %{} = errors} =
+                 conn
+                 |> add_access_token(user, "private")
+                 |> put("/api/sources/#{source.token}", %{field => ""})
+                 |> json_response(422)
+
+        assert Map.has_key?(errors, Atom.to_string(field))
+      end
+
+      assert %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"} =
+               Sources.get_by(id: source.id)
+    end
+
+    test "rejects a managed_by_url that is too long", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+      too_long = "https://example.com/" <> String.duplicate("a", 2029)
+
+      assert %{"errors" => %{"managed_by_url" => [_ | _]}} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{source.token}", %{managed_by_url: too_long})
+               |> json_response(422)
+    end
+
+    test "delete of an unmanaged sink stays allowed when a managed source routes into it", %{
+      conn: conn,
+      user: user
+    } do
+      sink = insert(:source, user: user)
+      managed = insert(:source, user: user, managed_by: "logflare-iac")
+      insert(:rule, source: managed, sink: sink.token, lql_string: "testing")
+
+      assert conn
+             |> add_access_token(user, "private")
+             |> delete("/api/sources/#{sink.token}")
+             |> response(204)
+
+      refute Sources.get_by(id: sink.id)
     end
 
     test "delete of a managed source succeeds", %{conn: conn, user: user} do

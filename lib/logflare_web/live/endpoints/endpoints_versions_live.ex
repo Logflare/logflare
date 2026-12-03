@@ -269,13 +269,15 @@ defmodule LogflareWeb.EndpointsVersionsLive do
       socket =
         socket
         |> start_async(:version_restored, fn ->
-          Endpoints.restore_query_version(user, endpoint, version_number, user)
+          Endpoints.restore_query_version(user, endpoint, version_number, user,
+            guard_managed: true
+          )
         end)
 
       {:noreply, socket}
     else
-      {:error, {:managed, managed_by}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
+      {:error, {:managed, lock}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
 
       _ ->
         handle_async(:version_restored, {:error, :invalid_version_number}, socket)
@@ -308,6 +310,13 @@ defmodule LogflareWeb.EndpointsVersionsLive do
      |> assign(:endpoint, endpoint)
      |> assign_versions(endpoint, replica?: false)
      |> put_flash(:error, "Version restored, but cached results could not be invalidated.")}
+  end
+
+  def handle_async(:version_restored, {:ok, {:error, {:managed, lock}}}, socket) do
+    {:noreply,
+     socket
+     |> assign(:endpoint, Map.merge(socket.assigns.endpoint, lock))
+     |> put_flash(:error, ManagedBy.notice(lock))}
   end
 
   def handle_async(:version_restored, _, socket) do

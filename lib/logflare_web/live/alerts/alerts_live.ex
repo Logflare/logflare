@@ -129,7 +129,7 @@ defmodule LogflareWeb.AlertsLive do
     Logger.debug("Saving alert", params: params)
 
     with :ok <- ManagedBy.check_unmanaged(alert),
-         {:ok, updated_alert} <- upsert_alert(alert, user, ManagedBy.drop_param(params)) do
+         {:ok, updated_alert} <- upsert_alert(alert, user, ManagedBy.drop_params(params)) do
       verb = if alert, do: "updated", else: "created"
 
       {:noreply,
@@ -140,8 +140,8 @@ defmodule LogflareWeb.AlertsLive do
          to: ~p"/alerts/#{updated_alert.id}" |> Utils.with_team_param(socket.assigns.team)
        )}
     else
-      {:error, {:managed, managed_by}} ->
-        {:noreply, put_managed_flash(socket, managed_by)}
+      {:error, {:managed, lock}} ->
+        {:noreply, put_managed_flash(socket, lock)}
 
       {:error, %Ecto.Changeset{} = changeset} ->
         verb = if alert, do: "update", else: "create"
@@ -176,9 +176,34 @@ defmodule LogflareWeb.AlertsLive do
       nil ->
         {:noreply, put_flash(socket, :error, "You do not have access to that alert.")}
 
-      {:error, {:managed, managed_by}} ->
-        {:noreply, put_managed_flash(socket, managed_by)}
+      {:error, {:managed, lock}} ->
+        {:noreply, put_managed_flash(socket, lock)}
     end
+  end
+
+  def handle_event("unlock", _params, %{assigns: %{alert: %AlertQuery{id: id} = alert}} = socket) do
+    user = socket.assigns[:team_user] || socket.assigns[:user]
+
+    with %AlertQuery{} = stored <- Alerting.get_alert_query_by_user_access(user, id),
+         {:ok, _unlocked} <- ManagedBy.unlock(stored) do
+      alert = %{alert | managed_by: nil, managed_by_url: nil}
+
+      {:noreply,
+       socket
+       |> assign(:alert, alert)
+       |> assign(:changeset, Alerting.change_alert_query(alert))
+       |> put_flash(:info, "Alert unlocked. You can edit it here now.")}
+    else
+      nil ->
+        {:noreply, put_flash(socket, :error, "You do not have access to that alert.")}
+
+      {:error, %Ecto.Changeset{}} ->
+        {:noreply, put_flash(socket, :error, "Could not unlock the alert.")}
+    end
+  end
+
+  def handle_event("unlock", _params, socket) do
+    {:noreply, put_flash(socket, :error, "Alert not found.")}
   end
 
   def handle_event(
@@ -197,8 +222,8 @@ defmodule LogflareWeb.AlertsLive do
        |> assign(:alert, alert)
        |> put_flash(:info, "Slack notifications have been removed.")}
     else
-      {:error, {:managed, managed_by}} ->
-        {:noreply, put_managed_flash(socket, managed_by)}
+      {:error, {:managed, lock}} ->
+        {:noreply, put_managed_flash(socket, lock)}
 
       {:error, %Ecto.Changeset{} = changeset} ->
         error_message =
@@ -297,8 +322,8 @@ defmodule LogflareWeb.AlertsLive do
         |> assign(:alert, Alerting.preload_alert_query(updated_alert))
         |> put_flash(:info, "Backend added successfully")
       else
-        {:error, {:managed, managed_by}} ->
-          put_managed_flash(socket, managed_by)
+        {:error, {:managed, lock}} ->
+          put_managed_flash(socket, lock)
 
         nil ->
           put_flash(socket, :error, "Backend not found")
@@ -330,8 +355,8 @@ defmodule LogflareWeb.AlertsLive do
         |> assign(:alert, Alerting.preload_alert_query(updated_alert))
         |> put_flash(:info, "Backend removed successfully")
       else
-        {:error, {:managed, managed_by}} ->
-          put_managed_flash(socket, managed_by)
+        {:error, {:managed, lock}} ->
+          put_managed_flash(socket, lock)
 
         nil ->
           put_flash(socket, :error, "Backend not found")
@@ -416,9 +441,10 @@ defmodule LogflareWeb.AlertsLive do
      |> assign(:modal_node, nil)}
   end
 
-  @spec put_managed_flash(Phoenix.LiveView.Socket.t(), String.t()) :: Phoenix.LiveView.Socket.t()
-  defp put_managed_flash(socket, managed_by),
-    do: put_flash(socket, :error, ManagedBy.notice(managed_by))
+  @spec put_managed_flash(Phoenix.LiveView.Socket.t(), ManagedBy.lock()) ::
+          Phoenix.LiveView.Socket.t()
+  defp put_managed_flash(socket, lock),
+    do: put_flash(socket, :error, ManagedBy.notice(lock))
 
   defp format_query_error(%QueryError{} = error) do
     QueryErrorHelpers.query_error_message(error)

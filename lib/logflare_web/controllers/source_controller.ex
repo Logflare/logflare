@@ -28,6 +28,8 @@ defmodule LogflareWeb.SourceController do
   plug :refuse_managed_source
        when action in [:update, :delete, :del_source_and_redirect, :delete_slack_hook]
 
+  plug :refuse_managed_sink when action in [:delete, :del_source_and_redirect]
+
   def new(conn, _params) do
     changeset =
       Source.update_by_user_changeset(%Source{default_ingest_backend_enabled?: true}, %{})
@@ -464,6 +466,22 @@ defmodule LogflareWeb.SourceController do
     end
   end
 
+  def unlock(%{assigns: %{source: source}} = conn, _params) do
+    edit_path = Routes.source_path(conn, :edit, source.id)
+
+    case ManagedBy.unlock(source) do
+      {:ok, _source} ->
+        conn
+        |> put_flash(:info, "Source unlocked. You can edit it here now.")
+        |> redirect(to: edit_path)
+
+      {:error, _changeset} ->
+        conn
+        |> put_flash(:error, "Could not unlock the source.")
+        |> redirect(to: edit_path)
+    end
+  end
+
   def clear_logs(%{assigns: %{source: source}} = conn, _params) do
     {:ok, _table} = Supervisor.reset_source(source.token)
     {:ok, true} = RejectedLogEvents.delete_by_source(source)
@@ -476,7 +494,7 @@ defmodule LogflareWeb.SourceController do
   @spec drop_managed_by_param(Plug.Conn.t(), term()) :: Plug.Conn.t()
   defp drop_managed_by_param(%{params: %{"source" => source_params} = params} = conn, _opts)
        when is_map(source_params) do
-    %{conn | params: %{params | "source" => ManagedBy.drop_param(source_params)}}
+    %{conn | params: %{params | "source" => ManagedBy.drop_params(source_params)}}
   end
 
   defp drop_managed_by_param(conn, _opts), do: conn
@@ -487,9 +505,23 @@ defmodule LogflareWeb.SourceController do
       :ok ->
         conn
 
-      {:error, {:managed, managed_by}} ->
+      {:error, {:managed, lock}} ->
         conn
-        |> put_flash(:error, ManagedBy.notice(managed_by))
+        |> put_flash(:error, ManagedBy.notice(lock))
+        |> redirect(to: Routes.source_path(conn, :edit, source.id))
+        |> halt()
+    end
+  end
+
+  @spec refuse_managed_sink(Plug.Conn.t(), term()) :: Plug.Conn.t()
+  defp refuse_managed_sink(%{assigns: %{source: source}} = conn, _opts) do
+    case ManagedBy.managed_sources_routing_to(source) do
+      [] ->
+        conn
+
+      [_ | _] = managed_sources ->
+        conn
+        |> put_flash(:error, ManagedBy.in_use_notice(managed_sources, "source"))
         |> redirect(to: Routes.source_path(conn, :edit, source.id))
         |> halt()
     end

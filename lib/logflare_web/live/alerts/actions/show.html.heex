@@ -5,7 +5,7 @@
   <.subheader_link :if={!Logflare.ManagedBy.managed?(@alert)} team={@team} live_patch to={~p"/alerts/#{@alert.id}/edit"} text="edit" fa_icon="edit" />
 </.subheader>
 <section class="mx-auto container pt-3 tw-flex tw-flex-col tw-gap-4">
-  <.managed_notice resource={@alert} />
+  <.managed_notice resource={@alert} unlock_event="unlock" />
   <div class="tw-flex tw-items-center tw-gap-2">
     <h2>
       {@alert.name}

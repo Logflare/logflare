@@ -1764,6 +1764,32 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert alert_ids == [attached.id]
     end
 
+    test "a managed alert attached after mount survives changes to other alerts", %{
+      conn: conn,
+      user: user
+    } do
+      backend = insert(:backend, user: user, type: :incidentio)
+      attached = insert(:alert, user: user)
+      added = insert(:alert, user: user)
+      :ok = Backends.add_alert_query(backend, attached)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      managed = insert(:alert, user: user, managed_by: "logflare-iac")
+      {:ok, _alert} = Logflare.Alerting.update_alert_query(managed, %{backends: [backend]})
+
+      render_hook(view, "add_alert", %{"alert" => %{"alert_id" => to_string(added.id)}})
+      assert backend_alert_ids(backend) == Enum.sort([attached.id, added.id, managed.id])
+
+      render_hook(view, "remove_alert", %{"alert_id" => to_string(attached.id)})
+      assert backend_alert_ids(backend) == Enum.sort([added.id, managed.id])
+
+      assert render_hook(view, "remove_alert", %{"alert_id" => to_string(managed.id)}) =~
+               "Managed by logflare-iac"
+
+      assert backend_alert_ids(backend) == Enum.sort([added.id, managed.id])
+    end
+
     test "a page loaded before the lock cannot save a rule", %{conn: conn, user: user} do
       source = insert(:source, user: user)
       backend = insert(:backend, user: user)
@@ -1824,6 +1850,26 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert alert_ids == [alert.id]
     end
 
+    test "links the managed_by_url of each managed resource", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      insert(:alert,
+        user: user,
+        name: "prod.errors",
+        managed_by: "logflare-iac",
+        managed_by_url: "https://github.com/acme/infra",
+        backends: [backend]
+      )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+
+      assert view
+             |> element("#backend-delete-locked a[href='https://github.com/acme/infra']")
+             |> has_element?()
+    end
+
     test "is refused while a managed endpoint queries it", %{
       conn: conn,
       user: user,
@@ -1876,6 +1922,15 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert render(view) =~ "Successfully deleted backend"
       refute Backends.get_backend(backend.id)
     end
+  end
+
+  defp backend_alert_ids(backend) do
+    backend.id
+    |> Backends.get_backend()
+    |> Backends.preload_alerts()
+    |> Map.get(:alert_queries)
+    |> Enum.map(& &1.id)
+    |> Enum.sort()
   end
 
   defp assert_delete_refused(conn, backend, managed_name) do

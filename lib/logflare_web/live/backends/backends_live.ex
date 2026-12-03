@@ -6,6 +6,7 @@ defmodule LogflareWeb.BackendsLive do
   import LogflareWeb.Backends.Components
   import LogflareWeb.Utils, only: [stringify_changeset_errors: 1, with_team_param: 2]
 
+  alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
@@ -329,8 +330,8 @@ defmodule LogflareWeb.BackendsLive do
       :ok ->
         do_save_rule(socket, params)
 
-      {:error, {:managed, managed_by}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
+      {:error, {:managed, lock}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
     end
   end
 
@@ -347,33 +348,27 @@ defmodule LogflareWeb.BackendsLive do
          |> refresh_backend(backend.id)
          |> put_flash(:info, "Rule has been deleted successfully")}
 
-      {:error, {:managed, managed_by}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(managed_by))}
+      {:error, {:managed, lock}} ->
+        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
     end
   end
 
+  @spec do_remove_alert(Phoenix.LiveView.Socket.t(), String.t()) ::
+          {:noreply, Phoenix.LiveView.Socket.t()}
   defp do_remove_alert(socket, alert_id) do
     alert_id = String.to_integer(alert_id)
 
-    {removed, alert_queries} =
-      Enum.split_with(socket.assigns.backend.alert_queries, &(&1.id == alert_id))
-
     socket =
-      with :ok <- ManagedBy.check_unmanaged(List.first(removed)),
-           {:ok, _backend} <-
-             Logflare.Backends.update_backend(socket.assigns.backend, %{
-               alert_queries: alert_queries
-             }) do
-        socket
-        |> refresh_backend(socket.assigns.backend.id)
-        |> put_flash(:info, "Alert successfully removed from backend")
-      else
-        {:error, {:managed, managed_by}} ->
-          put_flash(socket, :error, ManagedBy.notice(managed_by))
+      case ManagedBy.check_unmanaged(%AlertQuery{id: alert_id}) do
+        :ok ->
+          :ok = Backends.remove_alert_query(socket.assigns.backend, alert_id)
 
-        {:error, changeset} ->
-          message = stringify_changeset_errors(changeset)
-          put_flash(socket, :error, "Encountered error when removing alert:\n#{message}")
+          socket
+          |> refresh_backend(socket.assigns.backend.id)
+          |> put_flash(:info, "Alert successfully removed from backend")
+
+        {:error, {:managed, lock}} ->
+          put_flash(socket, :error, ManagedBy.notice(lock))
       end
 
     {:noreply, socket}
@@ -573,24 +568,21 @@ defmodule LogflareWeb.BackendsLive do
     {:noreply, socket}
   end
 
+  @spec do_add_alert(Phoenix.LiveView.Socket.t(), AlertQuery.t()) ::
+          {:noreply, Phoenix.LiveView.Socket.t()}
   defp do_add_alert(socket, alert_query) do
     socket =
-      with :ok <- ManagedBy.check_unmanaged(alert_query),
-           {:ok, _backend} <-
-             Logflare.Backends.update_backend(socket.assigns.backend, %{
-               alert_queries: [alert_query | socket.assigns.backend.alert_queries]
-             }) do
-        socket
-        |> assign(:show_alert_form?, false)
-        |> refresh_backend(socket.assigns.backend.id)
-        |> put_flash(:info, "Alert successfully added to backend")
-      else
-        {:error, {:managed, managed_by}} ->
-          put_flash(socket, :error, ManagedBy.notice(managed_by))
+      case ManagedBy.check_unmanaged(alert_query) do
+        :ok ->
+          :ok = Backends.add_alert_query(socket.assigns.backend, alert_query)
 
-        {:error, changeset} ->
-          message = stringify_changeset_errors(changeset)
-          put_flash(socket, :error, "Encountered error when adding alert:\n#{message}")
+          socket
+          |> assign(:show_alert_form?, false)
+          |> refresh_backend(socket.assigns.backend.id)
+          |> put_flash(:info, "Alert successfully added to backend")
+
+        {:error, {:managed, lock}} ->
+          put_flash(socket, :error, ManagedBy.notice(lock))
       end
 
     {:noreply, socket}
@@ -610,7 +602,7 @@ defmodule LogflareWeb.BackendsLive do
       {:noreply, socket}
     else
       [_ | _] = managed_users ->
-        {:noreply, put_flash(socket, :error, ManagedBy.backend_in_use_notice(managed_users))}
+        {:noreply, put_flash(socket, :error, ManagedBy.in_use_notice(managed_users, "backend"))}
 
       {:error, changeset} ->
         message = stringify_changeset_errors(changeset)

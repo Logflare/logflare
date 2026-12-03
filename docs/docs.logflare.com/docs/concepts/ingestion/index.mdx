@@ -60,7 +60,7 @@ All source settings can be accessed by clicking the **Edit** or **Settings** but
 
 #### Managed by Infrastructure as Code
 
-A source can be [managed by an IaC tool](../managed-resources.md). Set `managed_by` on the source through the Management API. The web UI then shows the source settings as read-only, and you cannot delete the source. To unlock it, set `managed_by` to `null` through the API.
+An infrastructure as code (IaC) tool can manage a source. The web UI then locks the source. See [Managed Resources](../managed-resources.md).
 
 ## API Endpoints
 

@@ -181,5 +181,31 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
       assert Rules.get_rule(rule.id)
       assert [_rule] = Rules.list_rules(source)
     end
+
+    test "a source_id in the params cannot put the rule on another source", %{conn: conn} do
+      user = insert(:user)
+      source = insert(:source, user: user)
+      managed = insert(:source, user: user, managed_by: "logflare-iac")
+      sink = insert(:source, user: user)
+
+      insert(:source_schema,
+        source: source,
+        bigquery_schema: TestUtils.build_bq_schema(%{"level" => "string"})
+      )
+
+      {:ok, view, _html} = conn |> login_user(user) |> live(~p"/sources/#{source.id}/rules")
+
+      render_hook(view, "fsubmit", %{
+        "rule" => %{
+          "lql_string" => "level:error",
+          "sink" => to_string(sink.token),
+          "source_id" => to_string(managed.id)
+        }
+      })
+
+      assert [%{source_id: source_id}] = Rules.list_rules(source)
+      assert source_id == source.id
+      assert Rules.list_rules(managed) == []
+    end
   end
 end

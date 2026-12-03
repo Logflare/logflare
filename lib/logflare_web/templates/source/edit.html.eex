@@ -17,7 +17,9 @@
 </div>
 <div class="content container mx-auto">
   <%= if Logflare.ManagedBy.managed?(@source) do %>
-  <div class="alert alert-info" role="alert" id="managed-notice"><i class="fas fa-lock"></i> <%= Logflare.ManagedBy.notice(@source) %></div>
+  <div class="alert alert-info" role="alert" id="managed-notice"><i class="fas fa-lock"></i> <%= Logflare.ManagedBy.notice(@source) %>
+    <%= button to: Routes.source_path(@conn, :unlock, @source), method: :post, id: "managed-unlock", class: "btn btn-sm btn-outline-dark tw-ml-2", data: [confirm: Logflare.ManagedBy.unlock_confirm(@source)] do %><i class="fas fa-lock-open"></i> Unlock<% end %>
+  </div>
   <% end %>
   <fieldset<%= if Logflare.ManagedBy.managed?(@source), do: " disabled" %>>
   <%= section_header("Source Name") %>

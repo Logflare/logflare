@@ -55,7 +55,8 @@ defmodule Logflare.Endpoints.EndpointQuery do
              :redact_pii,
              :enable_dynamic_reservation,
              :backend_id,
-             :managed_by
+             :managed_by,
+             :managed_by_url
            ]}
   typed_schema "endpoint_queries" do
     field(:token, Ecto.UUID, autogenerate: true)
@@ -75,6 +76,7 @@ defmodule Logflare.Endpoints.EndpointQuery do
     field(:enable_dynamic_reservation, :boolean, default: false)
     field(:labels, :string)
     field(:managed_by, :string)
+    field(:managed_by_url, :string)
     field(:parsed_labels, :map, virtual: true)
     field(:metrics, :map, virtual: true)
     field(:version_number, :integer, virtual: true)
@@ -146,12 +148,11 @@ defmodule Logflare.Endpoints.EndpointQuery do
       :language,
       :description,
       :backend_id,
-      :labels,
-      :managed_by
+      :labels
     ])
+    |> ManagedBy.cast_and_validate(attrs)
     |> infer_language_from_backend()
     |> FilesystemCachePolicy.validate()
-    |> ManagedBy.validate()
     |> validate_required([:name, :query, :language])
   end
 
@@ -172,14 +173,13 @@ defmodule Logflare.Endpoints.EndpointQuery do
       :language,
       :description,
       :backend_id,
-      :labels,
-      :managed_by
+      :labels
     ])
+    |> ManagedBy.cast_and_validate(attrs)
     |> infer_language_from_backend()
     |> validate_query(:query)
     |> validate_sandboxable_clickhouse_query()
     |> FilesystemCachePolicy.validate()
-    |> ManagedBy.validate()
     |> default_validations()
     |> update_source_mapping()
   end

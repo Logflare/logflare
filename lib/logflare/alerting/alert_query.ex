@@ -22,7 +22,8 @@ defmodule Logflare.Alerting.AlertQuery do
              :slack_hook_url,
              :enabled,
              :backends,
-             :managed_by
+             :managed_by,
+             :managed_by_url
            ]}
   typed_schema "alert_queries" do
     field :name, :string
@@ -36,6 +37,7 @@ defmodule Logflare.Alerting.AlertQuery do
     field :webhook_notification_url, :string
     field :enabled, :boolean, default: true
     field :managed_by, :string
+    field :managed_by_url, :string
 
     belongs_to :user, Logflare.User
 
@@ -57,11 +59,10 @@ defmodule Logflare.Alerting.AlertQuery do
       :cron,
       :slack_hook_url,
       :webhook_notification_url,
-      :enabled,
-      :managed_by
+      :enabled
     ])
+    |> ManagedBy.cast_and_validate(attrs)
     |> validate_required([:name, :query, :cron, :language])
-    |> ManagedBy.validate()
     |> validate_change(:cron, fn :cron, cron ->
       with {:ok, expr} <- CronParser.parse(cron),
            [first, second] <- Scheduler.get_next_run_dates(expr) |> Enum.take(2),

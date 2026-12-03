@@ -7,6 +7,7 @@ defmodule Logflare.Backends do
   require Logger
 
   alias Ecto.Changeset
+  alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BackendRegistry
@@ -382,6 +383,39 @@ defmodule Logflare.Backends do
       result ->
         result
     end
+  end
+
+  @doc """
+  Links one alert to a backend. Changes only that row of `alert_queries_backends`, so a link
+  that another writer added after the caller loaded the backend stays. Does nothing when
+  the link exists.
+  """
+  @spec add_alert_query(Backend.t(), AlertQuery.t()) :: :ok
+  def add_alert_query(%Backend{id: backend_id}, %AlertQuery{id: alert_query_id}) do
+    Repo.insert_all(
+      "alert_queries_backends",
+      [%{alert_query_id: alert_query_id, backend_id: backend_id}],
+      on_conflict: :nothing,
+      conflict_target: [:alert_query_id, :backend_id]
+    )
+
+    :ok
+  end
+
+  @doc """
+  Unlinks one alert from a backend. Changes only that row of `alert_queries_backends`, so
+  the other links of the backend stay.
+  """
+  @spec remove_alert_query(Backend.t(), pos_integer()) :: :ok
+  def remove_alert_query(%Backend{id: backend_id}, alert_query_id)
+      when is_integer(alert_query_id) do
+    Repo.delete_all(
+      from(ab in "alert_queries_backends",
+        where: ab.backend_id == ^backend_id and ab.alert_query_id == ^alert_query_id
+      )
+    )
+
+    :ok
   end
 
   @doc """
