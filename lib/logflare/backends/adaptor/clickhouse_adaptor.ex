@@ -999,19 +999,25 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     started_at = System.monotonic_time()
     pool_result = query_pool(backend, label, query)
 
-    emit_read_pool_call_telemetry(
-      backend,
-      label,
-      context,
-      pool_result,
-      System.monotonic_time() - started_at
+    duration = System.monotonic_time() - started_at
+
+    metadata = %{
+      backend_id: backend_id,
+      class: context.class,
+      read_cluster: read_cluster_tag(label)
+    }
+
+    :telemetry.execute(
+      [:logflare, :clickhouse, :query, :stop],
+      %{duration: duration, count: 1},
+      Map.put(metadata, :outcome, query_outcome(pool_result))
     )
 
     case pool_result do
       {:ok, %Ch.Result{} = result} ->
-        rows = decode_ch_result(result)
-        bytes = parse_summary_read_bytes(result.headers)
-        {:ok, {rows, bytes}}
+        {read_bytes, read_rows} = parse_summary_read_stats(result.headers)
+        emit_query_read_telemetry(read_bytes, read_rows, metadata)
+        {:ok, {decode_ch_result(result), read_bytes}}
 
       {:error, error} ->
         {:error, error |> to_query_error() |> log_query_error(backend, label)}
@@ -1753,37 +1759,19 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   defp put_query_log_comment(opts, comment),
     do: Keyword.put(opts, :settings, log_comment: comment)
 
-  @spec emit_read_pool_call_telemetry(
-          Backend.t(),
-          String.t() | nil,
-          query_context(),
-          term(),
-          integer()
-        ) :: :ok
-  defp emit_read_pool_call_telemetry(%Backend{} = backend, label, context, result, duration) do
-    metadata = %{
-      backend_id: backend.id,
-      class: context.class,
-      read_cluster: read_cluster_tag(label)
-    }
+  @typep query_read_count :: non_neg_integer() | :not_supported
 
+  @spec emit_query_read_telemetry(query_read_count(), query_read_count(), map()) :: :ok
+  defp emit_query_read_telemetry(read_bytes, read_rows, metadata)
+       when is_integer(read_bytes) and is_integer(read_rows) do
     :telemetry.execute(
-      [:logflare, :clickhouse, :query, :stop],
-      %{duration: duration, count: 1},
-      Map.put(metadata, :outcome, query_outcome(result))
+      [:logflare, :clickhouse, :query, :read],
+      %{read_bytes: read_bytes, read_rows: read_rows},
+      metadata
     )
-
-    with {:ok, %Ch.Result{headers: headers}} <- result,
-         {:ok, read_bytes, read_rows} <- parse_summary_read_stats(headers) do
-      :telemetry.execute(
-        [:logflare, :clickhouse, :query, :read],
-        %{read_bytes: read_bytes, read_rows: read_rows},
-        metadata
-      )
-    end
-
-    :ok
   end
+
+  defp emit_query_read_telemetry(_read_bytes, _read_rows, _metadata), do: :ok
 
   @spec query_outcome(term()) :: atom()
   defp query_outcome({:ok, _result}), do: :ok
@@ -1799,28 +1787,27 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   defp query_outcome(_result), do: :other_error
 
   @spec parse_summary_read_stats([{String.t(), String.t()}]) ::
-          {:ok, non_neg_integer(), non_neg_integer()} | :error
+          {query_read_count(), query_read_count()}
   defp parse_summary_read_stats(headers) do
     with raw when is_binary(raw) <- get_response_header(headers, "x-clickhouse-summary"),
-         {:ok, %{"read_bytes" => bytes, "read_rows" => rows}} <- Jason.decode(raw),
-         {read_bytes, _} <- Integer.parse(to_string(bytes)),
-         {read_rows, _} <- Integer.parse(to_string(rows)) do
-      {:ok, read_bytes, read_rows}
+         {:ok, %{} = summary} <- Jason.decode(raw) do
+      {parse_summary_count(summary["read_bytes"]), parse_summary_count(summary["read_rows"])}
     else
-      _ -> :error
+      _ -> {:not_supported, :not_supported}
     end
   end
 
-  @spec parse_summary_read_bytes([{String.t(), String.t()}]) :: non_neg_integer() | :not_supported
-  defp parse_summary_read_bytes(headers) do
-    with raw when is_binary(raw) <- get_response_header(headers, "x-clickhouse-summary"),
-         {:ok, %{"read_bytes" => bytes}} <- Jason.decode(raw),
-         {int, _} <- Integer.parse(to_string(bytes)) do
-      int
-    else
+  @spec parse_summary_count(term()) :: query_read_count()
+  defp parse_summary_count(count) when is_integer(count) and count >= 0, do: count
+
+  defp parse_summary_count(count) when is_binary(count) do
+    case Integer.parse(count) do
+      {value, ""} when value >= 0 -> value
       _ -> :not_supported
     end
   end
+
+  defp parse_summary_count(_count), do: :not_supported
 
   @spec parse_row_binary_header(binary()) :: {[String.t()], [String.t()], binary()}
   defp parse_row_binary_header(data) do

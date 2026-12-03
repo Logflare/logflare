@@ -1386,6 +1386,41 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       refute Map.has_key?(read_metadata, :outcome)
     end
 
+    test "unusable summary stats do not affect successful reads", %{backend: backend} do
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :read])
+
+      for {summary, expected_bytes} <- [
+            {nil, :not_supported},
+            {"{", :not_supported},
+            {~s({"read_bytes":"8"}), 8},
+            {~s({"read_bytes":"8","read_rows":{}}), 8},
+            {~s({"read_bytes":"8","read_rows":"1x"}), 8},
+            {~s({"read_bytes":"8","read_rows":-1}), 8},
+            {~s({"read_bytes":[],"read_rows":"1"}), :not_supported}
+          ] do
+        stub(Ch, :query, fn pool, statement, params, opts ->
+          {:ok, result} = Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+          header = "x-clickhouse-summary"
+
+          headers =
+            if is_nil(summary),
+              do: List.keydelete(result.headers, header, 0),
+              else: List.keystore(result.headers, header, 0, {header, summary})
+
+          {:ok, %{result | headers: headers}}
+        end)
+
+        assert {:ok, {[%{"test" => 1}], ^expected_bytes}} =
+                 ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 AS test")
+
+        assert_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], %{count: 1},
+                         %{outcome: :ok}}
+
+        refute_received {:telemetry_event, [:logflare, :clickhouse, :query, :read], _, _}
+      end
+    end
+
     test "allows reads in a readonly session when query comments are not enabled", %{
       backend: backend
     } do
