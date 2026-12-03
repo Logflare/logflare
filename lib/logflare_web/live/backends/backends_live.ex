@@ -356,16 +356,18 @@ defmodule LogflareWeb.BackendsLive do
 
   @spec do_remove_alert(Phoenix.LiveView.Socket.t(), String.t()) ::
           {:noreply, Phoenix.LiveView.Socket.t()}
-  defp do_remove_alert(socket, alert_id) do
-    alert_id = String.to_integer(alert_id)
-
+  defp do_remove_alert(%{assigns: %{user: user, backend: backend}} = socket, alert_id) do
     socket =
-      with :ok <- ManagedBy.check_unmanaged(%AlertQuery{id: alert_id}),
-           :ok <- Backends.remove_alert_query(socket.assigns.backend, alert_id) do
+      with %AlertQuery{} = alert_query <-
+             Logflare.Alerting.get_alert_query_by_user_access(user, alert_id),
+           :ok <- Backends.remove_alert_query(backend, alert_query, guard_managed: true) do
         socket
-        |> refresh_backend(socket.assigns.backend.id)
+        |> refresh_backend(backend.id)
         |> put_flash(:info, "Alert successfully removed from backend")
       else
+        nil ->
+          put_flash(socket, :error, "You do not have access to that alert.")
+
         {:error, {:managed, lock}} ->
           ManagedByHelpers.put_managed_flash(socket, lock)
 
@@ -575,13 +577,13 @@ defmodule LogflareWeb.BackendsLive do
           {:noreply, Phoenix.LiveView.Socket.t()}
   defp do_add_alert(socket, alert_query) do
     socket =
-      with :ok <- ManagedBy.check_unmanaged(alert_query),
-           :ok <- Backends.add_alert_query(socket.assigns.backend, alert_query) do
-        socket
-        |> assign(:show_alert_form?, false)
-        |> refresh_backend(socket.assigns.backend.id)
-        |> put_flash(:info, "Alert successfully added to backend")
-      else
+      case Backends.add_alert_query(socket.assigns.backend, alert_query, guard_managed: true) do
+        :ok ->
+          socket
+          |> assign(:show_alert_form?, false)
+          |> refresh_backend(socket.assigns.backend.id)
+          |> put_flash(:info, "Alert successfully added to backend")
+
         {:error, {:managed, lock}} ->
           ManagedByHelpers.put_managed_flash(socket, lock)
 

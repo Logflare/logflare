@@ -1436,6 +1436,8 @@ defmodule LogflareWeb.SourceControllerTest do
       sink = insert(:source, user: user)
       rule = insert(:rule, source: managed, sink: sink.token, lql_string: "testing")
 
+      reject(&SourceSupervisor.delete_source/1)
+
       for path <- [~p"/sources/#{sink}", ~p"/sources/#{sink}/force-delete"] do
         conn = build_conn() |> login_user(user) |> delete(path)
 
@@ -1450,6 +1452,22 @@ defmodule LogflareWeb.SourceControllerTest do
 
       assert Sources.get(sink.id)
       assert Logflare.Rules.get_rule(rule.id)
+    end
+
+    test "a managed source in another account does not block the delete of a sink", %{
+      user: user
+    } do
+      sink = insert(:source, user: user)
+      foreign = insert(:source, user: insert(:user), managed_by: "other-tool")
+      insert(:rule, source: foreign, sink: sink.token, lql_string: "testing")
+
+      expect(SourceSupervisor, :delete_source, fn _token -> {:ok, sink.token} end)
+
+      conn = build_conn() |> login_user(user) |> delete(~p"/sources/#{sink}/force-delete")
+
+      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Source deleted!"
+      refute Sources.get(sink.id)
     end
 
     test "the UI cannot set managed_by on an unmanaged source", %{conn: conn, user: user} do

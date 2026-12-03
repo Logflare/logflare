@@ -2027,6 +2027,62 @@ defmodule LogflareWeb.EndpointsLiveTest do
       assert Endpoints.get_endpoint_query(endpoint.id).name == "renamed"
     end
 
+    test "unlock reloads the endpoint, so a save keeps a query that IaC changed", %{
+      conn: conn,
+      user: user
+    } do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          query: "select 'old' as v",
+          managed_by: "logflare-iac"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      Repo.update!(Ecto.Changeset.change(endpoint, query: "select 'from-iac' as v"))
+
+      view |> element("#managed-unlock") |> render_click()
+
+      view
+      |> element("form#endpoint")
+      |> render_submit(%{endpoint: %{name: "renamed"}})
+
+      assert %{name: "renamed", query: "select 'from-iac' as v"} =
+               Endpoints.get_endpoint_query(endpoint.id)
+    end
+
+    test "an IaC apply after the pre-check is refused inside the delete transaction", %{
+      conn: conn,
+      user: user
+    } do
+      endpoint = insert(:endpoint, user: user)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}")
+
+      expect(Endpoints, :delete_query, fn query, origin, opts ->
+        Repo.update!(Ecto.Changeset.change(endpoint, managed_by: "logflare-iac"))
+        Mimic.call_original(Endpoints, :delete_query, [query, origin, opts])
+      end)
+
+      assert render_hook(view, "delete-endpoint", %{"endpoint_id" => to_string(endpoint.id)}) =~
+               @notice
+
+      assert Endpoints.get_endpoint_query(endpoint.id)
+    end
+
+    test "delete_query guard_managed checks the locked row; the API path stays unguarded", %{
+      user: user,
+      endpoint: endpoint
+    } do
+      assert {:error, {:managed, %{managed_by: "logflare-iac", managed_by_url: nil}}} =
+               Endpoints.delete_query(endpoint, user, guard_managed: true)
+
+      assert Endpoints.get_endpoint_query(endpoint.id)
+      assert {:ok, _deleted} = Endpoints.delete_query(endpoint, user)
+      refute Endpoints.get_endpoint_query(endpoint.id)
+    end
+
     test "an unmanaged endpoint has no Unlock button", %{conn: conn, user: user} do
       endpoint = insert(:endpoint, user: user)
 

@@ -109,7 +109,8 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
 
     test "displays errors when creating rules with invalid data", %{
       conn: conn,
-      source: source
+      source: source,
+      sink_source: sink_source
     } do
       {:ok, view, _html} = live(conn, ~p"/sources/#{source}/rules")
 
@@ -120,7 +121,8 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
       assert view
              |> form("form", %{
                "rule" => %{
-                 "lql_string" => ""
+                 "lql_string" => "",
+                 "sink" => sink_source.token
                }
              })
              |> render_submit()
@@ -130,6 +132,51 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
       assert view
              |> element("li.list-group-item")
              |> render() =~ "<li class=\"list-group-item\"><div>No rules yet...</div></li>"
+    end
+
+    test "refuses a sink in another account", %{conn: conn, source: source} do
+      foreign = insert(:source, user: insert(:user))
+
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source}/rules")
+
+      assert render_hook(view, "fsubmit", %{
+               "rule" => %{"lql_string" => "level:error", "sink" => to_string(foreign.token)}
+             }) =~ "Choose another source of this account as the sink."
+
+      assert Rules.list_rules(source) == []
+    end
+
+    test "refuses the source itself and an invalid sink", %{conn: conn, source: source} do
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source}/rules")
+
+      for sink <- [to_string(source.token), "not-a-uuid", ""] do
+        assert render_hook(view, "fsubmit", %{
+                 "rule" => %{"lql_string" => "level:error", "sink" => sink}
+               }) =~ "Choose another source of this account as the sink."
+      end
+
+      assert Rules.list_rules(source) == []
+    end
+
+    test "refuses a backend_id", %{
+      conn: conn,
+      user: user,
+      source: source,
+      sink_source: sink_source
+    } do
+      backend = insert(:backend, user: user)
+
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source}/rules")
+
+      assert render_hook(view, "fsubmit", %{
+               "rule" => %{
+                 "lql_string" => "level:error",
+                 "sink" => to_string(sink_source.token),
+                 "backend_id" => to_string(backend.id)
+               }
+             }) =~ "A source rule cannot route to a backend."
+
+      assert Rules.list_rules(source) == []
     end
 
     test "can delete multiple rules", %{conn: conn, source: source, sink_source: sink_source} do

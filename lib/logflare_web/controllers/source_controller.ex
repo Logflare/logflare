@@ -29,8 +29,6 @@ defmodule LogflareWeb.SourceController do
   plug :refuse_managed_source
        when action in [:update, :delete, :del_source_and_redirect, :delete_slack_hook]
 
-  plug :refuse_managed_sink when action in [:delete, :del_source_and_redirect]
-
   def new(conn, _params) do
     changeset =
       Source.update_by_user_changeset(%Source{default_ingest_backend_enabled?: true}, %{})
@@ -452,6 +450,19 @@ defmodule LogflareWeb.SourceController do
   end
 
   def del_source_and_redirect(%{assigns: %{source: source}} = conn, _params) do
+    case ManagedBy.managed_dependents_of_source(source) do
+      {[], 0} ->
+        delete_source_and_redirect(conn, source)
+
+      {[_ | _], _total} = dependents ->
+        conn
+        |> put_flash(:error, ManagedByHelpers.dependents_notice(dependents, "source"))
+        |> redirect(to: Routes.source_path(conn, :edit, source.id))
+    end
+  end
+
+  @spec delete_source_and_redirect(Plug.Conn.t(), Source.t()) :: Plug.Conn.t()
+  defp delete_source_and_redirect(conn, source) do
     Supervisor.delete_source(source.token)
 
     case Sources.delete_source(source) do
@@ -501,20 +512,6 @@ defmodule LogflareWeb.SourceController do
       {:error, {:managed, lock}} ->
         conn
         |> ManagedByHelpers.put_managed_flash(lock)
-        |> redirect(to: Routes.source_path(conn, :edit, source.id))
-        |> halt()
-    end
-  end
-
-  @spec refuse_managed_sink(Plug.Conn.t(), term()) :: Plug.Conn.t()
-  defp refuse_managed_sink(%{assigns: %{source: source}} = conn, _opts) do
-    case ManagedBy.managed_dependents_of_source(source) do
-      {[], 0} ->
-        conn
-
-      {[_ | _], _total} = dependents ->
-        conn
-        |> put_flash(:error, ManagedByHelpers.dependents_notice(dependents, "source"))
         |> redirect(to: Routes.source_path(conn, :edit, source.id))
         |> halt()
     end

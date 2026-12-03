@@ -6,6 +6,7 @@ defmodule LogflareWeb.BackendsLiveTest do
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
   alias Logflare.Backends.DynamicPipeline
   alias Logflare.Cluster.Utils, as: ClusterUtils
+  alias Logflare.Repo
   alias Logflare.Rules
   alias Logflare.Sources
 
@@ -1790,13 +1791,64 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert backend_alert_ids(backend) == Enum.sort([added.id, managed.id])
     end
 
+    test "remove of an alert in another account shows no lock metadata and changes nothing", %{
+      conn: conn,
+      user: user
+    } do
+      backend = insert(:backend, user: user, type: :incidentio)
+      kept = insert(:alert, user: user)
+      :ok = Backends.add_alert_query(backend, kept)
+
+      foreign =
+        insert(:alert,
+          user: insert(:user),
+          managed_by: "other-tool",
+          managed_by_url: "https://github.com/other/secret"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      html = render_hook(view, "remove_alert", %{"alert_id" => to_string(foreign.id)})
+
+      assert html =~ "You do not have access to that alert."
+      refute html =~ "other-tool"
+      refute html =~ "github.com/other/secret"
+      assert backend_alert_ids(backend) == [kept.id]
+      assert Repo.reload(foreign).managed_by == "other-tool"
+    end
+
+    test "remove of a managed alert that is not a dependent shows no lock metadata", %{
+      conn: conn,
+      user: user
+    } do
+      backend = insert(:backend, user: user, type: :incidentio)
+      kept = insert(:alert, user: user)
+      :ok = Backends.add_alert_query(backend, kept)
+
+      unrelated =
+        insert(:alert,
+          user: user,
+          managed_by: "other-tool",
+          managed_by_url: "https://github.com/acme/other"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      html = render_hook(view, "remove_alert", %{"alert_id" => to_string(unrelated.id)})
+
+      assert html =~ "Alert not found on this backend"
+      refute html =~ "other-tool"
+      refute html =~ "github.com/acme/other"
+      assert backend_alert_ids(backend) == [kept.id]
+    end
+
     test "a page loaded before the lock cannot save a rule", %{conn: conn, user: user} do
       source = insert(:source, user: user)
       backend = insert(:backend, user: user)
 
       {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
 
-      Logflare.Repo.update!(Ecto.Changeset.change(source, managed_by: "logflare-iac"))
+      Repo.update!(Ecto.Changeset.change(source, managed_by: "logflare-iac"))
       stub(Sources, :get_by_user_access, fn _user, _id -> source end)
 
       assert render_hook(view, "save_rule", %{

@@ -12,6 +12,7 @@ defmodule LogflareWeb.Sources.RulesLive do
   alias Logflare.Rules
   alias Logflare.SourceSchemas
   alias Logflare.Sources
+  alias Logflare.Sources.Source
   alias Logflare.Users
   alias LogflareWeb.ManagedByHelpers
 
@@ -71,6 +72,7 @@ defmodule LogflareWeb.Sources.RulesLive do
 
     socket =
       with :ok <- ManagedBy.check_unmanaged(source),
+           :ok <- check_rule_target(rule_params, source),
            source_schema <- SourceSchemas.Cache.get_source_schema_by(source_id: source.id),
            schema <- Map.get(source_schema, :bigquery_schema),
            {:ok, lql_rules} <- Lql.Parser.parse(lqlstring, schema),
@@ -121,6 +123,22 @@ defmodule LogflareWeb.Sources.RulesLive do
 
       {:error, {:managed, lock}} ->
         {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
+    end
+  end
+
+  @spec check_rule_target(map(), Source.t()) :: :ok | {:error, String.t()}
+  defp check_rule_target(%{"backend_id" => backend_id}, _source)
+       when backend_id not in [nil, ""] do
+    {:error, "A source rule cannot route to a backend. Add the rule on the backend page."}
+  end
+
+  defp check_rule_target(rule_params, source) do
+    with {:ok, sink} <- Ecto.UUID.cast(rule_params["sink"]),
+         %Source{id: sink_id} when sink_id != source.id <-
+           Sources.get_by(token: sink, user_id: source.user_id) do
+      :ok
+    else
+      _invalid -> {:error, "Choose another source of this account as the sink."}
     end
   end
 end

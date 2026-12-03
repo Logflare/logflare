@@ -15,6 +15,7 @@ defmodule LogflareWeb.EndpointsLive do
   alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
   alias Logflare.ManagedBy
+  alias Logflare.Repo
   alias Logflare.SingleTenant
   alias Logflare.Sql
   alias Logflare.User
@@ -255,9 +256,8 @@ defmodule LogflareWeb.EndpointsLive do
     user = assigns[:team_user] || assigns[:user]
 
     with %EndpointQuery{} = endpoint <- Endpoints.get_endpoint_query_by_user_access(user, id),
-         :ok <- ManagedBy.check_unmanaged(endpoint) do
-      {:ok, _} = Endpoints.delete_query(endpoint, user)
-
+         :ok <- ManagedBy.check_unmanaged(endpoint),
+         {:ok, _deleted} <- Endpoints.delete_query(endpoint, user, guard_managed: true) do
       {:noreply,
        socket
        |> refresh_endpoints()
@@ -270,26 +270,27 @@ defmodule LogflareWeb.EndpointsLive do
 
       {:error, {:managed, lock}} ->
         {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
+
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "Could not delete the endpoint.")}
     end
   end
 
   def handle_event(
         "unlock",
         _params,
-        %{assigns: %{show_endpoint: %EndpointQuery{id: id} = endpoint, can_edit_endpoint?: true}} =
-          socket
+        %{assigns: %{show_endpoint: %EndpointQuery{id: id}, can_edit_endpoint?: true}} = socket
       ) do
     user = socket.assigns.team_user || socket.assigns.user
 
     with %EndpointQuery{} = stored <- Endpoints.get_endpoint_query_by_user_access(user, id),
          {:ok, _unlocked} <- ManagedBy.unlock(stored) do
-      endpoint = %{endpoint | managed_by: nil, managed_by_url: nil}
+      socket =
+        Repo.with_primary(fn ->
+          apply_action(socket, socket.assigns.live_action, %{"id" => id})
+        end)
 
-      {:noreply,
-       socket
-       |> assign(:show_endpoint, endpoint)
-       |> assign(:endpoint_changeset, Endpoints.change_query(endpoint, %{}))
-       |> put_flash(:info, "Endpoint unlocked. You can edit it here now.")}
+      {:noreply, put_flash(socket, :info, "Endpoint unlocked. You can edit it here now.")}
     else
       nil ->
         {:noreply, put_flash(socket, :error, "You do not have access to that endpoint.")}

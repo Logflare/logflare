@@ -686,17 +686,25 @@ defmodule Logflare.Endpoints do
     |> map_query_sources()
   end
 
-  @spec delete_query(EndpointQuery.t(), origin()) :: {:ok, EndpointQuery.t()} | {:error, any()}
-  def delete_query(%EndpointQuery{} = query, origin) do
+  @doc """
+  Deletes an endpoint under a row lock and records a version.
+
+  Takes the same `guard_managed` option as `update_query/5`. With `guard_managed: true` the
+  delete checks `managed_by` on the locked row and returns `{:error, {:managed, lock}}` when
+  an IaC tool manages the endpoint. The management API does not pass it.
+  """
+  @spec delete_query(EndpointQuery.t(), origin(), keyword()) ::
+          {:ok, EndpointQuery.t()} | {:error, {:managed, ManagedBy.lock()} | any()}
+  def delete_query(%EndpointQuery{} = query, origin, opts \\ []) do
     Repo.transact(fn ->
       endpoint = lock_endpoint_query(query)
-      version_number = next_endpoint_version_number(endpoint.id)
-      changeset = Ecto.Changeset.change(endpoint)
-      opts = paper_trail_opts(changeset, origin, version_number)
 
-      case PaperTrail.delete(endpoint, opts) do
-        {:ok, %{model: deleted_endpoint}} -> {:ok, deleted_endpoint}
-        {:error, reason} -> {:error, reason}
+      with :ok <- ManagedBy.guard_loaded(endpoint, opts),
+           changeset = Ecto.Changeset.change(endpoint),
+           version_opts =
+             paper_trail_opts(changeset, origin, next_endpoint_version_number(endpoint.id)),
+           {:ok, %{model: deleted_endpoint}} <- PaperTrail.delete(endpoint, version_opts) do
+        {:ok, deleted_endpoint}
       end
     end)
   end
