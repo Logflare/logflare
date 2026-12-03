@@ -12,10 +12,10 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.PgRepo do
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor.PgLogEvent
   alias Logflare.Backends.Adaptor.PostgresAdaptor.SharedRepo
+  alias Logflare.Backends.Adaptor.PostgresAdaptor.Supervisor
   alias Logflare.Backends.Backend
   alias Logflare.LogEvent
   alias Logflare.Sources.Source
-  alias Ecto.Adapters.SQL
 
   @doc """
   Dynamically compiles a new Ecto.Repo module for a given source.
@@ -53,23 +53,13 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.PgRepo do
   end
 
   @doc """
-  Drops the migration table.
+  Drops the events table of the given source and stops the repository of the backend.
   """
-  @spec destroy_instance(Adaptor.source_backend(), timeout()) :: :ok
-  def destroy_instance({source, backend}, timeout \\ 5000) do
-    SharedRepo.with_repo(backend, fn ->
-      do_destroy_instance(source, timeout)
-    end)
-  end
-
-  defp do_destroy_instance(source, timeout) do
-    if Process.whereis(SharedRepo) != nil do
-      if SQL.table_exists?(SharedRepo, table_name(source)) do
-        SharedRepo.down!(source)
-      end
-
-      SharedRepo.stop(timeout)
-    end
+  @spec destroy_instance(Adaptor.source_backend()) :: :ok
+  def destroy_instance({source, backend}) do
+    SharedRepo.with_repo(backend, fn -> SharedRepo.down!(source) end)
+    Supervisor.terminate_child(backend)
+    :ok
   end
 
   @doc """

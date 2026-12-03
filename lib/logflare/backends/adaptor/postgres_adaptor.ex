@@ -328,7 +328,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
   defdelegate create_repo(backend), to: PgRepo
   defdelegate table_name(source), to: PgRepo
   defdelegate create_events_table(source_backend), to: PgRepo
-  defdelegate destroy_instance(backend, timeout \\ 5000), to: PgRepo
+  defdelegate destroy_instance(source_backend), to: PgRepo
   defdelegate insert_log_event(source, backend, log_event), to: PgRepo
   defdelegate insert_log_events(source, backend, log_events), to: PgRepo
 

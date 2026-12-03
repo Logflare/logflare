@@ -44,7 +44,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.Repo.Migrations do
   def down(source) do
     table_name = Adaptor.table_name(source)
 
-    execute!("TRUNCATE #{table_name}")
+    execute!("DROP TABLE IF EXISTS #{table_name}")
   end
 
   defp execute!(query) do

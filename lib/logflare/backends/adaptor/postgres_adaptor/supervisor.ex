@@ -41,6 +41,16 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.Supervisor do
   end
 
   @doc """
+  Stop repository process for given backend
+  """
+  @spec terminate_child(Backend.t()) :: :ok | :error | {:error, :not_found}
+  def terminate_child(%Backend{} = backend) do
+    with {:ok, pid, _meta} <- get(backend) do
+      DynamicSupervisor.terminate_child(@repo_sup, pid)
+    end
+  end
+
+  @doc """
   Create `:via`-tuple for given backend that will be used to register repository process
   """
   @spec via(Backend.t()) :: {:via, module(), term()}
