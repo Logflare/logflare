@@ -1012,6 +1012,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
         {:error, %Mint.HTTPError{module: Mint.HTTP1, reason: :closed}} when retry? ->
           query_pool(backend, label, query, false)
 
+        {:error, %Mint.HTTPError{module: Mint.HTTP1, reason: :closed} = error} ->
+          {:pre_send_error, error}
+
         result ->
           result
       end

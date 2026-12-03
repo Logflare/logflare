@@ -1565,15 +1565,69 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover], _, _}
     end
 
-    test "retries an already-closed connection at most once" do
+    test "falls back after two known-closed connections on the selected cluster" do
+      api_url = start_clickhouse_http_server(2, &serve_closing_clickhouse_handshake/2)
+      backend = start_read_failover_backend(api_url, %{labeled_read_pool_size: 1})
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :query_error])
+
+      assert {:ok, {[%{"value" => 1}], _bytes}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 AS value", [],
+                 read_cluster: "api"
+               )
+
+      assert_receive :closed_before_query
+      assert_receive :closed_before_query
+
+      assert_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover],
+                       %{count: 1}, %{backend_id: backend_id, read_cluster: "api"}}
+
+      assert backend_id == backend.id
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover], _, _}
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :query_error], _, _}
+    end
+
+    test "preserves the known-closed error when already on the default cluster" do
       backend = start_read_failover_backend()
       error = %Mint.HTTPError{module: Mint.HTTP1, reason: :closed}
       expect(Ch, :query, 2, fn _pool, _statement, _params, _opts -> {:error, error} end)
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
 
       assert {:error, %QueryError{kind: :connection_error, raw_error: ^error}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1", [],
+                 read_cluster: "dashboard_logs"
+               )
+
+      refute ConnectionManager.pool_active?(backend, "api")
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover], _, _}
+    end
+
+    test "does not replay a read when the peer silently closed the idle connection" do
+      api_url = start_clickhouse_http_server(1, &serve_silent_clickhouse_close/2)
+      backend = start_read_failover_backend(api_url, %{labeled_read_pool_size: 1})
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
+
+      assert {:ok, {[%{"value" => 1}], _bytes}} =
                ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1", [], read_cluster: "api")
 
+      assert_receive {:idle_socket, server}
+      send(server, :close_idle_socket)
+      assert_receive :idle_socket_closed
+
+      assert {:error,
+              %QueryError{
+                kind: :connection_error,
+                raw_error: %Mint.TransportError{reason: :closed}
+              }} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 2", [], read_cluster: "api")
+
+      assert {:ok, {[%{"value" => 3}], _bytes}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 3", [], read_cluster: "api")
+
+      assert_received {:query_post, "SELECT 3"}
+      refute_received {:query_post, _}
       refute ConnectionManager.pool_active?(backend, "dashboard_logs")
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover], _, _}
     end
 
     test "does not replay a read after the HTTP response starts" do
@@ -3830,10 +3884,46 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
     end
   end
 
-  defp accept_clickhouse_connection(listener) do
+  defp serve_closing_clickhouse_handshake(listener, test_pid) do
+    socket = accept_clickhouse_connection(listener, "connection: close\r\n")
+    assert :gen_tcp.recv(socket, 0, 2_000) == {:error, :closed}
+    send(test_pid, :closed_before_query)
+  end
+
+  defp serve_silent_clickhouse_close(listener, test_pid) do
+    socket = accept_clickhouse_connection(listener)
+    assert read_clickhouse_post(socket) == "SELECT 1"
+    :ok = send_clickhouse_rows(socket, ["value"], [:u8], [[1]], "")
+    send(test_pid, {:idle_socket, self()})
+
+    receive do
+      :close_idle_socket -> :ok
+    after
+      2_000 -> flunk("idle socket close was not requested")
+    end
+
+    :ok = :gen_tcp.close(socket)
+    send(test_pid, :idle_socket_closed)
+
+    socket = accept_clickhouse_connection(listener)
+    send(test_pid, {:query_post, read_clickhouse_post(socket)})
+    :ok = send_clickhouse_rows(socket, ["value"], [:u8], [[3]], "")
+    :ok = :gen_tcp.close(socket)
+  end
+
+  defp accept_clickhouse_connection(listener, extra_headers \\ "") do
     {:ok, socket} = :gen_tcp.accept(listener)
     assert read_clickhouse_post(socket) == "select 1, version()"
-    :ok = send_clickhouse_rows(socket, ["1", "version()"], [:u8, :string], [[1, "26.2.1.1"]], "")
+
+    :ok =
+      send_clickhouse_rows(
+        socket,
+        ["1", "version()"],
+        [:u8, :string],
+        [[1, "26.2.1.1"]],
+        extra_headers
+      )
+
     socket
   end
 
