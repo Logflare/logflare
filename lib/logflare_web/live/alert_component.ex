@@ -26,4 +26,6 @@ defmodule LogflareWeb.AlertComponent do
 
     {:noreply, socket}
   end
+
+  def handle_event("close", _params, socket), do: {:noreply, socket}
 end

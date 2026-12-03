@@ -1657,6 +1657,29 @@ defmodule LogflareWeb.Source.SearchLVTest do
       assert_raise ArgumentError, fn -> String.to_existing_atom(key) end
     end
 
+    test "keeps the flash message on a close event without a string flash key", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} =
+        live_with_redirect(
+          conn,
+          Routes.live_path(conn, SearchLV, source, querystring: "t:20022", tailing?: false)
+        )
+
+      for params <- [%{}, %{"flash_key" => 123}] do
+        view
+        |> with_target(".message")
+        |> render_click("close", params)
+
+        assert has_element?(
+                 view,
+                 ".message [role='alert']",
+                 "Error while parsing timestamp filter"
+               )
+      end
+    end
+
     test "jump buttons shift the timestamp range backwards and forwards", %{
       conn: conn,
       source: source

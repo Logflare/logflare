@@ -34,4 +34,13 @@ defmodule LogflareWeb.AlertComponentTest do
 
     assert_received {:clear_flash, ""}
   end
+
+  test "close event without a string flash key is ignored" do
+    socket = %Phoenix.LiveView.Socket{}
+
+    for params <- [%{}, %{"flash_key" => 123}] do
+      assert {:noreply, ^socket} = AlertComponent.handle_event("close", params, socket)
+      refute_received {:clear_flash, _}
+    end
+  end
 end
