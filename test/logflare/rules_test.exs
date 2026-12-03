@@ -96,6 +96,20 @@ defmodule Logflare.RulesTest do
     assert Keyword.has_key?(errors, :sink)
   end
 
+  test "create_rule/1 with an unknown backend returns an error" do
+    source = insert(:source, user: insert(:user))
+
+    assert {:error, %Ecto.Changeset{errors: errors}} =
+             Rules.create_rule(%{
+               source_id: source.id,
+               backend_id: -1,
+               lql_string: "a:testing"
+             })
+
+    assert {"does not exist", [constraint: :foreign, constraint_name: "rules_backend_id_fkey"]} =
+             errors[:backend_id]
+  end
+
   test "create_rule/1 with backend" do
     user = insert(:user)
     source = insert(:source, user: user)
