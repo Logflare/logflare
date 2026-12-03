@@ -87,6 +87,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   @max_read_pool_size 4096
   @ch_slow_pool_checkout_ms 1_000
+  # A read cluster that is down refuses or resets the connection within milliseconds.
+  # A query that ran this long before its connection closed was executing on a live
+  # cluster (for example, it hit `max_execution_time` after ClickHouse had started
+  # the response), so retrying it on the default cluster would only repeat the work.
+  @ch_failover_max_elapsed_ms 5_000
   @us_per_hour 3_600 * 1_000_000
   @default_max_event_age_hours 24
   @unlabeled_read_cluster_tag "(unlabeled)"
@@ -812,10 +817,22 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       warn_on_unconfigured_read_cluster(backend, requested, label)
       headers = Keyword.get(opts, :headers, [])
 
+      started_at = System.monotonic_time(:millisecond)
+
       {result, queried_label} =
         case do_ch_query_on_label(backend, statement, params, label, headers) do
           {:error, %QueryError{kind: :connection_error}} = error ->
-            maybe_retry_on_default_cluster(backend, statement, params, label, headers, error)
+            elapsed_ms = System.monotonic_time(:millisecond) - started_at
+
+            maybe_retry_on_default_cluster(
+              backend,
+              statement,
+              params,
+              label,
+              headers,
+              error,
+              elapsed_ms
+            )
 
           result ->
             {result, label}
@@ -1046,7 +1063,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
           term(),
           String.t() | nil,
           MintTypes.headers(),
-          {:error, term()}
+          {:error, term()},
+          non_neg_integer()
         ) ::
           {{:ok, {[map()], non_neg_integer() | :not_supported}} | {:error, term()},
            String.t() | nil}
@@ -1056,29 +1074,57 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
          params,
          label,
          headers,
-         error
+         error,
+         elapsed_ms
        ) do
     default = default_read_cluster_label(backend)
+    max_elapsed_ms = failover_max_elapsed_ms()
 
-    if is_non_empty_binary(default) and default != label do
-      Logger.warning(
-        "ClickHouse read cluster unhealthy, falling back to default read cluster",
-        user_id: backend.user_id,
-        backend_id: backend.id,
-        clickhouse_read_cluster: label,
-        clickhouse_default_read_cluster: default
-      )
+    cond do
+      not is_non_empty_binary(default) or default == label ->
+        {error, label}
 
-      :telemetry.execute(
-        [:logflare, :clickhouse, :read_pool, :failover],
-        %{count: 1},
-        %{backend_id: backend.id, read_cluster: read_cluster_tag(label)}
-      )
+      elapsed_ms >= max_elapsed_ms ->
+        Logger.warning(
+          "ClickHouse read connection closed after the query ran for #{elapsed_ms}ms, not retrying on the default read cluster",
+          user_id: backend.user_id,
+          backend_id: backend.id,
+          clickhouse_read_cluster: label,
+          clickhouse_default_read_cluster: default
+        )
 
-      {do_ch_query_on_label(backend, statement, params, default, headers), default}
-    else
-      {error, label}
+        {error, label}
+
+      true ->
+        fail_over_to_default_cluster(backend, statement, params, label, headers, default)
     end
+  end
+
+  @spec fail_over_to_default_cluster(
+          Backend.t(),
+          iodata(),
+          term(),
+          String.t() | nil,
+          MintTypes.headers(),
+          String.t()
+        ) ::
+          {{:ok, {[map()], non_neg_integer() | :not_supported}} | {:error, term()}, String.t()}
+  defp fail_over_to_default_cluster(backend, statement, params, label, headers, default) do
+    Logger.warning(
+      "ClickHouse read cluster unhealthy, falling back to default read cluster",
+      user_id: backend.user_id,
+      backend_id: backend.id,
+      clickhouse_read_cluster: label,
+      clickhouse_default_read_cluster: default
+    )
+
+    :telemetry.execute(
+      [:logflare, :clickhouse, :read_pool, :failover],
+      %{count: 1},
+      %{backend_id: backend.id, read_cluster: read_cluster_tag(label)}
+    )
+
+    {do_ch_query_on_label(backend, statement, params, default, headers), default}
   end
 
   @spec handle_read_pool_log(DBConnection.LogEntry.t(), pos_integer(), String.t() | nil) :: :ok
@@ -1147,6 +1193,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   defp warn_on_slow_checkout(_measurements, _metadata), do: :ok
+
+  @spec failover_max_elapsed_ms() :: non_neg_integer()
+  defp failover_max_elapsed_ms do
+    Application.get_env(:logflare, __MODULE__)[:failover_max_elapsed_ms] ||
+      @ch_failover_max_elapsed_ms
+  end
 
   @spec slow_pool_checkout_ms() :: non_neg_integer()
   defp slow_pool_checkout_ms do
