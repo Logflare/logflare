@@ -19,6 +19,7 @@ defmodule LogflareWeb.BackendsLive do
   alias Logflare.Sources
   alias Logflare.Sources.Source
   alias LogflareWeb.Backends.ReadClusterUrlsComponent
+  alias LogflareWeb.ManagedByHelpers
   alias Logflare.Backends.Adaptor.ElasticAdaptor
 
   require Logger
@@ -52,7 +53,7 @@ defmodule LogflareWeb.BackendsLive do
       |> assign(:default_ingest_capable?, false)
       |> assign(:opted_in_count, 0)
       |> assign(:eligible_count, 0)
-      |> assign(:managed_users, [])
+      |> assign(:managed_dependents, {[], 0})
       |> assign(:flag_multibackend, Logflare.Utils.flag("multibackend", user))
       |> assign_backend_types()
       |> refresh_backends()
@@ -331,7 +332,7 @@ defmodule LogflareWeb.BackendsLive do
         do_save_rule(socket, params)
 
       {:error, {:managed, lock}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
     end
   end
 
@@ -349,7 +350,7 @@ defmodule LogflareWeb.BackendsLive do
          |> put_flash(:info, "Rule has been deleted successfully")}
 
       {:error, {:managed, lock}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
     end
   end
 
@@ -366,7 +367,7 @@ defmodule LogflareWeb.BackendsLive do
         |> put_flash(:info, "Alert successfully removed from backend")
       else
         {:error, {:managed, lock}} ->
-          put_flash(socket, :error, ManagedBy.notice(lock))
+          ManagedByHelpers.put_managed_flash(socket, lock)
 
         {:error, changeset} ->
           message = stringify_changeset_errors(changeset)
@@ -392,7 +393,7 @@ defmodule LogflareWeb.BackendsLive do
   defp refresh_backend(socket, nil) do
     socket
     |> assign(:backend, nil)
-    |> assign(:managed_users, [])
+    |> assign(:managed_dependents, {[], 0})
     |> assign(:connection_status, nil)
     |> assign(:form_type, nil)
     |> assign(:elastic_transport, "filebeat")
@@ -430,7 +431,7 @@ defmodule LogflareWeb.BackendsLive do
     |> assign(:default_ingest_capable?, capable?)
     |> assign(:opted_in_count, opted_in_count)
     |> assign(:eligible_count, eligible_count)
-    |> assign(:managed_users, ManagedBy.managed_users_of_backend(backend.id))
+    |> assign(:managed_dependents, ManagedBy.managed_dependents_of_backend(backend))
   end
 
   defp default_ingest_counts(%Backend{user_id: user_id, default_ingest?: true}, true),
@@ -582,7 +583,7 @@ defmodule LogflareWeb.BackendsLive do
         |> put_flash(:info, "Alert successfully added to backend")
       else
         {:error, {:managed, lock}} ->
-          put_flash(socket, :error, ManagedBy.notice(lock))
+          ManagedByHelpers.put_managed_flash(socket, lock)
 
         {:error, changeset} ->
           message = stringify_changeset_errors(changeset)
@@ -595,7 +596,7 @@ defmodule LogflareWeb.BackendsLive do
   @spec delete_backend(Phoenix.LiveView.Socket.t(), Backend.t()) ::
           {:noreply, Phoenix.LiveView.Socket.t()}
   defp delete_backend(socket, backend) do
-    with [] <- ManagedBy.managed_users_of_backend(backend.id),
+    with {[], 0} <- ManagedBy.managed_dependents_of_backend(backend),
          {:ok, _backend} <- Backends.delete_backend(backend) do
       socket =
         socket
@@ -605,8 +606,9 @@ defmodule LogflareWeb.BackendsLive do
 
       {:noreply, socket}
     else
-      [_ | _] = managed_users ->
-        {:noreply, put_flash(socket, :error, ManagedBy.in_use_notice(managed_users, "backend"))}
+      {[_ | _], _total} = dependents ->
+        {:noreply,
+         put_flash(socket, :error, ManagedByHelpers.dependents_notice(dependents, "backend"))}
 
       {:error, changeset} ->
         message = stringify_changeset_errors(changeset)

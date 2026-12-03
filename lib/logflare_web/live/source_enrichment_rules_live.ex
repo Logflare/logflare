@@ -8,6 +8,7 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
   alias Logflare.EnrichmentRules.EnrichmentRule
   alias Logflare.ManagedBy
   alias Logflare.Sources
+  alias LogflareWeb.ManagedByHelpers
 
   def render(assigns) do
     ~H"""
@@ -93,7 +94,7 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
         |> put_flash(:info, "Enrichment rule created.")
       else
         {:error, {:managed, lock}} ->
-          put_flash(socket, :error, ManagedBy.notice(lock))
+          ManagedByHelpers.put_managed_flash(socket, lock)
 
         {:error, %Ecto.Changeset{} = changeset} ->
           socket
@@ -121,7 +122,7 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
         |> put_flash(:info, "Enrichment rule deleted.")
       else
         {:error, {:managed, lock}} ->
-          put_flash(socket, :error, ManagedBy.notice(lock))
+          ManagedByHelpers.put_managed_flash(socket, lock)
 
         _ ->
           put_flash(socket, :error, "Enrichment rule not found on this source.")

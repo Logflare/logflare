@@ -5,7 +5,9 @@ defmodule LogflareWeb.CoreComponents do
   use LogflareWeb, :routes
   use Phoenix.Component
 
+  alias Logflare.ManagedBy
   alias Logflare.Teams.TeamContext
+  alias LogflareWeb.ManagedByHelpers
   alias Phoenix.HTML.Form
   alias Phoenix.LiveView.JS
 
@@ -152,20 +154,25 @@ defmodule LogflareWeb.CoreComponents do
   Renders a notice when an IaC tool manages the resource. Renders nothing otherwise.
 
   With `unlock_event`, the notice has an Unlock button that sends this event after the user
-  confirms.
+  confirms. With `unlock_to`, the Unlock button posts to this path instead, for a page
+  without LiveView.
   """
   attr :resource, :map, required: true
   attr :class, :string, default: ""
   attr :unlock_event, :string, default: nil
+  attr :unlock_to, :string, default: nil
 
   @spec managed_notice(map()) :: Phoenix.LiveView.Rendered.t()
   def managed_notice(assigns) do
     ~H"""
-    <div :if={Logflare.ManagedBy.managed?(@resource)} class={["alert alert-info", @class]} role="alert" id="managed-notice">
-      <i class="fas fa-lock"></i> {Logflare.ManagedBy.notice(@resource)}
-      <.button :if={@unlock_event} id="managed-unlock" class="btn-sm btn-outline-dark tw-ml-2" phx-click={@unlock_event} data-confirm={Logflare.ManagedBy.unlock_confirm(@resource)}>
+    <div :if={ManagedBy.managed?(@resource)} class={["alert alert-info", @class]} role="alert" id="managed-notice">
+      <i class="fas fa-lock"></i> {ManagedByHelpers.notice(@resource)}
+      <.button :if={@unlock_event} id="managed-unlock" class="btn-sm btn-outline-dark tw-ml-2" phx-click={@unlock_event} data-confirm={ManagedByHelpers.unlock_confirm(@resource)}>
         <i class="fas fa-lock-open"></i> Unlock
       </.button>
+      <.link :if={@unlock_to} id="managed-unlock" href={@unlock_to} method="post" class="btn btn-sm btn-outline-dark tw-ml-2" data-confirm={ManagedByHelpers.unlock_confirm(@resource)}>
+        <i class="fas fa-lock-open"></i> Unlock
+      </.link>
     </div>
     """
   end

@@ -528,7 +528,21 @@ defmodule LogflareWeb.Api.EndpointControllerTest do
                Endpoints.get_endpoint_query(endpoint.id)
     end
 
-    test "rejects a managed_by_url that is not https", %{conn: conn, user: user} do
+    test "managed_by_url without managed_by returns 422", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> add_access_token(user, ~w(private))
+               |> put(~p"/api/endpoints/#{endpoint.token}", %{
+                 managed_by_url: "https://github.com/acme/infra"
+               })
+               |> json_response(422)
+
+      assert Endpoints.get_endpoint_query(endpoint.id).managed_by_url == nil
+    end
+
+    test "rejects a managed_by_url that is not http or https", %{conn: conn, user: user} do
       endpoint = insert(:endpoint, user: user)
 
       assert %{"errors" => %{"managed_by_url" => [_ | _]}} =

@@ -1286,8 +1286,9 @@ defmodule LogflareWeb.SourceControllerTest do
 
       assert html |> Floki.find("#managed-notice") |> Floki.text() =~ @notice
       assert [_, _] = Floki.find(html, "fieldset[disabled]")
-      assert [unlock] = Floki.find(html, "button[data-confirm]")
-      assert Floki.attribute(unlock, "id") == ["managed-unlock"]
+      assert [unlock] = Floki.find(html, "#managed-unlock[data-confirm]")
+      assert Floki.attribute(unlock, "data-method") == ["post"]
+      assert Floki.attribute(unlock, "data-to") == [~p"/sources/#{source}/unlock"]
       assert Floki.find(html, "fieldset[disabled] #managed-unlock") == []
       assert Floki.find(html, "img[alt='Add to Slack']") == []
       refute Floki.text(html) =~ "Delete Source"
@@ -1366,7 +1367,7 @@ defmodule LogflareWeb.SourceControllerTest do
         |> html_response(200)
         |> Floki.parse_document!()
 
-      assert [link] = Floki.find(html, "#managed-notice a")
+      assert [link] = Floki.find(html, "#managed-notice a[target=_blank]")
       assert Floki.attribute(link, "href") == ["https://github.com/acme/infra"]
       assert Floki.attribute(link, "rel") == ["noopener noreferrer"]
     end
@@ -1440,7 +1441,10 @@ defmodule LogflareWeb.SourceControllerTest do
 
         assert redirected_to(conn, 302) == ~p"/sources/#{sink}/edit"
         message = error_flash(conn)
-        assert message =~ "Managed resources use this source: source &quot;#{managed.name}&quot;"
+
+        assert message =~
+                 "Managed resources depend on this source: source &quot;#{managed.name}&quot;"
+
         assert message =~ ~s(<a href="https://github.com/acme/infra")
       end
 

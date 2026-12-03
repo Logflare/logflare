@@ -11,6 +11,7 @@ defmodule LogflareWeb.Auth.OauthController do
   alias Logflare.Sources.Source
   alias LogflareWeb.Auth.SlackOauthState
   alias LogflareWeb.AuthController
+  alias LogflareWeb.ManagedByHelpers
 
   require Logger
 
@@ -168,7 +169,7 @@ defmodule LogflareWeb.Auth.OauthController do
     else
       {:error, {:managed, lock}} ->
         conn
-        |> put_flash(:error, ManagedBy.notice(lock))
+        |> ManagedByHelpers.put_managed_flash(lock)
         |> redirect(to: edit_path)
 
       {:error, _changeset} ->
@@ -187,7 +188,7 @@ defmodule LogflareWeb.Auth.OauthController do
 
       {:error, {:managed, lock}} ->
         conn
-        |> put_flash(:error, ManagedBy.notice(lock))
+        |> ManagedByHelpers.put_managed_flash(lock)
         |> redirect(to: ~p"/alerts/#{id}")
     end
   end

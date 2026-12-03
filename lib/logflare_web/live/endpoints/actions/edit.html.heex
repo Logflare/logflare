@@ -9,7 +9,7 @@
 
 <section class="mx-auto container">
   <.managed_notice resource={@show_endpoint} class="tw-mt-4" unlock_event={if @can_edit_endpoint?, do: "unlock"} />
-  <Components.endpoint_form :if={@can_edit_endpoint? and !Logflare.ManagedBy.managed?(@show_endpoint)} {assigns} />
+  <Components.endpoint_form :if={@can_edit_endpoint? and !ManagedBy.managed?(@show_endpoint)} {assigns} />
   <div :if={!@can_edit_endpoint?} class="tw-my-10">
     <p>This endpoint belongs to another user. Its query and ordinary settings are read-only here.</p>
     <pre class="tw-overflow-auto">{@show_endpoint.query}</pre>

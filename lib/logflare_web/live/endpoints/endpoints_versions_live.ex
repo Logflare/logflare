@@ -15,6 +15,7 @@ defmodule LogflareWeb.EndpointsVersionsLive do
 
   alias PaperTrail.Version
   alias Phoenix.LiveView.AsyncResult
+  alias LogflareWeb.ManagedByHelpers
 
   @page_size 25
 
@@ -277,7 +278,7 @@ defmodule LogflareWeb.EndpointsVersionsLive do
       {:noreply, socket}
     else
       {:error, {:managed, lock}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
 
       _ ->
         handle_async(:version_restored, {:error, :invalid_version_number}, socket)
@@ -316,7 +317,7 @@ defmodule LogflareWeb.EndpointsVersionsLive do
     {:noreply,
      socket
      |> assign(:endpoint, Map.merge(socket.assigns.endpoint, lock))
-     |> put_flash(:error, ManagedBy.notice(lock))}
+     |> ManagedByHelpers.put_managed_flash(lock)}
   end
 
   def handle_async(:version_restored, _, socket) do

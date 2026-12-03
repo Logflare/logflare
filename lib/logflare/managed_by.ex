@@ -5,21 +5,26 @@ defmodule Logflare.ManagedBy do
 
   Alerts, endpoints and sources have a nullable `managed_by` string and a nullable
   `managed_by_url`. When `managed_by` is set, the web UI locks the resource: it cannot edit
-  or delete it. The notice names the tool and links to `managed_by_url`, for example the
-  repository that holds the resource definition. The management API is not locked, so the
-  tool keeps full access.
+  or delete it. The management API is not locked, so the tool keeps full access.
 
-  To unlock a resource, set `managed_by` to `null` through the API, or use the Unlock
-  button in the web UI. The button calls `unlock/1`.
+  To unlock a resource, set `managed_by` and `managed_by_url` to `null` through the API, or
+  use the Unlock button in the web UI. The button calls `unlock/1`.
 
-  The UI layer calls this module. The contexts do not, because the API shares their write
-  functions. A context only checks the lock when a UI caller asks for it with an option.
+  This module holds the data rules. `LogflareWeb.ManagedByHelpers` holds the UI text and the
+  flash helpers. The UI layer calls this module. The contexts do not, because the API shares
+  their write functions. A context only checks the lock when a UI caller asks for it with an
+  option.
+
+  The dependent checks (`managed_dependents_of_backend/1`, `managed_dependents_of_source/1`)
+  run before a UI delete. They are not atomic with a concurrent IaC apply: a dependent that
+  the API adds after the check can still lose its link to the delete.
   """
 
   import Ecto.Changeset
-  import Ecto.Query, only: [from: 2]
+  import Ecto.Query, only: [from: 2, subquery: 1, union_all: 2]
 
   alias Logflare.Alerting.AlertQuery
+  alias Logflare.Backends.Backend
   alias Logflare.Endpoints.EndpointQuery
   alias Logflare.Repo
   alias Logflare.Rules.Rule
@@ -27,6 +32,7 @@ defmodule Logflare.ManagedBy do
 
   @max_length 64
   @max_url_length 2048
+  @max_dependents 5
   @format ~r/\A[A-Za-z0-9][A-Za-z0-9._-]*\z/
   @fields [:managed_by, :managed_by_url]
 
@@ -44,7 +50,12 @@ defmodule Logflare.ManagedBy do
           optional(atom()) => any()
         }
 
-  @type user :: {:alert | :endpoint | :source, String.t(), String.t() | nil}
+  @type dependent :: {:alert | :endpoint | :source, String.t(), String.t() | nil}
+
+  @typedoc """
+  The first #{@max_dependents} managed dependents, by type and name, and the total count.
+  """
+  @type dependents :: {[dependent()], non_neg_integer()}
 
   @doc """
   Returns `true` when the resource has a `managed_by` value.
@@ -101,6 +112,19 @@ defmodule Logflare.ManagedBy do
   def check_loaded(_resource), do: :ok
 
   @doc """
+  Checks a row that the caller locked when the options have `guard_managed: true`. The web
+  UI passes the option to a context write. The management API does not, so it can always
+  write.
+
+      iex> Logflare.ManagedBy.guard_loaded(%{managed_by: "logflare-iac", managed_by_url: nil}, [])
+      :ok
+  """
+  @spec guard_loaded(map(), keyword()) :: :ok | {:error, {:managed, lock()}}
+  def guard_loaded(resource, opts) do
+    if Keyword.get(opts, :guard_managed, false), do: check_loaded(resource), else: :ok
+  end
+
+  @doc """
   Clears `managed_by` and `managed_by_url`, so the web UI can edit the resource again.
 
   Only the Unlock button of the web UI calls it. The normal UI changesets cannot set or
@@ -123,156 +147,108 @@ defmodule Logflare.ManagedBy do
   end
 
   @doc """
-  Returns the confirm text of the Unlock button.
+  Lists the managed dependents of a backend in the account of the backend, read from the
+  primary database.
 
-      iex> Logflare.ManagedBy.unlock_confirm(%{managed_by: "logflare-iac"})
-      "Unlock this resource? The web UI can then edit it. If logflare-iac still manages it, its next apply locks the resource again and replaces your changes."
-  """
-  @spec unlock_confirm(lock()) :: String.t()
-  def unlock_confirm(%{managed_by: managed_by}) when is_binary(managed_by) do
-    "Unlock this resource? The web UI can then edit it. If #{managed_by} still manages it, its next apply locks the resource again and replaces your changes."
-  end
-
-  @doc """
-  Lists the managed resources that use a backend, read from the primary database.
-
-  A backend delete cascades to the resources that use it. It detaches alerts, clears the
-  backend of endpoints and deletes the routing rules of sources. The UI calls this function
-  before it deletes a backend, and refuses the delete when the list is not empty. The list
-  holds the type, the name and the `managed_by_url` of:
+  A backend delete cascades to its dependents. It detaches alerts, clears the backend of
+  endpoints and deletes the routing rules of sources. The UI calls this function before it
+  deletes a backend, and refuses the delete when a managed dependent exists. The dependents
+  are:
 
     * each managed alert that sends to the backend,
     * each managed endpoint that queries the backend,
     * each managed source that has a routing rule to the backend.
+
+  Returns the first #{@max_dependents} by type and name, and the total count. A dependent in
+  another account does not count.
   """
-  @spec managed_users_of_backend(pos_integer()) :: [user()]
-  def managed_users_of_backend(backend_id) when is_integer(backend_id) do
+  @spec managed_dependents_of_backend(Backend.t()) :: dependents()
+  def managed_dependents_of_backend(%Backend{id: backend_id, user_id: user_id}) do
     alerts =
       from(a in AlertQuery,
         join: ab in "alert_queries_backends",
         on: ab.alert_query_id == a.id,
-        where: ab.backend_id == ^backend_id and not is_nil(a.managed_by),
-        order_by: a.name,
-        select: {:alert, a.name, a.managed_by_url}
+        where: ab.backend_id == ^backend_id and a.user_id == ^user_id,
+        where: not is_nil(a.managed_by),
+        select: %{rank: 1, name: a.name, url: a.managed_by_url}
       )
 
     endpoints =
       from(e in EndpointQuery,
-        where: e.backend_id == ^backend_id and not is_nil(e.managed_by),
-        order_by: e.name,
-        select: {:endpoint, e.name, e.managed_by_url}
+        where: e.backend_id == ^backend_id and e.user_id == ^user_id,
+        where: not is_nil(e.managed_by),
+        select: %{rank: 2, name: e.name, url: e.managed_by_url}
       )
 
     sources =
       from(s in Source,
         join: r in Rule,
         on: r.source_id == s.id,
-        where: r.backend_id == ^backend_id and not is_nil(s.managed_by),
+        where: r.backend_id == ^backend_id and s.user_id == ^user_id,
+        where: not is_nil(s.managed_by),
         distinct: true,
-        order_by: s.name,
-        select: {:source, s.name, s.managed_by_url}
+        select: %{rank: 3, name: s.name, url: s.managed_by_url}
       )
 
-    Repo.with_primary(fn -> Repo.all(alerts) ++ Repo.all(endpoints) ++ Repo.all(sources) end)
+    alerts
+    |> union_all(^endpoints)
+    |> union_all(^sources)
+    |> first_dependents()
   end
 
   @doc """
-  Lists the other managed sources that have a routing rule into a source, read from the
-  primary database.
+  Lists the other managed sources in the account of a source that have a routing rule into
+  it, read from the primary database.
 
   A source delete cascades to the routing rules that sink into it, also when another source
   owns the rule. The UI calls this function before it deletes a source, and refuses the
-  delete when the list is not empty.
+  delete when a managed dependent exists. Returns the first #{@max_dependents} by name, and
+  the total count. A source in another account does not count.
   """
-  @spec managed_sources_routing_to(Source.t()) :: [user()]
-  def managed_sources_routing_to(%Source{id: id, token: token}) do
-    query =
-      from(s in Source,
-        join: r in Rule,
-        on: r.source_id == s.id,
-        where: r.sink == ^token and s.id != ^id and not is_nil(s.managed_by),
-        distinct: true,
-        order_by: s.name,
-        select: {:source, s.name, s.managed_by_url}
+  @spec managed_dependents_of_source(Source.t()) :: dependents()
+  def managed_dependents_of_source(%Source{id: id, token: token, user_id: user_id}) do
+    from(s in Source,
+      join: r in Rule,
+      on: r.source_id == s.id,
+      where: r.sink == ^token and s.id != ^id and s.user_id == ^user_id,
+      where: not is_nil(s.managed_by),
+      distinct: true,
+      select: %{rank: 3, name: s.name, url: s.managed_by_url}
+    )
+    |> first_dependents()
+  end
+
+  @spec first_dependents(Ecto.Query.t()) :: dependents()
+  defp first_dependents(query) do
+    first =
+      from(d in subquery(query),
+        order_by: [d.rank, d.name],
+        limit: @max_dependents,
+        select: {d.rank, d.name, d.url, over(count(), [])}
       )
 
-    Repo.with_primary(fn -> Repo.all(query) end)
-  end
+    case Repo.with_primary(fn -> Repo.all(first) end) do
+      [] ->
+        {[], 0}
 
-  @doc """
-  Returns the UI message that explains why a backend or a source cannot be deleted. It links
-  the `managed_by_url` of each managed resource that has one. The result is safe HTML.
-
-      iex> [{:alert, "prod.errors", nil}, {:endpoint, "logs.all", nil}]
-      ...> |> Logflare.ManagedBy.in_use_notice("backend")
-      ...> |> Phoenix.HTML.safe_to_string()
-      "Managed resources use this backend: alert &quot;prod.errors&quot;, endpoint &quot;logs.all&quot;. Change them in code before you delete the backend."
-  """
-  @spec in_use_notice([user(), ...], String.t()) :: Phoenix.HTML.safe()
-  def in_use_notice([_ | _] = users, noun) when is_binary(noun) do
-    Phoenix.HTML.html_escape([
-      "Managed resources use this #{noun}: ",
-      Enum.map_intersperse(users, ", ", &user_name/1),
-      ". Change them in code before you delete the #{noun}."
-    ])
-  end
-
-  @spec user_name(user()) :: [String.t() | Phoenix.HTML.safe()]
-  defp user_name({type, name, nil}), do: [~s(#{type} "#{name}")]
-  defp user_name({type, name, url}), do: [~s(#{type} "#{name}" \(), repo_link(url), ")"]
-
-  @doc """
-  Returns the UI notice for a managed resource or a lock. It names the tool, and links to
-  `managed_by_url` when it is set. The result is safe HTML: the tool name and the URL are
-  escaped.
-
-      iex> %{managed_by: "logflare-iac", managed_by_url: nil}
-      ...> |> Logflare.ManagedBy.notice()
-      ...> |> Phoenix.HTML.safe_to_string()
-      "Managed by logflare-iac. Change it in code, not here."
-
-      iex> %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"}
-      ...> |> Logflare.ManagedBy.notice()
-      ...> |> Phoenix.HTML.safe_to_string()
-      ~s(Managed by logflare-iac. Change it in code: <a href="https://github.com/acme/infra" target="_blank" rel="noopener noreferrer">https://github.com/acme/infra</a>)
-  """
-  @spec notice(lock()) :: Phoenix.HTML.safe()
-  def notice(%{managed_by: managed_by} = lock) when is_binary(managed_by) do
-    case Map.get(lock, :managed_by_url) do
-      url when is_binary(url) ->
-        Phoenix.HTML.html_escape([
-          "Managed by ",
-          managed_by,
-          ". Change it in code: ",
-          repo_link(url)
-        ])
-
-      nil ->
-        Phoenix.HTML.html_escape(["Managed by ", managed_by, ". Change it in code, not here."])
+      [{_rank, _name, _url, total} | _rest] = rows ->
+        {Enum.map(rows, fn {rank, name, url, _total} -> {dependent_type(rank), name, url} end),
+         total}
     end
   end
 
-  @spec repo_link(String.t()) :: Phoenix.HTML.safe()
-  defp repo_link(url) do
-    {:safe, escaped} = Phoenix.HTML.html_escape(url)
-
-    {:safe,
-     [
-       ~s(<a href="),
-       escaped,
-       ~s(" target="_blank" rel="noopener noreferrer">),
-       escaped,
-       "</a>"
-     ]}
-  end
+  @spec dependent_type(1..3) :: :alert | :endpoint | :source
+  defp dependent_type(1), do: :alert
+  defp dependent_type(2), do: :endpoint
+  defp dependent_type(3), do: :source
 
   @doc """
   Casts and validates `managed_by` and `managed_by_url` for the API changesets.
 
   The cast keeps an empty string, so `""` fails validation. Only `null` clears a field.
   `managed_by` has at most #{@max_length} characters: a letter or digit first, then letters,
-  digits, `.`, `_` or `-`. `managed_by_url` is an absolute `https://` URL with a host, at
-  most #{@max_url_length} characters.
+  digits, `.`, `_` or `-`. `managed_by_url` is an absolute `http://` or `https://` URL with a
+  host, at most #{@max_url_length} characters. `managed_by_url` needs `managed_by`.
   """
   @spec cast_and_validate(Ecto.Changeset.t(), map()) :: Ecto.Changeset.t()
   def cast_and_validate(changeset, attrs) do
@@ -284,24 +260,29 @@ defmodule Logflare.ManagedBy do
     )
     |> validate_length(:managed_by_url, max: @max_url_length)
     |> validate_change(:managed_by_url, &url_errors/2)
+    |> validate_url_owner()
   end
 
   @spec url_errors(:managed_by_url, String.t()) :: [{:managed_by_url, String.t()}]
   defp url_errors(:managed_by_url, url) do
     case URI.new(url) do
-      {:ok, %URI{scheme: "https", host: host}} when is_binary(host) and host != "" -> []
-      _ -> [managed_by_url: "must be an absolute https URL"]
+      {:ok, %URI{scheme: scheme, host: host}}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        []
+
+      _ ->
+        [managed_by_url: "must be an absolute http or https URL"]
     end
   end
 
-  @doc """
-  Removes `managed_by` and `managed_by_url` from UI form params, so the UI cannot set or
-  clear them.
+  @spec validate_url_owner(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  defp validate_url_owner(changeset) do
+    case {get_field(changeset, :managed_by), get_field(changeset, :managed_by_url)} do
+      {nil, url} when is_binary(url) ->
+        add_error(changeset, :managed_by, "is required when managed_by_url is set")
 
-      iex> Logflare.ManagedBy.drop_params(%{"name" => "a", "managed_by" => "x", "managed_by_url" => "y"})
-      %{"name" => "a"}
-  """
-  @spec drop_params(map()) :: map()
-  def drop_params(params) when is_map(params),
-    do: Map.drop(params, ["managed_by", "managed_by_url"])
+      _ ->
+        changeset
+    end
+  end
 end

@@ -824,6 +824,20 @@ defmodule LogflareWeb.Api.SourceControllerTest do
                Sources.get_by(id: source.id)
     end
 
+    test "managed_by_url without managed_by returns 422", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{source.token}", %{
+                 managed_by_url: "https://github.com/acme/infra"
+               })
+               |> json_response(422)
+
+      assert Sources.get_by(id: source.id).managed_by_url == nil
+    end
+
     test "rejects a managed_by_url that is too long", %{conn: conn, user: user} do
       source = insert(:source, user: user)
       too_long = "https://example.com/" <> String.duplicate("a", 2029)

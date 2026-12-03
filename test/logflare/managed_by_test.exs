@@ -58,32 +58,52 @@ defmodule Logflare.ManagedByTest do
         end
       end
 
-      test "casts an https managed_by_url" do
-        changeset =
-          @changeset_fun.(@struct, %{
-            "managed_by_url" => "https://github.com/acme/infra/tree/main"
-          })
+      test "casts an http or https managed_by_url" do
+        for url <- ["https://github.com/acme/infra/tree/main", "http://git.internal:8080/infra"] do
+          changeset =
+            @changeset_fun.(@struct, %{"managed_by" => "logflare-iac", "managed_by_url" => url})
 
-        assert changeset.valid?
-
-        assert Ecto.Changeset.get_change(changeset, :managed_by_url) ==
-                 "https://github.com/acme/infra/tree/main"
+          assert changeset.valid?, url
+          assert Ecto.Changeset.get_change(changeset, :managed_by_url) == url
+        end
       end
 
-      test "rejects a managed_by_url that is not an absolute https URL or is too long" do
+      test "requires managed_by when managed_by_url is set" do
+        changeset =
+          @changeset_fun.(@struct, %{"managed_by_url" => "https://github.com/acme/infra"})
+
+        refute changeset.valid?
+
+        assert {"is required when managed_by_url is set", _} =
+                 changeset.errors[:managed_by]
+      end
+
+      test "rejects a cleared managed_by while managed_by_url stays" do
+        managed = %{
+          @struct
+          | managed_by: "logflare-iac",
+            managed_by_url: "https://github.com/acme/infra"
+        }
+
+        refute @changeset_fun.(managed, %{"managed_by" => nil}).valid?
+        assert @changeset_fun.(%{managed | managed_by_url: nil}, %{"managed_by" => nil}).valid?
+      end
+
+      test "rejects a managed_by_url that is not an absolute http or https URL or is too long" do
         too_long = "https://example.com/" <> String.duplicate("a", 2029)
 
         for value <- [
-              "http://github.com/acme/infra",
               "javascript:alert(1)",
               "ftp://example.com",
+              "http://",
               "github.com/acme/infra",
               "/acme/infra",
               "https://",
               "https://exa mple.com",
               too_long
             ] do
-          changeset = @changeset_fun.(@struct, %{"managed_by_url" => value})
+          changeset =
+            @changeset_fun.(@struct, %{"managed_by" => "logflare-iac", "managed_by_url" => value})
 
           refute changeset.valid?, value
           assert Keyword.has_key?(changeset.errors, :managed_by_url)
@@ -104,56 +124,6 @@ defmodule Logflare.ManagedByTest do
 
         assert changeset.valid?
       end
-    end
-  end
-
-  describe "notice/1" do
-    test "has no link when managed_by_url is nil" do
-      html = Phoenix.HTML.safe_to_string(ManagedBy.notice(%Source{managed_by: "logflare-iac"}))
-
-      assert html == "Managed by logflare-iac. Change it in code, not here."
-      refute html =~ "<a"
-    end
-
-    test "links to managed_by_url in a new tab" do
-      html =
-        %AlertQuery{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"}
-        |> ManagedBy.notice()
-        |> Phoenix.HTML.safe_to_string()
-
-      assert [link] = html |> Floki.parse_fragment!() |> Floki.find("a")
-      assert Floki.attribute(link, "href") == ["https://github.com/acme/infra"]
-      assert Floki.attribute(link, "target") == ["_blank"]
-      assert Floki.attribute(link, "rel") == ["noopener noreferrer"]
-    end
-
-    test "escapes HTML in the URL and the tool name" do
-      html =
-        %{
-          managed_by: "<b>tool</b>",
-          managed_by_url: ~s{https://example.com/"><script>alert(1)</script>}
-        }
-        |> ManagedBy.notice()
-        |> Phoenix.HTML.safe_to_string()
-
-      refute html =~ "<script>"
-      refute html =~ "<b>"
-      assert html =~ "&lt;script&gt;"
-      assert html =~ ~s(href="https://example.com/&quot;&gt;&lt;script&gt;)
-      assert [_link] = html |> Floki.parse_fragment!() |> Floki.find("a")
-    end
-  end
-
-  describe "in_use_notice/2" do
-    test "links each resource that has a managed_by_url" do
-      html =
-        [{:alert, "prod.errors", "https://github.com/acme/infra"}, {:source, "logs", nil}]
-        |> ManagedBy.in_use_notice("source")
-        |> Phoenix.HTML.safe_to_string()
-
-      assert html =~ "Managed resources use this source: alert &quot;prod.errors&quot; ("
-      assert html =~ ~s(<a href="https://github.com/acme/infra")
-      assert html =~ "source &quot;logs&quot;. Change them in code before you delete the source."
     end
   end
 
@@ -223,7 +193,7 @@ defmodule Logflare.ManagedByTest do
     end
   end
 
-  describe "managed_users_of_backend/1" do
+  describe "managed_dependents_of_backend/1" do
     setup do
       user = insert(:user)
       [user: user, backend: insert(:backend, user: user)]
@@ -252,11 +222,12 @@ defmodule Logflare.ManagedByTest do
       insert(:rule, source: source, backend: backend)
       insert(:rule, source: source, backend: backend, lql_string: "other")
 
-      assert ManagedBy.managed_users_of_backend(backend.id) == [
-               {:alert, "prod.errors", "https://github.com/acme/infra"},
-               {:endpoint, "logs.all", nil},
-               {:source, "prod.logs", nil}
-             ]
+      assert ManagedBy.managed_dependents_of_backend(backend) ==
+               {[
+                  {:alert, "prod.errors", "https://github.com/acme/infra"},
+                  {:endpoint, "logs.all", nil},
+                  {:source, "prod.logs", nil}
+                ], 3}
     end
 
     test "leaves out unmanaged resources and other backends", %{user: user, backend: backend} do
@@ -272,15 +243,55 @@ defmodule Logflare.ManagedByTest do
         backend: other
       )
 
-      assert ManagedBy.managed_users_of_backend(backend.id) == []
+      assert ManagedBy.managed_dependents_of_backend(backend) == {[], 0}
+    end
+
+    test "leaves out managed dependents in another account", %{backend: backend} do
+      other_user = insert(:user)
+      insert(:alert, user: other_user, managed_by: "logflare-iac", backends: [backend])
+      insert(:endpoint, user: other_user, managed_by: "logflare-iac", backend: backend)
+
+      insert(:rule,
+        source: insert(:source, user: other_user, managed_by: "logflare-iac"),
+        backend: backend
+      )
+
+      assert ManagedBy.managed_dependents_of_backend(backend) == {[], 0}
+    end
+
+    test "lists the first 5 dependents by type and name and counts all", %{
+      user: user,
+      backend: backend
+    } do
+      for name <- ["e", "d", "c", "b", "a"] do
+        insert(:endpoint, user: user, name: name, managed_by: "logflare-iac", backend: backend)
+      end
+
+      insert(:alert, user: user, name: "z", managed_by: "logflare-iac", backends: [backend])
+
+      insert(:rule,
+        source: insert(:source, user: user, name: "s", managed_by: "logflare-iac"),
+        backend: backend
+      )
+
+      assert ManagedBy.managed_dependents_of_backend(backend) ==
+               {[
+                  {:alert, "z", nil},
+                  {:endpoint, "a", nil},
+                  {:endpoint, "b", nil},
+                  {:endpoint, "c", nil},
+                  {:endpoint, "d", nil}
+                ], 7}
     end
   end
 
-  describe "managed_sources_routing_to/1" do
-    test "lists other managed sources with a rule into the source" do
+  describe "managed_dependents_of_source/1" do
+    setup do
       user = insert(:user)
-      sink = insert(:source, user: user)
+      [user: user, sink: insert(:source, user: user)]
+    end
 
+    test "lists other managed sources with a rule into the source", %{user: user, sink: sink} do
       managed =
         insert(:source,
           user: user,
@@ -294,11 +305,37 @@ defmodule Logflare.ManagedByTest do
       insert(:rule, source: insert(:source, user: user), sink: sink.token, lql_string: "c")
       insert(:rule, source: insert(:source, user: user, managed_by: "x"), lql_string: "d")
 
-      assert ManagedBy.managed_sources_routing_to(sink) == [
-               {:source, "prod.logs", "https://github.com/acme/infra"}
-             ]
+      assert ManagedBy.managed_dependents_of_source(sink) ==
+               {[{:source, "prod.logs", "https://github.com/acme/infra"}], 1}
 
-      assert ManagedBy.managed_sources_routing_to(managed) == []
+      assert ManagedBy.managed_dependents_of_source(managed) == {[], 0}
+    end
+
+    test "leaves out managed sources in another account", %{sink: sink} do
+      other = insert(:source, user: insert(:user), managed_by: "logflare-iac")
+      insert(:rule, source: other, sink: sink.token, lql_string: "a")
+
+      assert ManagedBy.managed_dependents_of_source(sink) == {[], 0}
+    end
+
+    test "lists the first 5 sources by name and counts all", %{user: user, sink: sink} do
+      for name <- ["g", "f", "e", "d", "c", "b", "a"] do
+        source = insert(:source, user: user, name: name, managed_by: "logflare-iac")
+        insert(:rule, source: source, sink: sink.token, lql_string: name)
+      end
+
+      assert {dependents, 7} = ManagedBy.managed_dependents_of_source(sink)
+      assert Enum.map(dependents, &elem(&1, 1)) == ["a", "b", "c", "d", "e"]
+    end
+  end
+
+  describe "guard_loaded/2" do
+    test "checks the row only with guard_managed: true" do
+      lock = %{managed_by: "logflare-iac", managed_by_url: nil}
+
+      assert ManagedBy.guard_loaded(lock, []) == :ok
+      assert ManagedBy.guard_loaded(lock, guard_managed: true) == {:error, {:managed, lock}}
+      assert ManagedBy.guard_loaded(%{managed_by: nil}, guard_managed: true) == :ok
     end
   end
 end

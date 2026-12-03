@@ -573,13 +573,33 @@ defmodule LogflareWeb.Api.AlertControllerTest do
                Alerting.get_alert_query_by(id: alert.id)
     end
 
-    test "rejects a managed_by_url that is not https", %{conn: conn, user: user} do
-      alert = insert(:alert, user: user)
+    test "accepts an http managed_by_url and rejects another scheme", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      assert %{"managed_by_url" => "http://git.internal/infra"} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{
+                 managed_by_url: "http://git.internal/infra"
+               })
+               |> json_response(200)
 
       assert %{"errors" => %{"managed_by_url" => [_ | _]}} =
                conn
-               |> put(~p"/api/alerts/#{alert.token}", %{managed_by_url: "http://example.com"})
+               |> put(~p"/api/alerts/#{alert.token}", %{managed_by_url: "ftp://example.com"})
                |> json_response(422)
+    end
+
+    test "managed_by_url without managed_by returns 422", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{
+                 managed_by_url: "https://github.com/acme/infra"
+               })
+               |> json_response(422)
+
+      assert Alerting.get_alert_query_by(id: alert.id).managed_by_url == nil
     end
 
     test "delete of a managed alert succeeds", %{conn: conn, user: user} do

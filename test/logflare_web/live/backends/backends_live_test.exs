@@ -1866,7 +1866,10 @@ defmodule LogflareWeb.BackendsLiveTest do
       {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
 
       assert view
-             |> element("#backend-delete-locked a[href='https://github.com/acme/infra']")
+             |> element(
+               "a[href='https://github.com/acme/infra']",
+               "https://github.com/acme/infra"
+             )
              |> has_element?()
     end
 
@@ -1900,7 +1903,7 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert id == rule.id
     end
 
-    test "is allowed when only unmanaged resources use it", %{
+    test "is allowed when only unmanaged resources depend on it", %{
       conn: conn,
       user: user,
       team: team,
@@ -1912,7 +1915,7 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
 
-      refute has_element?(view, "#backend-delete-locked")
+      refute render(view) =~ "Managed resources depend on this backend"
 
       view
       |> element("button", "Delete")
@@ -1938,12 +1941,11 @@ defmodule LogflareWeb.BackendsLiveTest do
 
     refute has_element?(view, "button", "Delete")
 
-    assert view |> element("#backend-delete-locked") |> render() =~
-             "Managed resources use this backend: #{managed_name}"
+    assert render(view) =~ "Managed resources depend on this backend: #{managed_name}"
 
     html = render_hook(view, "delete", %{"backend_id" => to_string(backend.id)})
 
-    assert html =~ "Managed resources use this backend: #{managed_name}"
+    assert html =~ "Managed resources depend on this backend: #{managed_name}"
     assert html =~ "Change them in code before you delete the backend."
     assert Backends.get_backend(backend.id)
   end

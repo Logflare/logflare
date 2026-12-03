@@ -16,6 +16,7 @@ defmodule LogflareWeb.AlertsLive do
   alias Logflare.ManagedBy
   alias Logflare.Repo
   alias Logflare.Sql
+  alias LogflareWeb.ManagedByHelpers
   alias LogflareWeb.QueryComponents
   alias LogflareWeb.QueryErrorHelpers
   alias LogflareWeb.Utils
@@ -129,7 +130,7 @@ defmodule LogflareWeb.AlertsLive do
     Logger.debug("Saving alert", params: params)
 
     with :ok <- ManagedBy.check_unmanaged(alert),
-         {:ok, updated_alert} <- upsert_alert(alert, user, ManagedBy.drop_params(params)) do
+         {:ok, updated_alert} <- upsert_alert(alert, user, ManagedByHelpers.drop_params(params)) do
       verb = if alert, do: "updated", else: "created"
 
       {:noreply,
@@ -141,7 +142,7 @@ defmodule LogflareWeb.AlertsLive do
        )}
     else
       {:error, {:managed, lock}} ->
-        {:noreply, put_managed_flash(socket, lock)}
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
 
       {:error, %Ecto.Changeset{} = changeset} ->
         verb = if alert, do: "update", else: "create"
@@ -177,7 +178,7 @@ defmodule LogflareWeb.AlertsLive do
         {:noreply, put_flash(socket, :error, "You do not have access to that alert.")}
 
       {:error, {:managed, lock}} ->
-        {:noreply, put_managed_flash(socket, lock)}
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
     end
   end
 
@@ -223,7 +224,7 @@ defmodule LogflareWeb.AlertsLive do
        |> put_flash(:info, "Slack notifications have been removed.")}
     else
       {:error, {:managed, lock}} ->
-        {:noreply, put_managed_flash(socket, lock)}
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
 
       {:error, %Ecto.Changeset{} = changeset} ->
         error_message =
@@ -323,7 +324,7 @@ defmodule LogflareWeb.AlertsLive do
         |> put_flash(:info, "Backend added successfully")
       else
         {:error, {:managed, lock}} ->
-          put_managed_flash(socket, lock)
+          ManagedByHelpers.put_managed_flash(socket, lock)
 
         nil ->
           put_flash(socket, :error, "Backend not found")
@@ -356,7 +357,7 @@ defmodule LogflareWeb.AlertsLive do
         |> put_flash(:info, "Backend removed successfully")
       else
         {:error, {:managed, lock}} ->
-          put_managed_flash(socket, lock)
+          ManagedByHelpers.put_managed_flash(socket, lock)
 
         nil ->
           put_flash(socket, :error, "Backend not found")
@@ -440,11 +441,6 @@ defmodule LogflareWeb.AlertsLive do
      |> assign(:modal_job_id, nil)
      |> assign(:modal_node, nil)}
   end
-
-  @spec put_managed_flash(Phoenix.LiveView.Socket.t(), ManagedBy.lock()) ::
-          Phoenix.LiveView.Socket.t()
-  defp put_managed_flash(socket, lock),
-    do: put_flash(socket, :error, ManagedBy.notice(lock))
 
   defp format_query_error(%QueryError{} = error) do
     QueryErrorHelpers.query_error_message(error)

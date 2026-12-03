@@ -10,7 +10,7 @@ defmodule LogflareWeb.OpenApiSchemas do
       maxLength: 64,
       pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$",
       description:
-        "The tool that manages this resource, for example `logflare-iac`. When set, the web UI cannot edit or delete the resource. The API is not locked. Set to null to unlock the resource. An empty string is rejected.",
+        "The tool that manages this resource, for example `logflare-iac`. When set, the web UI cannot edit or delete the resource. The API is not locked. Set to null to unlock the resource; also set managed_by_url to null when it is set. An empty string is rejected.",
       example: "logflare-iac"
     })
   end
@@ -23,9 +23,9 @@ defmodule LogflareWeb.OpenApiSchemas do
       format: :uri,
       nullable: true,
       maxLength: 2048,
-      pattern: "^https://",
+      pattern: "^https?://",
       description:
-        "An absolute https URL where the resource is managed, for example the repository of its IaC definition. The web UI links to it in the notice of a managed resource. Set to null to clear it. An empty string is rejected.",
+        "An absolute http or https URL where the resource is managed, for example the repository of its IaC definition. Needs managed_by. The web UI links to it in the notice of a managed resource. Set to null to clear it. An empty string is rejected.",
       example: "https://github.com/acme/logflare-infra"
     })
   end

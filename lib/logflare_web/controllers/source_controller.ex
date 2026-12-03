@@ -20,6 +20,7 @@ defmodule LogflareWeb.SourceController do
   alias Logflare.SourceSchemas
   alias LogflareWeb.AuthController
   alias Logflare.Backends
+  alias LogflareWeb.ManagedByHelpers
 
   @lql_dialect :routing
 
@@ -467,19 +468,11 @@ defmodule LogflareWeb.SourceController do
   end
 
   def unlock(%{assigns: %{source: source}} = conn, _params) do
-    edit_path = Routes.source_path(conn, :edit, source.id)
-
     case ManagedBy.unlock(source) do
-      {:ok, _source} ->
-        conn
-        |> put_flash(:info, "Source unlocked. You can edit it here now.")
-        |> redirect(to: edit_path)
-
-      {:error, _changeset} ->
-        conn
-        |> put_flash(:error, "Could not unlock the source.")
-        |> redirect(to: edit_path)
+      {:ok, _source} -> put_flash(conn, :info, "Source unlocked. You can edit it here now.")
+      {:error, _changeset} -> put_flash(conn, :error, "Could not unlock the source.")
     end
+    |> redirect(to: Routes.source_path(conn, :edit, source.id))
   end
 
   def clear_logs(%{assigns: %{source: source}} = conn, _params) do
@@ -494,7 +487,7 @@ defmodule LogflareWeb.SourceController do
   @spec drop_managed_by_param(Plug.Conn.t(), term()) :: Plug.Conn.t()
   defp drop_managed_by_param(%{params: %{"source" => source_params} = params} = conn, _opts)
        when is_map(source_params) do
-    %{conn | params: %{params | "source" => ManagedBy.drop_params(source_params)}}
+    %{conn | params: %{params | "source" => ManagedByHelpers.drop_params(source_params)}}
   end
 
   defp drop_managed_by_param(conn, _opts), do: conn
@@ -507,7 +500,7 @@ defmodule LogflareWeb.SourceController do
 
       {:error, {:managed, lock}} ->
         conn
-        |> put_flash(:error, ManagedBy.notice(lock))
+        |> ManagedByHelpers.put_managed_flash(lock)
         |> redirect(to: Routes.source_path(conn, :edit, source.id))
         |> halt()
     end
@@ -515,13 +508,13 @@ defmodule LogflareWeb.SourceController do
 
   @spec refuse_managed_sink(Plug.Conn.t(), term()) :: Plug.Conn.t()
   defp refuse_managed_sink(%{assigns: %{source: source}} = conn, _opts) do
-    case ManagedBy.managed_sources_routing_to(source) do
-      [] ->
+    case ManagedBy.managed_dependents_of_source(source) do
+      {[], 0} ->
         conn
 
-      [_ | _] = managed_sources ->
+      {[_ | _], _total} = dependents ->
         conn
-        |> put_flash(:error, ManagedBy.in_use_notice(managed_sources, "source"))
+        |> put_flash(:error, ManagedByHelpers.dependents_notice(dependents, "source"))
         |> redirect(to: Routes.source_path(conn, :edit, source.id))
         |> halt()
     end

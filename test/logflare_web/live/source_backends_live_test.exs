@@ -2,6 +2,7 @@ defmodule LogflareWeb.SourceBackendsLiveTest do
   @moduledoc false
   use LogflareWeb.ConnCase
   import Phoenix.LiveViewTest
+  alias Logflare.Sources
   alias LogflareWeb.SourceBackendsLive
 
   setup do
@@ -77,8 +78,8 @@ defmodule LogflareWeb.SourceBackendsLiveTest do
     assert render_hook(view, "save", %{"source" => %{"backends" => [to_string(backend.id)]}}) =~
              "Managed by logflare-iac"
 
-    assert Logflare.Sources.get(source.id)
-           |> Logflare.Sources.preload_backends()
+    assert Sources.get(source.id)
+           |> Sources.preload_backends()
            |> Map.get(:backends) ==
              []
   end

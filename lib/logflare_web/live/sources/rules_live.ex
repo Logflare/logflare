@@ -13,6 +13,7 @@ defmodule LogflareWeb.Sources.RulesLive do
   alias Logflare.SourceSchemas
   alias Logflare.Sources
   alias Logflare.Users
+  alias LogflareWeb.ManagedByHelpers
 
   @lql_dialect :routing
   @lql_string ""
@@ -89,7 +90,7 @@ defmodule LogflareWeb.Sources.RulesLive do
         end
       else
         {:error, {:managed, lock}} ->
-          put_flash(socket, :error, ManagedBy.notice(lock))
+          ManagedByHelpers.put_managed_flash(socket, lock)
 
         {:error, error} ->
           put_flash(socket, :error, error)
@@ -119,7 +120,7 @@ defmodule LogflareWeb.Sources.RulesLive do
         {:noreply, put_flash(socket, :error, "Rule not found on this source.")}
 
       {:error, {:managed, lock}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
     end
   end
 end

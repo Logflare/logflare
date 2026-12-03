@@ -20,6 +20,7 @@ defmodule LogflareWeb.EndpointsLive do
   alias Logflare.User
   alias LogflareWeb.Endpoints.Components
   alias LogflareWeb.Endpoints.RunQuery
+  alias LogflareWeb.ManagedByHelpers
   alias LogflareWeb.QueryErrorHelpers
   alias Logflare.Utils
 
@@ -158,7 +159,7 @@ defmodule LogflareWeb.EndpointsLive do
 
     params =
       params
-      |> ManagedBy.drop_params()
+      |> ManagedByHelpers.drop_params()
       |> preserve_unset_cache_settings(show_endpoint)
 
     with :ok <- ManagedBy.check_unmanaged(show_endpoint),
@@ -174,7 +175,7 @@ defmodule LogflareWeb.EndpointsLive do
        |> assign(:test_result, nil)}
     else
       {:error, {:managed, lock}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
 
       {:error, {:saved, endpoint, :cache_invalidation_failed}} ->
         {:noreply,
@@ -268,7 +269,7 @@ defmodule LogflareWeb.EndpointsLive do
         {:noreply, put_flash(socket, :error, "You do not have access to that endpoint.")}
 
       {:error, {:managed, lock}} ->
-        {:noreply, put_flash(socket, :error, ManagedBy.notice(lock))}
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
     end
   end
 

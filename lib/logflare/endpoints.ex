@@ -363,7 +363,7 @@ defmodule Logflare.Endpoints do
     Repo.transact(fn ->
       with {:ok, query} <- authorize_update(user_or_team_user, query, params),
            query = lock_endpoint_query(query),
-           :ok <- check_managed(query, opts),
+           :ok <- ManagedBy.guard_loaded(query, opts),
            changeset = EndpointQuery.update_by_user_changeset(query, params),
            version_opts =
              paper_trail_opts(changeset, origin, next_endpoint_version_number(query.id)),
@@ -383,12 +383,6 @@ defmodule Logflare.Endpoints do
       {:error, changeset} ->
         {:error, changeset}
     end
-  end
-
-  @spec check_managed(EndpointQuery.t(), keyword()) ::
-          :ok | {:error, {:managed, ManagedBy.lock()}}
-  defp check_managed(query, opts) do
-    if Keyword.get(opts, :guard_managed, false), do: ManagedBy.check_loaded(query), else: :ok
   end
 
   @doc """

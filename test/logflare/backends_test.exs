@@ -3660,16 +3660,16 @@ defmodule Logflare.BackendsTest do
       [user: user, backend: insert(:backend, user: user, type: :incidentio)]
     end
 
-    test "change one link and keep the others", %{user: user, backend: backend} do
+    test "change one dependent alert and keep the others", %{user: user, backend: backend} do
       kept = insert(:alert, user: user, backends: [backend])
       alert = insert(:alert, user: user)
 
       assert :ok = Backends.add_alert_query(backend, alert)
       assert :ok = Backends.add_alert_query(backend, alert)
-      assert linked_alert_ids(backend) == Enum.sort([kept.id, alert.id])
+      assert dependent_alert_ids(backend) == Enum.sort([kept.id, alert.id])
 
       assert :ok = Backends.remove_alert_query(backend, alert.id)
-      assert linked_alert_ids(backend) == [kept.id]
+      assert dependent_alert_ids(backend) == [kept.id]
     end
 
     test "return an error when the backend no longer exists", %{user: user, backend: backend} do
@@ -3692,11 +3692,11 @@ defmodule Logflare.BackendsTest do
       assert {:error, %Ecto.Changeset{errors: [base: {"Alert no longer exists", []}]}} =
                Backends.add_alert_query(backend, alert)
 
-      assert linked_alert_ids(backend) == []
+      assert dependent_alert_ids(backend) == []
     end
   end
 
-  defp linked_alert_ids(backend) do
+  defp dependent_alert_ids(backend) do
     backend.id
     |> Backends.get_backend()
     |> Backends.preload_alerts()

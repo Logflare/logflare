@@ -7,6 +7,7 @@ defmodule LogflareWeb.SourceBackendsLive do
   alias Logflare.Backends
   alias Logflare.Backends.Backend
   alias Logflare.ManagedBy
+  alias LogflareWeb.ManagedByHelpers
 
   def render(assigns) do
     ~H"""
@@ -64,7 +65,7 @@ defmodule LogflareWeb.SourceBackendsLive do
         |> put_flash(:info, "Successfully updated attached backends!")
       else
         {:error, {:managed, lock}} ->
-          put_flash(socket, :error, ManagedBy.notice(lock))
+          ManagedByHelpers.put_managed_flash(socket, lock)
 
         {:error, changeset} ->
           message = stringify_changeset_errors(changeset)
