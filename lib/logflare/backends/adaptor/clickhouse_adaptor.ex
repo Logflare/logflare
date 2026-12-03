@@ -90,6 +90,16 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @us_per_hour 3_600 * 1_000_000
   @default_max_event_age_hours 24
   @unlabeled_read_cluster_tag "(unlabeled)"
+  @other_query_class_tag "other"
+  @max_log_comment_label_length 64
+  # ClickHouse error codes reported as their own query outcome; every other error is
+  # `other_error` or `connection_error`.
+  @query_outcome_codes %{
+    159 => :timeout,
+    241 => :memory_limit,
+    307 => :too_many_bytes,
+    394 => :cancelled
+  }
   @replica_tag_header "x-clickhouse-replica-tag"
   @replica_tag_max_bytes 256
   @replica_tag_value_pattern ~r/\A[\x21-\x7E]+\z/
@@ -811,11 +821,20 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     with {:ok, statement} <- prepare_query_result(backend, statement, opts) do
       warn_on_unconfigured_read_cluster(backend, requested, label)
       headers = Keyword.get(opts, :headers, [])
+      context = query_context(opts)
 
       {result, queried_label} =
-        case do_ch_query_on_label(backend, statement, params, label, headers) do
+        case do_ch_query_on_label(backend, statement, params, label, headers, context) do
           {:error, %QueryError{kind: :connection_error}} = error ->
-            maybe_retry_on_default_cluster(backend, statement, params, label, headers, error)
+            maybe_retry_on_default_cluster(
+              backend,
+              statement,
+              params,
+              label,
+              headers,
+              context,
+              error
+            )
 
           result ->
             {result, label}
@@ -957,19 +976,38 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
           iodata(),
           term(),
           String.t() | nil,
-          MintTypes.headers()
+          MintTypes.headers(),
+          query_context()
         ) ::
           {:ok, {[map()], non_neg_integer() | :not_supported}} | {:error, term()}
-  defp do_ch_query_on_label(%Backend{} = backend, statement, params, label, headers) do
+  defp do_ch_query_on_label(%Backend{} = backend, statement, params, label, headers, context) do
     timeout = if Application.get_env(:logflare, :env) == :test, do: 1_000, else: 60_000
 
     backend_id = backend.id
     log_fun = fn entry -> handle_read_pool_log(entry, backend_id, label) end
 
-    ch_opts = [decode: false, timeout: timeout, log: log_fun, headers: headers]
+    ch_opts = [
+      decode: false,
+      timeout: timeout,
+      log: log_fun,
+      headers: headers,
+      settings: [log_comment: context.log_comment]
+    ]
+
     query = fn pool -> Ch.query(pool, statement, params, ch_opts) end
 
-    case query_pool(backend, label, query) do
+    started_at = System.monotonic_time()
+    pool_result = query_pool(backend, label, query)
+
+    emit_query_attempt_telemetry(
+      backend,
+      label,
+      context,
+      pool_result,
+      System.monotonic_time() - started_at
+    )
+
+    case pool_result do
       {:ok, %Ch.Result{} = result} ->
         rows = decode_ch_result(result)
         bytes = parse_summary_read_bytes(result.headers)
@@ -1046,6 +1084,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
           term(),
           String.t() | nil,
           MintTypes.headers(),
+          query_context(),
           {:error, term()}
         ) ::
           {{:ok, {[map()], non_neg_integer() | :not_supported}} | {:error, term()},
@@ -1056,6 +1095,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
          params,
          label,
          headers,
+         context,
          error
        ) do
     default = default_read_cluster_label(backend)
@@ -1072,10 +1112,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       :telemetry.execute(
         [:logflare, :clickhouse, :read_pool, :failover],
         %{count: 1},
-        %{backend_id: backend.id, read_cluster: read_cluster_tag(label)}
+        %{backend_id: backend.id, read_cluster: read_cluster_tag(label), class: context.class}
       )
 
-      {do_ch_query_on_label(backend, statement, params, default, headers), default}
+      {do_ch_query_on_label(backend, statement, params, default, headers, context), default}
     else
       {error, label}
     end
@@ -1658,6 +1698,105 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @spec get_response_header([{String.t(), String.t()}], String.t()) :: String.t() | nil
   defp get_response_header(headers, name) when is_list(headers) do
     Enum.find_value(headers, fn {k, v} -> if k == name, do: v end)
+  end
+
+  @typep query_context :: %{class: String.t(), log_comment: String.t()}
+
+  @doc """
+  Returns the query class tag for metrics: a known query class, `"other"` for any other
+  label, or `"(unlabeled)"` when no label was requested. Unknown labels are folded into
+  one value so callers cannot create unbounded metric series.
+  """
+  @spec query_class_tag(term()) :: String.t()
+  def query_class_tag(label) when is_non_empty_binary(label) do
+    if QueryClassSettings.class_label?(label), do: label, else: @other_query_class_tag
+  end
+
+  def query_class_tag(_label), do: @unlabeled_read_cluster_tag
+
+  # The class and its routing are recorded in ClickHouse's `system.query_log.log_comment`,
+  # so query history can be split by class on every read cluster. `log_comment` is sent as
+  # a URL setting, not in the SQL, so it never touches user SQL or the SQL settings allowlist.
+  @spec query_context(keyword()) :: query_context()
+  defp query_context(opts) do
+    effective = Keyword.get(opts, :read_cluster)
+    class = query_class_tag(effective)
+
+    log_comment =
+      Jason.encode!(%{
+        "class" => class,
+        "requested" =>
+          truncate_label(Keyword.get_lazy(opts, :requested_read_cluster, fn -> effective end)),
+        "endpoint_id" => Keyword.get(opts, :endpoint_id),
+        "rule" => Keyword.get(opts, :read_cluster_rule)
+      })
+
+    %{class: class, log_comment: log_comment}
+  end
+
+  defp truncate_label(label) when is_binary(label),
+    do: String.slice(label, 0, @max_log_comment_label_length)
+
+  defp truncate_label(_label), do: nil
+
+  # One event per attempt, tagged with the cluster the attempt ran on, so a failover
+  # retry is counted on the default cluster it ran on.
+  @spec emit_query_attempt_telemetry(
+          Backend.t(),
+          String.t() | nil,
+          query_context(),
+          term(),
+          integer()
+        ) :: :ok
+  defp emit_query_attempt_telemetry(%Backend{} = backend, label, context, result, duration) do
+    metadata = %{
+      backend_id: backend.id,
+      class: context.class,
+      read_cluster: read_cluster_tag(label)
+    }
+
+    :telemetry.execute(
+      [:logflare, :clickhouse, :query, :stop],
+      %{duration: duration, count: 1},
+      Map.put(metadata, :outcome, query_outcome(result))
+    )
+
+    with {:ok, %Ch.Result{headers: headers}} <- result,
+         {:ok, read_bytes, read_rows} <- parse_summary_read_stats(headers) do
+      :telemetry.execute(
+        [:logflare, :clickhouse, :query, :read],
+        %{read_bytes: read_bytes, read_rows: read_rows},
+        metadata
+      )
+    end
+
+    :ok
+  end
+
+  @spec query_outcome(term()) :: atom()
+  defp query_outcome({:ok, _result}), do: :ok
+
+  defp query_outcome({:error, %Ch.Error{code: code}}) when is_map_key(@query_outcome_codes, code),
+    do: Map.fetch!(@query_outcome_codes, code)
+
+  defp query_outcome({:error, %Mint.TransportError{reason: :timeout}}), do: :timeout
+  defp query_outcome({:error, %Mint.TransportError{}}), do: :connection_error
+  defp query_outcome({:error, %Mint.HTTPError{}}), do: :connection_error
+  defp query_outcome({:error, %DBConnection.ConnectionError{}}), do: :connection_error
+  defp query_outcome({:connection_error, _reason}), do: :connection_error
+  defp query_outcome(_result), do: :other_error
+
+  @spec parse_summary_read_stats([{String.t(), String.t()}]) ::
+          {:ok, non_neg_integer(), non_neg_integer()} | :error
+  defp parse_summary_read_stats(headers) do
+    with raw when is_binary(raw) <- get_response_header(headers, "x-clickhouse-summary"),
+         {:ok, %{"read_bytes" => bytes, "read_rows" => rows}} <- Jason.decode(raw),
+         {read_bytes, _} <- Integer.parse(to_string(bytes)),
+         {read_rows, _} <- Integer.parse(to_string(rows)) do
+      {:ok, read_bytes, read_rows}
+    else
+      _ -> :error
+    end
   end
 
   @spec parse_summary_read_bytes([{String.t(), String.t()}]) :: non_neg_integer() | :not_supported

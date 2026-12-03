@@ -427,7 +427,33 @@ defmodule Logflare.TelemetryTest do
       assert query_error.tags == [:backend_id, :read_cluster, :error_kind]
 
       assert failover.event_name == [:logflare, :clickhouse, :read_pool, :failover]
-      assert failover.tags == [:backend_id, :read_cluster]
+      assert failover.tags == [:backend_id, :read_cluster, :class]
+    end
+
+    test "defines ClickHouse read query metrics tagged by query class" do
+      duration = read_pool_metric([:logflare, :clickhouse, :query, :duration])
+      count = read_pool_metric([:logflare, :clickhouse, :query, :count])
+      read_bytes = read_pool_metric([:logflare, :clickhouse, :query, :read_bytes])
+      read_bytes_total = read_pool_metric([:logflare, :clickhouse, :query, :read_bytes, :total])
+      read_rows_total = read_pool_metric([:logflare, :clickhouse, :query, :read_rows, :total])
+      override = read_pool_metric([:logflare, :clickhouse, :read_cluster_override, :count])
+
+      assert duration.event_name == [:logflare, :clickhouse, :query, :stop]
+      assert duration.tags == [:backend_id, :class, :read_cluster]
+      assert 28_000 in duration.reporter_options[:buckets]
+
+      assert count.event_name == [:logflare, :clickhouse, :query, :stop]
+      assert count.tags == [:backend_id, :class, :read_cluster, :outcome]
+
+      for metric <- [read_bytes, read_bytes_total, read_rows_total] do
+        assert metric.event_name == [:logflare, :clickhouse, :query, :read]
+        assert metric.tags == [:backend_id, :class, :read_cluster]
+      end
+
+      assert 1_073_741_824 in read_bytes.reporter_options[:buckets]
+
+      assert override.event_name == [:logflare, :clickhouse, :read_cluster_override]
+      assert override.tags == [:backend_id, :final_label, :rule_index]
     end
 
     test "defines ClickHouse read pool connection lifecycle counts" do

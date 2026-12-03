@@ -1346,6 +1346,68 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
     end
   end
 
+  describe "query class telemetry" do
+    setup do
+      insert(:plan, name: "Free")
+      {_source, backend} = setup_clickhouse_test()
+      start_supervised!({ClickHouseAdaptor, backend})
+      [backend: backend]
+    end
+
+    test "emits a stop and a read event tagged with the query class", %{backend: backend} do
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :read])
+
+      assert {:ok, {[%{"test" => 1}], _bytes}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
+                 read_cluster: "dashboard_logs_free"
+               )
+
+      assert_receive {:telemetry_event, [:logflare, :clickhouse, :query, :stop],
+                      %{duration: duration, count: 1}, stop_metadata}
+
+      assert is_integer(duration)
+      assert stop_metadata.backend_id == backend.id
+      assert stop_metadata.class == "dashboard_logs_free"
+      assert stop_metadata.outcome == :ok
+
+      assert_receive {:telemetry_event, [:logflare, :clickhouse, :query, :read],
+                      %{read_bytes: read_bytes, read_rows: read_rows}, read_metadata}
+
+      assert is_integer(read_bytes) and is_integer(read_rows)
+      assert read_metadata.class == "dashboard_logs_free"
+      refute Map.has_key?(read_metadata, :outcome)
+    end
+
+    test "reports a ClickHouse timeout as the timeout outcome", %{backend: backend} do
+      stub(Ch, :query, fn _pool, _statement, _params, _opts ->
+        {:error, %Ch.Error{code: 159, message: "Code: 159. DB::Exception: Timeout exceeded"}}
+      end)
+
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, %QueryError{}} =
+                 ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
+                   read_cluster: "api_paid"
+                 )
+      end)
+
+      assert_receive {:telemetry_event, [:logflare, :clickhouse, :query, :stop], _,
+                      %{outcome: :timeout, class: "api_paid"}}
+
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :query, :read], _, _}
+    end
+
+    test "folds unknown and missing labels into fixed class tags" do
+      assert ClickHouseAdaptor.query_class_tag("api_paid") == "api_paid"
+      assert ClickHouseAdaptor.query_class_tag("quarantine") == "quarantine"
+      assert ClickHouseAdaptor.query_class_tag("anything-a-caller-sends") == "other"
+      assert ClickHouseAdaptor.query_class_tag(nil) == "(unlabeled)"
+      assert ClickHouseAdaptor.query_class_tag("") == "(unlabeled)"
+    end
+  end
+
   describe "read cluster unhealthy fallback" do
     setup do
       insert(:plan, name: "Free")
@@ -1414,6 +1476,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
 
       assert metadata.backend_id == backend.id
       assert metadata.read_cluster == "api"
+      assert metadata.class == "other"
     end
 
     test "emits a single query error when the failover retry also fails" do

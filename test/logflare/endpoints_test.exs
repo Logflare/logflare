@@ -331,6 +331,40 @@ defmodule Logflare.EndpointsTest do
     assert {:ok, %{rows: [_ | _]}} = Endpoints.run_query(endpoint)
   end
 
+  test "records the query class and routing in ClickHouse log_comment" do
+    owner = insert(:user)
+    {_source, backend} = setup_clickhouse_test(user: owner)
+    start_supervised!({ClickHouseAdaptor, backend})
+
+    endpoint =
+      insert(:endpoint,
+        user: owner,
+        backend: backend,
+        language: :ch_sql,
+        query: "SELECT 1 AS n"
+      )
+
+    assert {:ok, %{rows: [%{"n" => 1}]}} =
+             Endpoints.run_query(endpoint, %{}, read_cluster: "api_free")
+
+    assert {:ok, _} = ClickHouseAdaptor.execute_ch_query(backend, "SYSTEM FLUSH LOGS")
+
+    assert {:ok, {[%{"log_comment" => log_comment}], _bytes}} =
+             ClickHouseAdaptor.execute_ch_query(
+               backend,
+               "SELECT log_comment FROM system.query_log " <>
+                 "WHERE type = 'QueryFinish' AND JSONExtractInt(log_comment, 'endpoint_id') = #{endpoint.id} " <>
+                 "AND query LIKE 'SELECT 1 AS n%' LIMIT 1"
+             )
+
+    assert Jason.decode!(log_comment) == %{
+             "class" => "api_free",
+             "requested" => "api_free",
+             "endpoint_id" => endpoint.id,
+             "rule" => nil
+           }
+  end
+
   test "enforced read limits are observed by ClickHouse execution" do
     owner = insert(:user)
     admin = insert(:user, admin: true)

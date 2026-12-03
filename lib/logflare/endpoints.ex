@@ -1440,6 +1440,9 @@ defmodule Logflare.Endpoints do
         |> Keyword.put(:enforced_clickhouse_settings, endpoint_query.enforced_clickhouse_settings)
         |> Keyword.put(:filesystem_cache_settings, settings)
         |> Keyword.put(:validated_clickhouse_sql, endpoint_query.language == :ch_sql)
+        |> Keyword.put(:endpoint_id, endpoint_query.id)
+        |> Keyword.put(:requested_read_cluster, opts[:read_cluster])
+        |> Keyword.put(:read_cluster_rule, route.rule_index)
         |> put_read_cluster_override(route)
 
       emit_read_cluster_override(route, opts[:read_cluster])
