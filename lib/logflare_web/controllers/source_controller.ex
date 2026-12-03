@@ -514,7 +514,7 @@ defmodule LogflareWeb.SourceController do
       {:error, {:managed_account, lock}} ->
         conn
         |> ManagedByHelpers.put_managed_account_flash(lock)
-        |> redirect(to: ~p"/dashboard")
+        |> redirect(to: LogflareWeb.Utils.with_team_param(~p"/dashboard", conn.assigns[:team]))
         |> halt()
     end
   end

@@ -57,15 +57,40 @@ defmodule LogflareWeb.UserControllerTest do
       assert redirected_to(conn, 302) =~ ~p"/account/edit"
     end
 
+    test "of identity and plan fields changes nothing", %{conn: conn, users: [u1 | _]} do
+      insert(:plan, name: "Enterprise")
+
+      conn =
+        conn
+        |> login_user(u1)
+        |> put(~p"/account/edit", %{
+          "user" => %{
+            "email" => TestUtils.gen_email(),
+            "provider" => "github",
+            "provider_uid" => "crafted-uid",
+            "valid_google_account" => "false",
+            "partner_upgraded" => "true",
+            "name" => "Renamed"
+          }
+        })
+
+      assert redirected_to(conn, 302) =~ ~p"/account/edit"
+
+      stored = Repo.get!(Logflare.User, u1.id)
+      assert stored.name == "Renamed"
+      assert stored.email == u1.email
+      assert stored.provider == u1.provider
+      assert stored.provider_uid == u1.provider_uid
+      assert stored.valid_google_account == u1.valid_google_account
+      assert stored.partner_upgraded == false
+      refute Logflare.Billing.get_plan_by_user(stored).name == "Enterprise"
+    end
+
     test "of allowed fields succeeds", %{
       conn: conn,
       users: [u1 | _]
     } do
-      new_email = TestUtils.gen_email()
-
       new = %{
-        email: new_email,
-        provider: TestUtils.random_string(),
         email_preferred: TestUtils.gen_email(),
         name: TestUtils.random_string(),
         image: "https://#{TestUtils.random_string()}.com",
@@ -81,12 +106,11 @@ defmodule LogflareWeb.UserControllerTest do
         |> login_user(u1)
         |> put(~p"/account/edit", %{"user" => new})
 
-      comparable_keys = Map.keys(new) -- [:email, :email_preferred]
+      comparable_keys = Map.keys(new) -- [:email_preferred]
 
       s1_new = Users.get_by(id: u1.id)
 
       refute conn.assigns[:changeset]
-      assert s1_new.email == String.downcase(new.email)
       assert s1_new.email_preferred == String.downcase(new.email_preferred)
 
       assert s1_new |> Map.from_struct() |> Map.take(comparable_keys) ==
@@ -97,12 +121,43 @@ defmodule LogflareWeb.UserControllerTest do
       conn =
         conn
         |> recycle()
-        |> Plug.Test.init_test_session(%{current_email: String.downcase(new_email)})
+        |> login_user(s1_new)
         |> get(~p"/account/edit")
 
-      assert conn.assigns.user.email == String.downcase(new_email)
-
       assert conn.assigns.user.system_monitoring
+    end
+
+    test "of the managed service accounts flag updates the IAM policy", %{
+      conn: conn,
+      users: [u1 | _]
+    } do
+      u1_id = u1.id
+
+      expect(Logflare.Backends.Adaptor.BigQueryAdaptor, :update_iam_policy, fn updated ->
+        assert %{id: ^u1_id, bigquery_enable_managed_service_accounts: true} = updated
+        :ok
+      end)
+
+      conn
+      |> login_user(u1)
+      |> put(~p"/account/edit", %{
+        "user" => %{"bigquery_enable_managed_service_accounts" => "true"}
+      })
+      |> redirected_to(302)
+    end
+
+    test "of the name does not update the IAM policy", %{conn: conn, users: [u1 | _]} do
+      u1 =
+        Repo.update!(Ecto.Changeset.change(u1, bigquery_enable_managed_service_accounts: true))
+
+      reject(Logflare.Backends.Adaptor.BigQueryAdaptor, :update_iam_policy, 1)
+
+      conn
+      |> login_user(u1)
+      |> put(~p"/account/edit", %{"user" => %{"name" => "Renamed"}})
+      |> redirected_to(302)
+
+      assert Repo.get!(Logflare.User, u1.id).name == "Renamed"
     end
 
     test "of bigquery_project_id resets all user tables if premium user", %{
@@ -418,10 +473,7 @@ defmodule LogflareWeb.UserControllerTest do
       for params <- [
             %{"name" => "Changed", "phone" => "2"},
             %{"system_monitoring" => "true"},
-            %{"bigquery_dataset_location" => "EU"},
-            %{"email" => "attacker@example.com"},
-            %{"provider" => "github", "provider_uid" => "999"},
-            %{"partner_upgraded" => "true"}
+            %{"bigquery_dataset_location" => "EU"}
           ] do
         conn =
           conn |> recycle() |> login_user(user) |> put(~p"/account/edit", %{"user" => params})
@@ -431,6 +483,18 @@ defmodule LogflareWeb.UserControllerTest do
         assert conn.assigns.flash
                |> Phoenix.Flash.get(:error)
                |> Phoenix.HTML.safe_to_string() =~ "This account is managed by logflare-iac."
+      end
+
+      for params <- [
+            %{"email" => "attacker@example.com"},
+            %{"provider" => "github", "provider_uid" => "999"},
+            %{"partner_upgraded" => "true"}
+          ] do
+        conn
+        |> recycle()
+        |> login_user(user)
+        |> put(~p"/account/edit", %{"user" => params})
+        |> redirected_to(302)
       end
 
       assert %{name: "Acme", phone: "1", system_monitoring: false, partner_upgraded: false} =

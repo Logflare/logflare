@@ -756,6 +756,12 @@ defmodule LogflareWeb.OpenApiSchemas do
       required: [:email, :provider, :token, :api_key]
   end
 
+  defmodule TeamParams do
+    @properties %{name: %Schema{type: :string}}
+
+    use LogflareWeb.OpenApi, properties: @properties, required: [:name]
+  end
+
   defmodule AccountParams do
     @properties %{
       name: %Schema{type: :string, nullable: true},
@@ -771,16 +777,11 @@ defmodule LogflareWeb.OpenApiSchemas do
       bigquery_enable_managed_service_accounts: %Schema{type: :boolean},
       bigquery_additional_projects: %Schema{type: :string, nullable: true},
       managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
-      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl,
+      team: LogflareWeb.OpenApiSchemas.TeamParams
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: []
-  end
-
-  defmodule TeamParams do
-    @properties %{name: %Schema{type: :string}}
-
-    use LogflareWeb.OpenApi, properties: @properties, required: [:name]
   end
 
   defmodule TeamUser do

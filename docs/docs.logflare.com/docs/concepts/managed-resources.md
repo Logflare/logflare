@@ -43,7 +43,9 @@ If the IaC tool still manages the resource, its next apply locks the resource ag
 
 The account has the same `managed_by` and `managed_by_url` fields, with the same rules. Set them with a `PUT` or `PATCH` request to `/api/account`. The `GET` response returns them.
 
-The request can also set these account settings: `name`, `email_preferred`, `email_me_product`, `system_monitoring` and the `bigquery_*` settings. Any other field returns an error.
+The request can also set these account settings: `name`, `email_preferred`, `email_me_product`, `system_monitoring` and the `bigquery_*` settings. To set the team name, send `"team": {"name": "..."}`. Any other field returns an error. A boolean setting cannot be `null`.
+
+The `GET` response shows `null` for a BigQuery setting that uses the Logflare default, the same as the account page. Send the `GET` values back unchanged, and nothing changes. A Free plan cannot change a `bigquery_*` setting.
 
 While the account is managed, the web UI:
 

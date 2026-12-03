@@ -1501,10 +1501,10 @@ defmodule LogflareWeb.SourceControllerTest do
       [conn: login_user(conn, user), user: user, team: team]
     end
 
-    test "new and create are refused with the notice", %{conn: conn, user: user} do
+    test "new and create are refused with the notice", %{conn: conn, user: user, team: team} do
       conn = get(conn, ~p"/sources/new")
 
-      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert redirected_to(conn, 302) == ~p"/dashboard?t=#{team.id}"
 
       assert conn.assigns.flash
              |> Phoenix.Flash.get(:error)
@@ -1517,11 +1517,11 @@ defmodule LogflareWeb.SourceControllerTest do
         |> login_user(user)
         |> post(~p"/sources", %{"source" => %{"name" => "refused"}})
 
-      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert redirected_to(conn, 302) == ~p"/dashboard?t=#{team.id}"
       refute Sources.get_by(name: "refused")
     end
 
-    test "a form loaded before the lock cannot create", %{conn: conn, user: user} do
+    test "a form loaded before the lock cannot create", %{conn: conn, user: user, team: team} do
       user = Repo.update!(Ecto.Changeset.change(user, managed_by: nil))
       assert conn |> get(~p"/sources/new") |> html_response(200) =~ "~/logs/new"
 
@@ -1533,7 +1533,7 @@ defmodule LogflareWeb.SourceControllerTest do
         |> login_user(user)
         |> post(~p"/sources", %{"source" => %{"name" => "stale"}})
 
-      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert redirected_to(conn, 302) == ~p"/dashboard?t=#{team.id}"
       refute Sources.get_by(name: "stale")
     end
 
@@ -1545,7 +1545,7 @@ defmodule LogflareWeb.SourceControllerTest do
         |> login_user(user, team_user)
         |> post(~p"/sources?t=#{team.id}", %{"source" => %{"name" => "member"}})
 
-      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert redirected_to(conn, 302) == ~p"/dashboard?t=#{team.id}"
       refute Sources.get_by(name: "member")
     end
 

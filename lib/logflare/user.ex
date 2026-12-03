@@ -118,8 +118,6 @@ defmodule Logflare.User do
   end
 
   @user_allowed_fields [
-    :email,
-    :provider,
     :email_preferred,
     :name,
     :image,
@@ -133,12 +131,11 @@ defmodule Logflare.User do
     :bigquery_processed_bytes_limit,
     :bigquery_enable_managed_service_accounts,
     :bigquery_additional_projects,
-    :valid_google_account,
-    :provider_uid,
     :company,
-    :partner_upgraded,
     :system_monitoring
   ]
+
+  @internal_fields [:email, :provider, :provider_uid, :valid_google_account, :partner_upgraded]
 
   @personal_fields [:phone, :company]
 
@@ -157,7 +154,19 @@ defmodule Logflare.User do
     :bigquery_additional_projects
   ]
 
+  @boolean_settings_fields [
+    :email_me_product,
+    :system_monitoring,
+    :bigquery_enable_managed_service_accounts
+  ]
+
+  @bigquery_settings_fields Enum.filter(
+                              @account_settings_fields,
+                              &String.starts_with?(Atom.to_string(&1), "bigquery_")
+                            )
+
   @fields @user_allowed_fields ++
+            @internal_fields ++
             [
               :metadata,
               :token,
@@ -170,8 +179,11 @@ defmodule Logflare.User do
             ]
 
   @doc """
-  Users are not allowed to modify :token, :admin, :api_quota, :api_key and others
+  Changeset for the web UI account form. It cannot change the sign-in identity (`email`,
+  `provider`, `provider_uid`, `valid_google_account`), `partner_upgraded`, `token`, `admin`,
+  `api_quota`, `api_key` and others. Internal paths use `changeset/2`.
   """
+  @spec user_allowed_changeset(t(), map()) :: Ecto.Changeset.t()
   def user_allowed_changeset(user, attrs) do
     user
     |> hide_bigquery_defaults()
@@ -195,10 +207,64 @@ defmodule Logflare.User do
   @spec api_changeset(t(), map()) :: Ecto.Changeset.t()
   def api_changeset(user, attrs) do
     user
-    |> hide_bigquery_defaults()
-    |> cast(attrs, @account_settings_fields)
+    |> cast_api_settings(attrs)
+    |> validate_not_null(@boolean_settings_fields)
+    |> cast_assoc(:team, with: &Team.changeset/2)
     |> ManagedBy.cast_and_validate(attrs)
     |> default_validations(user)
+  end
+
+  @doc """
+  Returns the BigQuery settings that `api_changeset/2` changes for these params. It does not
+  run the validations, so it does not create a dataset.
+  """
+  @spec changed_bigquery_fields(t(), map()) :: [atom()]
+  def changed_bigquery_fields(%__MODULE__{} = user, attrs) do
+    user
+    |> cast_api_settings(attrs)
+    |> Map.fetch!(:changes)
+    |> Map.keys()
+    |> Enum.filter(&(&1 in @bigquery_settings_fields))
+  end
+
+  @spec cast_api_settings(t(), map()) :: Ecto.Changeset.t()
+  defp cast_api_settings(user, attrs) do
+    user
+    |> hide_bigquery_defaults()
+    |> cast(attrs, @account_settings_fields)
+    |> hide_default_project_change()
+    |> hide_default_dataset_change(user)
+  end
+
+  @spec hide_default_project_change(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  defp hide_default_project_change(changeset) do
+    default_project_id = bq_project_id()
+
+    case fetch_change(changeset, :bigquery_project_id) do
+      {:ok, ^default_project_id} -> put_change(changeset, :bigquery_project_id, nil)
+      _other -> changeset
+    end
+  end
+
+  @spec hide_default_dataset_change(Ecto.Changeset.t(), t()) :: Ecto.Changeset.t()
+  defp hide_default_dataset_change(changeset, user) do
+    default_dataset_id = generate_bq_dataset_id(user)
+
+    case {fetch_change(changeset, :bigquery_dataset_id),
+          get_field(changeset, :bigquery_project_id)} do
+      {{:ok, ^default_dataset_id}, nil} -> put_change(changeset, :bigquery_dataset_id, nil)
+      _other -> changeset
+    end
+  end
+
+  @spec validate_not_null(Ecto.Changeset.t(), [atom()]) :: Ecto.Changeset.t()
+  defp validate_not_null(changeset, fields) do
+    Enum.reduce(fields, changeset, fn field, acc ->
+      case fetch_change(acc, field) do
+        {:ok, nil} -> add_error(acc, field, "can't be null")
+        _other -> acc
+      end
+    end)
   end
 
   @doc """

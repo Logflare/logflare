@@ -11,8 +11,6 @@ defmodule LogflareWeb.UserController do
   plug :refuse_managed_settings when action in [:update]
   plug :refuse_managed_account when action in [:delete]
 
-  alias Logflare.Billing
-  alias Logflare.Billing.Plan
   alias Logflare.Billing.Stripe
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.ManagedBy
@@ -20,7 +18,7 @@ defmodule LogflareWeb.UserController do
   alias Logflare.User
   alias Logflare.Users
   alias LogflareWeb.ManagedByHelpers
-  alias LogflareWeb.OpenApi.Accepted
+  alias LogflareWeb.OpenApi.NoContent
   alias LogflareWeb.OpenApi.One
   alias LogflareWeb.OpenApi.Unauthorized
   alias LogflareWeb.OpenApi.UnprocessableEntity
@@ -40,8 +38,8 @@ defmodule LogflareWeb.UserController do
     summary: "Update account",
     request_body: AccountParams.params(),
     responses: %{
-      200 => Accepted.response(UserSchema),
-      204 => Accepted.response(),
+      200 => One.response(UserSchema),
+      204 => NoContent.response(),
       401 => Unauthorized.response(),
       422 => UnprocessableEntity.response()
     }
@@ -54,27 +52,28 @@ defmodule LogflareWeb.UserController do
   operation(:change_owner, false)
   operation(:delete, false)
 
+  @spec api_show(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def api_show(%{assigns: %{user: %User{id: id}}} = conn, _params) do
-    json(conn, Users.get(id))
+    json(conn, Users.get_api_view(id))
   end
 
+  @spec api_update(Plug.Conn.t(), map()) :: Plug.Conn.t() | {:error, Ecto.Changeset.t()}
   def api_update(%{body_params: params} = conn, _params) do
-    case Map.keys(params) -- api_fields() do
-      [] ->
+    case unknown_fields(params) do
+      errors when map_size(errors) == 0 ->
         update_account_by_api(conn, params)
 
-      unknown ->
+      errors ->
         conn
         |> put_status(422)
-        |> json(%{errors: Map.new(unknown, &{&1, ["is not allowed"]})})
+        |> json(%{errors: errors})
     end
   end
 
   @spec update_account_by_api(Plug.Conn.t(), map()) ::
           Plug.Conn.t() | {:error, Ecto.Changeset.t()}
   defp update_account_by_api(%{assigns: %{user: user}} = conn, params) do
-    with :ok <- check_bigquery_plan(user, params),
-         {:ok, _updated} <- Users.update_account_by_api(user, params) do
+    with {:ok, _updated} <- Users.update_account_by_api(user, params) do
       Logger.info("user audit: user account updated through the API",
         action: "user.api_update",
         user_id: user.id,
@@ -84,34 +83,40 @@ defmodule LogflareWeb.UserController do
 
       case conn.method do
         "PATCH" -> send_resp(conn, 204, "")
-        "PUT" -> json(conn, Users.get(user.id))
+        "PUT" -> json(conn, Users.get_api_view(user.id))
       end
     end
   end
 
-  @spec api_fields() :: [String.t()]
-  defp api_fields do
-    Enum.map(User.account_settings_fields() ++ [:managed_by, :managed_by_url], &Atom.to_string/1)
+  @spec unknown_fields(map()) :: map()
+  defp unknown_fields(params) do
+    params
+    |> Map.keys()
+    |> Kernel.--(api_fields())
+    |> Map.new(&{&1, ["is not allowed"]})
+    |> put_unknown_team_fields(params)
   end
 
-  @spec check_bigquery_plan(User.t(), map()) :: :ok | {:error, Ecto.Changeset.t()}
-  defp check_bigquery_plan(%User{bigquery_project_id: current} = user, %{
-         "bigquery_project_id" => project_id
-       })
-       when is_binary(project_id) and project_id != current do
-    case Billing.get_plan_by_user(user) do
-      %Plan{name: "Free"} ->
-        {:error,
-         user
-         |> Ecto.Changeset.change()
-         |> Ecto.Changeset.add_error(:bigquery_project_id, "requires a paid plan")}
-
-      _plan ->
-        :ok
+  @spec put_unknown_team_fields(map(), map()) :: map()
+  defp put_unknown_team_fields(errors, %{"team" => team_params}) when is_map(team_params) do
+    case Map.keys(team_params) -- ["name"] do
+      [] -> errors
+      unknown -> Map.put(errors, "team", Map.new(unknown, &{&1, ["is not allowed"]}))
     end
   end
 
-  defp check_bigquery_plan(_user, _params), do: :ok
+  defp put_unknown_team_fields(errors, %{"team" => _team_params}),
+    do: Map.put(errors, "team", ["must be an object"])
+
+  defp put_unknown_team_fields(errors, _params), do: errors
+
+  @spec api_fields() :: [String.t()]
+  defp api_fields do
+    Enum.map(
+      User.account_settings_fields() ++ [:managed_by, :managed_by_url, :team],
+      &Atom.to_string/1
+    )
+  end
 
   def edit(%{assigns: %{user: user}} = conn, _params) do
     changeset = User.user_allowed_changeset(user, %{})
@@ -389,6 +394,7 @@ defmodule LogflareWeb.UserController do
     end
   end
 
+  @spec unlock(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def unlock(%{assigns: %{user: user}} = conn, _params) do
     case ManagedBy.unlock(user) do
       {:ok, _user} ->
