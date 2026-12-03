@@ -1007,8 +1007,15 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
           boolean()
         ) :: {:ok, Ch.Result.t()} | {:error, Exception.t()} | {:pre_send_error, term()}
   defp query_pool(%Backend{} = backend, label, query, retry? \\ true) do
-    case ensure_query_connection_manager_started(backend, label) do
-      {:ok, pool} -> query.(pool)
+    with {:ok, pool} <- ensure_query_connection_manager_started(backend, label) do
+      case query.(pool) do
+        {:error, %Mint.HTTPError{module: Mint.HTTP1, reason: :closed}} when retry? ->
+          query_pool(backend, label, query, false)
+
+        result ->
+          result
+      end
+    else
       {:error, reason} -> {:pre_send_error, reason}
     end
   catch
