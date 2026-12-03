@@ -16,7 +16,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
   alias Logflare.Backends.Ecto.SqlUtils
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
+  alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
+  alias Logflare.Endpoints.Resolver
   alias Logflare.LogEvent
   alias Logflare.Lql.BackendTransformer.ClickHouse, as: ClickHouseLQLTransformer
   alias Logflare.Lql.Rules.FilterRule
@@ -1653,9 +1655,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       assert {:ok, {[%{"value" => 1}], _bytes}} =
                ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1", [], read_cluster: "api")
 
-      assert_receive {:idle_socket, server}
-      send(server, :close_idle_socket)
-      assert_receive :idle_socket_closed
+      assert_received {:query_post, "SELECT 1"}
+      close_idle_clickhouse_socket()
 
       assert {:error,
               %QueryError{
@@ -1671,6 +1672,60 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       refute_received {:query_post, _}
       refute ConnectionManager.pool_active?(backend, "dashboard_logs")
       refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover], _, _}
+    end
+
+    test "retains a cached endpoint until its original expiry when an idle socket closes" do
+      api_url = start_clickhouse_http_server(1, &serve_silent_clickhouse_close/2)
+      backend = start_read_failover_backend(api_url, %{labeled_read_pool_size: 1})
+      opts = [read_cluster: "api"]
+
+      endpoint =
+        insert(:endpoint,
+          user: backend.user,
+          backend: backend,
+          language: :ch_sql,
+          query: "SELECT 1 AS value",
+          cache_duration_seconds: 60,
+          proactive_requerying_seconds: 30
+        )
+
+      query_error_event = [:logflare, :clickhouse, :read_pool, :query_error]
+      TestUtils.attach_forwarder(query_error_event)
+
+      assert {:ok, %{rows: [%{"value" => 1}]}} = Endpoints.run_cached_query(endpoint, %{}, opts)
+      assert [cache] = Resolver.list_caches(endpoint)
+      original = :sys.get_state(cache)
+      assert_received {:query_post, statement}
+      close_idle_clickhouse_socket()
+
+      send(cache, :refresh)
+
+      assert_receive {:telemetry_event, ^query_error_event, %{count: 1},
+                      %{read_cluster: "api", error_kind: :connection_error}}
+
+      TestUtils.retry_assert(fn ->
+        assert Process.alive?(cache)
+        state = :sys.get_state(cache)
+        assert state.query_tasks == []
+        assert is_reference(state.refresh_timer)
+        assert state.refresh_timer != original.refresh_timer
+        assert state.shutdown_timer == original.shutdown_timer
+      end)
+
+      assert {:ok, %{rows: [%{"value" => 1}]}} = Endpoints.run_cached_query(endpoint, %{}, opts)
+      refute_received {:query_post, _}
+      refute ConnectionManager.pool_active?(backend, "dashboard_logs")
+
+      send(cache, :refresh)
+      assert_receive {:query_post, ^statement}
+
+      TestUtils.retry_assert(fn ->
+        assert {:ok, %{rows: [%{"value" => 3}]}} = Endpoints.run_cached_query(endpoint, %{}, opts)
+      end)
+
+      monitor = Process.monitor(cache)
+      send(cache, :shutdown)
+      assert_receive {:DOWN, ^monitor, :process, ^cache, :normal}
     end
 
     test "does not replay a read after the HTTP response starts" do
@@ -3933,9 +3988,15 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
     send(test_pid, :closed_before_query)
   end
 
+  defp close_idle_clickhouse_socket do
+    assert_receive {:idle_socket, server}
+    send(server, :close_idle_socket)
+    assert_receive :idle_socket_closed
+  end
+
   defp serve_silent_clickhouse_close(listener, test_pid) do
     socket = accept_clickhouse_connection(listener)
-    assert read_clickhouse_post(socket) == "SELECT 1"
+    send(test_pid, {:query_post, read_clickhouse_post(socket)})
     :ok = send_clickhouse_rows(socket, ["value"], [:u8], [[1]], "")
     send(test_pid, {:idle_socket, self()})
 
