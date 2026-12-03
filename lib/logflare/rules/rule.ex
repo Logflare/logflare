@@ -39,6 +39,7 @@ defmodule Logflare.Rules.Rule do
     |> maybe_parse_lql()
     |> validate_length(:lql_filters, min: 1)
     |> foreign_key_constraint(:source_id)
+    |> foreign_key_constraint(:sink)
   end
 
   defp maybe_parse_lql(changeset) do

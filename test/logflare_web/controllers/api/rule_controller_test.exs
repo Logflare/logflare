@@ -165,6 +165,17 @@ defmodule LogflareWeb.Api.RuleControllerTest do
                |> json_response(422)
     end
 
+    test "returns 422 when the sink source does not exist", %{conn: conn, source: source} do
+      assert %{"errors" => %{"sink" => ["does not exist"]}} =
+               conn
+               |> post(~p"/api/rules", %{
+                 source_id: source.id,
+                 sink: Ecto.UUID.generate(),
+                 lql_string: "test"
+               })
+               |> json_response(422)
+    end
+
     test "create rule with bad user", %{conn: conn, backend: backend, source: source} do
       user = insert(:user)
 
