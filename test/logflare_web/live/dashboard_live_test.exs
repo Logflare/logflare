@@ -73,6 +73,33 @@ defmodule LogflareWeb.DashboardLiveTest do
 
       assert view |> has_element?(".modal-title", "Saved Searches")
     end
+
+    test "rendering a source's saved searches link creates no atom", %{
+      conn: conn,
+      source: source
+    } do
+      modal_id = "saved-searches-#{source.id}"
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      assert view
+             |> has_element?("#source-#{source.token} a[phx-value-id='#{modal_id}']")
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(modal_id) end
+    end
+
+    test "opens a modal for an id that is not an existing atom", %{conn: conn, source: source} do
+      modal_id = "saved-searches-#{Ecto.UUID.generate()}"
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"id" => modal_id})
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-searches-modal")
+
+      assert view |> has_element?(".modal-title", "Saved Searches")
+      assert_raise ArgumentError, fn -> String.to_existing_atom(modal_id) end
+    end
   end
 
   describe "dashboard single tenant" do
