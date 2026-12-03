@@ -250,6 +250,73 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "create_source_with/3" do
+    setup do
+      insert(:plan, name: "Free")
+      %{user: insert(:user)}
+    end
+
+    test "runs the callback on the new source inside the insert's transaction", %{user: user} do
+      name = TestUtils.random_string()
+
+      assert {:ok, %Source{name: ^name} = source} =
+               Sources.create_source_with(%{name: name}, user, fn source ->
+                 assert Repo.in_transaction?()
+                 {:ok, source.id}
+               end)
+
+      assert Sources.get(source.id)
+      assert SourceSchemas.get_source_schema_by(source_id: source.id)
+    end
+
+    test "rolls back the insert and skips the schema and start when the callback fails", %{
+      user: user
+    } do
+      reject(Logflare.Sources.Source.Supervisor, :start_source, 1)
+      name = TestUtils.random_string()
+
+      assert {:error, :rules_failed} =
+               Sources.create_source_with(%{name: name}, user, fn _source ->
+                 {:error, :rules_failed}
+               end)
+
+      refute Repo.get_by(Source, name: name)
+    end
+  end
+
+  describe "update_source_by_user_with/3" do
+    setup do
+      insert(:plan, name: "Free", limit_source_ttl: :timer.hours(24) * 20)
+      user = insert(:user)
+      %{source: insert(:source, user: user, description: "before")}
+    end
+
+    test "commits the update and the callback's writes together", %{source: source} do
+      assert {:ok, %Source{description: "after"}} =
+               Sources.update_source_by_user_with(source, %{"description" => "after"}, fn s ->
+                 assert Repo.in_transaction?()
+                 {:ok, s}
+               end)
+
+      assert Sources.get(source.id).description == "after"
+    end
+
+    test "rolls back the update and skips BigQuery patches when the callback fails", %{
+      source: source
+    } do
+      reject(BigQuery, :patch_table_ttl, 4)
+
+      assert {:error, :rules_failed} =
+               Sources.update_source_by_user_with(
+                 source,
+                 %{"description" => "after", "retention_days" => 12},
+                 fn _source -> {:error, :rules_failed} end
+               )
+
+      assert Sources.get(source.id).description == "before"
+    end
+  end
+
   describe "delete_source/1" do
     setup do
       user = insert(:user)
@@ -333,6 +400,49 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "lookups by token string" do
+    setup do
+      insert(:plan)
+      source = insert(:source, user: insert(:user))
+      {:ok, source: source}
+    end
+
+    test "an unknown token returns nil without creating an atom" do
+      token = Ecto.UUID.generate()
+
+      assert Sources.get_by(token: token) == nil
+      assert Sources.Cache.get_by(token: token) == nil
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+    end
+
+    test "a known token returns the source with its atom token", %{source: source} do
+      source_id = source.id
+      token = Atom.to_string(source.token)
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.get_by(token: token)
+      assert token_atom == source.token
+      assert %Source{id: ^source_id} = Sources.Cache.get_by(token: token)
+    end
+
+    test "a stored token with no atom on this node returns the source with an atom token" do
+      token = Ecto.UUID.generate()
+      %Source{id: source_id} = insert(:source, token: token, user: insert(:user))
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.get_by(token: token)
+      assert token_atom == String.to_existing_atom(token)
+    end
+
+    test "a cached lookup of a stored token with no atom on this node returns the source" do
+      token = Ecto.UUID.generate()
+      %Source{id: source_id} = insert(:source, token: token, user: insert(:user))
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.Cache.get_by(token: token)
+      assert token_atom == String.to_existing_atom(token)
+    end
+  end
+
   describe "get_source_by_user_access_and_preload/2" do
     test "get_source_by_user_access_and_preload/2" do
       insert(:plan)
@@ -359,7 +469,7 @@ defmodule Logflare.SourcesTest do
   describe "get_bq_schema/1" do
     setup do
       user = Users.get_by(email: System.get_env("LOGFLARE_TEST_USER_WITH_SET_IAM"))
-      source = insert(:source, token: TestUtils.gen_uuid(), rules: [], user_id: user.id)
+      source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [], user_id: user.id)
       plan = insert(:plan, limit_source_fields_limit: 500)
 
       start_supervised!(Schema,

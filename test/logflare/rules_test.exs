@@ -52,6 +52,48 @@ defmodule Logflare.RulesTest do
     refute Rules.get_rule(rule.id)
   end
 
+  test "create_rule/1 with a sink token string of an existing source" do
+    user = insert(:user)
+    source = insert(:source, user: user)
+    sink = insert(:source, user: user)
+
+    assert {:ok, %Rule{} = rule} =
+             Rules.create_rule(%{
+               source_id: source.id,
+               lql_string: "a:testing",
+               sink: Atom.to_string(sink.token)
+             })
+
+    assert rule.sink == sink.token
+    assert Rules.get_rule(rule.id).sink == sink.token
+  end
+
+  test "create_rule/1 with an unknown sink token string creates no atom" do
+    user = insert(:user)
+    source = insert(:source, user: user)
+    sink = Ecto.UUID.generate()
+
+    assert_raise Ecto.ConstraintError, ~r/rules_sink_fkey/, fn ->
+      Rules.create_rule(%{source_id: source.id, lql_string: "a:testing", sink: sink})
+    end
+
+    assert_raise ArgumentError, fn -> String.to_existing_atom(sink) end
+  end
+
+  test "create_rule/1 rejects a sink that is not a UUID" do
+    user = insert(:user)
+    source = insert(:source, user: user)
+
+    assert {:error, %Ecto.Changeset{errors: errors}} =
+             Rules.create_rule(%{
+               source_id: source.id,
+               lql_string: "a:testing",
+               sink: "not-a-uuid"
+             })
+
+    assert Keyword.has_key?(errors, :sink)
+  end
+
   test "create_rule/1 with backend" do
     user = insert(:user)
     source = insert(:source, user: user)

@@ -48,14 +48,14 @@ defmodule LogflareWeb.Backends.Components do
 
     ~H"""
     <.async_result :let={_ok} assign={@status}>
-      <:loading><.indicator icon="spinner" color="tw-text-white" animation="tw-animate-spin" )} /></:loading>
+      <:loading><.indicator icon="spinner" color="tw-text-white" animation="tw-animate-spin" /></:loading>
       <:failed :let={reason}>
-        <.indicator icon="times" color="tw-text-red-500" )} />
+        <.indicator icon="times" color="tw-text-red-500" />
         <span class="inline-block tw-mx-15">
           {status_error_message(reason)}
         </span>
       </:failed>
-      <.indicator icon="check" color="tw-text-green-500" )} />
+      <.indicator icon="check" color="tw-text-green-500" />
       <span :if={@target}>REST insert accepted.</span>
     </.async_result>
     <div :if={@target} class="text-muted tw-mt-2 tw-text-sm">

@@ -5,6 +5,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
 
@@ -148,6 +149,20 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
              )
   end
 
+  test "quarantine uses its built-in limits on the default cluster without a named pool",
+       %{original: backend} do
+    sql = """
+    SELECT toUInt64(getSetting('priority')) AS priority,
+           toUInt64(getSetting('max_threads')) AS threads,
+           toUInt64(getSetting('max_execution_time')) AS seconds,
+           toUInt64(getSetting('max_bytes_to_read')) AS bytes
+    """
+
+    assert {:ok,
+            {[%{"priority" => 20, "threads" => 2, "seconds" => 10, "bytes" => 1_073_741_824}], _}} =
+             ClickHouseAdaptor.execute_ch_query(backend, sql, [], read_cluster: "quarantine")
+  end
+
   test "effective priorities use requested classes despite routing fallback", %{backend: backend} do
     for {label, priority} <-
           Enum.map(@policy, fn {label, settings} -> {label, settings["priority"]} end) ++
@@ -180,14 +195,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
                }
              })
 
-    api_pool = ClickHouseAdaptor.connection_pool_via(backend, "api_paid")
-
-    stub(Ch, :query, fn
-      ^api_pool, _sql, _params, _opts ->
+    stub(Ch, :query, fn pool, sql, params, opts ->
+      if pool == ConnectionManager.get_pool_pid(backend, "api_paid") do
         {:error, %DBConnection.ConnectionError{message: "unreachable"}}
-
-      pool, sql, params, opts ->
+      else
         Mimic.call_original(Ch, :query, [pool, sql, params, opts])
+      end
     end)
 
     log =
@@ -204,7 +217,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
     assert log =~ "read cluster unhealthy"
   end
 
-  test "results stay class-agnostic while refreshes use live policy and the original class",
+  test "ordinary results stay class-agnostic while refreshes use live policy and the original class",
        context do
     endpoint =
       insert(:endpoint,
@@ -240,8 +253,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
 
     policy = Map.put(@policy, "api_paid", %{"priority" => 12, "max_threads" => 2})
 
-    pool_via = ClickHouseAdaptor.connection_pool_via(context.backend, "dashboard_logs_paid")
-    pool_pid = GenServer.whereis(pool_via)
+    pool_pid = ConnectionManager.get_pool_pid(context.backend, "dashboard_logs_paid")
     assert is_pid(pool_pid)
     assert Backends.Cache.get_backend(context.backend.id).config.query_class_settings == @policy
 
@@ -249,12 +261,78 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
              Backends.configure_query_class_settings(context.admin, context.backend, policy)
 
     assert Backends.Cache.get_backend(context.backend.id).config.query_class_settings == policy
-    assert GenServer.whereis(pool_via) == pool_pid
+    assert ConnectionManager.get_pool_pid(context.backend, "dashboard_logs_paid") == pool_pid
     send(pid, :refresh)
     assert_receive {:executed, refreshed_sql}, 5_000
     assert refreshed_sql =~ "priority = 12"
     assert refreshed_sql =~ "max_threads = 2"
     TestUtils.retry_assert(fn -> assert :sys.get_state(pid).query_tasks == [] end)
+  end
+
+  for {first_class, second_class} <- [{"quarantine", "api_paid"}, {"api_paid", "quarantine"}] do
+    @tag first_class: first_class, second_class: second_class
+    test "quarantine fills are isolated when #{first_class} arrives first", context do
+      endpoint =
+        insert(:endpoint,
+          user: Logflare.Users.get(context.backend.user_id),
+          backend: context.backend,
+          language: :ch_sql,
+          query: "SELECT 'quarantine-cache-fill' AS value",
+          cache_duration_seconds: 60
+        )
+
+      test_pid = self()
+      timeout = %Ch.Error{code: 159, message: "Timeout exceeded"}
+
+      stub(Ch, :query, fn conn, sql, params, opts ->
+        sql = IO.iodata_to_binary(sql)
+
+        if sql =~ "quarantine-cache-fill" do
+          class = if sql =~ "max_threads = 2", do: "quarantine", else: "api_paid"
+          send(test_pid, {:filling, class, self()})
+
+          receive do
+            :finish ->
+              if class == "quarantine",
+                do: {:error, timeout},
+                else: Mimic.call_original(Ch, :query, [conn, sql, params, opts])
+          after
+            10_000 -> raise "test did not release the cache fill"
+          end
+        else
+          Mimic.call_original(Ch, :query, [conn, sql, params, opts])
+        end
+      end)
+
+      %{first_class: first, second_class: second} = context
+
+      first_call =
+        Task.async(fn -> Endpoints.run_cached_query(endpoint, %{}, read_cluster: first) end)
+
+      assert_receive {:filling, ^first, first_fill}, 5_000
+
+      second_call =
+        Task.async(fn -> Endpoints.run_cached_query(endpoint, %{}, read_cluster: second) end)
+
+      assert_receive {:filling, ^second, second_fill}, 5_000
+      assert first_fill != second_fill
+      assert length(Endpoints.Resolver.list_caches(endpoint)) == 2
+      assert length(Endpoints.Resolver.list_caches(endpoint, :all_versions)) == 2
+
+      send(second_fill, :finish)
+      second_result = Task.await(second_call)
+      send(first_fill, :finish)
+      first_result = Task.await(first_call)
+      results = %{first => first_result, second => second_result}
+
+      assert {:error, %QueryError{raw_error: ^timeout}} = results["quarantine"]
+      assert {:ok, %{rows: [%{"value" => "quarantine-cache-fill"}]}} = results["api_paid"]
+
+      assert results["api_paid"] ==
+               Endpoints.run_cached_query(endpoint, %{}, read_cluster: "api_free")
+
+      refute_received {:filling, _, _}
+    end
   end
 
   test "concurrent cross-class retries share one successful cache fill", %{backend: backend} do

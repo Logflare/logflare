@@ -308,6 +308,20 @@ defmodule LogflareWeb.SourceControllerTest do
       [conn: conn, free_user: free_user]
     end
 
+    test "monitoring labels help describes the exclude bytes directive", %{
+      conn: conn,
+      free_user: user
+    } do
+      user = Repo.update!(Ecto.Changeset.change(user, system_monitoring: true))
+      source = insert(:source, user: user)
+
+      conn
+      |> login_user(user)
+      |> visit(~p"/sources/#{source}/edit")
+      |> assert_has("h5", text: "Monitoring Labels")
+      |> assert_has("small", text: "Directive label __LF_MONITORING_EXCLUDE_BYTES=field.path")
+    end
+
     test "pipeline", %{conn: conn, free_user: user} do
       source = insert(:source, user: user)
 
@@ -486,7 +500,7 @@ defmodule LogflareWeb.SourceControllerTest do
       |> fill_in("Source Name", with: "MyApp.Logs")
       |> submit()
       |> assert_path(~p"/sources/*", query_params: %{new: true})
-      |> assert_has("a", href: ~p"/dashboard?t=#{team.id}")
+      |> assert_has(~s(a[href="#{~p"/dashboard?t=#{team.id}"}"]))
     end
 
     test "returns 403 for a user not logged in", %{conn: conn} do
@@ -777,7 +791,7 @@ defmodule LogflareWeb.SourceControllerTest do
       conn
       |> login_user(u1)
       |> visit(~p"/dashboard")
-      |> assert_has("a", href: ~p"/sources/#{s1}", text: s1.name)
+      |> assert_has(~s(a[href^="#{~p"/sources/#{s1}"}"]), text: s1.name)
 
       assert conn
              |> login_user(u1)
@@ -789,7 +803,7 @@ defmodule LogflareWeb.SourceControllerTest do
       conn
       |> login_user(u1)
       |> visit(~p"/dashboard")
-      |> refute_has("a", href: ~p"/sources/#{s1}", text: s1.name)
+      |> refute_has(~s(a[href^="#{~p"/sources/#{s1}"}"]), text: s1.name)
     end
 
     test "deletes a source attached to a backend", %{
