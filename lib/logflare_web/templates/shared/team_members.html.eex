@@ -11,7 +11,7 @@
         <%= cond do %>
           <% assigns[:team_user] && member.provider_uid == @team_user.provider_uid -> %>
             <small>you</small>
-          <% Logflare.ManagedBy.managed?(@user) -> %>
+          <% ManagedBy.managed?(@user) -> %>
           <% true -> %>
             <%= link to: Routes.team_user_path(@conn, :delete, member.id), class: "dashboard-links", method: :delete do %>
               <i class="fa fa-trash"></i>

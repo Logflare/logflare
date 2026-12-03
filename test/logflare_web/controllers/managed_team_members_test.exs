@@ -105,6 +105,54 @@ defmodule LogflareWeb.ManagedTeamMembersTest do
     end
   end
 
+  describe "PUT /account/edit/owner" do
+    test "is refused while managed, and the page hides the form", %{
+      conn: conn,
+      owner: owner,
+      member: member
+    } do
+      html = conn |> login_user(owner) |> get(~p"/account/edit") |> html_response(200)
+      doc = Floki.parse_document!(html)
+
+      assert [_] =
+               Floki.find(doc, "#managed-owner-notice a[href='https://github.com/acme/infra']")
+
+      assert [] = Floki.find(doc, "form[action='/account/edit/owner']")
+
+      conn =
+        build_conn()
+        |> login_user(owner)
+        |> put(~p"/account/edit/owner", %{"user" => %{"team_user_id" => member.id}})
+
+      assert redirected_to(conn, 302) == ~p"/account/edit"
+
+      assert conn.assigns.flash
+             |> Phoenix.Flash.get(:error)
+             |> Phoenix.HTML.safe_to_string() =~ "This account is managed by logflare-iac."
+
+      assert Repo.get(TeamUser, member.id)
+      assert Repo.get!(User, owner.id).email == owner.email
+    end
+
+    test "is allowed when not managed", %{conn: conn, owner: owner, member: member} do
+      owner = unlock(owner)
+
+      html = conn |> login_user(owner) |> get(~p"/account/edit") |> html_response(200)
+      doc = Floki.parse_document!(html)
+
+      assert [] = Floki.find(doc, "#managed-owner-notice")
+      assert [_] = Floki.find(doc, "form[action='/account/edit/owner']")
+
+      conn =
+        build_conn()
+        |> login_user(owner)
+        |> put(~p"/account/edit/owner", %{"user" => %{"team_user_id" => member.id}})
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Owner successfully changed!"
+      refute Repo.get(TeamUser, member.id)
+    end
+  end
+
   test "a member can still leave the team while managed", %{
     conn: conn,
     owner: owner,
