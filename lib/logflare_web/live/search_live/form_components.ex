@@ -8,6 +8,7 @@ defmodule LogflareWeb.SearchLive.FormComponents do
   use Phoenix.Component
 
   alias Logflare.Lql.Rules
+  alias Logflare.ManagedBy
   alias Logflare.Utils
   alias Logflare.Sources.Source
   alias LogflareWeb.SearchLive.AiAssist
@@ -415,16 +416,16 @@ defmodule LogflareWeb.SearchLive.FormComponents do
     <.button_dropdown id="create-menu" disabled={@disabled} placement="above">
       <i class="fas fa-plus"></i>
       Create new...
-      <:menu_item :if={Utils.flag("endpointsOpenBeta", @user)} heading="Endpoint">
+      <:menu_item :if={Utils.flag("endpointsOpenBeta", @user) and not ManagedBy.managed?(@user)} heading="Endpoint">
         <.menu_link resource="endpoint" kind="events" />
       </:menu_item>
-      <:menu_item :if={Utils.flag("endpointsOpenBeta", @user)}>
+      <:menu_item :if={Utils.flag("endpointsOpenBeta", @user) and not ManagedBy.managed?(@user)}>
         <.menu_link resource="endpoint" kind="aggregates" />
       </:menu_item>
-      <:menu_item :if={Utils.flag("alerts", @user)} heading="Alert">
+      <:menu_item :if={Utils.flag("alerts", @user) and not ManagedBy.managed?(@user)} heading="Alert">
         <.menu_link resource="alert" kind="events" />
       </:menu_item>
-      <:menu_item :if={Utils.flag("alerts", @user)}>
+      <:menu_item :if={Utils.flag("alerts", @user) and not ManagedBy.managed?(@user)}>
         <.menu_link resource="alert" kind="aggregates" />
       </:menu_item>
       <:menu_item heading="Query">

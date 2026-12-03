@@ -143,7 +143,7 @@ defmodule LogflareWeb.DashboardLive do
             <DashboardComponents.members user={@user} team={@team} team_user={@team_user} can_create_home_team?={@can_create_home_team?} />
           </div>
           <div class="tw-col-span-7">
-            <.source_list sources={@sources} source_metrics={@source_metrics} team={@team} plan={@plan} fade_in={@fade_in} />
+            <.source_list sources={@sources} source_metrics={@source_metrics} team={@team} plan={@plan} fade_in={@fade_in} account={@user} />
           </div>
           <div class="tw-col-span-2">
             <DashboardComponents.integrations />
@@ -159,15 +159,17 @@ defmodule LogflareWeb.DashboardLive do
   attr :team, Teams.Team, required: true
   attr :plan, :map, required: true
   attr :fade_in, :boolean, default: false
+  attr :account, Logflare.User, required: true
 
   def source_list(assigns) do
     ~H"""
     <div id="source-list" phx-hook="FormatTimestamps">
+      <.managed_account_notice account={@account} />
       <div class="tw-mb-3 tw-flex tw-justify-end">
         <.team_link team={@team} href={~p"/query"} class="btn btn-primary btn-sm">
           Run a query
         </.team_link>
-        <.team_link team={@team} href={~p"/sources/new"} class="btn btn-primary btn-sm">
+        <.team_link :if={not Logflare.ManagedBy.managed?(@account)} team={@team} href={~p"/sources/new"} class="btn btn-primary btn-sm">
           New source
         </.team_link>
       </div>

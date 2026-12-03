@@ -98,13 +98,17 @@ defmodule LogflareWeb.EndpointsLive do
   defp apply_action(socket, :index, _params), do: refresh_endpoints(socket)
 
   defp apply_action(socket, :new, params) do
-    params =
-      Map.replace_lazy(params, "query", fn sql ->
-        {:ok, formatted} = Sql.format(sql)
-        formatted
-      end)
+    case ManagedBy.check_account_unmanaged(socket.assigns.user) do
+      :ok ->
+        assign_new_endpoint(socket, params)
 
-    assign(socket, :endpoint_changeset, Endpoints.change_query(%EndpointQuery{}, params))
+      {:error, {:managed_account, lock}} ->
+        socket
+        |> put_flash(:error, ManagedByHelpers.account_notice(lock))
+        |> push_navigate(
+          to: LogflareWeb.Utils.with_team_param(~p"/endpoints", socket.assigns.team)
+        )
+    end
   end
 
   defp apply_action(socket, action, %{"id" => id}) when action in [:show, :edit] do
@@ -150,6 +154,17 @@ defmodule LogflareWeb.EndpointsLive do
     end
   end
 
+  @spec assign_new_endpoint(Phoenix.LiveView.Socket.t(), map()) :: Phoenix.LiveView.Socket.t()
+  defp assign_new_endpoint(socket, params) do
+    params =
+      Map.replace_lazy(params, "query", fn sql ->
+        {:ok, formatted} = Sql.format(sql)
+        formatted
+      end)
+
+    assign(socket, :endpoint_changeset, Endpoints.change_query(%EndpointQuery{}, params))
+  end
+
   def handle_event(
         "save-endpoint",
         %{"endpoint" => params},
@@ -163,7 +178,7 @@ defmodule LogflareWeb.EndpointsLive do
       |> ManagedByHelpers.drop_params()
       |> preserve_unset_cache_settings(show_endpoint)
 
-    with :ok <- ManagedBy.check_unmanaged(show_endpoint),
+    with :ok <- ManagedBy.check_writable(show_endpoint, user),
          :ok <- authorize_backend_id(origin, params),
          {:ok, endpoint} <- upsert_query(show_endpoint, user, origin, params) do
       verb = if show_endpoint, do: "updated", else: "created"
@@ -177,6 +192,9 @@ defmodule LogflareWeb.EndpointsLive do
     else
       {:error, {:managed, lock}} ->
         {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
+
+      {:error, {:managed_account, lock}} ->
+        {:noreply, put_flash(socket, :error, ManagedByHelpers.account_notice(lock))}
 
       {:error, {:saved, endpoint, :cache_invalidation_failed}} ->
         {:noreply,

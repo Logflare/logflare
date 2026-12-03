@@ -5,6 +5,7 @@ defmodule Logflare.ManagedByTest do
   alias Logflare.Endpoints.EndpointQuery
   alias Logflare.ManagedBy
   alias Logflare.Sources.Source
+  alias Logflare.User
 
   doctest Logflare.ManagedBy
 
@@ -336,6 +337,121 @@ defmodule Logflare.ManagedByTest do
       assert ManagedBy.guard_loaded(lock, []) == :ok
       assert ManagedBy.guard_loaded(lock, guard_managed: true) == {:error, {:managed, lock}}
       assert ManagedBy.guard_loaded(%{managed_by: nil}, guard_managed: true) == :ok
+    end
+  end
+
+  describe "account lock" do
+    setup do
+      account = insert(:user, managed_by: "logflare-iac", name: "Acme", phone: "1")
+      insert(:team, user: account, name: "Team A")
+      [account: account]
+    end
+
+    test "check_account_unmanaged/1 reads the account from the primary" do
+      account = insert(:user)
+
+      assert ManagedBy.check_account_unmanaged(account) == :ok
+
+      Repo.update!(Ecto.Changeset.change(account, managed_by: "logflare-iac"))
+
+      assert ManagedBy.check_account_unmanaged(account) ==
+               {:error, {:managed_account, %{managed_by: "logflare-iac", managed_by_url: nil}}}
+    end
+
+    test "check_writable/2 checks the account for a new resource, the resource otherwise", %{
+      account: account
+    } do
+      unmanaged = insert(:alert, user: account)
+      managed = insert(:alert, user: account, managed_by: "other-tool")
+
+      assert {:error, {:managed_account, _lock}} = ManagedBy.check_writable(nil, account)
+
+      assert {:error, {:managed_account, _lock}} =
+               ManagedBy.check_writable(%AlertQuery{}, account)
+
+      assert ManagedBy.check_writable(unmanaged, account) == :ok
+
+      assert {:error, {:managed, %{managed_by: "other-tool"}}} =
+               ManagedBy.check_writable(managed, account)
+    end
+
+    test "check_account_settings/2 refuses changes to account settings and the team name", %{
+      account: account
+    } do
+      for params <- [
+            %{"name" => "Other"},
+            %{"email_me_product" => "true"},
+            %{"system_monitoring" => "true"},
+            %{"bigquery_dataset_location" => "EU"},
+            %{"bigquery_processed_bytes_limit" => "not a number"},
+            %{"team" => %{"name" => "Team B"}}
+          ] do
+        assert {:error, {:managed_account, %{managed_by: "logflare-iac"}}} =
+                 ManagedBy.check_account_settings(account, params),
+               inspect(params)
+      end
+    end
+
+    test "check_account_settings/2 allows other fields and unchanged settings", %{
+      account: account
+    } do
+      for params <- [
+            %{"phone" => "2", "company" => "Acme Inc"},
+            %{"name" => "Acme", "phone" => "3"},
+            %{"team" => %{"name" => "Team A"}},
+            %{}
+          ] do
+        assert ManagedBy.check_account_settings(account, params) == :ok, inspect(params)
+      end
+    end
+
+    test "check_account_settings/2 allows every change while the account is not managed" do
+      account = insert(:user)
+      insert(:team, user: account)
+
+      assert ManagedBy.check_account_settings(account, %{"name" => "Other"}) == :ok
+    end
+
+    test "unlock/1 clears the account fields", %{account: account} do
+      assert {:ok, _account} = ManagedBy.unlock(account)
+      assert %{managed_by: nil, managed_by_url: nil} = Repo.get!(User, account.id)
+    end
+  end
+
+  describe "account changeset" do
+    test "api_changeset/2 casts account settings and the lock fields" do
+      changeset =
+        User.api_changeset(insert(:user), %{
+          "name" => "Acme",
+          "system_monitoring" => true,
+          "managed_by" => "logflare-iac",
+          "managed_by_url" => "https://github.com/acme/infra",
+          "email" => "other@example.com",
+          "api_key" => "nope"
+        })
+
+      assert changeset.valid?
+
+      assert changeset.changes == %{
+               name: "Acme",
+               system_monitoring: true,
+               managed_by: "logflare-iac",
+               managed_by_url: "https://github.com/acme/infra"
+             }
+    end
+
+    test "api_changeset/2 rejects an empty managed_by" do
+      changeset = User.api_changeset(insert(:user), %{"managed_by" => ""})
+
+      refute changeset.valid?
+      assert changeset.errors[:managed_by]
+    end
+
+    test "user_allowed_changeset/2 cannot set the lock fields" do
+      changeset =
+        User.user_allowed_changeset(insert(:user), %{"managed_by" => "x", "name" => "Acme"})
+
+      refute Map.has_key?(changeset.changes, :managed_by)
     end
   end
 end

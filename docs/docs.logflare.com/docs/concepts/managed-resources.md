@@ -4,7 +4,7 @@ sidebar_position: 7
 
 # Managed Resources
 
-An infrastructure as code (IaC) tool, such as `logflare-iac`, can manage sources, endpoints and alerts through the Management API. Mark these resources as managed. The web UI then locks them, so a change in the UI does not drift from the code.
+An infrastructure as code (IaC) tool, such as `logflare-iac`, can manage sources, endpoints, alerts and the account through the Management API. Mark these resources as managed. The web UI then locks them, so a change in the UI does not drift from the code.
 
 ## Mark a resource as managed
 
@@ -38,3 +38,19 @@ Use one of these:
 - Set `managed_by` and `managed_by_url` to `null` through the Management API.
 
 If the IaC tool still manages the resource, its next apply locks the resource again and replaces your changes. Remove the resource from the tool first.
+
+## Manage an account
+
+The account has the same `managed_by` and `managed_by_url` fields. Set them with a `PUT` or `PATCH` request to `/api/account`. The `GET` response returns them.
+
+The request can also set these account settings: `name`, `email_preferred`, `email_me_product`, `system_monitoring` and the `bigquery_*` settings. Any other field returns an error.
+
+While the account is managed, the web UI:
+
+- cannot create sources, endpoints or alerts,
+- cannot change these account settings or the team name,
+- cannot delete the account.
+
+Existing resources keep their own lock. Team members, access tokens and billing stay editable.
+
+To unlock the account, the account owner clicks **Unlock** on the account page. Or set `managed_by` to `null` through the API.

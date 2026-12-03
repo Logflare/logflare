@@ -11,6 +11,7 @@ defmodule Logflare.User do
   alias Logflare.Billing.BillingAccount
   alias Logflare.Google.BigQuery
   alias Logflare.Google.BigQuery.GCPConfig
+  alias Logflare.ManagedBy
   alias Logflare.Partners.Partner
   alias Logflare.Sources.Source
   alias Logflare.Teams.Team
@@ -34,13 +35,17 @@ defmodule Logflare.User do
              :bigquery_dataset_id,
              :bigquery_reservation_alerts,
              :bigquery_reservation_search,
+             :bigquery_processed_bytes_limit,
+             :bigquery_enable_managed_service_accounts,
              :bigquery_additional_projects,
              :api_quota,
              :company,
              :token,
              :metadata,
              :partner_upgraded,
-             :system_monitoring
+             :system_monitoring,
+             :managed_by,
+             :managed_by_url
            ]}
 
   @default_user_api_quota 150
@@ -96,6 +101,8 @@ defmodule Logflare.User do
     embeds_one :preferences, UserPreferences
     field :partner_upgraded, :boolean, default: false
     field :system_monitoring, :boolean, default: false
+    field :managed_by, :string
+    field :managed_by_url, :string
 
     has_many :sources, Source
     has_many :endpoint_queries, Logflare.Endpoints.EndpointQuery
@@ -133,6 +140,21 @@ defmodule Logflare.User do
     :system_monitoring
   ]
 
+  @account_settings_fields [
+    :name,
+    :email_preferred,
+    :email_me_product,
+    :system_monitoring,
+    :bigquery_project_id,
+    :bigquery_dataset_location,
+    :bigquery_dataset_id,
+    :bigquery_reservation_alerts,
+    :bigquery_reservation_search,
+    :bigquery_processed_bytes_limit,
+    :bigquery_enable_managed_service_accounts,
+    :bigquery_additional_projects
+  ]
+
   @fields @user_allowed_fields ++
             [
               :metadata,
@@ -155,6 +177,47 @@ defmodule Logflare.User do
     |> cast_assoc(:team)
     |> default_validations(user)
   end
+
+  @doc """
+  Returns the account settings that an IaC tool can manage through `PUT /api/account`.
+
+  While the account is managed, the web UI cannot change these settings or the team name.
+  """
+  @spec account_settings_fields() :: [atom()]
+  def account_settings_fields, do: @account_settings_fields
+
+  @doc """
+  Changeset for `PUT /api/account`. It casts the account settings, `managed_by` and
+  `managed_by_url`, with the same validations as the web UI.
+  """
+  @spec api_changeset(t(), map()) :: Ecto.Changeset.t()
+  def api_changeset(user, attrs) do
+    user
+    |> hide_bigquery_defaults()
+    |> cast(attrs, @account_settings_fields)
+    |> ManagedBy.cast_and_validate(attrs)
+    |> default_validations(user)
+  end
+
+  @doc """
+  Returns `true` when the web UI params change an account setting or the team name.
+
+  The user must have its team preloaded.
+  """
+  @spec changes_account_settings?(t(), map()) :: boolean()
+  def changes_account_settings?(%__MODULE__{} = user, params) when is_map(params) do
+    changeset =
+      user
+      |> hide_bigquery_defaults()
+      |> cast(params, @account_settings_fields)
+
+    changeset.changes != %{} or changeset.errors != [] or changes_team_name?(user.team, params)
+  end
+
+  @spec changes_team_name?(Team.t() | nil, map()) :: boolean()
+  defp changes_team_name?(%Team{name: name}, %{"team" => %{"name" => name}}), do: false
+  defp changes_team_name?(_team, %{"team" => _team_params}), do: true
+  defp changes_team_name?(_team, _params), do: false
 
   @doc false
   def changeset(user, attrs) do

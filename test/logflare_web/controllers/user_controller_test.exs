@@ -3,6 +3,7 @@ defmodule LogflareWeb.UserControllerTest do
 
   import ExUnit.CaptureLog
 
+  alias Logflare.Repo
   alias Logflare.Users
 
   setup do
@@ -359,6 +360,143 @@ defmodule LogflareWeb.UserControllerTest do
 
       conn = delete(conn, ~p"/account")
       assert redirected_to(conn, 302) =~ ~p"/auth/login"
+    end
+  end
+
+  describe "managed account" do
+    setup %{conn: conn} do
+      user =
+        insert(:user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra",
+          name: "Acme",
+          phone: "1"
+        )
+
+      team = insert(:team, user: user, name: "Team A")
+      user = %{user | team: team}
+
+      [conn: login_user(conn, user), user: user, team: team]
+    end
+
+    test "the account page shows the notice, Unlock and read-only settings", %{conn: conn} do
+      html = conn |> get(~p"/account/edit") |> html_response(200)
+      doc = Floki.parse_document!(html)
+
+      assert html =~ "This account is managed by logflare-iac."
+
+      assert [_] =
+               Floki.find(doc, "#managed-account-notice a[href='https://github.com/acme/infra']")
+
+      assert [_] = Floki.find(doc, "#managed-unlock")
+      assert [_] = Floki.find(doc, "#user_name[disabled]")
+      assert [_] = Floki.find(doc, "#user_email_preferred[disabled]")
+      assert [_] = Floki.find(doc, "#user_team_name[disabled]")
+      assert [_] = Floki.find(doc, "fieldset[disabled] #user_system_monitoring")
+      assert [_ | _] = Floki.find(doc, "fieldset[disabled] #user_bigquery_project_id")
+      assert [] = Floki.find(doc, "#user_phone[disabled]")
+      assert [] = Floki.find(doc, "#user_company[disabled]")
+      refute html =~ "Delete now"
+      refute html =~ "Update team"
+    end
+
+    test "an unmanaged account page has no notice and no read-only settings", %{
+      conn: conn,
+      user: user
+    } do
+      Repo.update!(Ecto.Changeset.change(user, managed_by: nil, managed_by_url: nil))
+
+      html = conn |> get(~p"/account/edit") |> html_response(200)
+      doc = Floki.parse_document!(html)
+
+      assert [] = Floki.find(doc, "#managed-account-notice")
+      assert [] = Floki.find(doc, "#user_name[disabled]")
+      assert html =~ "Delete now"
+    end
+
+    test "an update of an account setting is refused", %{conn: conn, user: user} do
+      for params <- [
+            %{"name" => "Changed", "phone" => "2"},
+            %{"system_monitoring" => "true"},
+            %{"bigquery_dataset_location" => "EU"}
+          ] do
+        conn =
+          conn |> recycle() |> login_user(user) |> put(~p"/account/edit", %{"user" => params})
+
+        assert redirected_to(conn, 302) == ~p"/account/edit"
+
+        assert conn.assigns.flash
+               |> Phoenix.Flash.get(:error)
+               |> Phoenix.HTML.safe_to_string() =~ "This account is managed by logflare-iac."
+      end
+
+      assert %{name: "Acme", phone: "1", system_monitoring: false} = Users.get(user.id)
+    end
+
+    test "a page loaded before the lock cannot save a setting", %{conn: conn, user: user} do
+      user = Repo.update!(Ecto.Changeset.change(user, managed_by: nil))
+      refute conn |> get(~p"/account/edit") |> html_response(200) =~ "managed-account-notice"
+
+      Repo.update!(Ecto.Changeset.change(user, managed_by: "logflare-iac"))
+
+      conn =
+        conn
+        |> recycle()
+        |> login_user(user)
+        |> put(~p"/account/edit", %{"user" => %{"name" => "Changed"}})
+
+      assert redirected_to(conn, 302) == ~p"/account/edit"
+      assert Users.get(user.id).name == "Acme"
+    end
+
+    test "personal fields stay editable", %{conn: conn, user: user} do
+      conn =
+        put(conn, ~p"/account/edit", %{
+          "user" => %{"name" => "Acme", "phone" => "2", "company" => "Acme Inc"}
+        })
+
+      assert redirected_to(conn, 302) == ~p"/account/edit"
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Account updated!"
+      assert %{phone: "2", company: "Acme Inc"} = Users.get(user.id)
+    end
+
+    test "the team name edit is refused", %{conn: conn, team: team} do
+      conn =
+        put(conn, ~p"/account/edit", %{
+          "user" => %{"team" => %{"id" => team.id, "name" => "Team B"}}
+        })
+
+      assert redirected_to(conn, 302) == ~p"/account/edit"
+      assert Repo.get!(Logflare.Teams.Team, team.id).name == "Team A"
+    end
+
+    test "the account cannot be deleted", %{conn: conn, user: user} do
+      conn = delete(conn, ~p"/account")
+
+      assert redirected_to(conn, 302) == ~p"/account/edit"
+      assert Users.get(user.id)
+    end
+
+    test "the owner can unlock, then create a source", %{conn: conn, user: user} do
+      conn = post(conn, ~p"/account/unlock")
+
+      assert redirected_to(conn, 302) == ~p"/account/edit"
+      assert %{managed_by: nil, managed_by_url: nil} = Users.get(user.id)
+
+      conn = conn |> recycle() |> login_user(user) |> get(~p"/sources/new")
+      assert html_response(conn, 200) =~ "~/logs/new"
+    end
+
+    test "a team member cannot unlock", %{user: user, team: team} do
+      team_user = insert(:team_user, team: team)
+
+      conn =
+        build_conn()
+        |> login_user(user, team_user)
+        |> post(~p"/account/unlock?t=#{team.id}")
+
+      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert Users.get(user.id).managed_by == "logflare-iac"
     end
   end
 end

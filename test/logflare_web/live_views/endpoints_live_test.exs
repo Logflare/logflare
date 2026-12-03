@@ -2171,4 +2171,76 @@ defmodule LogflareWeb.EndpointsLiveTest do
       schema: nil
     }
   end
+
+  describe "managed account" do
+    @account_notice "This account is managed by logflare-iac."
+
+    setup %{user: user} do
+      [user: Repo.update!(Ecto.Changeset.change(user, managed_by: "logflare-iac"))]
+    end
+
+    test "index hides New endpoint and shows the notice", %{conn: conn} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints")
+
+      assert has_element?(view, "#managed-account-notice", @account_notice)
+      refute has_element?(view, "button", "New endpoint")
+    end
+
+    test "the new page is refused with the notice", %{conn: conn, team: team} do
+      assert {:error, {:live_redirect, %{to: to, flash: flash}}} =
+               live(conn, ~p"/endpoints/new?t=#{team.id}")
+
+      assert to =~ "/endpoints"
+      assert Phoenix.HTML.safe_to_string(flash["error"]) =~ @account_notice
+    end
+
+    test "a page loaded before the lock cannot create", %{conn: conn, user: user} do
+      user = Repo.update!(Ecto.Changeset.change(user, managed_by: nil))
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/new")
+
+      Repo.update!(Ecto.Changeset.change(user, managed_by: "logflare-iac"))
+
+      assert view
+             |> element("form#endpoint")
+             |> render_submit(%{
+               endpoint: %{name: "stale endpoint", query: "select 1", language: "bq_sql"}
+             }) =~ @account_notice
+
+      refute Repo.get_by(Endpoints.EndpointQuery, name: "stale endpoint")
+    end
+
+    test "an existing unmanaged endpoint stays editable", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      view
+      |> element("form#endpoint")
+      |> render_submit(%{endpoint: %{description: "still editable"}})
+
+      assert Endpoints.get_endpoint_query(endpoint.id).description == "still editable"
+    end
+
+    test "a team member sees the lock", %{user: user, team: team} do
+      team_user = insert(:team_user, team: team)
+
+      {:ok, view, _html} =
+        build_conn()
+        |> login_user(user, team_user)
+        |> live(~p"/endpoints?t=#{team.id}")
+
+      assert has_element?(view, "#managed-account-notice", @account_notice)
+      refute has_element?(view, "button", "New endpoint")
+    end
+
+    test "after unlock the account can create", %{conn: conn, user: user} do
+      {:ok, _user} = Logflare.ManagedBy.unlock(user)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/new")
+
+      assert view
+             |> element("form#endpoint")
+             |> render_submit(%{
+               endpoint: %{name: "unlocked endpoint", query: "select 1", language: "bq_sql"}
+             }) =~ "Successfully created endpoint"
+    end
+  end
 end

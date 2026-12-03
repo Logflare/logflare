@@ -73,18 +73,17 @@ defmodule LogflareWeb.AlertsLive do
     {:ok, socket}
   end
 
-  def handle_params(params, _uri, %{assigns: %{live_action: :new}} = socket) do
-    {:ok, formatted_query} =
-      params
-      |> Map.get("query", "")
-      |> Sql.format()
+  def handle_params(params, _uri, %{assigns: %{live_action: :new, user: user}} = socket) do
+    case ManagedBy.check_account_unmanaged(user) do
+      :ok ->
+        assign_new_alert(socket, params)
 
-    params = Map.put(params, "query", formatted_query)
-
-    changeset = Alerting.change_alert_query(%AlertQuery{}, params)
-
-    verify_resource_access(socket)
-    {:noreply, assign(socket, :changeset, changeset)}
+      {:error, {:managed_account, lock}} ->
+        {:noreply,
+         socket
+         |> put_flash(:error, ManagedByHelpers.account_notice(lock))
+         |> push_navigate(to: ~p"/alerts" |> Utils.with_team_param(socket.assigns.team))}
+    end
   end
 
   def handle_params(%{"id" => id} = params, _uri, socket) do
@@ -114,6 +113,22 @@ defmodule LogflareWeb.AlertsLive do
     {:noreply, socket}
   end
 
+  @spec assign_new_alert(Phoenix.LiveView.Socket.t(), map()) ::
+          {:noreply, Phoenix.LiveView.Socket.t()}
+  defp assign_new_alert(socket, params) do
+    {:ok, formatted_query} =
+      params
+      |> Map.get("query", "")
+      |> Sql.format()
+
+    params = Map.put(params, "query", formatted_query)
+
+    changeset = Alerting.change_alert_query(%AlertQuery{}, params)
+
+    verify_resource_access(socket)
+    {:noreply, assign(socket, :changeset, changeset)}
+  end
+
   defp verify_resource_access(%{assigns: %{user: user, alert: alert}}) when alert != nil do
     if alert.user_id != user.id do
       raise LogflareWeb.ErrorsLive.InvalidResourceError
@@ -129,7 +144,7 @@ defmodule LogflareWeb.AlertsLive do
       ) do
     Logger.debug("Saving alert", params: params)
 
-    with :ok <- ManagedBy.check_unmanaged(alert),
+    with :ok <- ManagedBy.check_writable(alert, user),
          {:ok, updated_alert} <- upsert_alert(alert, user, ManagedByHelpers.drop_params(params)) do
       verb = if alert, do: "updated", else: "created"
 
@@ -143,6 +158,9 @@ defmodule LogflareWeb.AlertsLive do
     else
       {:error, {:managed, lock}} ->
         {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
+
+      {:error, {:managed_account, lock}} ->
+        {:noreply, put_flash(socket, :error, ManagedByHelpers.account_notice(lock))}
 
       {:error, %Ecto.Changeset{} = changeset} ->
         verb = if alert, do: "update", else: "create"

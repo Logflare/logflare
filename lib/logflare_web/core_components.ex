@@ -177,6 +177,21 @@ defmodule LogflareWeb.CoreComponents do
     """
   end
 
+  @doc """
+  Renders a notice when an IaC tool manages the account. Renders nothing otherwise.
+  """
+  attr :account, :map, required: true
+  attr :class, :string, default: ""
+
+  @spec managed_account_notice(map()) :: Phoenix.LiveView.Rendered.t()
+  def managed_account_notice(assigns) do
+    ~H"""
+    <div :if={ManagedBy.managed?(@account)} class={["alert alert-info", @class]} role="alert" id="managed-account-notice">
+      <i class="fas fa-lock"></i> {ManagedByHelpers.account_notice(@account)}
+    </div>
+    """
+  end
+
   @doc "button"
   attr :variant, :string,
     default: nil,
