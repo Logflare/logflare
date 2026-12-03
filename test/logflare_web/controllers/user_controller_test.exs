@@ -127,6 +127,39 @@ defmodule LogflareWeb.UserControllerTest do
       assert conn.assigns.user.system_monitoring
     end
 
+    test "of the managed service accounts flag updates the IAM policy", %{
+      conn: conn,
+      users: [u1 | _]
+    } do
+      u1_id = u1.id
+
+      expect(Logflare.Backends.Adaptor.BigQueryAdaptor, :update_iam_policy, fn updated ->
+        assert %{id: ^u1_id, bigquery_enable_managed_service_accounts: true} = updated
+        :ok
+      end)
+
+      conn
+      |> login_user(u1)
+      |> put(~p"/account/edit", %{
+        "user" => %{"bigquery_enable_managed_service_accounts" => "true"}
+      })
+      |> redirected_to(302)
+    end
+
+    test "of the name does not update the IAM policy", %{conn: conn, users: [u1 | _]} do
+      u1 =
+        Repo.update!(Ecto.Changeset.change(u1, bigquery_enable_managed_service_accounts: true))
+
+      reject(Logflare.Backends.Adaptor.BigQueryAdaptor, :update_iam_policy, 1)
+
+      conn
+      |> login_user(u1)
+      |> put(~p"/account/edit", %{"user" => %{"name" => "Renamed"}})
+      |> redirected_to(302)
+
+      assert Repo.get!(Logflare.User, u1.id).name == "Renamed"
+    end
+
     test "of bigquery_project_id resets all user tables if premium user", %{
       conn: conn,
       users: [u1 | _]
@@ -440,10 +473,7 @@ defmodule LogflareWeb.UserControllerTest do
       for params <- [
             %{"name" => "Changed", "phone" => "2"},
             %{"system_monitoring" => "true"},
-            %{"bigquery_dataset_location" => "EU"},
-            %{"email" => "attacker@example.com"},
-            %{"provider" => "github", "provider_uid" => "999"},
-            %{"partner_upgraded" => "true"}
+            %{"bigquery_dataset_location" => "EU"}
           ] do
         conn =
           conn |> recycle() |> login_user(user) |> put(~p"/account/edit", %{"user" => params})
@@ -453,6 +483,18 @@ defmodule LogflareWeb.UserControllerTest do
         assert conn.assigns.flash
                |> Phoenix.Flash.get(:error)
                |> Phoenix.HTML.safe_to_string() =~ "This account is managed by logflare-iac."
+      end
+
+      for params <- [
+            %{"email" => "attacker@example.com"},
+            %{"provider" => "github", "provider_uid" => "999"},
+            %{"partner_upgraded" => "true"}
+          ] do
+        conn
+        |> recycle()
+        |> login_user(user)
+        |> put(~p"/account/edit", %{"user" => params})
+        |> redirected_to(302)
       end
 
       assert %{name: "Acme", phone: "1", system_monitoring: false, partner_upgraded: false} =
