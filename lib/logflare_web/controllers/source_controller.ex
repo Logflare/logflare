@@ -513,7 +513,7 @@ defmodule LogflareWeb.SourceController do
 
       {:error, {:managed_account, lock}} ->
         conn
-        |> put_flash(:error, ManagedByHelpers.account_notice(lock))
+        |> ManagedByHelpers.put_managed_account_flash(lock)
         |> redirect(to: ~p"/dashboard")
         |> halt()
     end

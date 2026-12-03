@@ -141,6 +141,18 @@ defmodule LogflareWeb.ManagedByHelpers do
     do: Phoenix.Controller.put_flash(conn, :error, notice(lock))
 
   @doc """
+  Puts the notice of a managed account as the error flash, on a LiveView socket or on a
+  controller conn.
+  """
+  @spec put_managed_account_flash(Socket.t(), ManagedBy.lock()) :: Socket.t()
+  @spec put_managed_account_flash(Plug.Conn.t(), ManagedBy.lock()) :: Plug.Conn.t()
+  def put_managed_account_flash(%Socket{} = socket, lock),
+    do: Phoenix.LiveView.put_flash(socket, :error, account_notice(lock))
+
+  def put_managed_account_flash(%Plug.Conn{} = conn, lock),
+    do: Phoenix.Controller.put_flash(conn, :error, account_notice(lock))
+
+  @doc """
   Removes `managed_by` and `managed_by_url` from UI form params, so the UI cannot set or
   clear them.
 

@@ -82,7 +82,7 @@ defmodule LogflareWeb.AlertsLive do
       {:error, {:managed_account, lock}} ->
         {:noreply,
          socket
-         |> put_flash(:error, ManagedByHelpers.account_notice(lock))
+         |> ManagedByHelpers.put_managed_account_flash(lock)
          |> push_navigate(to: ~p"/alerts" |> Utils.with_team_param(socket.assigns.team))}
     end
   end
@@ -161,7 +161,7 @@ defmodule LogflareWeb.AlertsLive do
         {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
 
       {:error, {:managed_account, lock}} ->
-        {:noreply, put_flash(socket, :error, ManagedByHelpers.account_notice(lock))}
+        {:noreply, ManagedByHelpers.put_managed_account_flash(socket, lock)}
 
       {:error, %Ecto.Changeset{} = changeset} ->
         verb = if alert, do: "update", else: "create"
