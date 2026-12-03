@@ -21,7 +21,7 @@ defmodule LogflareWeb.SourceChannel do
         false
 
       socket.assigns[:public_token] ->
-        with {:ok, _uuid} <- Ecto.UUID.cast(source_token),
+        with {:ok, ^source_token} <- Ecto.UUID.cast(source_token),
              %Source{public_token: pt} when is_non_empty_binary(pt) <-
                SourcesCache.get_by(token: source_token) do
           Plug.Crypto.secure_compare(pt, socket.assigns.public_token)

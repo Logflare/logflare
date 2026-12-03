@@ -68,6 +68,22 @@ defmodule LogflareWeb.UserSocketTest do
                subscribe_and_join(socket, SourceChannel, "source:not-a-uuid")
     end
 
+    test "a signed public token is refused for its own source token in uppercase" do
+      source =
+        insert(:source,
+          user: insert(:user),
+          token: "c0ffee00-abcd-4ef0-9abc-def012345678",
+          public_token: Logflare.TestUtils.random_string()
+        )
+
+      socket = connect_public_socket(source)
+      token = source.token |> to_string() |> String.upcase()
+      refute token == to_string(source.token)
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{token}")
+    end
+
     test "a signed empty public token cannot subscribe to a source with an empty public token" do
       source = insert(:source, user: insert(:user), public_token: "")
       socket = connect_public_socket(source)
