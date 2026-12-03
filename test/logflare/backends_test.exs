@@ -3653,4 +3653,55 @@ defmodule Logflare.BackendsTest do
       }
     }
   end
+
+  describe "add_alert_query/2 and remove_alert_query/2" do
+    setup do
+      user = insert(:user)
+      [user: user, backend: insert(:backend, user: user, type: :incidentio)]
+    end
+
+    test "change one link and keep the others", %{user: user, backend: backend} do
+      kept = insert(:alert, user: user, backends: [backend])
+      alert = insert(:alert, user: user)
+
+      assert :ok = Backends.add_alert_query(backend, alert)
+      assert :ok = Backends.add_alert_query(backend, alert)
+      assert linked_alert_ids(backend) == Enum.sort([kept.id, alert.id])
+
+      assert :ok = Backends.remove_alert_query(backend, alert.id)
+      assert linked_alert_ids(backend) == [kept.id]
+    end
+
+    test "return an error when the backend no longer exists", %{user: user, backend: backend} do
+      alert = insert(:alert, user: user)
+      Repo.delete!(backend)
+
+      for result <- [
+            Backends.add_alert_query(backend, alert),
+            Backends.remove_alert_query(backend, alert.id)
+          ] do
+        assert {:error, %Ecto.Changeset{errors: [base: {"Backend no longer exists", []}]}} =
+                 result
+      end
+    end
+
+    test "add returns an error when the alert no longer exists", %{user: user, backend: backend} do
+      alert = insert(:alert, user: user)
+      Repo.delete!(alert)
+
+      assert {:error, %Ecto.Changeset{errors: [base: {"Alert no longer exists", []}]}} =
+               Backends.add_alert_query(backend, alert)
+
+      assert linked_alert_ids(backend) == []
+    end
+  end
+
+  defp linked_alert_ids(backend) do
+    backend.id
+    |> Backends.get_backend()
+    |> Backends.preload_alerts()
+    |> Map.get(:alert_queries)
+    |> Enum.map(& &1.id)
+    |> Enum.sort()
+  end
 end

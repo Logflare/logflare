@@ -359,16 +359,18 @@ defmodule LogflareWeb.BackendsLive do
     alert_id = String.to_integer(alert_id)
 
     socket =
-      case ManagedBy.check_unmanaged(%AlertQuery{id: alert_id}) do
-        :ok ->
-          :ok = Backends.remove_alert_query(socket.assigns.backend, alert_id)
-
-          socket
-          |> refresh_backend(socket.assigns.backend.id)
-          |> put_flash(:info, "Alert successfully removed from backend")
-
+      with :ok <- ManagedBy.check_unmanaged(%AlertQuery{id: alert_id}),
+           :ok <- Backends.remove_alert_query(socket.assigns.backend, alert_id) do
+        socket
+        |> refresh_backend(socket.assigns.backend.id)
+        |> put_flash(:info, "Alert successfully removed from backend")
+      else
         {:error, {:managed, lock}} ->
           put_flash(socket, :error, ManagedBy.notice(lock))
+
+        {:error, changeset} ->
+          message = stringify_changeset_errors(changeset)
+          put_flash(socket, :error, "Encountered error when removing alert:\n#{message}")
       end
 
     {:noreply, socket}
@@ -572,17 +574,19 @@ defmodule LogflareWeb.BackendsLive do
           {:noreply, Phoenix.LiveView.Socket.t()}
   defp do_add_alert(socket, alert_query) do
     socket =
-      case ManagedBy.check_unmanaged(alert_query) do
-        :ok ->
-          :ok = Backends.add_alert_query(socket.assigns.backend, alert_query)
-
-          socket
-          |> assign(:show_alert_form?, false)
-          |> refresh_backend(socket.assigns.backend.id)
-          |> put_flash(:info, "Alert successfully added to backend")
-
+      with :ok <- ManagedBy.check_unmanaged(alert_query),
+           :ok <- Backends.add_alert_query(socket.assigns.backend, alert_query) do
+        socket
+        |> assign(:show_alert_form?, false)
+        |> refresh_backend(socket.assigns.backend.id)
+        |> put_flash(:info, "Alert successfully added to backend")
+      else
         {:error, {:managed, lock}} ->
           put_flash(socket, :error, ManagedBy.notice(lock))
+
+        {:error, changeset} ->
+          message = stringify_changeset_errors(changeset)
+          put_flash(socket, :error, "Encountered error when adding alert:\n#{message}")
       end
 
     {:noreply, socket}

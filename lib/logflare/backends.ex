@@ -372,50 +372,76 @@ defmodule Logflare.Backends do
   @spec update_backend(Backend.t(), map()) :: {:ok, Backend.t()} | {:error, Changeset.t()}
   def update_backend(%Backend{} = backend, attrs) do
     case update_backend_config(backend, attrs) do
-      {:error, :not_found} ->
-        changeset =
-          backend
-          |> Changeset.change()
-          |> Changeset.add_error(:base, "Backend no longer exists")
-
-        {:error, changeset}
-
-      result ->
-        result
+      {:error, :not_found} -> {:error, gone_changeset(backend, "Backend no longer exists")}
+      result -> result
     end
   end
 
   @doc """
   Links one alert to a backend. Changes only that row of `alert_queries_backends`, so a link
   that another writer added after the caller loaded the backend stays. Does nothing when
-  the link exists.
+  the link exists. Returns a changeset error if the backend or the alert no longer exists.
   """
-  @spec add_alert_query(Backend.t(), AlertQuery.t()) :: :ok
-  def add_alert_query(%Backend{id: backend_id}, %AlertQuery{id: alert_query_id}) do
-    Repo.insert_all(
-      "alert_queries_backends",
-      [%{alert_query_id: alert_query_id, backend_id: backend_id}],
-      on_conflict: :nothing,
-      conflict_target: [:alert_query_id, :backend_id]
-    )
+  @spec add_alert_query(Backend.t(), AlertQuery.t()) :: :ok | {:error, Changeset.t()}
+  def add_alert_query(%Backend{id: backend_id} = backend, %AlertQuery{id: alert_query_id}) do
+    change_alert_link(backend, fn ->
+      alert_query =
+        Repo.one(
+          from(a in AlertQuery, where: a.id == ^alert_query_id, lock: "FOR UPDATE", select: a.id)
+        )
 
-    :ok
+      if alert_query do
+        Repo.insert_all(
+          "alert_queries_backends",
+          [%{alert_query_id: alert_query_id, backend_id: backend_id}],
+          on_conflict: :nothing,
+          conflict_target: [:alert_query_id, :backend_id]
+        )
+
+        {:ok, :linked}
+      else
+        {:error, :alert_not_found}
+      end
+    end)
   end
 
   @doc """
   Unlinks one alert from a backend. Changes only that row of `alert_queries_backends`, so
-  the other links of the backend stay.
+  the other links of the backend stay. Returns a changeset error if the backend no longer
+  exists.
   """
-  @spec remove_alert_query(Backend.t(), pos_integer()) :: :ok
-  def remove_alert_query(%Backend{id: backend_id}, alert_query_id)
+  @spec remove_alert_query(Backend.t(), pos_integer()) :: :ok | {:error, Changeset.t()}
+  def remove_alert_query(%Backend{id: backend_id} = backend, alert_query_id)
       when is_integer(alert_query_id) do
-    Repo.delete_all(
-      from(ab in "alert_queries_backends",
-        where: ab.backend_id == ^backend_id and ab.alert_query_id == ^alert_query_id
-      )
-    )
+    change_alert_link(backend, fn ->
+      query =
+        from(ab in "alert_queries_backends",
+          where: ab.backend_id == ^backend_id and ab.alert_query_id == ^alert_query_id
+        )
 
-    :ok
+      {count, _rows} = Repo.delete_all(query)
+      {:ok, count}
+    end)
+  end
+
+  @spec change_alert_link(Backend.t(), (-> {:ok, term()} | {:error, :alert_not_found})) ::
+          :ok | {:error, Changeset.t()}
+  defp change_alert_link(backend, change_fun) do
+    Repo.transact(fn ->
+      with {:ok, _locked} <- lock_backend(backend.id), do: change_fun.()
+    end)
+    |> case do
+      {:ok, _result} -> :ok
+      {:error, :not_found} -> {:error, gone_changeset(backend, "Backend no longer exists")}
+      {:error, :alert_not_found} -> {:error, gone_changeset(backend, "Alert no longer exists")}
+    end
+  end
+
+  @spec gone_changeset(Backend.t(), String.t()) :: Changeset.t()
+  defp gone_changeset(backend, message) do
+    backend
+    |> Changeset.change()
+    |> Changeset.add_error(:base, message)
   end
 
   @doc """
