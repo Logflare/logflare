@@ -177,6 +177,28 @@ defmodule LogflareWeb.CoreComponents do
     """
   end
 
+  @doc """
+  Renders a notice when an IaC tool manages the account. Renders nothing otherwise.
+
+  With `unlock_to`, the notice has an Unlock button that posts to this path after the user
+  confirms.
+  """
+  attr :account, :map, required: true
+  attr :class, :string, default: ""
+  attr :unlock_to, :string, default: nil
+
+  @spec managed_account_notice(map()) :: Phoenix.LiveView.Rendered.t()
+  def managed_account_notice(assigns) do
+    ~H"""
+    <div :if={ManagedBy.managed?(@account)} class={["alert alert-info", @class]} role="alert" id="managed-account-notice">
+      <i class="fas fa-lock"></i> {ManagedByHelpers.account_notice(@account)}
+      <.link :if={@unlock_to} id="managed-unlock" href={@unlock_to} method="post" class="btn btn-sm btn-outline-dark tw-ml-2" data-confirm={ManagedByHelpers.account_unlock_confirm(@account)}>
+        <i class="fas fa-lock-open"></i> Unlock
+      </.link>
+    </div>
+    """
+  end
+
   @doc "button"
   attr :variant, :string,
     default: nil,

@@ -3,9 +3,12 @@ defmodule Logflare.Users do
 
   import Ecto.Query
 
+  require Logger
+
   alias Logflare.AccountEmail
   alias Logflare.Backends
   alias Logflare.Billing
+  alias Logflare.Billing.Plan
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Endpoints
   alias Logflare.Generators
@@ -17,6 +20,7 @@ defmodule Logflare.Users do
   alias Logflare.Sources.Source
   alias Logflare.Sources.Source.Supervisor
   alias Logflare.Teams
+  alias Logflare.Teams.Team
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
   alias Logflare.Users
@@ -24,6 +28,17 @@ defmodule Logflare.Users do
   alias Logflare.Users.UserPreferences
 
   @max_limit 100
+
+  @bigquery_fields [
+    :bigquery_project_id,
+    :bigquery_dataset_location,
+    :bigquery_dataset_id,
+    :bigquery_reservation_alerts,
+    :bigquery_reservation_search,
+    :bigquery_processed_bytes_limit,
+    :bigquery_enable_managed_service_accounts,
+    :bigquery_additional_projects
+  ]
 
   def user_changeset(user, attrs) do
     User.changeset(user, attrs)
@@ -227,17 +242,136 @@ defmodule Logflare.Users do
   def update_user_all_fields(user, params) do
     user
     |> user_changeset(params)
-    |> Repo.update()
-    |> invalidate_billing_plan_cache(user)
-    |> update_system_sources(user.system_monitoring)
+    |> save_user(user)
   end
 
   def update_user_allowed(user, params) do
     user
     |> User.user_allowed_changeset(params)
+    |> save_user(user)
+  end
+
+  @doc """
+  Updates the account settings from the web UI account page.
+
+  After a BigQuery change, it resets the sources of the account and updates the IAM policy.
+  """
+  @spec update_account(User.t(), map()) :: {:ok, User.t()} | {:error, Ecto.Changeset.t()}
+  def update_account(%User{} = user, params) do
+    user
+    |> update_user_allowed(params)
+    |> apply_bigquery_changes(user)
+  end
+
+  @doc """
+  Updates the account settings, `managed_by` and `managed_by_url` from `PUT /api/account`.
+
+  It reads the account from the primary database, and has the same side effects as
+  `update_account/2`.
+  """
+  @spec update_account_by_api(User.t(), map()) ::
+          {:ok, User.t()} | {:error, Ecto.Changeset.t()}
+  def update_account_by_api(%User{id: id}, params) do
+    user = Repo.with_primary(fn -> id |> get() |> Repo.preload(:team) end)
+
+    with :ok <- check_bigquery_plan(user, params) do
+      user
+      |> User.api_changeset(put_team_id(params, user))
+      |> save_user(user)
+      |> apply_bigquery_changes(user)
+    end
+  end
+
+  @doc """
+  Returns the account as `GET /api/account` shows it. Like the web UI form, it shows `nil` for
+  the BigQuery settings that use the Logflare defaults.
+  """
+  @spec get_api_view(User.id()) :: User.t() | nil
+  def get_api_view(user_id) do
+    case get(user_id) do
+      nil -> nil
+      user -> User.hide_bigquery_defaults(user)
+    end
+  end
+
+  @spec check_bigquery_plan(User.t(), map()) :: :ok | {:error, Ecto.Changeset.t()}
+  defp check_bigquery_plan(user, params) do
+    case User.changed_bigquery_fields(user, params) do
+      [] -> :ok
+      fields -> check_paid_plan(Billing.get_plan_by_user(user), user, fields)
+    end
+  end
+
+  @spec check_paid_plan(Plan.t(), User.t(), [atom()]) :: :ok | {:error, Ecto.Changeset.t()}
+  defp check_paid_plan(%Plan{name: "Free"}, user, fields) do
+    changeset =
+      Enum.reduce(fields, Ecto.Changeset.change(user), fn field, acc ->
+        Ecto.Changeset.add_error(acc, field, "requires a paid plan")
+      end)
+
+    {:error, changeset}
+  end
+
+  defp check_paid_plan(_plan, _user, _fields), do: :ok
+
+  @spec put_team_id(map(), User.t()) :: map()
+  defp put_team_id(%{"team" => team_params} = params, %User{team: %Team{id: team_id}})
+       when is_map(team_params),
+       do: Map.put(params, "team", Map.put(team_params, "id", team_id))
+
+  defp put_team_id(params, _user), do: params
+
+  @spec save_user(Ecto.Changeset.t(), User.t()) ::
+          {:ok, User.t()} | {:error, Ecto.Changeset.t()}
+  defp save_user(changeset, user) do
+    changeset
     |> Repo.update()
     |> invalidate_billing_plan_cache(user)
     |> update_system_sources(user.system_monitoring)
+  end
+
+  @spec apply_bigquery_changes({:ok, User.t()} | {:error, Ecto.Changeset.t()}, User.t()) ::
+          {:ok, User.t()} | {:error, Ecto.Changeset.t()}
+  defp apply_bigquery_changes({:ok, updated} = result, user) do
+    before = User.hide_bigquery_defaults(user)
+    changes = bigquery_changes(before, updated)
+
+    if changes != %{} do
+      Logger.info("user audit: BigQuery backend settings changed",
+        action: "user.bq_settings_updated",
+        user_id: user.id,
+        user_email: user.email,
+        changes: inspect(changes)
+      )
+    end
+
+    if Map.has_key?(changes, :bigquery_project_id), do: Supervisor.reset_all_user_sources(user)
+
+    if iam_change?(changes, updated), do: BigQueryAdaptor.update_iam_policy(updated)
+
+    result
+  end
+
+  defp apply_bigquery_changes(result, _user), do: result
+
+  @spec iam_change?(map(), User.t()) :: boolean()
+  defp iam_change?(%{bigquery_enable_managed_service_accounts: _change}, _updated), do: true
+  defp iam_change?(%{bigquery_additional_projects: _change}, _updated), do: true
+
+  defp iam_change?(
+         %{bigquery_project_id: _change},
+         %User{bigquery_enable_managed_service_accounts: true}
+       ),
+       do: true
+
+  defp iam_change?(_changes, _updated), do: false
+
+  @spec bigquery_changes(User.t(), User.t()) :: %{atom() => %{from: term(), to: term()}}
+  defp bigquery_changes(before, updated) do
+    for field <- @bigquery_fields,
+        Map.fetch!(before, field) != Map.fetch!(updated, field),
+        into: %{},
+        do: {field, %{from: Map.fetch!(before, field), to: Map.fetch!(updated, field)}}
   end
 
   @spec invalidate_billing_plan_cache({:ok, User.t()} | {:error, Ecto.Changeset.t()}, User.t()) ::
