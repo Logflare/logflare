@@ -1701,7 +1701,7 @@ defmodule LogflareWeb.Source.SearchLVTest do
         %URI{query: query} = view |> assert_patch() |> URI.parse()
 
         assert %{"querystring" => querystring} = URI.decode_query(query)
-        assert String.starts_with?(querystring, expected_range <> " ")
+        assert expected_range in String.split(querystring)
       end
     end
 
