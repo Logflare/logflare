@@ -6,6 +6,8 @@ sidebar_position: 7
 
 An infrastructure as code (IaC) tool, such as `logflare-iac`, can manage sources, endpoints, alerts and the account through the Management API. Mark these resources as managed. The web UI then locks them, so a change in the UI does not drift from the code.
 
+Manage team access with the management API. See [Team Members](./team-members.md).
+
 ## Mark a resource as managed
 
 Set these optional fields with a `POST` or `PUT` request to `/api/sources`, `/api/endpoints` or `/api/alerts`. The `GET` responses return them.

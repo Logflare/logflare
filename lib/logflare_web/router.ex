@@ -511,6 +511,10 @@ defmodule LogflareWeb.Router do
       only: [:index, :show, :create, :update, :delete]
     )
 
+    get("/teams/:token/members", Api.TeamMemberController, :index)
+    post("/teams/:token/members", Api.TeamMemberController, :create)
+    delete("/teams/:token/members/:email", Api.TeamMemberController, :delete)
+
     scope "/backends" do
       resources("/", Api.BackendController,
         param: "token",

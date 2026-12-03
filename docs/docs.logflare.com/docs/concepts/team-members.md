@@ -1,0 +1,28 @@
+---
+sidebar_position: 8
+---
+
+# Team Members
+
+Manage the members of your team with the Management API. An infrastructure as code (IaC) tool, such as `logflare-iac`, can use it to keep team access in code. Use an access token with the `private` scope. Get the team token from `GET /api/teams`.
+
+## Add a member
+
+```bash
+curl -X POST 'https://api.logflare.app/api/teams/YOUR-TEAM-TOKEN/members' \
+  -H 'X-API-KEY: YOUR-ACCESS-TOKEN' \
+  -H 'Content-Type: application/json' \
+  -d '{"email": "dev@example.com"}'
+```
+
+The member is `pending`. The person joins the team the next time they sign in with that email. The sign-in provider must verify the email: Google, GitHub, or the email link. Logflare does not send an email. Tell the person to sign in.
+
+The request returns `201` for a new member. It returns `200` with the member when the email is already a member. An invalid email, an unknown field, the owner email, or a full team returns `422`.
+
+## List members
+
+`GET /api/teams/YOUR-TEAM-TOKEN/members` returns each member with `email`, `name`, `status` (`pending` or `active`), `inserted_at` and `updated_at`. The account owner is not in the list.
+
+## Remove a member
+
+`DELETE /api/teams/YOUR-TEAM-TOKEN/members/dev@example.com` returns `204`. An active member loses access at once. You cannot remove the account owner.

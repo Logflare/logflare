@@ -3,6 +3,7 @@ defmodule LogflareWeb.AuthController do
 
   alias Logflare.Auth
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.TeamMembers
   alias Logflare.TeamUsers
   alias Logflare.Teams
   alias Logflare.Users
@@ -32,6 +33,8 @@ defmodule LogflareWeb.AuthController do
   end
 
   def check_invite_token_and_signin(conn, auth_params) do
+    TeamMembers.claim_invites(auth_params)
+
     case get_session(conn, :invite_token) do
       nil ->
         signin(conn, auth_params)
