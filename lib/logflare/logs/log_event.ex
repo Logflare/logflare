@@ -10,6 +10,7 @@ defmodule Logflare.LogEvent do
   alias __MODULE__.DayBucket
   alias __MODULE__.Size
   alias __MODULE__.TypeDetection
+  alias Logflare.EnrichmentRules
   alias Logflare.KeyValues
   alias Logflare.Logs.Ingest.MetadataCleaner
   alias Logflare.Logs.IngestTransformers
@@ -255,30 +256,16 @@ defmodule Logflare.LogEvent do
   defp clean_ingest_body(params), do: IngestTransformers.transform_with_byte_size(params)
 
   @doc """
-  Copies the source's copy fields within the event body.
+  Applies the source's copy fields, key values, the given compiled enrichment rules and drop fields.
   """
-  @spec apply_copy_fields(LE.t(), Source.t()) :: LE.t()
-  def apply_copy_fields(%LE{} = le, %Source{} = source) do
-    {:ok, le} = copy_fields(le, source)
-    le
-  end
-
-  @doc """
-  Enriches the event body from the source's key values.
-  """
-  @spec apply_key_values(LE.t(), Source.t()) :: LE.t()
-  def apply_key_values(%LE{} = le, %Source{} = source) do
-    {:ok, le} = kv_enrich(le, source)
-    le
-  end
-
-  @doc """
-  Removes the source's drop fields from the event body.
-  """
-  @spec apply_drop_fields(LE.t(), Source.t()) :: LE.t()
-  def apply_drop_fields(%LE{} = le, %Source{} = source) do
-    {:ok, le} = drop_fields(le, source)
-    le
+  @spec transform(LE.t(), Source.t(), EnrichmentRules.compiled() | nil) :: LE.t()
+  def transform(%LE{} = le, %Source{} = source, compiled_rules) do
+    with {:ok, le} <- copy_fields(le, source),
+         {:ok, le} <- kv_enrich(le, source),
+         le = EnrichmentRules.apply_compiled(le, compiled_rules),
+         {:ok, le} <- drop_fields(le, source) do
+      le
+    end
   end
 
   @spec copy_fields(LE.t(), Source.t()) :: {:ok, LE.t()}

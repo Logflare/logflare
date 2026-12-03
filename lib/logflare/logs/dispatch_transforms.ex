@@ -42,10 +42,7 @@ defmodule Logflare.Logs.DispatchTransforms do
 
   defp apply_one(%LogEvent{} = event, source, compiled) do
     event
-    |> LogEvent.apply_copy_fields(source)
-    |> LogEvent.apply_key_values(source)
-    |> EnrichmentRules.apply_compiled(compiled)
-    |> LogEvent.apply_drop_fields(source)
+    |> LogEvent.transform(source, compiled)
     |> LogEvent.validate(source)
     |> mark_dropped_by_lql(source)
     |> LogEvent.apply_custom_event_message(source)

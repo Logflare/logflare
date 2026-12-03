@@ -1253,8 +1253,6 @@ defmodule Logflare.LogEventTest do
   defp make_dispatched(params, %{source: source} = opts) do
     params
     |> LogEvent.make(opts)
-    |> LogEvent.apply_copy_fields(source)
-    |> LogEvent.apply_key_values(source)
-    |> LogEvent.apply_drop_fields(source)
+    |> LogEvent.transform(source, nil)
   end
 end
