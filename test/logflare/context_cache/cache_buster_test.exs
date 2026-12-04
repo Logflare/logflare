@@ -8,6 +8,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   alias Logflare.Alerting
   alias Logflare.Backends
   alias Logflare.Billing
+  alias Logflare.Cluster.Utils, as: ClusterUtils
   alias Logflare.ContextCache
   alias Logflare.ContextCache.CacheBuster
   alias Logflare.ContextCache.Tombstones
@@ -15,8 +16,10 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   alias Logflare.EnrichmentRules
   alias Logflare.KeyValues
   alias Logflare.QueryContext
+  alias Logflare.Rules
   alias Logflare.Sources
   alias Logflare.Sources.Catalog
+  alias Logflare.Sources.SourceRouter.RulesTree
   alias Logflare.Users
 
   setup do
@@ -68,6 +71,9 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   end
 
   test "backend WAL events invalidate rows and owner membership", %{user: user} do
+    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+
     other = insert(:user)
     assert [] = QueryContext.list_backends(user.id)
     assert [] = QueryContext.list_backends(other.id)
@@ -108,6 +114,9 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   end
 
   test "backend WAL updates without old ownership leave unrelated owners warm", %{user: user} do
+    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+
     other = insert(:user)
     backend = insert(:backend, user: user)
     assert [_] = QueryContext.list_backends(user.id)
@@ -286,6 +295,9 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   end
 
   test "backend ownership WAL changes invalidate both owners and the type snapshot", %{user: user} do
+    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+
     other = insert(:user)
     backend = insert(:backend, user: user)
     assert {_, :bigquery, _} = snapshot = QueryContext.backend_type_snapshot(backend.id)
@@ -545,6 +557,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
          user: user
        } do
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
 
     backend =
       insert(:backend,
@@ -577,6 +590,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     user: user
   } do
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
 
     backend =
       insert(:backend,
@@ -797,6 +811,62 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     }
 
     assert_source_catalog_bust(change, source_id, user_id)
+  end
+
+  test "backend updates invalidate empty rule trees without explicit source links", %{
+    source: source,
+    user: user
+  } do
+    backend = insert(:backend, user: user, enabled: false)
+    backend_id = backend.id
+    second_source = insert(:source, user: user)
+    unrelated_source = insert(:source, user: user)
+    first_rule = insert(:rule, source: source, backend: backend)
+    insert(:rule, source: source, backend: backend)
+    second_rule = insert(:rule, source: second_source, backend: backend)
+    insert(:rule, source: unrelated_source)
+
+    assert Rules.Cache.rules_tree_by_source_id(source.id) == []
+    assert Rules.Cache.rules_tree_by_source_id(second_source.id) == []
+    raw_rules = Rules.Cache.list_by_source_id(source.id)
+    unrelated_tree = Rules.Cache.rules_tree_by_source_id(unrelated_source.id)
+    expected = MapSet.new([source.id, second_source.id])
+    test_pid = self()
+
+    expect(Backends, :sync_backend_across_cluster, 2, fn ^backend_id -> :ok end)
+
+    expect(ClusterUtils, :rpc_multicast, 2, fn Rules, :sync_rules_local, [source_ids] ->
+      assert MapSet.new(source_ids) == expected
+      assert length(source_ids) == 2
+      Rules.sync_rules_local(source_ids)
+      send(test_pid, {:rules_synced, backend_id})
+    end)
+
+    change = %UpdatedRecord{
+      relation: {"public", "backends"},
+      record: %{"id" => Integer.to_string(backend_id)}
+    }
+
+    for enabled <- [true, false] do
+      Backends.get_backend(backend_id)
+      |> Ecto.Changeset.change(enabled: enabled)
+      |> Repo.update!()
+
+      send(CacheBuster, %Transaction{changes: [change]})
+      assert_receive {:rules_synced, ^backend_id}, 500
+
+      for {drain_source, rule} <- [{source, first_rule}, {second_source, second_rule}] do
+        event = build(:log_event, source: drain_source, message: "testing")
+        tree = Rules.Cache.rules_tree_by_source_id(drain_source.id)
+        matching? = rule.id in RulesTree.matching_rule_ids(event, tree)
+        assert matching? == enabled
+      end
+
+      assert {:cached, ^unrelated_tree} =
+               Cachex.get!(Rules.Cache, {:rules_tree_by_source_id, [unrelated_source.id]})
+
+      assert {:cached, ^raw_rules} = Cachex.get!(Rules.Cache, {:list_by_source_id, [source.id]})
+    end
   end
 
   defp source_record(source) do
