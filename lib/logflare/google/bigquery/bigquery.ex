@@ -125,44 +125,6 @@ defmodule Logflare.Google.BigQuery do
     |> GenUtils.maybe_parse_google_api_result()
   end
 
-  @spec create_connection_test_table(User.id(), String.t(), String.t(), String.t()) ::
-          {:ok, Model.Table.t()}
-          | {:error, :dataset_not_owned | Tesla.Env.t() | GenUtils.transport_error()}
-  def create_connection_test_table(user_id, project_id, dataset_id, table_id) do
-    conn = GenUtils.get_conn(:ingest)
-    account_label = Integer.to_string(user_id)
-
-    dataset =
-      conn
-      |> Api.Datasets.bigquery_datasets_get(project_id, dataset_id, fields: "labels")
-      |> GenUtils.maybe_parse_google_api_result()
-
-    case dataset do
-      {:ok, %Model.Dataset{labels: %{"logflare_account" => ^account_label}}} ->
-        table = %Model.Table{
-          tableReference: %Model.TableReference{
-            projectId: project_id,
-            datasetId: dataset_id,
-            tableId: table_id
-          },
-          schema: SchemaBuilder.initial_table_schema(),
-          expirationTime: Integer.to_string(System.system_time(:millisecond) + :timer.hours(1)),
-          description: "Temporary Logflare connection test",
-          labels: %{"managed_by" => "logflare", "logflare_connection_test" => "true"}
-        }
-
-        conn
-        |> Tables.bigquery_tables_insert(project_id, dataset_id, body: table)
-        |> GenUtils.maybe_parse_google_api_result()
-
-      {:ok, _dataset} ->
-        {:error, :dataset_not_owned}
-
-      {:error, _reason} = error ->
-        error
-    end
-  end
-
   @spec patch_table_ttl(atom, integer(), binary, binary) :: ok_err_tup
   def patch_table_ttl(source_id, table_ttl, dataset_id, project_id) do
     conn = GenUtils.get_conn()
@@ -252,22 +214,8 @@ defmodule Logflare.Google.BigQuery do
         batch
       )
       when is_atom(source_token) do
-    stream_batch!(
-      %{
-        bigquery_project_id: project_id,
-        bigquery_dataset_id: dataset_id,
-        table_id: GenUtils.format_table_name(source_token)
-      },
-      batch
-    )
-  end
-
-  def stream_batch!(
-        %{bigquery_project_id: project_id, bigquery_dataset_id: dataset_id, table_id: table_id},
-        batch
-      )
-      when is_binary(table_id) do
     conn = GenUtils.get_conn(:ingest)
+    table_name = GenUtils.format_table_name(source_token)
 
     body = %Model.TableDataInsertAllRequest{
       skipInvalidRows: true,
@@ -279,7 +227,7 @@ defmodule Logflare.Google.BigQuery do
     |> Tabledata.bigquery_tabledata_insert_all(
       project_id,
       dataset_id,
-      table_id,
+      table_name,
       body: body
     )
     |> GenUtils.maybe_parse_google_api_result()
