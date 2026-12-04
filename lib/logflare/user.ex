@@ -10,6 +10,7 @@ defmodule Logflare.User do
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Billing.BillingAccount
   alias Logflare.Google.BigQuery
+  alias Logflare.Google.BigQuery.AccessCheck
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.Partners.Partner
   alias Logflare.Sources.Source
@@ -86,6 +87,8 @@ defmodule Logflare.User do
     field :bigquery_processed_bytes_limit, :integer
     field :bigquery_enable_managed_service_accounts, :boolean, default: false
     field :bigquery_additional_projects, :string
+    field :bigquery_manage_access, :boolean, default: true
+    field :bigquery_managed_service_accounts, {:array, :string}, default: []
     field :api_quota, :integer, default: @default_user_api_quota
     field :valid_google_account, :boolean
     field :provider_uid, :string
@@ -126,6 +129,8 @@ defmodule Logflare.User do
     :bigquery_processed_bytes_limit,
     :bigquery_enable_managed_service_accounts,
     :bigquery_additional_projects,
+    :bigquery_manage_access,
+    :bigquery_managed_service_accounts,
     :valid_google_account,
     :provider_uid,
     :company,
@@ -205,8 +210,106 @@ defmodule Logflare.User do
     |> unique_constraint(:email, name: :users_lower_email_index)
     |> validate_bq_dataset_location()
     |> validate_bq_dataset_id()
+    |> validate_bigquery_manage_access()
     |> validate_gcp_project(:bigquery_project_id, user_id: user.id)
   end
+
+  @doc """
+  Returns true when the user stores data in their own BigQuery project (BYOB).
+  """
+  @spec byob?(t()) :: boolean()
+  def byob?(%__MODULE__{bigquery_project_id: project_id}), do: byob_project_id?(project_id)
+
+  @doc """
+  Validates the BYOB access opt-out and the selection of managed service accounts.
+
+  An account can turn on the opt-out only together with its own BigQuery project. A stored
+  opt-out stays when the project is removed, so that it applies again when the account connects
+  a project. When Logflare manages access, the selection resets. When a BYOB account opts out,
+  the selection replaces `bigquery_enable_managed_service_accounts`, so that field turns off.
+  When an opted-out BYOB account changes the opt-out, the selection, the project, or the
+  dataset, `Logflare.Google.BigQuery.AccessCheck` must pass.
+  """
+  @spec validate_bigquery_manage_access(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  def validate_bigquery_manage_access(changeset) do
+    changeset
+    |> validate_required([:bigquery_manage_access, :bigquery_managed_service_accounts])
+    |> update_change(:bigquery_managed_service_accounts, &normalize_managed_service_accounts/1)
+    |> apply_bigquery_manage_access()
+    |> validate_subset(
+      :bigquery_managed_service_accounts,
+      BigQueryAdaptor.managed_service_account_emails(),
+      message: "must be managed service accounts in the Logflare pool"
+    )
+    |> validate_bigquery_dataset_access()
+  end
+
+  defp normalize_managed_service_accounts(nil), do: nil
+
+  defp normalize_managed_service_accounts(emails) do
+    emails
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+  end
+
+  defp apply_bigquery_manage_access(changeset) do
+    cond do
+      get_field(changeset, :bigquery_manage_access) ->
+        put_change(changeset, :bigquery_managed_service_accounts, [])
+
+      byob_project_id?(get_field(changeset, :bigquery_project_id)) ->
+        put_change(changeset, :bigquery_enable_managed_service_accounts, false)
+
+      changed?(changeset, :bigquery_manage_access) ->
+        add_error(
+          changeset,
+          :bigquery_manage_access,
+          "can be turned off only for your own BigQuery project"
+        )
+
+      true ->
+        changeset
+    end
+  end
+
+  defp validate_bigquery_dataset_access(%Ecto.Changeset{valid?: true} = changeset) do
+    opted_out? =
+      get_field(changeset, :bigquery_manage_access) == false and
+        byob_project_id?(get_field(changeset, :bigquery_project_id))
+
+    access_changed? =
+      Enum.any?(
+        [
+          :bigquery_manage_access,
+          :bigquery_managed_service_accounts,
+          :bigquery_project_id,
+          :bigquery_dataset_id
+        ],
+        &changed?(changeset, &1)
+      )
+
+    if opted_out? and access_changed? do
+      changeset
+      |> apply_changes()
+      |> AccessCheck.check()
+      |> case do
+        :ok ->
+          changeset
+
+        {:error, error} ->
+          add_error(changeset, :bigquery_manage_access, AccessCheck.format_error(error),
+            access_check: error
+          )
+      end
+    else
+      changeset
+    end
+  end
+
+  defp validate_bigquery_dataset_access(changeset), do: changeset
+
+  defp byob_project_id?(project_id) when is_binary(project_id), do: project_id != bq_project_id()
+  defp byob_project_id?(_project_id), do: false
 
   @spec parse_bigquery_additional_projects(t()) :: [String.t()]
   def parse_bigquery_additional_projects(%__MODULE__{bigquery_additional_projects: nil}), do: []
@@ -244,7 +347,20 @@ defmodule Logflare.User do
     end
   end
 
-  def validate_gcp_project(changeset, field, options \\ []) do
+  @doc """
+  Creates the BigQuery dataset when the project changes. Adds an error to `field` when the create
+  fails.
+
+  Run it as the last validation. It makes no API call when the changeset is already invalid, so a
+  refused save does not create a dataset.
+  """
+  @spec validate_gcp_project(Ecto.Changeset.t(), atom(), keyword()) :: Ecto.Changeset.t()
+  def validate_gcp_project(changeset, field, options \\ [])
+
+  def validate_gcp_project(%Ecto.Changeset{valid?: false} = changeset, _field, _options),
+    do: changeset
+
+  def validate_gcp_project(changeset, field, options) do
     validate_change(changeset, field, fn _, bigquery_project_id ->
       dataset_id =
         changeset.changes[:bigquery_dataset_id] ||
@@ -258,7 +374,8 @@ defmodule Logflare.User do
              options[:user_id],
              dataset_id,
              location,
-             project_id
+             project_id,
+             manage_access: get_field(changeset, :bigquery_manage_access)
            ) do
         {:ok, _} ->
           []

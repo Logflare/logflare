@@ -3,6 +3,9 @@ defmodule LogflareWeb.UserControllerTest do
 
   import ExUnit.CaptureLog
 
+  alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Google.BigQuery
+  alias Logflare.Google.BigQuery.AccessCheck
   alias Logflare.Users
 
   setup do
@@ -117,7 +120,8 @@ defmodule LogflareWeb.UserControllerTest do
       expect(Logflare.Google.BigQuery, :create_dataset, fn user_id,
                                                            _dataset_id,
                                                            _location,
-                                                           project_id ->
+                                                           project_id,
+                                                           _opts ->
         send(pid, {{:user_id, :project_id}, {user_id, project_id}})
         {:ok, []}
       end)
@@ -240,7 +244,8 @@ defmodule LogflareWeb.UserControllerTest do
       expect(Logflare.Google.BigQuery, :create_dataset, fn _user_id,
                                                            _dataset_id,
                                                            _location,
-                                                           _project_id ->
+                                                           _project_id,
+                                                           _opts ->
         {:ok, []}
       end)
 
@@ -338,6 +343,377 @@ defmodule LogflareWeb.UserControllerTest do
         end)
 
       assert log =~ "user audit: account ownership transferred"
+    end
+  end
+
+  describe "BYOB access opt-out" do
+    setup do
+      original_pool_size =
+        Application.get_env(:logflare, :bigquery_backend_adaptor)[
+          :managed_service_account_pool_size
+        ]
+
+      Application.put_env(:logflare, :bigquery_backend_adaptor,
+        managed_service_account_pool_size: 2
+      )
+
+      on_exit(fn ->
+        Application.put_env(:logflare, :bigquery_backend_adaptor,
+          managed_service_account_pool_size: original_pool_size
+        )
+      end)
+
+      insert(:plan, name: "Lifetime")
+
+      user =
+        insert(:user,
+          bigquery_project_id: "customer-project",
+          bigquery_dataset_id: "customer_dataset"
+        )
+
+      insert(:billing_account, user: user, lifetime_plan: true)
+      team = insert(:team, user: user)
+
+      {:ok, user: %{user | team: team}, team: team}
+    end
+
+    test "edit shows the opt-out checkbox for a BYOB account", %{conn: conn, user: user} do
+      html =
+        conn
+        |> login_user(user)
+        |> get(~p"/account/edit")
+        |> html_response(200)
+
+      assert html =~ "Do not let Logflare change access in my Google Cloud project"
+      assert html =~ "data-manage-access-toggle"
+
+      assert html =~
+               ~s(id="managed-service-accounts-enable" data-manage-access-show="managed" class="")
+
+      assert html =~
+               ~s(id="managed-service-account-selection" data-manage-access-show="opted-out" class="d-none")
+    end
+
+    test "edit shows the opt-out checkbox in the setup form before a project is connected", %{
+      conn: conn
+    } do
+      user = insert(:user)
+      insert(:team, user: user)
+
+      html =
+        conn
+        |> login_user(user)
+        |> get(~p"/account/edit")
+        |> html_response(200)
+
+      assert html =~ "Do not let Logflare change access in my Google Cloud project"
+      assert html =~ "Enable managed service accounts"
+      refute html =~ "Reset BigQuery settings"
+    end
+
+    test "edit keeps the opt-out ticked after an auto-disconnect", %{conn: conn} do
+      user = insert(:user, bigquery_manage_access: false)
+      insert(:team, user: user)
+
+      html =
+        conn
+        |> login_user(user)
+        |> get(~p"/account/edit")
+        |> html_response(200)
+
+      assert html =~ ~r/<input[^>]*checked[^>]*id="user_bigquery_manage_access"/
+
+      assert html =~
+               ~s(id="managed-service-accounts-enable" data-manage-access-show="managed" class="d-none")
+    end
+
+    test "edit lists each pool account and its role for an opted-out account", %{
+      conn: conn,
+      user: user
+    } do
+      [email_0, email_1] = BigQueryAdaptor.managed_service_account_emails()
+
+      {:ok, user} =
+        user
+        |> Ecto.Changeset.change(
+          bigquery_manage_access: false,
+          bigquery_managed_service_accounts: [email_1]
+        )
+        |> Logflare.Repo.update()
+
+      html =
+        conn
+        |> login_user(user)
+        |> get(~p"/account/edit")
+        |> html_response(200)
+
+      assert html =~
+               ~s(id="managed-service-account-selection" data-manage-access-show="opted-out" class="")
+
+      assert html =~
+               ~s(id="managed-service-accounts-enable" data-manage-access-show="managed" class="d-none")
+
+      assert html =~ email_0
+      assert html =~ email_1
+      assert html =~ "roles/bigquery.admin"
+      assert html =~ ~s(value="#{email_1}" checked)
+      refute html =~ ~s(value="#{email_0}" checked)
+    end
+
+    test "the owner opts out after the access check passes", %{conn: conn, user: user} do
+      [_email_0, email_1] = BigQueryAdaptor.managed_service_account_emails()
+      expect(AccessCheck, :check, fn _user -> :ok end)
+      expect(BigQueryAdaptor, :update_iam_policy, fn %{bigquery_manage_access: false} -> :ok end)
+
+      log =
+        capture_log([level: :info], fn ->
+          conn =
+            conn
+            |> login_user(user)
+            |> put(~p"/account/edit", %{
+              "user" => %{
+                "bigquery_manage_access" => "false",
+                "bigquery_managed_service_accounts" => ["", email_1]
+              }
+            })
+
+          assert redirected_to(conn, 302) =~ ~p"/account/edit"
+        end)
+
+      assert log =~ "user audit: BigQuery backend settings changed"
+
+      updated = Users.get(user.id)
+      assert updated.bigquery_manage_access == false
+      assert updated.bigquery_managed_service_accounts == [email_1]
+    end
+
+    test "a failed access check refuses the save and names the account", %{
+      conn: conn,
+      user: user
+    } do
+      reject(BigQueryAdaptor, :update_iam_policy, 1)
+
+      expect(AccessCheck, :check, fn _user ->
+        {:error, [{"logflare-managed-1@example.com", "cannot read the dataset (Denied)"}]}
+      end)
+
+      conn =
+        conn
+        |> login_user(user)
+        |> put(~p"/account/edit", %{"user" => %{"bigquery_manage_access" => "false"}})
+
+      html = html_response(conn, 406)
+
+      assert html =~ ~s(<div id="access-check-error" class="text-danger small">)
+      assert html =~ "Logflare cannot use your dataset with these service accounts."
+
+      assert html =~
+               "<li><code>logflare-managed-1@example.com</code>: cannot read the dataset (Denied)</li>"
+
+      refute html =~ ~s(<span class="help-block">Logflare cannot use your dataset)
+
+      [_before, after_help] =
+        String.split(html, "Existing datasets keep their current access.", parts: 2)
+
+      assert after_help =~ "access-check-error"
+
+      assert Users.get(user.id).bigquery_manage_access == true
+    end
+
+    test "a missing dataset refuses the save with a clear message", %{conn: conn, user: user} do
+      expect(AccessCheck, :check, fn _user ->
+        {:error, {:dataset_not_found, "customer_dataset"}}
+      end)
+
+      conn =
+        conn
+        |> login_user(user)
+        |> put(~p"/account/edit", %{"user" => %{"bigquery_manage_access" => "false"}})
+
+      assert html_response(conn, 406) =~
+               "The dataset customer_dataset does not exist yet. Create it in BigQuery, or keep Logflare&#39;s access management on until the dataset exists."
+    end
+
+    test "opting back in patches the dataset access at once", %{conn: conn, user: user} do
+      {:ok, user} =
+        user
+        |> Ecto.Changeset.change(bigquery_manage_access: false)
+        |> Logflare.Repo.update()
+
+      reject(&AccessCheck.check/1)
+      expect(BigQueryAdaptor, :update_iam_policy, fn %{bigquery_manage_access: true} -> :ok end)
+
+      expect(BigQueryAdaptor, :patch_dataset_access, fn %{bigquery_manage_access: true} ->
+        {:ok, :patch_attempted}
+      end)
+
+      conn =
+        conn
+        |> login_user(user)
+        |> put(~p"/account/edit", %{"user" => %{"bigquery_manage_access" => "true"}})
+
+      assert redirected_to(conn, 302) =~ ~p"/account/edit"
+      flash = Phoenix.Flash.get(conn.assigns.flash, :info)
+      assert flash =~ "Logflare manages access in your Google Cloud project again."
+      assert flash =~ "Enable managed service accounts"
+      assert Users.get(user.id).bigquery_manage_access == true
+    end
+
+    test "a save that keeps the opt-out does not patch the dataset access", %{
+      conn: conn,
+      user: user
+    } do
+      {:ok, user} =
+        user
+        |> Ecto.Changeset.change(bigquery_manage_access: false)
+        |> Logflare.Repo.update()
+
+      reject(&BigQueryAdaptor.patch_dataset_access/1)
+
+      conn =
+        conn
+        |> login_user(user)
+        |> put(~p"/account/edit", %{"user" => %{"bigquery_processed_bytes_limit" => "5000"}})
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Account updated!"
+    end
+
+    test "reconnecting an opted-out account creates the dataset without access changes and rebuilds the IAM policy",
+         %{
+           conn: conn,
+           user: user
+         } do
+      {:ok, user} =
+        user
+        |> Ecto.Changeset.change(bigquery_manage_access: false, bigquery_project_id: nil)
+        |> Logflare.Repo.update()
+
+      pid = self()
+
+      expect(Logflare.Google.BigQuery, :create_dataset, fn _user_id,
+                                                           _dataset_id,
+                                                           _location,
+                                                           project_id,
+                                                           opts ->
+        send(pid, {:create_dataset, project_id, opts})
+        {:ok, []}
+      end)
+
+      expect(AccessCheck, :check, fn _user -> :ok end)
+      expect(Logflare.Sources.Source.Supervisor, :reset_all_user_sources, fn _user -> :ok end)
+      reject(&BigQueryAdaptor.patch_dataset_access/1)
+
+      expect(BigQueryAdaptor, :update_iam_policy, fn %{
+                                                       bigquery_manage_access: false,
+                                                       bigquery_project_id: "customer-project-2"
+                                                     } ->
+        :ok
+      end)
+
+      conn =
+        conn
+        |> login_user(user)
+        |> put(~p"/account/edit", %{"user" => %{"bigquery_project_id" => "customer-project-2"}})
+
+      assert redirected_to(conn, 302) =~ ~p"/account/edit"
+      assert_received {:create_dataset, "customer-project-2", [manage_access: false]}
+
+      updated = Users.get(user.id)
+      assert updated.bigquery_project_id == "customer-project-2"
+      assert updated.bigquery_manage_access == false
+    end
+
+    test "a reset keeps the stored opt-out and the selection", %{conn: conn, user: user} do
+      [_email_0, email_1] = BigQueryAdaptor.managed_service_account_emails()
+
+      {:ok, user} =
+        user
+        |> Ecto.Changeset.change(
+          bigquery_manage_access: false,
+          bigquery_managed_service_accounts: [email_1]
+        )
+        |> Logflare.Repo.update()
+
+      reject(&AccessCheck.check/1)
+      reject(&BigQuery.create_dataset/5)
+      reject(&BigQueryAdaptor.patch_dataset_access/1)
+      expect(Logflare.Sources.Source.Supervisor, :reset_all_user_sources, fn _user -> :ok end)
+
+      expect(BigQueryAdaptor, :update_iam_policy, fn %{
+                                                       bigquery_manage_access: false,
+                                                       bigquery_project_id: nil
+                                                     } ->
+        :ok
+      end)
+
+      html =
+        conn
+        |> login_user(user)
+        |> get(~p"/account/edit")
+        |> html_response(200)
+
+      [before_reset, _after_reset] = String.split(html, "Reset BigQuery settings", parts: 2)
+      reset_form = before_reset |> String.split("<form") |> List.last()
+      assert reset_form =~ "user[bigquery_project_id]"
+      refute reset_form =~ "bigquery_manage_access"
+
+      conn =
+        conn
+        |> login_user(user)
+        |> put(~p"/account/edit", %{
+          "user" => %{
+            "bigquery_project_id" => "",
+            "bigquery_dataset_id" => "",
+            "bigquery_dataset_location" => "",
+            "bigquery_reservation_search" => "",
+            "bigquery_reservation_alerts" => "",
+            "bigquery_processed_bytes_limit" => "10000000000",
+            "bigquery_enable_managed_service_accounts" => "false",
+            "bigquery_additional_projects" => ""
+          }
+        })
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Account updated!"
+
+      updated = Logflare.Repo.get(Logflare.User, user.id)
+      assert updated.bigquery_project_id == nil
+      assert updated.bigquery_manage_access == false
+      assert updated.bigquery_managed_service_accounts == [email_1]
+    end
+
+    test "opting in without a project does not patch the dataset access", %{
+      conn: conn,
+      user: user
+    } do
+      {:ok, user} =
+        user
+        |> Ecto.Changeset.change(bigquery_manage_access: false, bigquery_project_id: nil)
+        |> Logflare.Repo.update()
+
+      reject(&AccessCheck.check/1)
+      reject(&BigQueryAdaptor.patch_dataset_access/1)
+      expect(BigQueryAdaptor, :update_iam_policy, fn %{bigquery_manage_access: true} -> :ok end)
+
+      conn =
+        conn
+        |> login_user(user)
+        |> put(~p"/account/edit", %{"user" => %{"bigquery_manage_access" => "true"}})
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Account updated!"
+      assert Users.get(user.id).bigquery_manage_access == true
+    end
+
+    test "a team member cannot change the opt-out", %{conn: conn, user: user, team: team} do
+      team_user = insert(:team_user, team: team)
+      reject(&AccessCheck.check/1)
+
+      conn =
+        conn
+        |> login_user(user, team_user)
+        |> put(~p"/account/edit", %{"user" => %{"bigquery_manage_access" => "false"}})
+
+      assert redirected_to(conn, 302) =~ ~p"/dashboard"
+      assert Users.get(user.id).bigquery_manage_access == true
     end
   end
 

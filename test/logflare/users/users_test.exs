@@ -496,6 +496,38 @@ defmodule Logflare.UsersTest do
     end
   end
 
+  describe "manage_bigquery_access?/1" do
+    test "is false for a BYOB account that opted out" do
+      user = build(:user, bigquery_project_id: "customer-project", bigquery_manage_access: false)
+      refute Users.manage_bigquery_access?(user)
+    end
+
+    test "is true for a BYOB account that did not opt out" do
+      user = build(:user, bigquery_project_id: "customer-project", bigquery_manage_access: true)
+      assert Users.manage_bigquery_access?(user)
+    end
+
+    test "is true for an account without its own BigQuery project" do
+      assert Users.manage_bigquery_access?(build(:user, bigquery_manage_access: false))
+
+      user =
+        build(:user,
+          bigquery_project_id: User.bq_project_id(),
+          bigquery_manage_access: false
+        )
+
+      assert Users.manage_bigquery_access?(user)
+    end
+  end
+
+  describe "User.byob?/1" do
+    test "is true only for a project that is not Logflare's own project" do
+      assert User.byob?(build(:user, bigquery_project_id: "customer-project"))
+      refute User.byob?(build(:user, bigquery_project_id: User.bq_project_id()))
+      refute User.byob?(build(:user, bigquery_project_id: nil))
+    end
+  end
+
   defp expect_post_insert_user_side_effects do
     expect(Mailer, :deliver, fn _email -> {:ok, %{}} end)
     expect(BigQueryAdaptor, :update_iam_policy, fn _user -> :ok end)

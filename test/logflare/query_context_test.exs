@@ -11,7 +11,7 @@ defmodule Logflare.QueryContextTest do
 
   setup do
     insert(:plan)
-    stub(BigQuery, :create_dataset, fn _, _, _, _ -> {:ok, %{}} end)
+    stub(BigQuery, :create_dataset, fn _, _, _, _, _ -> {:ok, %{}} end)
     user = insert(:user, bigquery_project_id: "original-project", bigquery_dataset_id: "logs")
 
     backend =

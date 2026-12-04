@@ -10,6 +10,7 @@ defmodule Logflare.Backends.BigQueryAdaptorTest do
   alias Logflare.Backends.SourceSup
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
+  alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.SystemMetrics.AllLogsLogged
   alias GoogleApi.CloudResourceManager.V1.Model
 
@@ -613,6 +614,164 @@ defmodule Logflare.Backends.BigQueryAdaptorTest do
                  member =~ "logflare-managed-"
                end)
              end)
+    end
+
+    test "managed_service_account_indexes/0 lists each pool index" do
+      assert BigQueryAdaptor.managed_service_account_indexes() == [0, 1]
+    end
+
+    test "managed_service_account_emails/0 lists each pool account email in index order" do
+      project_id = GCPConfig.default_project_id()
+
+      assert BigQueryAdaptor.managed_service_account_emails() == [
+               "logflare-managed-0@#{project_id}.iam.gserviceaccount.com",
+               "logflare-managed-1@#{project_id}.iam.gserviceaccount.com"
+             ]
+    end
+
+    test "selected_managed_service_accounts/1 ignores accounts that are not in the pool" do
+      [_email_0, email_1] = BigQueryAdaptor.managed_service_account_emails()
+
+      user =
+        build(:user,
+          bigquery_managed_service_accounts: [
+            email_1,
+            "logflare-managed-9@other-project.iam.gserviceaccount.com"
+          ]
+        )
+
+      assert BigQueryAdaptor.selected_managed_service_accounts(user) == [{email_1, 1}]
+    end
+
+    test "update_iam_policy/1 does not change the IAM policy of an opted-out BYOB project" do
+      pid = self()
+
+      user =
+        insert(:user,
+          bigquery_project_id: "customer-project",
+          bigquery_additional_projects: "extra-project",
+          bigquery_enable_managed_service_accounts: true,
+          bigquery_manage_access: false
+        )
+
+      stub(GoogleApi.IAM.V1.Api.Projects, :iam_projects_service_accounts_list, fn
+        _conn, "projects/" <> _project_id, _opts -> {:ok, %{accounts: [], nextPageToken: nil}}
+      end)
+
+      reject(
+        &GoogleApi.CloudResourceManager.V1.Api.Projects.cloudresourcemanager_projects_get_iam_policy/3
+      )
+
+      expect(
+        GoogleApi.CloudResourceManager.V1.Api.Projects,
+        :cloudresourcemanager_projects_set_iam_policy,
+        fn _conn, project_number, [body: _body] ->
+          send(pid, {:set_policy, project_number})
+          {:ok, ""}
+        end
+      )
+
+      BigQueryAdaptor.update_iam_policy(user)
+
+      project_number = Application.get_env(:logflare, Logflare.Google)[:project_number]
+      assert_received {:set_policy, ^project_number}
+      refute_received {:set_policy, _project}
+    end
+
+    test "update_iam_policy/1 appends managed service accounts when Logflare manages access" do
+      pid = self()
+
+      user =
+        insert(:user,
+          bigquery_project_id: "customer-project",
+          bigquery_enable_managed_service_accounts: true
+        )
+
+      stub(GoogleApi.IAM.V1.Api.Projects, :iam_projects_service_accounts_list, fn
+        _conn, "projects/" <> _project_id, _opts -> {:ok, %{accounts: [], nextPageToken: nil}}
+      end)
+
+      stub(
+        GoogleApi.CloudResourceManager.V1.Api.Projects,
+        :cloudresourcemanager_projects_get_iam_policy,
+        fn _conn, _project_id, [body: _body] -> {:ok, %Model.Policy{bindings: []}} end
+      )
+
+      stub(
+        GoogleApi.CloudResourceManager.V1.Api.Projects,
+        :cloudresourcemanager_projects_set_iam_policy,
+        fn _conn, project_id, [body: body] ->
+          send(pid, {:set_policy, project_id})
+          {:ok, body.policy}
+        end
+      )
+
+      BigQueryAdaptor.update_iam_policy(user)
+
+      assert_received {:set_policy, "customer-project"}
+    end
+
+    test "get_conn/1 routes an opted-out account only through its selected accounts" do
+      pid = self()
+      [_email_0, email_1] = BigQueryAdaptor.managed_service_account_emails()
+
+      stub(Goth, :fetch, fn name ->
+        send(pid, name)
+        {:ok, %Goth.Token{token: "auth-token"}}
+      end)
+
+      user =
+        insert(:user,
+          bigquery_project_id: "customer-project",
+          bigquery_enable_managed_service_accounts: true,
+          bigquery_manage_access: false,
+          bigquery_managed_service_accounts: [email_1]
+        )
+
+      for _i <- 1..10 do
+        Task.async(fn -> BigQueryAdaptor.get_conn({:query, user}) end)
+        |> Task.await()
+      end
+
+      for _i <- 1..10 do
+        assert_receive {Logflare.GothQuery, 1, _partition}
+      end
+
+      refute_received {Logflare.GothQuery, 0, _partition}
+    end
+
+    test "get_conn/1 uses the main account for an opted-out account with no selection" do
+      pid = self()
+
+      stub(Goth, :fetch, fn name ->
+        send(pid, name)
+        {:ok, %Goth.Token{token: "auth-token"}}
+      end)
+
+      user =
+        insert(:user,
+          bigquery_project_id: "customer-project",
+          bigquery_enable_managed_service_accounts: true,
+          bigquery_manage_access: false,
+          bigquery_managed_service_accounts: [
+            "logflare-managed-9@other-project.iam.gserviceaccount.com"
+          ]
+        )
+
+      BigQueryAdaptor.get_conn({:query, user})
+      assert_receive {Logflare.Goth, _partition}
+    end
+
+    test "get_conn/1 acts as the managed service account at a pool index" do
+      pid = self()
+
+      stub(Goth, :fetch, fn name ->
+        send(pid, name)
+        {:ok, %Goth.Token{token: "auth-token"}}
+      end)
+
+      BigQueryAdaptor.get_conn({:managed_service_account, 1})
+      assert_receive {Logflare.GothQuery, 1, _partition}
     end
   end
 

@@ -310,6 +310,37 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   end
 
   @doc """
+  Returns the indexes of the managed service accounts in the pool.
+  """
+  @spec managed_service_account_indexes() :: [non_neg_integer()]
+  def managed_service_account_indexes do
+    Enum.to_list(0..(managed_service_account_pool_size() - 1)//1)
+  end
+
+  @doc """
+  Returns the emails of the managed service accounts in the pool, in pool index order.
+  It reads the configuration and makes no Google API call.
+  """
+  @spec managed_service_account_emails() :: [String.t()]
+  def managed_service_account_emails do
+    project_id = GCPConfig.default_project_id()
+
+    for i <- managed_service_account_indexes(),
+        do: managed_service_account_name(project_id, i)
+  end
+
+  @doc """
+  Returns `{email, pool_index}` for each managed service account that the user selected.
+  A selected account that is no longer in the pool is ignored.
+  """
+  @spec selected_managed_service_accounts(User.t()) :: [{String.t(), non_neg_integer()}]
+  def selected_managed_service_accounts(%User{bigquery_managed_service_accounts: selected}) do
+    managed_service_account_emails()
+    |> Enum.with_index()
+    |> Enum.filter(fn {email, _index} -> email in selected end)
+  end
+
+  @doc """
   Lists all managed service accounts.
 
     iex> list_managed_service_accounts()
@@ -509,12 +540,17 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   def update_iam_policy(user \\ nil) do
     CloudResourceManager.set_iam_policy(async: false)
 
-    if Map.get(user || %{}, :bigquery_project_id) ||
-         Map.get(user || %{}, :bigquery_additional_projects) do
-      # byob project or additional IAM projects, append managed SA to all policies
+    if append_managed_sa?(user) do
       append_managed_sa_to_all_iam_projects(user)
     end
   end
+
+  defp append_managed_sa?(%User{} = user) do
+    Users.manage_bigquery_access?(user) and
+      (user.bigquery_project_id != nil or user.bigquery_additional_projects != nil)
+  end
+
+  defp append_managed_sa?(_user), do: false
 
   defdelegate get_iam_policy(user), to: CloudResourceManager
 

@@ -75,6 +75,51 @@ defmodule Logflare.Google.CloudResourceManagerTest do
       assert ("serviceAccount:" <> google_configs.cloud_sql_client_sa) in cloud_sql_client_binding.members
     end
 
+    test "leaves out an opted-out BYOB account and its team members", %{
+      expected_members: expected_members
+    } do
+      pid = self()
+      team = insert(:team)
+
+      opted_out_user =
+        insert(:user,
+          provider: "google",
+          valid_google_account: true,
+          billing_account: insert(:billing_account, lifetime_plan: true),
+          team: team,
+          bigquery_project_id: "customer-project",
+          bigquery_manage_access: false
+        )
+
+      opted_out_team_user =
+        insert(:team_user, team: team, provider: "google", valid_google_account: true)
+
+      stub(
+        GoogleApi.CloudResourceManager.V1.Api.Projects,
+        :cloudresourcemanager_projects_set_iam_policy,
+        fn _, _project_number, [body: body] ->
+          send(pid, body.policy.bindings)
+          {:ok, ""}
+        end
+      )
+
+      CloudResourceManager.set_iam_policy(async: false)
+
+      assert_received [_ | _] = bindings
+
+      job_user_members =
+        bindings
+        |> Enum.filter(&(&1.role == "roles/bigquery.jobUser"))
+        |> Enum.flat_map(& &1.members)
+
+      for member <- expected_members do
+        assert member in job_user_members
+      end
+
+      refute "user:#{opted_out_user.email}" in job_user_members
+      refute "user:#{opted_out_team_user.email}" in job_user_members
+    end
+
     test "uses group: prefix as-is for project viewer binding", %{
       google_configs: google_configs
     } do

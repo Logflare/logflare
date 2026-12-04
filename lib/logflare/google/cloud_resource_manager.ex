@@ -294,6 +294,7 @@ defmodule Logflare.Google.CloudResourceManager do
   defp build_members do
     emails =
       Users.list_users(paying: true, provider: :google)
+      |> Enum.filter(&Users.manage_bigquery_access?/1)
       |> Users.preload_valid_google_team_users()
       |> Enum.flat_map(fn user ->
         [

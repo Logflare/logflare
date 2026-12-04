@@ -22,6 +22,11 @@ defmodule Logflare.Google.BigQuery.GenUtils do
 
   @type transport_error :: :emfile | :timeout | :closed
   @type google_api_result :: {:ok, any()} | {:error, Tesla.Env.t() | transport_error()}
+  @type conn_type ::
+          :ingest
+          | {:query, User.t()}
+          | {:managed_service_account, non_neg_integer()}
+          | :default
 
   @doc """
   Returns the default TTL used (in days) for initializing the table.
@@ -88,55 +93,16 @@ defmodule Logflare.Google.BigQuery.GenUtils do
   @doc """
   Dynamically builds a Tesla client connection. Switches adapter at runtime based on first arg.
 
+  A `{:query, user}` connection uses a managed service account when the user may use one.
+  A BYOB account that opted out of access changes uses only the managed service accounts that
+  it selected. Without a selection, it uses the main Logflare service account.
+  `{:managed_service_account, index}` acts as the managed service account at that pool index.
+
   Uses `Logflare.FinchDefault` by default
   """
-  @typep conn_type :: :ingest | {:query, User.t()} | :default
   @spec get_conn(conn_type()) :: Tesla.Env.client()
   def get_conn(conn_type \\ :default) do
-    system_managed_sa_enabled = BigQueryAdaptor.managed_service_accounts_enabled?()
-    # use pid as the partition hash
-    {use_managed_sa?, partition_count} =
-      case conn_type do
-        {:query,
-         %_{bigquery_project_id: project_id, bigquery_enable_managed_service_accounts: true}}
-        when system_managed_sa_enabled == true and project_id != nil ->
-          {true, BigQueryAdaptor.managed_service_account_partition_count()}
-
-        {:query, %_{bigquery_project_id: nil}}
-        when system_managed_sa_enabled == true ->
-          {true, BigQueryAdaptor.managed_service_account_partition_count()}
-
-        _ ->
-          {false, BigQueryAdaptor.ingest_service_account_partition_count()}
-      end
-
-    partition = :erlang.phash2(self(), partition_count)
-
-    {name, metadata} =
-      if use_managed_sa? == true do
-        pool_size = BigQueryAdaptor.managed_service_account_pool_size()
-
-        sa_index = :erlang.phash2(self(), pool_size)
-
-        {{
-           Logflare.GothQuery,
-           sa_index,
-           partition
-         },
-         %{
-           pool_size: pool_size,
-           sa_index: sa_index,
-           partition: partition
-         }}
-      else
-        {{
-           Logflare.Goth,
-           partition
-         },
-         %{
-           partition: partition
-         }}
-      end
+    {name, metadata} = goth_name(conn_type)
 
     :telemetry.span([:logflare, :goth, :fetch], metadata, fn ->
       result = Goth.fetch(name)
@@ -154,6 +120,51 @@ defmodule Logflare.Google.BigQuery.GenUtils do
     # dynamically set tesla adapter
     |> Map.update!(:adapter, fn _value -> build_tesla_adapter_call(conn_type) end)
   end
+
+  defp goth_name(conn_type) do
+    case managed_service_account_indexes(conn_type) do
+      [] ->
+        partition =
+          :erlang.phash2(self(), BigQueryAdaptor.ingest_service_account_partition_count())
+
+        {{Logflare.Goth, partition}, %{partition: partition}}
+
+      indexes ->
+        partition =
+          :erlang.phash2(self(), BigQueryAdaptor.managed_service_account_partition_count())
+
+        sa_index = Enum.at(indexes, :erlang.phash2(self(), length(indexes)))
+
+        {{Logflare.GothQuery, sa_index, partition},
+         %{
+           pool_size: BigQueryAdaptor.managed_service_account_pool_size(),
+           sa_index: sa_index,
+           partition: partition
+         }}
+    end
+  end
+
+  defp managed_service_account_indexes({:managed_service_account, index}), do: [index]
+
+  defp managed_service_account_indexes({:query, %User{bigquery_project_id: nil}}),
+    do: BigQueryAdaptor.managed_service_account_indexes()
+
+  defp managed_service_account_indexes({:query, %User{} = user}) do
+    cond do
+      not Users.manage_bigquery_access?(user) ->
+        user
+        |> BigQueryAdaptor.selected_managed_service_accounts()
+        |> Enum.map(fn {_email, index} -> index end)
+
+      user.bigquery_enable_managed_service_accounts ->
+        BigQueryAdaptor.managed_service_account_indexes()
+
+      true ->
+        []
+    end
+  end
+
+  defp managed_service_account_indexes(_conn_type), do: []
 
   @spec get_account_id(source_id :: atom()) :: String.t()
   def get_account_id(source_id) when is_atom_value(source_id) do
