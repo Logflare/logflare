@@ -108,18 +108,18 @@ defmodule LogflareWeb.AlertsLiveTest do
       member = insert(:team_user, team: team)
       alert = insert(:alert, user: owner)
 
-      owner_invited_team = insert(:team)
-      insert(:team_user, team: owner_invited_team, email: owner.email)
+      invited_team = insert(:team)
+      insert(:team_user, team: invited_team, email: owner.email)
 
-      conn = Plug.Test.init_test_session(conn, %{current_email: member.email})
-      {:ok, view, _html} = live(conn, ~p"/alerts/#{alert.id}?t=#{team.id}")
+      {:ok, view, _html} =
+        conn |> login_user(owner, member) |> live(~p"/alerts/#{alert.id}?t=#{team.id}")
 
       [
         view: view,
         owner: owner,
         member: member,
         alert: alert,
-        owner_invited_team: owner_invited_team
+        invited_team: invited_team
       ]
     end
 
@@ -134,9 +134,9 @@ defmodule LogflareWeb.AlertsLiveTest do
     test "cannot attach a backend only the team owner can access", %{
       view: view,
       alert: alert,
-      owner_invited_team: owner_invited_team
+      invited_team: invited_team
     } do
-      invited_backend = insert(:backend, user: owner_invited_team.user, type: :incidentio)
+      invited_backend = insert(:backend, user: invited_team.user, type: :incidentio)
 
       assert add_backend(view, invited_backend) =~ "Backend not found"
       assert alert_backend_ids(alert) == []
@@ -157,16 +157,17 @@ defmodule LogflareWeb.AlertsLiveTest do
     end
 
     test "an owner viewing a team they were invited to can attach its backends", %{
+      conn: conn,
       owner: owner,
-      owner_invited_team: owner_invited_team
+      invited_team: invited_team
     } do
-      invited_alert = insert(:alert, user: owner_invited_team.user)
-      invited_backend = insert(:backend, user: owner_invited_team.user, type: :incidentio)
+      invited_alert = insert(:alert, user: invited_team.user)
+      invited_backend = insert(:backend, user: invited_team.user, type: :incidentio)
 
       {:ok, view, _html} =
-        build_conn()
-        |> Plug.Test.init_test_session(%{current_email: owner.email})
-        |> live(~p"/alerts/#{invited_alert.id}?t=#{owner_invited_team.id}")
+        conn
+        |> login_user(owner)
+        |> live(~p"/alerts/#{invited_alert.id}?t=#{invited_team.id}")
 
       add_backend(view, invited_backend)
 
@@ -174,14 +175,15 @@ defmodule LogflareWeb.AlertsLiveTest do
     end
 
     test "an owner on their home team can attach a backend from a team they were invited to", %{
+      conn: conn,
       owner: owner,
       alert: alert,
-      owner_invited_team: owner_invited_team
+      invited_team: invited_team
     } do
-      invited_backend = insert(:backend, user: owner_invited_team.user, type: :incidentio)
+      invited_backend = insert(:backend, user: invited_team.user, type: :incidentio)
 
       {:ok, view, _html} =
-        build_conn()
+        conn
         |> login_user(owner)
         |> live_with_redirect(~p"/alerts/#{alert.id}")
 
@@ -214,6 +216,8 @@ defmodule LogflareWeb.AlertsLiveTest do
 
       assert render_hook(view, "remove-backend", %{"backend_id" => to_string(team_backend.id)}) =~
                "Backend not found"
+
+      assert alert_backend_ids(alert) == []
     end
 
     test "submitting without choosing a backend shows a not found message", %{

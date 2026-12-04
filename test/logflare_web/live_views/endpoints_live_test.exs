@@ -103,7 +103,7 @@ defmodule LogflareWeb.EndpointsLiveTest do
       member_team = insert(:team, user: insert(:user, endpoints_beta: true))
       insert(:team_user, team: member_team, email: member.email)
 
-      member_conn = Plug.Test.init_test_session(conn, %{current_email: member.email})
+      member_conn = login_user(conn, owner, member)
       {:ok, view, _html} = live(member_conn, ~p"/endpoints/new?t=#{team.id}")
 
       [view: view, owner: owner, member_team: member_team]
@@ -135,7 +135,7 @@ defmodule LogflareWeb.EndpointsLiveTest do
       view: view,
       owner: owner
     } do
-      invited_backend = insert(:postgres_backend, user: owner_invited_team(owner).user)
+      invited_backend = insert(:postgres_backend, user: invited_team(owner).user)
 
       assert save_endpoint(view, invited_backend) =~ "Backend not found"
       assert Endpoints.list_endpoints_by(user_id: owner.id) == []
@@ -147,7 +147,7 @@ defmodule LogflareWeb.EndpointsLiveTest do
     } do
       invited_backend =
         insert(:postgres_backend,
-          user: owner_invited_team(owner).user,
+          user: invited_team(owner).user,
           config: postgres_backend_config()
         )
 
@@ -172,15 +172,15 @@ defmodule LogflareWeb.EndpointsLiveTest do
     end
 
     test "an owner viewing a team they were invited to can save on its backends", %{
+      conn: conn,
       owner: owner
     } do
-      invited_team = insert(:team, user: insert(:user, endpoints_beta: true))
-      insert(:team_user, team: invited_team, email: owner.email)
+      invited_team = invited_team(owner)
       invited_backend = insert(:postgres_backend, user: invited_team.user)
 
       {:ok, view, _html} =
-        build_conn()
-        |> Plug.Test.init_test_session(%{current_email: owner.email})
+        conn
+        |> login_user(owner)
         |> live(~p"/endpoints/new?t=#{invited_team.id}")
 
       save_endpoint(view, invited_backend)
@@ -192,11 +192,11 @@ defmodule LogflareWeb.EndpointsLiveTest do
     end
 
     test "an owner on their home team can save on a backend from a team they were invited to",
-         %{owner: owner} do
-      invited_backend = insert(:postgres_backend, user: owner_invited_team(owner).user)
+         %{conn: conn, owner: owner} do
+      invited_backend = insert(:postgres_backend, user: invited_team(owner).user)
 
       {:ok, view, _html} =
-        build_conn()
+        conn
         |> login_user(owner)
         |> live_with_redirect(~p"/endpoints/new")
 
@@ -206,7 +206,7 @@ defmodule LogflareWeb.EndpointsLiveTest do
       assert backend_id == invited_backend.id
     end
 
-    defp owner_invited_team(owner) do
+    defp invited_team(owner) do
       invited_team = insert(:team, user: insert(:user, endpoints_beta: true))
       insert(:team_user, team: invited_team, email: owner.email)
       invited_team

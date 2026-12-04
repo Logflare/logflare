@@ -54,11 +54,11 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
       team_source = insert(:source, user: team.user, name: "team-source")
       member = insert(:team_user, team: team)
 
-      owner_invited_team = insert(:team)
-      insert(:team_user, team: owner_invited_team, email: team.user.email)
-      invited_source = insert(:source, user: owner_invited_team.user)
+      invited_team = insert(:team)
+      insert(:team_user, team: invited_team, email: team.user.email)
+      invited_source = insert(:source, user: invited_team.user)
 
-      conn = Plug.Test.init_test_session(conn, %{current_email: member.email})
+      conn = login_user(conn, team.user, member)
 
       [
         conn: conn,

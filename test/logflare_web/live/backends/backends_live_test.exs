@@ -155,20 +155,20 @@ defmodule LogflareWeb.BackendsLiveTest do
       team_backend = insert(:backend, user: owner, type: :incidentio)
       team_source = insert(:source, user: owner)
 
-      owner_invited_team = insert(:team)
-      insert(:team_user, team: owner_invited_team, email: owner.email)
-      invited_owner = owner_invited_team.user
+      invited_team = insert(:team)
+      insert(:team_user, team: invited_team, email: owner.email)
+      invited_owner = invited_team.user
 
-      conn = Plug.Test.init_test_session(conn, %{current_email: member.email})
-      {:ok, view, _html} = live(conn, ~p"/backends/#{team_backend.id}?t=#{team.id}")
+      member_conn = login_user(conn, owner, member)
+      {:ok, view, _html} = live(member_conn, ~p"/backends/#{team_backend.id}?t=#{team.id}")
 
       [
-        conn: conn,
+        member_conn: member_conn,
         team: team,
         view: view,
         owner: owner,
         member: member,
-        owner_invited_team: owner_invited_team,
+        invited_team: invited_team,
         team_backend: team_backend,
         team_source: team_source,
         invited_source: insert(:source, user: invited_owner),
@@ -272,13 +272,13 @@ defmodule LogflareWeb.BackendsLiveTest do
     end
 
     test "can remove any alert attached to the team backend", %{
-      conn: conn,
+      member_conn: member_conn,
       team: team,
       team_backend: team_backend,
       invited_alert: invited_alert
     } do
       :ok = Backends.add_alert_query(team_backend, invited_alert)
-      {:ok, view, _html} = live(conn, ~p"/backends/#{team_backend.id}?t=#{team.id}")
+      {:ok, view, _html} = live(member_conn, ~p"/backends/#{team_backend.id}?t=#{team.id}")
 
       render_hook(view, "remove_alert", %{"alert_id" => to_string(invited_alert.id)})
 
@@ -337,12 +337,13 @@ defmodule LogflareWeb.BackendsLiveTest do
     end
 
     test "an owner on their home team can route a source from a team they were invited to", %{
+      conn: conn,
       owner: owner,
       team_backend: team_backend,
       invited_source: invited_source
     } do
       {:ok, view, _html} =
-        build_conn()
+        conn
         |> login_user(owner)
         |> live_with_redirect(~p"/backends/#{team_backend.id}")
 
@@ -353,15 +354,16 @@ defmodule LogflareWeb.BackendsLiveTest do
     end
 
     test "an owner viewing a team they were invited to can route its resources", %{
+      conn: conn,
       owner: owner,
-      owner_invited_team: owner_invited_team,
+      invited_team: invited_team,
       invited_source: invited_source,
       invited_backend: invited_backend
     } do
       {:ok, view, _html} =
-        build_conn()
-        |> Plug.Test.init_test_session(%{current_email: owner.email})
-        |> live(~p"/backends/#{invited_backend.id}?t=#{owner_invited_team.id}")
+        conn
+        |> login_user(owner)
+        |> live(~p"/backends/#{invited_backend.id}?t=#{invited_team.id}")
 
       save_rule(view, invited_source, invited_backend)
 
