@@ -21,15 +21,13 @@ Due to this streaming requirement, BYOB GCP projects **must have billing enabled
 
 ### Testing the Connection
 
-Click **Test connection** on the backend page to insert a test event into the existing table of a source configured to send events to this backend. The test uses the backend's configured project and dataset. The source must belong to the same account as the backend.
+Click **Test connection** on the backend page to insert one test event in the backend's configured BigQuery project and dataset. The event's `event_message` is `Logflare BigQuery connection test. No action required.`
 
-Logflare first chooses a source that has this backend attached. If there are none, it chooses a source with a [drain rule](/concepts/rules#drain-rules) targeting this backend. The test requires the table to exist and does not create datasets or tables.
+Logflare first chooses a source in the same account that has this backend attached. If there are none, it checks for a [drain rule](/concepts/rules#drain-rules) from a source in the same account. The backend page links to the selected source's existing table in Google Cloud Console. The event follows the table's retention policy. Sources with the Storage Write API setting enabled use gRPC `AppendRows`. Other sources use REST `tabledata.insertAll`.
 
-The connection-test API returns `invalid_project_id` or `invalid_dataset_id` when the corresponding setting is missing, empty, or a non-string value.
+If no eligible source is connected, Logflare creates a temporary table in the configured dataset and uses REST `tabledata.insertAll`. The table expires after one hour. This requires table-creation permission and a `logflare_account` label on the dataset matching your Logflare account ID. Logflare sets this label automatically when it provisions the dataset.
 
-The event's `event_message` is `Logflare BigQuery connection test. No action required.` It remains in the table under the normal retention policy.
-
-The test uses the selected source's write transport. Sources with the Storage Write API setting enabled use gRPC `AppendRows`. Other sources use REST `tabledata.insertAll`. Success confirms that BigQuery accepted the test row in the existing table.
+The connection-test API returns `invalid_project_id` or `invalid_dataset_id` when the corresponding setting is missing, empty, or a non-string value. It returns `dataset_not_owned` if the dataset label is absent or belongs to a different account, and `table_creation_error` if Logflare cannot access the dataset or create the temporary table.
 
 ### Partitioning and Retention
 
