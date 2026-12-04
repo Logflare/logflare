@@ -100,6 +100,35 @@ defmodule LogflareWeb.DashboardLiveTest do
       assert view |> has_element?(".modal-title", "Saved Searches")
       assert_raise ArgumentError, fn -> String.to_existing_atom(modal_id) end
     end
+
+    test "opens the saved searches modal when the client sends a close command that is not a string",
+         %{conn: conn, source: source} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"close" => %{"a" => 1}})
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-searches-modal")
+
+      assert view |> has_element?(".modal-title", "Saved Searches")
+    end
+
+    test "closes the saved searches modal in place whatever return-to the client sends", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"return-to" => "https://example.com/"})
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-searches-modal")
+      view |> element(".phx-modal-close") |> render_click()
+
+      refute view |> has_element?(".modal-title")
+    end
   end
 
   describe "dashboard single tenant" do
