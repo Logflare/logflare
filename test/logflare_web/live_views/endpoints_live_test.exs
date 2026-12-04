@@ -94,6 +94,151 @@ defmodule LogflareWeb.EndpointsLiveTest do
     end
   end
 
+  describe "team member access" do
+    setup %{conn: conn} do
+      owner = insert(:user, endpoints_beta: true)
+      team = insert(:team, user: owner)
+      member = insert(:team_user, team: team)
+
+      member_team = insert(:team, user: insert(:user, endpoints_beta: true))
+      insert(:team_user, team: member_team, email: member.email)
+
+      member_conn = login_user(conn, owner, member)
+      {:ok, view, _html} = live(member_conn, ~p"/endpoints/new?t=#{team.id}")
+
+      [view: view, owner: owner, member_team: member_team]
+    end
+
+    test "can save a team endpoint on a team backend", %{view: view, owner: owner} do
+      team_backend = insert(:postgres_backend, user: owner)
+
+      save_endpoint(view, team_backend)
+
+      assert [%{backend_id: backend_id}] = Endpoints.list_endpoints_by(user_id: owner.id)
+      assert backend_id == team_backend.id
+    end
+
+    test "can save a team endpoint on a backend from another team the member belongs to", %{
+      view: view,
+      owner: owner,
+      member_team: member_team
+    } do
+      member_team_backend = insert(:postgres_backend, user: member_team.user)
+
+      save_endpoint(view, member_team_backend)
+
+      assert [%{backend_id: backend_id}] = Endpoints.list_endpoints_by(user_id: owner.id)
+      assert backend_id == member_team_backend.id
+    end
+
+    test "cannot save a team endpoint on a backend only the team owner can access", %{
+      view: view,
+      owner: owner
+    } do
+      invited_backend = insert(:postgres_backend, user: invited_team(owner).user)
+
+      assert save_endpoint(view, invited_backend) =~ "Backend not found"
+      assert Endpoints.list_endpoints_by(user_id: owner.id) == []
+    end
+
+    test "cannot preview a query on a backend only the team owner can access", %{
+      view: view,
+      owner: owner
+    } do
+      invited_backend =
+        insert(:postgres_backend,
+          user: invited_team(owner).user,
+          config: postgres_backend_config()
+        )
+
+      assert preview_query(view, invited_backend) =~ "Backend not found"
+    end
+
+    test "can preview a query on a backend from another team the member belongs to", %{
+      view: view,
+      member_team: member_team
+    } do
+      member_team_backend =
+        insert(:postgres_backend, user: member_team.user, config: postgres_backend_config())
+
+      backend_id = member_team_backend.id
+
+      Mimic.expect(Endpoints, :run_query_string, fn _user, _query, opts ->
+        assert opts[:backend_id] == backend_id
+        {:ok, %{rows: [%{"testing" => "preview-ok"}]}}
+      end)
+
+      assert preview_query(view, member_team_backend) =~ "preview-ok"
+    end
+
+    test "an owner viewing a team they were invited to can save on its backends", %{
+      conn: conn,
+      owner: owner
+    } do
+      invited_team = invited_team(owner)
+      invited_backend = insert(:postgres_backend, user: invited_team.user)
+
+      {:ok, view, _html} =
+        conn
+        |> login_user(owner)
+        |> live(~p"/endpoints/new?t=#{invited_team.id}")
+
+      save_endpoint(view, invited_backend)
+
+      assert [%{backend_id: backend_id}] =
+               Endpoints.list_endpoints_by(user_id: invited_team.user.id)
+
+      assert backend_id == invited_backend.id
+    end
+
+    test "an owner on their home team can save on a backend from a team they were invited to",
+         %{conn: conn, owner: owner} do
+      invited_backend = insert(:postgres_backend, user: invited_team(owner).user)
+
+      {:ok, view, _html} =
+        conn
+        |> login_user(owner)
+        |> live_with_redirect(~p"/endpoints/new")
+
+      save_endpoint(view, invited_backend)
+
+      assert [%{backend_id: backend_id}] = Endpoints.list_endpoints_by(user_id: owner.id)
+      assert backend_id == invited_backend.id
+    end
+
+    defp invited_team(owner) do
+      invited_team = insert(:team, user: insert(:user, endpoints_beta: true))
+      insert(:team_user, team: invited_team, email: owner.email)
+      invited_team
+    end
+
+    defp preview_query(view, backend) do
+      view
+      |> element("form#endpoint")
+      |> render_change(%{
+        endpoint: %{
+          backend_id: backend.id,
+          name: "preview endpoint",
+          query: "SELECT 1 as testing"
+        }
+      })
+
+      view
+      |> element("form[phx-submit='run-query']")
+      |> render_submit(%{run: %{query: "SELECT 1 as testing", params: %{}}})
+    end
+
+    defp save_endpoint(view, backend) do
+      render_hook(view, "save-endpoint", %{
+        "endpoint" => %{
+          "backend_id" => to_string(backend.id),
+          "name" => "team endpoint #{System.unique_integer([:positive])}",
+          "query" => "select 1"
+        }
+      })
+    end
+  end
+
   describe "enforced ClickHouse settings" do
     for sandbox? <- [false, true] do
       @tag sandbox?: sandbox?

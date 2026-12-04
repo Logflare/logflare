@@ -48,6 +48,63 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
     assert Rules.get_rule(rule.id)
   end
 
+  describe "team member access" do
+    setup %{conn: conn} do
+      team = insert(:team)
+      team_source = insert(:source, user: team.user, name: "team-source")
+      member = insert(:team_user, team: team)
+
+      invited_team = insert(:team)
+      insert(:team_user, team: invited_team, email: team.user.email)
+      invited_source = insert(:source, user: invited_team.user)
+
+      conn = login_user(conn, team.user, member)
+
+      [
+        conn: conn,
+        team: team,
+        member: member,
+        team_source: team_source,
+        invited_source: invited_source
+      ]
+    end
+
+    test "can open a team source's rules page", %{
+      conn: conn,
+      team: team,
+      team_source: team_source
+    } do
+      {:ok, _view, html} = live(conn, ~p"/sources/#{team_source.id}/rules?t=#{team.id}")
+
+      assert html =~ "team-source"
+    end
+
+    test "lists the source's own team as sinks for a source from another team the member belongs to",
+         %{conn: conn, team: team, member: member, team_source: team_source} do
+      member_team = insert(:team)
+      insert(:team_user, team: member_team, email: member.email)
+      member_team_source = insert(:source, user: member_team.user)
+      member_team_sink = insert(:source, user: member_team.user)
+
+      {:ok, view, _html} = live(conn, ~p"/sources/#{member_team_source.id}/rules?t=#{team.id}")
+
+      assert has_element?(view, "option[value='#{member_team_sink.token}']")
+      refute has_element?(view, "option[value='#{team_source.token}']")
+    end
+
+    test "cannot mount the rules page for a source only the team owner can access", %{
+      conn: conn,
+      team: team,
+      team_source: team_source,
+      invited_source: invited_source
+    } do
+      conn = get(conn, ~p"/sources/#{team_source.id}/rules?t=#{team.id}")
+      conn = %{conn | request_path: ~p"/sources/#{invited_source.id}/rules"}
+
+      assert {%{status: 404}, _call} = catch_exit(live(conn))
+    end
+  end
+
   describe "Authenticated User" do
     setup %{conn: conn} do
       user = insert(:user)

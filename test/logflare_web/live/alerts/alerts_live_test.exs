@@ -101,6 +101,148 @@ defmodule LogflareWeb.AlertsLiveTest do
     end
   end
 
+  describe "team member access" do
+    setup %{conn: conn} do
+      owner = insert(:user)
+      team = insert(:team, user: owner)
+      member = insert(:team_user, team: team)
+      alert = insert(:alert, user: owner)
+
+      invited_team = insert(:team)
+      insert(:team_user, team: invited_team, email: owner.email)
+
+      {:ok, view, _html} =
+        conn |> login_user(owner, member) |> live(~p"/alerts/#{alert.id}?t=#{team.id}")
+
+      [
+        view: view,
+        owner: owner,
+        member: member,
+        alert: alert,
+        invited_team: invited_team
+      ]
+    end
+
+    test "can attach a team backend", %{view: view, owner: owner, alert: alert} do
+      team_backend = insert(:backend, user: owner, type: :incidentio)
+
+      add_backend(view, team_backend)
+
+      assert alert_backend_ids(alert) == [team_backend.id]
+    end
+
+    test "cannot attach a backend only the team owner can access", %{
+      view: view,
+      alert: alert,
+      invited_team: invited_team
+    } do
+      invited_backend = insert(:backend, user: invited_team.user, type: :incidentio)
+
+      assert add_backend(view, invited_backend) =~ "Backend not found"
+      assert alert_backend_ids(alert) == []
+    end
+
+    test "can attach a backend from another team the member belongs to", %{
+      view: view,
+      member: member,
+      alert: alert
+    } do
+      member_team = insert(:team)
+      insert(:team_user, team: member_team, email: member.email)
+      member_team_backend = insert(:backend, user: member_team.user, type: :incidentio)
+
+      add_backend(view, member_team_backend)
+
+      assert alert_backend_ids(alert) == [member_team_backend.id]
+    end
+
+    test "an owner viewing a team they were invited to can attach its backends", %{
+      conn: conn,
+      owner: owner,
+      invited_team: invited_team
+    } do
+      invited_alert = insert(:alert, user: invited_team.user)
+      invited_backend = insert(:backend, user: invited_team.user, type: :incidentio)
+
+      {:ok, view, _html} =
+        conn
+        |> login_user(owner)
+        |> live(~p"/alerts/#{invited_alert.id}?t=#{invited_team.id}")
+
+      add_backend(view, invited_backend)
+
+      assert alert_backend_ids(invited_alert) == [invited_backend.id]
+    end
+
+    test "an owner on their home team can attach a backend from a team they were invited to", %{
+      conn: conn,
+      owner: owner,
+      alert: alert,
+      invited_team: invited_team
+    } do
+      invited_backend = insert(:backend, user: invited_team.user, type: :incidentio)
+
+      {:ok, view, _html} =
+        conn
+        |> login_user(owner)
+        |> live_with_redirect(~p"/alerts/#{alert.id}")
+
+      add_backend(view, invited_backend)
+
+      assert alert_backend_ids(alert) == [invited_backend.id]
+    end
+
+    test "can remove a backend attached from another team the member belongs to", %{
+      view: view,
+      member: member,
+      alert: alert
+    } do
+      member_team = insert(:team)
+      insert(:team_user, team: member_team, email: member.email)
+      member_team_backend = insert(:backend, user: member_team.user, type: :incidentio)
+      add_backend(view, member_team_backend)
+
+      render_hook(view, "remove-backend", %{"backend_id" => to_string(member_team_backend.id)})
+
+      assert alert_backend_ids(alert) == []
+    end
+
+    test "removing a backend that is not attached to the alert shows a not found message", %{
+      view: view,
+      owner: owner,
+      alert: alert
+    } do
+      team_backend = insert(:backend, user: owner, type: :incidentio)
+
+      assert render_hook(view, "remove-backend", %{"backend_id" => to_string(team_backend.id)}) =~
+               "Backend not found"
+
+      assert alert_backend_ids(alert) == []
+    end
+
+    test "submitting without choosing a backend shows a not found message", %{
+      view: view,
+      alert: alert
+    } do
+      assert render_hook(view, "add-backend", %{"backend" => %{"backend_id" => ""}}) =~
+               "Backend not found"
+
+      assert alert_backend_ids(alert) == []
+    end
+
+    defp add_backend(view, backend) do
+      render_hook(view, "add-backend", %{"backend" => %{"backend_id" => to_string(backend.id)}})
+    end
+
+    defp alert_backend_ids(alert) do
+      alert.id
+      |> Alerting.get_alert_query!()
+      |> Alerting.preload_alert_query()
+      |> Map.fetch!(:backends)
+      |> Enum.map(& &1.id)
+    end
+  end
+
   describe "Index" do
     setup [:create_alert_query]
 

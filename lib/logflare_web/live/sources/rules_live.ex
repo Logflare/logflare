@@ -13,6 +13,7 @@ defmodule LogflareWeb.Sources.RulesLive do
   alias Logflare.SourceSchemas
   alias Logflare.Sources
   alias Logflare.Sources.Source
+  alias Logflare.Teams.TeamContext
   alias Logflare.Users
   alias LogflareWeb.ManagedByHelpers
 
@@ -22,22 +23,18 @@ defmodule LogflareWeb.Sources.RulesLive do
   @impl true
   def mount(%{"source_id" => source_id}, _session, socket) do
     %{assigns: %{user: user}} = socket
+    effective_user = TeamContext.effective_user(socket.assigns)
     source = Sources.get_by_and_preload(id: source_id) |> Sources.preload_rules()
 
     if source == nil or
-         (not user.admin and Sources.get_by_user_access(user, source.id) == nil) do
+         (not user.admin and Sources.get_by_user_access(effective_user, source.id) == nil) do
       raise LogflareWeb.ErrorsLive.InvalidResourceError
     end
 
-    user =
-      if user.admin do
-        Users.get_by_and_preload(id: source.user_id)
-      else
-        user
-      end
+    source_owner = Users.get_by_and_preload(id: source.user_id)
 
     sources =
-      for s <- user.sources do
+      for s <- source_owner.sources do
         if s.token == source.token do
           Map.put(s, :disabled, true)
         else

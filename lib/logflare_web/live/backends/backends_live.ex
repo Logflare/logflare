@@ -18,6 +18,7 @@ defmodule LogflareWeb.BackendsLive do
   alias Logflare.Rules.Rule
   alias Logflare.Sources
   alias Logflare.Sources.Source
+  alias Logflare.Teams.TeamContext
   alias LogflareWeb.Backends.ReadClusterUrlsComponent
   alias LogflareWeb.ManagedByHelpers
   alias Logflare.Backends.Adaptor.ElasticAdaptor
@@ -138,13 +139,19 @@ defmodule LogflareWeb.BackendsLive do
     end
   end
 
-  def handle_event("save_rule", %{"rule" => params}, socket) do
-    %{assigns: %{user: user}} = socket
+  def handle_event("save_rule", %{"rule" => %{"source_id" => ""}}, socket) do
+    {:noreply, put_flash(socket, :error, "Choose a source.")}
+  end
 
-    source = params["source_id"] && Sources.get_by_user_access(user, params["source_id"])
+  def handle_event("save_rule", %{"rule" => params}, socket) do
+    effective_user = TeamContext.effective_user(socket.assigns)
+
+    source =
+      params["source_id"] && Sources.get_by_user_access(effective_user, params["source_id"])
 
     backend =
-      params["backend_id"] && Backends.get_backend_by_user_access(user, params["backend_id"])
+      params["backend_id"] &&
+        Backends.get_backend_by_user_access(effective_user, params["backend_id"])
 
     cond do
       source == nil ->
@@ -243,7 +250,7 @@ defmodule LogflareWeb.BackendsLive do
 
   def handle_event("delete", %{"backend_id" => id}, socket) do
     Logger.debug("Removing backend id: #{id}")
-    backend = Backends.get_backend_by_user_access(socket.assigns.user, id)
+    backend = Backends.get_backend_by_user_access(TeamContext.effective_user(socket.assigns), id)
 
     if backend == nil do
       {:noreply, put_flash(socket, :error, "You do not have access to that backend.")}
@@ -269,13 +276,20 @@ defmodule LogflareWeb.BackendsLive do
     {:noreply, socket}
   end
 
+  def handle_event("add_alert", %{"alert" => %{"alert_id" => ""}}, socket) do
+    {:noreply, put_flash(socket, :error, "Choose an alert.")}
+  end
+
   def handle_event("add_alert", %{"alert" => %{"alert_id" => alert_id}}, socket) do
     %{assigns: %{user: user, backend: backend}} = socket
 
     if backend == nil or backend.user_id != user.id do
       {:noreply, put_flash(socket, :error, "You do not have access to this backend.")}
     else
-      case Logflare.Alerting.get_alert_query_by_user_access(user, alert_id) do
+      case Logflare.Alerting.get_alert_query_by_user_access(
+             TeamContext.effective_user(socket.assigns),
+             alert_id
+           ) do
         nil ->
           {:noreply, put_flash(socket, :error, "You do not have access to that alert.")}
 
@@ -356,17 +370,17 @@ defmodule LogflareWeb.BackendsLive do
 
   @spec do_remove_alert(Phoenix.LiveView.Socket.t(), String.t()) ::
           {:noreply, Phoenix.LiveView.Socket.t()}
-  defp do_remove_alert(%{assigns: %{user: user, backend: backend}} = socket, alert_id) do
+  defp do_remove_alert(%{assigns: %{backend: backend}} = socket, alert_id) do
     socket =
       with %AlertQuery{} = alert_query <-
-             Logflare.Alerting.get_alert_query_by_user_access(user, alert_id),
+             Enum.find(backend.alert_queries, &(to_string(&1.id) == to_string(alert_id))),
            :ok <- Backends.remove_alert_query(backend, alert_query, guard_managed: true) do
         socket
         |> refresh_backend(backend.id)
         |> put_flash(:info, "Alert successfully removed from backend")
       else
         nil ->
-          put_flash(socket, :error, "You do not have access to that alert.")
+          put_flash(socket, :error, "Alert not found on this backend")
 
         {:error, {:managed, lock}} ->
           ManagedByHelpers.put_managed_flash(socket, lock)
