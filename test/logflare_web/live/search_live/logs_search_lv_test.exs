@@ -135,6 +135,102 @@ defmodule LogflareWeb.Source.SearchLVTest do
       assert view |> element(".subhead") |> render() =~ source.name
     end
 
+    test "invited team user sees the source's saved searches", %{
+      conn: conn,
+      team1: team1,
+      user1: user1,
+      team_user1: team_user1
+    } do
+      source = insert(:source, user: user1)
+      insert(:saved_search, source: source, querystring: "team_saved_query")
+      conn = conn |> login_user(team_user1.team.user, team_user1)
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source.id}/search?t=#{team1.id}")
+
+      view
+      |> element(".subhead a", "saved")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-searches-list")
+
+      assert view |> has_element?("#logflare-modal #saved-searches-list", "team_saved_query")
+    end
+
+    test "invited team user sees nothing for a source only the team owner can access", %{
+      conn: conn,
+      team1: team1,
+      user1: user1,
+      team_user1: team_user1
+    } do
+      source = insert(:source, user: user1)
+      owner_invited_team = insert(:team)
+      insert(:team_user, team: owner_invited_team, email: user1.email)
+      owner_invited_source = insert(:source, user: owner_invited_team.user)
+      insert(:saved_search, source: owner_invited_source, querystring: "owner_invited_query")
+      conn = conn |> login_user(team_user1.team.user, team_user1)
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source.id}/search?t=#{team1.id}")
+
+      view
+      |> element(".subhead a", "saved")
+      |> render_click(%{"source-id" => to_string(owner_invited_source.id)})
+
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-searches-empty")
+
+      refute render(view) =~ "owner_invited_query"
+    end
+
+    test "invited team user can delete the source's saved searches", %{
+      conn: conn,
+      team1: team1,
+      user1: user1,
+      team_user1: team_user1
+    } do
+      source = insert(:source, user: user1)
+      saved_search = insert(:saved_search, source: source, querystring: "team_saved_query")
+      conn = conn |> login_user(team_user1.team.user, team_user1)
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source.id}/search?t=#{team1.id}")
+
+      view
+      |> element(".subhead a", "saved")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-searches-list")
+
+      view
+      |> with_target("#saved-searches-modal")
+      |> render_click("delete_saved_search", %{"id" => saved_search.id})
+
+      refute Logflare.Repo.reload(saved_search).saved_by_user
+      refute view |> has_element?("#logflare-modal #saved-searches-list", "team_saved_query")
+    end
+
+    test "invited team user cannot delete a saved search only the team owner can access", %{
+      conn: conn,
+      team1: team1,
+      user1: user1,
+      team_user1: team_user1
+    } do
+      source = insert(:source, user: user1)
+      owner_invited_team = insert(:team)
+      insert(:team_user, team: owner_invited_team, email: user1.email)
+      owner_invited_source = insert(:source, user: owner_invited_team.user)
+      saved_search = insert(:saved_search, source: owner_invited_source)
+      conn = conn |> login_user(team_user1.team.user, team_user1)
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source.id}/search?t=#{team1.id}")
+
+      view
+      |> element(".subhead a", "saved")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-searches-empty")
+
+      view
+      |> with_target("#saved-searches-modal")
+      |> render_click("delete_saved_search", %{"id" => saved_search.id})
+
+      assert Logflare.Repo.reload(saved_search).saved_by_user
+      assert render(view) =~ "You don&#39;t have permission to delete this saved search"
+    end
+
     test "switches team automatically if viewing", %{
       conn: conn,
       team1: team1,
@@ -507,6 +603,24 @@ defmodule LogflareWeb.Source.SearchLVTest do
         |> String.trim()
 
       assert html =~ formatted_sql
+    end
+
+    test "subheader - saved searches for an admin viewing another user's source", %{
+      source: source
+    } do
+      insert(:saved_search, source: source, querystring: "source_owner_saved_query")
+      admin = insert(:user, admin: true)
+      conn = build_conn() |> login_user(admin)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
+
+      view
+      |> element(".subhead a", "saved")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-searches-list")
+
+      assert view
+             |> has_element?("#logflare-modal #saved-searches-list", "source_owner_saved_query")
     end
 
     test "subheader - saved searches", %{conn: conn, source: source} do
