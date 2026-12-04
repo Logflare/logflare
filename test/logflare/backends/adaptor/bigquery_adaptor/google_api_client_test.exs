@@ -7,7 +7,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClientTest do
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest.ArrowData
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse
-  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse.AppendResult
   alias Google.Cloud.Bigquery.Storage.V1.BigQueryWrite
   alias Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient
   alias Logflare.Networking.GrpcPool
@@ -37,70 +36,48 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClientTest do
     :ok
   end
 
-  describe "append_connection_test_row/3" do
-    test "sends a single request and accepts a clean append acknowledgement" do
-      expect(GRPC.Stub, :send_request, fn stream, request ->
+  describe "append_rows_no_retry/3" do
+    test "sends the Arrow batches on one stream and returns the response enumerable" do
+      expect(BigQueryWrite.Stub, :append_rows, fn _ -> %GRPC.Client.Stream{} end)
+
+      expect(GRPC.Stub, :send_request, 2, fn stream, request ->
         assert %AppendRowsRequest{
                  write_stream:
                    "projects/my-project/datasets/my-dataset/tables/my-table/streams/_default",
-                 rows: {:arrow_rows, %ArrowData{}}
+                 rows: {:arrow_rows, %ArrowData{}},
+                 default_missing_value_interpretation: :NULL_VALUE
                } = request
 
         stream
       end)
 
-      expect(GRPC.Stub, :recv, fn _ ->
-        {:ok, [{:ok, %AppendRowsResponse{response: {:append_result, %AppendResult{}}}}]}
-      end)
+      responses = Stream.map([{:ok, %AppendRowsResponse{}}], &Function.identity/1)
+      expect(GRPC.Stub, :recv, fn _ -> {:ok, responses} end)
 
-      assert :ok = call_append_connection_test_row([%ArrowData{}])
+      result =
+        GoogleApiClient.append_rows_no_retry(
+          {:arrow, [%ArrowData{}, %ArrowData{}]},
+          [project_id: "my-project", dataset_id: "my-dataset"],
+          "my-table"
+        )
+
+      assert {:ok, ^responses} = result
       refute_received {:sleep, _}
     end
 
-    test "returns classified errors for failed or ambiguous acknowledgements" do
-      accepted = {:ok, %AppendRowsResponse{response: {:append_result, %AppendResult{}}}}
-      row_rejected = {:ok, %AppendRowsResponse{row_errors: [%{message: "bad row"}]}}
-      request_rejected = {:ok, %AppendRowsResponse{response: {:error, %Google.Rpc.Status{}}}}
+    test "returns transport errors without retrying" do
+      error = {:error, %GRPC.RPCError{status: :unavailable, message: "service unavailable"}}
+      expect(GRPC.Stub, :recv, fn _ -> error end)
 
-      for {result, reason} <- [
-            {{:ok, []}, :missing_acknowledgement},
-            {{:ok, [{:ok, %AppendRowsResponse{}}]}, :unexpected_append_response},
-            {{:ok, [accepted, accepted]}, :unexpected_append_response},
-            {{:ok, [row_rejected]}, :insert_error},
-            {{:ok, [request_rejected]}, :insert_error},
-            {{:ok, [{:error, "provider error"}]}, :connection_error},
-            {{:error, "transport error"}, :connection_error}
-          ] do
-        expect(GRPC.Stub, :recv, fn _ -> result end)
-        assert {:error, ^reason} = call_append_connection_test_row([%ArrowData{}])
-      end
+      result =
+        GoogleApiClient.append_rows_no_retry(
+          {:arrow, [%ArrowData{}]},
+          [project_id: "my-project", dataset_id: "my-dataset"],
+          "my-table"
+        )
 
+      assert ^error = result
       refute_received {:sleep, _}
-    end
-
-    test "times out a stalled receive and terminates its linked response process" do
-      test_pid = self()
-
-      expect(GRPC.Stub, :recv, fn _ ->
-        {:ok, response_pid} = Task.start_link(fn -> Process.sleep(:infinity) end)
-        send(test_pid, {:response_pid, response_pid})
-        Process.sleep(:infinity)
-      end)
-
-      assert {:error, :connection_error} = call_append_connection_test_row([%ArrowData{}])
-      assert_received {:response_pid, response_pid}
-      monitor = Process.monitor(response_pid)
-      assert_receive {:DOWN, ^monitor, :process, ^response_pid, _reason}, 1_000
-      refute_received {:sleep, _}
-    end
-
-    test "rejects missing or excess Arrow batches before opening a stream" do
-      reject(BigQueryWrite.Stub, :append_rows, 1)
-
-      assert {:error, :invalid_test_rows} = call_append_connection_test_row([])
-
-      assert {:error, :invalid_test_rows} =
-               call_append_connection_test_row([%ArrowData{}, %ArrowData{}])
     end
   end
 
@@ -241,11 +218,5 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClientTest do
     assert_received {:sleep, 1600}
     assert_received {:sleep, 2000}
     refute_received {:sleep, _}
-  end
-
-  @spec call_append_connection_test_row([ArrowData.t()]) :: :ok | {:error, atom()}
-  defp call_append_connection_test_row(arrow_rows) do
-    context = [project_id: "my-project", dataset_id: "my-dataset"]
-    GoogleApiClient.append_connection_test_row({:arrow, arrow_rows}, context, "my-table")
   end
 end
