@@ -56,6 +56,13 @@ defmodule LogflareWeb.OpenApiTest do
     refute Map.has_key?(properties, :read_only_url)
   end
 
+  test "ClickHouse read query comments are documented as an optional boolean" do
+    schema = ClickhouseConfigSchema.schema()
+
+    assert %Schema{type: :boolean} = schema.properties.log_read_query_comments
+    refute :log_read_query_comments in schema.required
+  end
+
   test "ClickHouse async flush settings document inclusive safety bounds" do
     properties = ClickhouseConfigSchema.schema().properties
 

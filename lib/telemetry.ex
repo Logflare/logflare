@@ -41,6 +41,38 @@ defmodule Logflare.Telemetry do
   @ch_read_pool_poll_failure_event [:logflare, :clickhouse, :read_pool, :poll_failure]
   @max_phash2_range 4_294_967_296
 
+  # Read query duration, with edges at the 28 s and 65 s query-class time caps.
+  @ch_query_duration_buckets_ms [
+    100,
+    250,
+    500,
+    1_000,
+    2_500,
+    5_000,
+    10_000,
+    20_000,
+    28_000,
+    30_000,
+    65_000
+  ]
+
+  # Bytes read per query, with edges at the byte caps a query-class policy may set
+  # (1 GiB is the built-in quarantine cap).
+  @ch_query_read_bytes_buckets [
+    1_048_576,
+    4_194_304,
+    16_777_216,
+    67_108_864,
+    268_435_456,
+    1_073_741_824,
+    4_294_967_296,
+    10_737_418_240,
+    21_474_836_480,
+    53_687_091_200,
+    107_374_182_400,
+    536_870_912_000
+  ]
+
   @ch_read_pool_time_buckets_ms [
     5,
     10,
@@ -433,9 +465,54 @@ defmodule Logflare.Telemetry do
       sum("logflare.clickhouse.read_pool.failover",
         event_name: [:logflare, :clickhouse, :read_pool, :failover],
         measurement: :count,
-        tags: [:backend_id, :read_cluster],
+        tags: [:backend_id, :read_cluster, :class],
         description:
-          "Read queries that failed over to the default read cluster, tagged with the unhealthy cluster failed over from"
+          "Read queries that failed over to the default read cluster, tagged with the unhealthy cluster failed over from and the query class"
+      ),
+      distribution("logflare.clickhouse.query.duration",
+        event_name: [:logflare, :clickhouse, :query, :stop],
+        measurement: :duration,
+        unit: {:native, :millisecond},
+        tags: [:backend_id, :class, :read_cluster],
+        reporter_options: [buckets: @ch_query_duration_buckets_ms],
+        description:
+          "ClickHouse read-pool call duration by query class and read cluster; Logflare failover is a separate call, while retries inside the driver are included in the same call"
+      ),
+      counter("logflare.clickhouse.query.count",
+        event_name: [:logflare, :clickhouse, :query, :stop],
+        measurement: :count,
+        tags: [:backend_id, :class, :read_cluster, :outcome],
+        description:
+          "ClickHouse read-pool calls by query class, read cluster and client-observed outcome; a socket closure can be a connection_error even when ClickHouse logged a timeout"
+      ),
+      distribution("logflare.clickhouse.query.read_bytes",
+        event_name: [:logflare, :clickhouse, :query, :read],
+        measurement: :read_bytes,
+        tags: [:backend_id, :class, :read_cluster],
+        reporter_options: [buckets: @ch_query_read_bytes_buckets],
+        description:
+          "Bytes reported by X-ClickHouse-Summary per successful read-pool call, by query class and read cluster; streaming responses can report partial counts"
+      ),
+      sum("logflare.clickhouse.query.read_bytes.total",
+        event_name: [:logflare, :clickhouse, :query, :read],
+        measurement: :read_bytes,
+        tags: [:backend_id, :class, :read_cluster],
+        description:
+          "Sum of bytes reported by X-ClickHouse-Summary for successful reads, by query class and read cluster; streaming responses can undercount"
+      ),
+      sum("logflare.clickhouse.query.read_rows.total",
+        event_name: [:logflare, :clickhouse, :query, :read],
+        measurement: :read_rows,
+        tags: [:backend_id, :class, :read_cluster],
+        description:
+          "Sum of rows reported by X-ClickHouse-Summary for successful reads, by query class and read cluster; streaming responses can undercount"
+      ),
+      counter("logflare.clickhouse.read_cluster_override.count",
+        event_name: [:logflare, :clickhouse, :read_cluster_override],
+        measurement: :count,
+        tags: [:backend_id, :final_label, :rule_index],
+        description:
+          "Endpoint query executions that matched a read routing rule, by the rule's one-based position and the label it selected"
       ),
       sum("logflare.clickhouse.read_pool.connected.count",
         event_name: [:db_connection, :connected],

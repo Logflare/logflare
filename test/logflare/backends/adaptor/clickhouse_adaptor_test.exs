@@ -554,6 +554,13 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
   end
 
   describe "cast_and_validate_config" do
+    test "accepts a boolean opt-in for read query comments" do
+      changeset = cast_and_validate_config(log_read_query_comments: true)
+
+      assert changeset.valid?
+      assert Ecto.Changeset.get_field(changeset, :log_read_query_comments)
+    end
+
     test "casts read_only_urls map when provided" do
       urls = %{
         "dashboard_logs" => "http://logs-read.local:8123",
@@ -1348,32 +1355,223 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
     end
   end
 
+  describe "query class telemetry" do
+    setup do
+      insert(:plan, name: "Free")
+      {_source, backend} = setup_clickhouse_test()
+      start_supervised!({ClickHouseAdaptor, backend})
+      [backend: backend]
+    end
+
+    test "emits a stop and a read event tagged with the query class", %{backend: backend} do
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :read])
+
+      assert {:ok, {[%{"test" => 1}], _bytes}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
+                 read_cluster: "dashboard_logs_free"
+               )
+
+      assert_receive {:telemetry_event, [:logflare, :clickhouse, :query, :stop],
+                      %{duration: duration, count: 1}, stop_metadata}
+
+      assert is_integer(duration)
+      assert stop_metadata.backend_id == backend.id
+      assert stop_metadata.class == "dashboard_logs_free"
+      assert stop_metadata.outcome == :ok
+
+      assert_receive {:telemetry_event, [:logflare, :clickhouse, :query, :read],
+                      %{read_bytes: read_bytes, read_rows: read_rows}, read_metadata}
+
+      assert is_integer(read_bytes) and is_integer(read_rows)
+      assert read_metadata.class == "dashboard_logs_free"
+      refute Map.has_key?(read_metadata, :outcome)
+    end
+
+    test "unusable summary stats do not affect successful reads", %{backend: backend} do
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :read])
+
+      for {summary, expected_bytes} <- [
+            {nil, :not_supported},
+            {"{", :not_supported},
+            {~s({"read_bytes":"8"}), 8},
+            {~s({"read_bytes":"8","read_rows":{}}), 8},
+            {~s({"read_bytes":"8","read_rows":"1x"}), 8},
+            {~s({"read_bytes":"8","read_rows":-1}), 8},
+            {~s({"read_bytes":[],"read_rows":"1"}), :not_supported}
+          ] do
+        stub(Ch, :query, fn pool, statement, params, opts ->
+          {:ok, result} = Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+          header = "x-clickhouse-summary"
+
+          headers =
+            if is_nil(summary),
+              do: List.keydelete(result.headers, header, 0),
+              else: List.keystore(result.headers, header, 0, {header, summary})
+
+          {:ok, %{result | headers: headers}}
+        end)
+
+        assert {:ok, {[%{"test" => 1}], ^expected_bytes}} =
+                 ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 AS test")
+
+        assert_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], %{count: 1},
+                         %{outcome: :ok}}
+
+        refute_received {:telemetry_event, [:logflare, :clickhouse, :query, :read], _, _}
+      end
+    end
+
+    test "allows reads in a readonly session when query comments are not enabled", %{
+      backend: backend
+    } do
+      session_settings = [session_id: Ecto.UUID.generate(), session_timeout: 5]
+
+      readonly_with_driver_settings = """
+      SET input_format_binary_read_json_as_string = 1,
+          output_format_binary_write_json_as_string = 1,
+          readonly = 1
+      """
+
+      stub(Ch, :query, fn pool, statement, params, opts ->
+        assert {:ok, _} =
+                 Mimic.call_original(Ch, :query, [
+                   pool,
+                   readonly_with_driver_settings,
+                   [],
+                   [settings: session_settings]
+                 ])
+
+        opts = Keyword.update(opts, :settings, session_settings, &(&1 ++ session_settings))
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      end)
+
+      assert {:ok, {[%{"test" => 1}], _bytes}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 AS test")
+    end
+
+    test "sanitizes and byte-bounds the requested label in enabled query comments", %{
+      backend: backend
+    } do
+      backend = %{backend | config: Map.put(backend.config, :log_read_query_comments, true)}
+      caller = self()
+
+      stub(Ch, :query, fn pool, statement, params, opts ->
+        send(caller, {:query_comment, Jason.decode!(opts[:settings][:log_comment])})
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      end)
+
+      for {requested, sanitized} <- [
+            {"legacy-" <> <<0xE9>>, "legacy-\uFFFD"},
+            {"e" <> String.duplicate("\u0301", 64), "e" <> String.duplicate("\u0301", 31)}
+          ] do
+        assert {:ok, {[%{"test" => 1}], _bytes}} =
+                 ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 AS test", [],
+                   read_cluster: "api_paid",
+                   requested_read_cluster: requested
+                 )
+
+        assert_received {:query_comment, %{"class" => "api_paid", "requested" => ^sanitized}}
+      end
+    end
+
+    test "reports a ClickHouse timeout as the timeout outcome", %{backend: backend} do
+      stub(Ch, :query, fn _pool, _statement, _params, _opts ->
+        {:error, %Ch.Error{code: 159, message: "Code: 159. DB::Exception: Timeout exceeded"}}
+      end)
+
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :read])
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, %QueryError{}} =
+                 ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
+                   read_cluster: "api_paid"
+                 )
+      end)
+
+      assert_receive {:telemetry_event, [:logflare, :clickhouse, :query, :stop], _,
+                      %{outcome: :timeout, class: "api_paid"}}
+
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :query, :read], _, _}
+    end
+
+    test "folds unknown and missing labels into fixed class tags" do
+      assert ClickHouseAdaptor.query_class_tag("api_paid") == "api_paid"
+      assert ClickHouseAdaptor.query_class_tag("quarantine") == "quarantine"
+      assert ClickHouseAdaptor.query_class_tag("anything-a-caller-sends") == "other"
+      assert ClickHouseAdaptor.query_class_tag(nil) == "(unlabeled)"
+      assert ClickHouseAdaptor.query_class_tag("") == "(unlabeled)"
+    end
+  end
+
   describe "read cluster unhealthy fallback" do
     setup do
       insert(:plan, name: "Free")
       :ok
     end
 
-    test "falls back after a checkout exit without emitting query error telemetry" do
-      backend = start_read_failover_backend()
-      stub_read_cluster_checkout_exit(backend, "api")
+    test "preserves the query class and comment when a checkout exit triggers failover" do
+      backend =
+        start_read_failover_backend("http://localhost:8123", %{
+          read_only_urls: %{
+            "api_paid" => "http://localhost:8123",
+            "dashboard_logs" => "http://localhost:8123"
+          },
+          log_read_query_comments: true
+        })
+
+      stub_read_cluster_checkout_exit(backend, "api_paid")
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :query_error])
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
 
       ExUnit.CaptureLog.capture_log(fn ->
-        assert {:ok, {[%{"test" => 1}], _bytes}} =
-                 ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as test", [],
-                   read_cluster: "api"
+        assert {:ok, {[%{"comment" => comment}], _bytes}} =
+                 ClickHouseAdaptor.execute_ch_query(
+                   backend,
+                   "SELECT getSetting('log_comment') AS comment",
+                   [],
+                   read_cluster: "api_paid",
+                   requested_read_cluster: "api_free",
+                   endpoint_id: 42,
+                   read_cluster_rule: 1
                  )
+
+        assert Jason.decode!(comment) == %{
+                 "class" => "api_paid",
+                 "requested" => "api_free",
+                 "endpoint_id" => 42,
+                 "rule" => 1
+               }
       end)
 
       refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :query_error], _, _}
 
-      assert_receive {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover],
-                      %{count: 1}, metadata}
+      backend_id = backend.id
 
-      assert metadata.backend_id == backend.id
-      assert metadata.read_cluster == "api"
+      assert_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover],
+                       %{count: 1},
+                       %{backend_id: ^backend_id, read_cluster: "api_paid", class: "api_paid"}}
+
+      assert_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], %{count: 1},
+                       %{
+                         backend_id: ^backend_id,
+                         read_cluster: "api_paid",
+                         class: "api_paid",
+                         outcome: :connection_error
+                       }}
+
+      assert_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], %{count: 1},
+                       %{
+                         backend_id: ^backend_id,
+                         read_cluster: "dashboard_logs",
+                         class: "api_paid",
+                         outcome: :ok
+                       }}
+
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], _, _}
       assert ConnectionManager.pool_active?(backend, "dashboard_logs")
     end
 
@@ -1627,7 +1825,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
                )
 
       assert_receive :closed_before_query
-      metadata = %{backend_id: backend.id, read_cluster: "api"}
+      metadata = %{backend_id: backend.id, read_cluster: "api", class: "other"}
       assert_received {:telemetry_event, ^failover_event, %{count: 1}, ^metadata}
       refute_received {:telemetry_event, ^failover_event, _, _}
     end
@@ -1730,16 +1928,25 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
 
     test "does not replay a read after the HTTP response starts" do
       api_url = start_clickhouse_http_server(4, &serve_truncated_clickhouse_response/2)
-      backend = start_read_failover_backend(api_url, %{labeled_read_pool_size: 4})
+
+      backend =
+        start_read_failover_backend(api_url, %{
+          labeled_read_pool_size: 4,
+          read_only_urls: %{"api_paid" => api_url, "dashboard_logs" => "http://localhost:8123"}
+        })
+
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :failover])
       TestUtils.attach_forwarder([:logflare, :clickhouse, :read_pool, :query_error])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
 
       assert {:error,
               %QueryError{
                 kind: :connection_error,
                 raw_error: %Mint.TransportError{reason: :closed}
               }} =
-               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 42", [], read_cluster: "api")
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 42", [],
+                 read_cluster: "api_paid"
+               )
 
       assert_received {:query_post, "SELECT 42"}
       refute_received {:query_post, _}
@@ -1747,7 +1954,19 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       refute_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :failover], _, _}
 
       assert_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :query_error],
-                       %{count: 1}, %{read_cluster: "api", error_kind: :connection_error}}
+                       %{count: 1}, %{read_cluster: "api_paid", error_kind: :connection_error}}
+
+      backend_id = backend.id
+
+      assert_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], %{count: 1},
+                       %{
+                         backend_id: ^backend_id,
+                         read_cluster: "api_paid",
+                         class: "api_paid",
+                         outcome: :connection_error
+                       }}
+
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], _, _}
     end
   end
 

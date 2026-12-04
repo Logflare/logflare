@@ -331,6 +331,70 @@ defmodule Logflare.EndpointsTest do
     assert {:ok, %{rows: [_ | _]}} = Endpoints.run_query(endpoint)
   end
 
+  test "records the query class and routing in ClickHouse log_comment when enabled" do
+    owner = insert(:user)
+
+    {_source, backend} =
+      setup_clickhouse_test(
+        user: owner,
+        config: %{
+          log_read_query_comments: true,
+          read_cluster_overrides: [
+            %{"match" => %{"label" => "api_free"}, "read_cluster" => "quarantine"}
+          ]
+        }
+      )
+
+    start_supervised!({ClickHouseAdaptor, backend})
+
+    endpoint =
+      insert(:endpoint,
+        user: owner,
+        backend: backend,
+        language: :ch_sql,
+        query: "SELECT 1 AS n"
+      )
+
+    for requested <- ["api_paid", "api_free"] do
+      assert {:ok, %{rows: [%{"n" => 1}]}} =
+               Endpoints.run_query(endpoint, %{}, read_cluster: requested)
+    end
+
+    expected_comments = [
+      %{
+        "class" => "api_paid",
+        "requested" => "api_paid",
+        "endpoint_id" => endpoint.id,
+        "rule" => nil
+      },
+      %{
+        "class" => "quarantine",
+        "requested" => "api_free",
+        "endpoint_id" => endpoint.id,
+        "rule" => 1
+      }
+    ]
+
+    TestUtils.retry_assert([sleep: 100], fn ->
+      assert {:ok, _} = ClickHouseAdaptor.execute_ch_query(backend, "SYSTEM FLUSH LOGS")
+
+      assert {:ok, {rows, _bytes}} =
+               ClickHouseAdaptor.execute_ch_query(
+                 backend,
+                 "SELECT DISTINCT log_comment FROM system.query_log " <>
+                   "WHERE type = 'QueryFinish' AND JSONExtractInt(log_comment, 'endpoint_id') = #{endpoint.id} " <>
+                   "AND query LIKE 'SELECT 1 AS n%'"
+               )
+
+      comments =
+        rows
+        |> Enum.map(fn %{"log_comment" => comment} -> Jason.decode!(comment) end)
+        |> Enum.sort_by(& &1["class"])
+
+      assert comments == expected_comments
+    end)
+  end
+
   test "enforced read limits are observed by ClickHouse execution" do
     owner = insert(:user)
     admin = insert(:user, admin: true)
