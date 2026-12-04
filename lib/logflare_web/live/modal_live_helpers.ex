@@ -29,7 +29,7 @@ defmodule LogflareWeb.ModalLiveHelpers do
         %{"type" => type, "module-or-template" => name, "id" => id, "title" => title} = params
       )
       when is_non_empty_binary(id) and is_non_empty_binary(title) do
-    with {:ok, module_or_template, view} <- fetch_modal_body(type, name, params["view"]) do
+    with {:ok, module_or_template, view} <- fetch_modal_body(type, name, params["view"], id) do
       {:ok,
        %{
          body: %{
@@ -87,8 +87,9 @@ defmodule LogflareWeb.ModalLiveHelpers do
   @doc """
   Creates a link to show a modal when clicked.
 
-  Only components and templates on the modal allowlist open: `show_live_modal` ignores any other,
-  so rendering a link to one raises.
+  Only components and templates on the modal allowlist open, each with the modal IDs listed for it:
+  `show_live_modal` ignores any other request, so rendering a link to one raises. Add a new modal and
+  its modal IDs to `modals/0`.
 
   ## Customize click behaviour
   You can optionally assign a custom JS command to `click` which will be executed before showing the modal.
@@ -119,8 +120,10 @@ defmodule LogflareWeb.ModalLiveHelpers do
         true -> raise "Must provide one of :component or :template"
       end
 
-    if not known_modal?(type, module_or_template, assigns.view) do
-      raise ArgumentError, "#{inspect(module_or_template)} is not on the modal allowlist"
+    if assigns.modal_id not in Map.get(modals(), {module_or_template, assigns.view}, []) do
+      raise ArgumentError,
+            "#{inspect(type)} #{inspect(module_or_template)} with view #{inspect(assigns.view)} " <>
+              "and modal ID #{inspect(assigns.modal_id)} is not on the modal allowlist"
     end
 
     click =
@@ -142,45 +145,42 @@ defmodule LogflareWeb.ModalLiveHelpers do
     """
   end
 
-  @spec fetch_modal_body(term(), term(), term()) ::
+  @spec fetch_modal_body(term(), term(), term(), String.t()) ::
           {:ok, module() | String.t(), module() | nil} | :error
-  defp fetch_modal_body("component", name, _view) do
-    case Enum.find(modal_components(), &(Atom.to_string(&1) == name)) do
-      nil -> :error
-      component -> {:ok, component, nil}
-    end
-  end
-
-  defp fetch_modal_body("template", name, view) do
-    case Enum.find(modal_templates(), fn {template, template_view} ->
-           template == name and Atom.to_string(template_view) == view
+  defp fetch_modal_body(type, name, view, id) do
+    case Enum.find(modals(), fn {modal, ids} ->
+           request_fields(modal) == {type, name, view} and id in ids
          end) do
       nil -> :error
-      {template, template_view} -> {:ok, template, template_view}
+      {{module_or_template, modal_view}, _ids} -> {:ok, module_or_template, modal_view}
     end
   end
 
-  defp fetch_modal_body(_type, _name, _view), do: :error
+  @spec request_fields({module() | String.t(), module() | nil}) ::
+          {String.t(), String.t(), String.t() | nil}
+  defp request_fields({component, nil}) when is_atom(component) do
+    {"component", Atom.to_string(component), nil}
+  end
 
-  @spec known_modal?(:component | :template, module() | String.t(), module() | nil) :: boolean()
-  defp known_modal?(:component, component, _view), do: component in modal_components()
-  defp known_modal?(:template, template, view), do: {template, view} in modal_templates()
+  defp request_fields({template, view}), do: {"template", template, Atom.to_string(view)}
 
   @spec binary_or_nil(term()) :: String.t() | nil
   defp binary_or_nil(value) when is_binary(value), do: value
   defp binary_or_nil(_value), do: nil
 
-  @spec modal_components() :: [module()]
-  defp modal_components do
-    [
-      LogflareWeb.Search.LogEventViewerComponent,
-      LogflareWeb.Search.QueryDebugComponent,
-      LogflareWeb.SearchLive.EventContextComponent,
-      LogflareWeb.SearchLive.SavedSearchesModalComponent,
-      LogflareWeb.SourceBqSchemaComponent
-    ]
+  @spec modals() :: %{{module() | String.t(), module() | nil} => [String.t()]}
+  defp modals do
+    %{
+      {LogflareWeb.Search.LogEventViewerComponent, nil} => ["log_event_viewer"],
+      {LogflareWeb.Search.QueryDebugComponent, nil} => [
+        "modal_debug_error_link",
+        "modal_debug_log_events_link",
+        "modal_debug_log_aggregates_link"
+      ],
+      {LogflareWeb.SearchLive.EventContextComponent, nil} => ["log_event_context_viewer"],
+      {LogflareWeb.SearchLive.SavedSearchesModalComponent, nil} => ["saved_searches_link"],
+      {LogflareWeb.SourceBqSchemaComponent, nil} => ["bq_schema_link"],
+      {"lql_help.html", LogflareWeb.SharedView} => ["lql_help_link"]
+    }
   end
-
-  @spec modal_templates() :: [{String.t(), module()}]
-  defp modal_templates, do: [{"lql_help.html", LogflareWeb.SharedView}]
 end

@@ -18,7 +18,7 @@ defmodule LogflareWeb.ModalLiveHelpersTest do
     test "live_modal_show_link" do
       assigns = %{
         component: LogflareWeb.SearchLive.EventContextComponent,
-        modal_id: "1",
+        modal_id: "log_event_context_viewer",
         title: "Test"
       }
 
@@ -130,6 +130,23 @@ defmodule LogflareWeb.ModalLiveHelpersTest do
       refute has_element?(view, ".modal-title")
     end
 
+    test "ignores a known component sent with an id it does not use", %{view: view} do
+      params =
+        "component"
+        |> modal_params("Elixir.LogflareWeb.SourceBqSchemaComponent")
+        |> Map.put("id", "saved_searches_link")
+
+      render_hook(view, "show_live_modal", params)
+
+      refute has_element?(view, ".modal-title")
+    end
+
+    test "ignores a known template sent with another modal's id", %{view: view} do
+      render_hook(view, "show_live_modal", Map.put(lql_help_params(), "id", "bq_schema_link"))
+
+      refute has_element?(view, ".modal-title")
+    end
+
     test "ignores a title that is not a string", %{view: view} do
       render_hook(view, "show_live_modal", Map.put(lql_help_params(), "title", %{"a" => 1}))
 
@@ -172,15 +189,29 @@ defmodule LogflareWeb.ModalLiveHelpersTest do
       end
     end
 
+    test "raises for a known component with an id it does not use" do
+      assigns = %{
+        component: LogflareWeb.SourceBqSchemaComponent,
+        modal_id: "other",
+        title: "Schema"
+      }
+
+      assert_raise ArgumentError, ~r/"other"/, fn ->
+        rendered_to_string(~H"""
+        <ModalLiveHelpers.modal_link {assigns}>schema</ModalLiveHelpers.modal_link>
+        """)
+      end
+    end
+
     test "raises for a known template paired with another view" do
       assigns = %{
         template: "lql_help.html",
         view: LogflareWeb.SourceView,
-        modal_id: "lql",
+        modal_id: "lql_help_link",
         title: "LQL"
       }
 
-      assert_raise ArgumentError, fn ->
+      assert_raise ArgumentError, ~r/LogflareWeb.SourceView/, fn ->
         rendered_to_string(~H"""
         <ModalLiveHelpers.modal_link {assigns}>lql</ModalLiveHelpers.modal_link>
         """)
@@ -198,7 +229,7 @@ defmodule LogflareWeb.ModalLiveHelpersTest do
     %{
       "type" => type,
       "module-or-template" => module_or_template,
-      "id" => "modal",
+      "id" => "lql_help_link",
       "title" => "Modal"
     }
   end

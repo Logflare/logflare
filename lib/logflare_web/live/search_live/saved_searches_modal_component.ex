@@ -155,7 +155,8 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
           SavedSearches.Cache.list_saved_searches_by_source(source_id)
 
         {:ok, %{saved_searches: saved_searches}}
-      end
+      end,
+      reset: true
     )
   end
 end
