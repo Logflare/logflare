@@ -731,6 +731,27 @@ defmodule LogflareWeb.Source.SearchLVTest do
       refute has_element?(view, ".modal-title")
     end
 
+    test "ignores an event context request with a timestamp past the end of the supported range",
+         %{conn: conn, source: source} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
+      %{executor_pid: search_executor_pid} = get_view_assigns(view)
+      allow_sandbox(search_executor_pid)
+
+      timestamp = DateTime.to_unix(~U[9999-12-31 00:00:00.000000Z], :microsecond)
+
+      render_hook(view, "show_live_modal", %{
+        "type" => "component",
+        "module-or-template" => "Elixir.LogflareWeb.SearchLive.EventContextComponent",
+        "id" => "log_event_context_viewer",
+        "title" => "View Event Context",
+        "log-event-id" => Ecto.UUID.generate(),
+        "log-event-timestamp" => to_string(timestamp)
+      })
+
+      assert has_element?(view, ".subhead")
+      refute has_element?(view, ".modal-title")
+    end
+
     test "load page", %{conn: conn, source: source} do
       {:ok, view, html} = live_with_redirect(conn, Routes.live_path(conn, SearchLV, source.id))
       %{executor_pid: search_executor_pid} = get_view_assigns(view)

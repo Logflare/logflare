@@ -5,6 +5,7 @@ defmodule LogflareWeb.DashboardLiveTest do
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Repo
   alias Logflare.SavedSearch
+  alias Logflare.SavedSearches
   alias Logflare.Sources.UserMetricsPoller
 
   setup %{conn: conn} do
@@ -202,6 +203,39 @@ defmodule LogflareWeb.DashboardLiveTest do
 
       assert view |> has_element?("#dashboard-container")
       refute view |> has_element?(".modal-title")
+    end
+
+    test "a late load for the previous source does not replace a cleared selection", %{
+      conn: conn,
+      source: source
+    } do
+      insert(:saved_search, source: source, querystring: "previous-source-search")
+      other_account_source = insert(:source, user: insert(:user))
+      test_pid = self()
+
+      stub(SavedSearches.Cache, :list_saved_searches_by_source, fn source_id ->
+        send(test_pid, {:listing_saved_searches, self()})
+
+        receive do
+          :continue -> SavedSearches.list_saved_searches_by_source(source_id)
+        end
+      end)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+      link = element(view, "#source-#{source.token} a[phx-click='show_live_modal']")
+
+      render_click(link)
+      assert_receive {:listing_saved_searches, first_load}, 1_000
+
+      render_click(link, %{"source-id" => to_string(other_account_source.id)})
+      Logflare.TestUtils.wait_for_render(view, "#saved-searches-empty")
+
+      first_load_ref = Process.monitor(first_load)
+      send(first_load, :continue)
+      assert_receive {:DOWN, ^first_load_ref, :process, _pid, _reason}, 1_000
+
+      assert has_element?(view, "#saved-searches-empty")
+      refute render(view) =~ "previous-source-search"
     end
 
     test "reports a saved search id that is not a stored id as not found", %{

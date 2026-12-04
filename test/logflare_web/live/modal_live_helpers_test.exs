@@ -4,6 +4,9 @@ defmodule LogflareWeb.ModalLiveHelpersTest do
   import Phoenix.Component
 
   alias LogflareWeb.ModalLiveHelpers
+  alias LogflareWeb.Search.LogEventViewerComponent
+  alias LogflareWeb.SearchLive.EventContextComponent
+  alias LogflareWeb.Source.SearchLV
   alias Phoenix.LiveView.JS
 
   @modal_opts [
@@ -17,7 +20,7 @@ defmodule LogflareWeb.ModalLiveHelpersTest do
   describe "custom click commands" do
     test "live_modal_show_link" do
       assigns = %{
-        component: LogflareWeb.SearchLive.EventContextComponent,
+        component: EventContextComponent,
         modal_id: "log_event_context_viewer",
         title: "Test"
       }
@@ -193,6 +196,20 @@ defmodule LogflareWeb.ModalLiveHelpersTest do
     end
   end
 
+  describe "fetch_modal/2 log event timestamps" do
+    test "accepts timestamps whose day either side is a valid date, and refuses the rest" do
+      first_us = DateTime.to_unix(~U[0000-01-02 00:00:00.000000Z], :microsecond)
+      last_us = DateTime.to_unix(~U[9999-12-30 23:59:59.999999Z], :microsecond)
+
+      for component <- [EventContextComponent, LogEventViewerComponent] do
+        assert {:ok, _modal} = fetch_log_event_modal(component, first_us)
+        assert {:ok, _modal} = fetch_log_event_modal(component, last_us)
+        assert :error = fetch_log_event_modal(component, first_us - 1)
+        assert :error = fetch_log_event_modal(component, last_us + 1)
+      end
+    end
+  end
+
   describe "modal_link" do
     test "raises for a component that is not on the modal allowlist" do
       assigns = %{component: LogflareWeb.AlertComponent, modal_id: "alert", title: "Alert"}
@@ -232,6 +249,26 @@ defmodule LogflareWeb.ModalLiveHelpersTest do
         """)
       end
     end
+  end
+
+  defp fetch_log_event_modal(component, timestamp_us) do
+    id =
+      case component do
+        EventContextComponent -> "log_event_context_viewer"
+        LogEventViewerComponent -> "log_event_viewer"
+      end
+
+    ModalLiveHelpers.fetch_modal(
+      %{
+        "type" => "component",
+        "module-or-template" => Atom.to_string(component),
+        "id" => id,
+        "title" => "Log Event",
+        "log-event-id" => Ecto.UUID.generate(),
+        "log-event-timestamp" => to_string(timestamp_us)
+      },
+      SearchLV
+    )
   end
 
   defp lql_help_params do

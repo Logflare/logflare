@@ -19,6 +19,8 @@ defmodule LogflareWeb.ModalLiveHelpers do
 
   @modal_live_views [SearchLV, DashboardLive, RulesLive]
   @log_event_modals [LogEventViewerComponent, EventContextComponent]
+  @first_log_event_timestamp_us DateTime.to_unix(~U[0000-01-02 00:00:00.000000Z], :microsecond)
+  @last_log_event_timestamp_us DateTime.to_unix(~U[9999-12-30 23:59:59.999999Z], :microsecond)
 
   @typep modals :: %{{module() | String.t(), module() | nil} => [String.t()]}
 
@@ -190,11 +192,13 @@ defmodule LogflareWeb.ModalLiveHelpers do
   @spec validate_params(module() | String.t(), map()) :: :ok | :error
   defp validate_params(component, %{"log-event-id" => id, "log-event-timestamp" => timestamp})
        when component in @log_event_modals and is_non_empty_binary(id) do
-    with {:ok, microseconds} <- parse_integer(timestamp),
-         {:ok, _datetime} <- DateTime.from_unix(microseconds, :microsecond) do
-      :ok
-    else
-      _invalid -> :error
+    case parse_integer(timestamp) do
+      {:ok, microseconds}
+      when microseconds in @first_log_event_timestamp_us..@last_log_event_timestamp_us ->
+        :ok
+
+      _invalid ->
+        :error
     end
   end
 

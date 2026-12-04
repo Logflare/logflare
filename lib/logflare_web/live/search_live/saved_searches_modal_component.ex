@@ -158,20 +158,20 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
 
   @spec assign_saved_searches(Phoenix.LiveView.Socket.t(), boolean()) ::
           Phoenix.LiveView.Socket.t()
-  defp assign_saved_searches(%{assigns: %{source_id: nil}} = socket, _source_changed?) do
-    assign(socket, :saved_searches, AsyncResult.ok([]))
-  end
-
   defp assign_saved_searches(socket, source_changed?) do
     source_id = socket.assigns.source_id
 
     assign_async(
       socket,
       :saved_searches,
-      fn ->
-        {:ok, %{saved_searches: SavedSearches.Cache.list_saved_searches_by_source(source_id)}}
-      end,
+      fn -> {:ok, %{saved_searches: cached_saved_searches(source_id)}} end,
       reset: source_changed?
     )
   end
+
+  @spec cached_saved_searches(integer() | nil) :: [SavedSearch.t()]
+  defp cached_saved_searches(nil), do: []
+
+  defp cached_saved_searches(source_id),
+    do: SavedSearches.Cache.list_saved_searches_by_source(source_id)
 end
