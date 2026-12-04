@@ -111,6 +111,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @typep read_result ::
            {:ok, {[map()], non_neg_integer() | :not_supported}} | {:error, QueryError.t()}
   @typep read_attempt :: read_result() | {:pre_send_error, QueryError.t()}
+  @typep query_context :: %{class: String.t(), log_comment: String.t() | nil}
+  @typep query_read_count :: non_neg_integer() | :not_supported
 
   @spec async_insert_flush_bounds() :: %{
           async_insert_busy_timeout_max_ms: %{min: pos_integer(), max: pos_integer()},
@@ -1763,8 +1765,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     Enum.find_value(headers, fn {k, v} -> if k == name, do: v end)
   end
 
-  @typep query_context :: %{class: String.t(), log_comment: String.t() | nil}
-
   @doc """
   Returns the query class tag for metrics: a known query class, `"other"` for any other
   label, or `"(unlabeled)"` when no label was requested. Unknown labels are folded into
@@ -1781,16 +1781,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   defp query_context(%Backend{config: config}, opts) do
     class = query_class_tag(Keyword.get(opts, :read_cluster))
 
-    log_comment =
-      if Map.get(config, :log_read_query_comments) == true do
-        query_log_comment(class, opts)
-      end
-
-    %{class: class, log_comment: log_comment}
+    %{class: class, log_comment: query_log_comment(config, class, opts)}
   end
 
-  @spec query_log_comment(String.t(), keyword()) :: String.t()
-  defp query_log_comment(class, opts) do
+  @spec query_log_comment(map(), String.t(), keyword()) :: String.t() | nil
+  defp query_log_comment(%{log_read_query_comments: true}, class, opts) do
     requested = Keyword.get_lazy(opts, :requested_read_cluster, fn -> opts[:read_cluster] end)
 
     Jason.encode!(%{
@@ -1800,6 +1795,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       "rule" => Keyword.get(opts, :read_cluster_rule)
     })
   end
+
+  defp query_log_comment(_config, _class, _opts), do: nil
 
   @spec sanitize_log_comment_label(term()) :: String.t() | nil
   defp sanitize_log_comment_label(label) when is_binary(label) do
@@ -1815,8 +1812,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   defp put_query_log_comment(opts, comment),
     do: Keyword.put(opts, :settings, log_comment: comment)
-
-  @typep query_read_count :: non_neg_integer() | :not_supported
 
   @spec emit_query_read_telemetry(query_read_count(), query_read_count(), map()) :: :ok
   defp emit_query_read_telemetry(read_bytes, read_rows, metadata)
