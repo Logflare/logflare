@@ -9,9 +9,7 @@ defmodule LogflareWeb.BackendsLive do
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
-  alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
-  alias Logflare.Backends.Adaptor.ElasticAdaptor
   alias Logflare.Backends.Adaptor.HttpBased.Headers
   alias Logflare.Backends.Adaptor.WebhookAdaptor
   alias Logflare.Backends.Backend
@@ -23,6 +21,7 @@ defmodule LogflareWeb.BackendsLive do
   alias Logflare.Teams.TeamContext
   alias LogflareWeb.Backends.ReadClusterUrlsComponent
   alias LogflareWeb.ManagedByHelpers
+  alias Logflare.Backends.Adaptor.ElasticAdaptor
 
   require Logger
 
@@ -204,7 +203,11 @@ defmodule LogflareWeb.BackendsLive do
      assign_async(
        socket,
        :connection_status,
-       fn -> connection_test_status(backend) end,
+       fn ->
+         with :ok <- Backends.test_connection(backend) do
+           {:ok, %{connection_status: :ok}}
+         end
+       end,
        reset: true
      )}
   end
@@ -303,19 +306,6 @@ defmodule LogflareWeb.BackendsLive do
       {:noreply, put_flash(socket, :error, "You do not have access to this backend.")}
     else
       do_remove_alert(socket, alert_id)
-    end
-  end
-
-  @spec connection_test_status(Backend.t()) :: {:ok, map()} | {:error, term()}
-  defp connection_test_status(%Backend{type: :bigquery} = backend) do
-    with {:ok, target} <- BigQueryAdaptor.test_connection_with_details(backend) do
-      {:ok, %{connection_status: target}}
-    end
-  end
-
-  defp connection_test_status(backend) do
-    with :ok <- Backends.test_connection(backend) do
-      {:ok, %{connection_status: :ok}}
     end
   end
 

@@ -1,6 +1,9 @@
 defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient do
   @moduledoc false
 
+  require Logger
+  require OpenTelemetry.Tracer
+
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest.ArrowData
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse
@@ -8,9 +11,9 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient do
   alias Google.Cloud.Bigquery.Storage.V1.BigQueryWrite
   alias Logflare.Backends.Adaptor.BigQueryAdaptor.ArrowIPC
   alias Logflare.Networking.GrpcPool
+  alias Logflare.Utils.Tasks
 
-  require Logger
-  require OpenTelemetry.Tracer
+  @connection_test_timeout :timer.seconds(10)
 
   @spec connetion_pool_name :: module()
   def connetion_pool_name, do: GrpcPool
@@ -48,20 +51,81 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient do
   end
 
   def append_rows({:arrow, arrow_rows}, context, table) do
+    arrow_rows
+    |> append_requests(context, table)
+    |> try_call()
+  end
+
+  @spec append_connection_test_row({:arrow, [ArrowData.t()]}, keyword() | map(), String.t()) ::
+          :ok | {:error, atom()}
+  def append_connection_test_row({:arrow, [_row] = arrow_rows}, context, table) do
+    requests = append_requests(arrow_rows, context, table)
+
+    case Tasks.run_within(
+           fn -> receive_connection_test_acknowledgement(requests) end,
+           @connection_test_timeout
+         ) do
+      {:ok, result} -> result
+      _ -> {:error, :connection_error}
+    end
+  end
+
+  def append_connection_test_row({:arrow, _arrow_rows}, _context, _table),
+    do: {:error, :invalid_test_rows}
+
+  @spec receive_connection_test_acknowledgement([AppendRowsRequest.t()]) ::
+          :ok | {:error, atom()}
+  defp receive_connection_test_acknowledgement(requests) do
+    with {:ok, channel} <- GrpcPool.get_channel(connetion_pool_name()),
+         {:ok, stream} <- send_requests(requests, channel),
+         {:ok, responses} <- GRPC.Stub.recv(stream) do
+      acknowledgement =
+        Enum.reduce(responses, :missing_acknowledgement, fn
+          response, :missing_acknowledgement -> {:response, response}
+          _response, _acc -> :unexpected_append_response
+        end)
+
+      case acknowledgement do
+        {:response,
+         {:ok,
+          %AppendRowsResponse{
+            response: {:append_result, %AppendRowsResponse.AppendResult{}},
+            row_errors: []
+          }}} ->
+          :ok
+
+        {:response, {:ok, %AppendRowsResponse{row_errors: [_error | _rest]}}} ->
+          {:error, :insert_error}
+
+        {:response, {:ok, %AppendRowsResponse{response: {:error, _status}}}} ->
+          {:error, :insert_error}
+
+        {:response, {:error, _reason}} ->
+          {:error, :connection_error}
+
+        :missing_acknowledgement ->
+          {:error, :missing_acknowledgement}
+
+        _ ->
+          {:error, :unexpected_append_response}
+      end
+    else
+      {:error, _reason} -> {:error, :connection_error}
+    end
+  end
+
+  @spec append_requests([ArrowData.t()], keyword() | map(), String.t()) :: [AppendRowsRequest.t()]
+  defp append_requests(arrow_rows, context, table) do
     project = context[:project_id]
     dataset = context[:dataset_id]
 
-    requests =
-      Enum.map(arrow_rows, fn rows_batch ->
-        %AppendRowsRequest{
-          write_stream:
-            "projects/#{project}/datasets/#{dataset}/tables/#{table}/streams/_default",
-          rows: {:arrow_rows, rows_batch},
-          default_missing_value_interpretation: :NULL_VALUE
-        }
-      end)
-
-    try_call(requests)
+    Enum.map(arrow_rows, fn rows_batch ->
+      %AppendRowsRequest{
+        write_stream: "projects/#{project}/datasets/#{dataset}/tables/#{table}/streams/_default",
+        rows: {:arrow_rows, rows_batch},
+        default_missing_value_interpretation: :NULL_VALUE
+      }
+    end)
   end
 
   defp try_call(requests, retry_attempt \\ 0) do
