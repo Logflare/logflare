@@ -46,6 +46,14 @@ defmodule Logflare.Cluster.Utils do
     :erpc.multicast(node_list_all(), mod, func, args)
   end
 
+  @doc """
+  Same as `rpc_multicast/3`, but skips the local node.
+  """
+  @spec rpc_multicast_peers(module(), atom(), [term()]) :: :ok
+  def rpc_multicast_peers(mod, func, args) do
+    :erpc.multicast(Node.list(), mod, func, args)
+  end
+
   @spec rpc_call(node(), function(), non_neg_integer()) :: term()
   def rpc_call(node, func, timeout \\ 5_000) do
     :erpc.call(node, func, timeout)

@@ -2,7 +2,6 @@ defmodule Logflare.Backends.QueryClassSettingsTest do
   use Logflare.DataCase
 
   alias Logflare.Backends
-  alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassSettings
   alias Logflare.Backends.Backend
   alias Logflare.Cluster.Utils, as: ClusterUtils
@@ -84,9 +83,7 @@ defmodule Logflare.Backends.QueryClassSettingsTest do
     assert cached.config.query_class_settings == @policy
   end
 
-  test "policy saves skip source preloads and adaptor config notifications", context do
-    reject(&Adaptor.on_backend_config_changed/1)
-
+  test "policy saves skip source preloads", context do
     assert {:ok, updated} =
              Backends.configure_query_class_settings(context.owner, context.backend, @policy)
 

@@ -9,9 +9,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
   "least-connections" load balancers can redistribute them across replicas as
   the ClickHouse service scales. See `recycle_pool/1`.
 
-  Pools capture backend configuration when they start. When the options change,
-  `refresh_pool/2` routes new queries to a new pool and drains the old one: it
-  finishes the queries it already has, within a time budget, and then stops.
+  Pools capture backend configuration when they start. When the saved backend's
+  options change, `refresh_pool/2` routes new queries to a new pool and drains the old
+  one: it stops once all its connections are ready and idle with no queued callers, or
+  is killed when the drain budget runs out, failing the queries still running on it. A
+  connection still connecting or reconnecting counts as busy, so an otherwise idle pool
+  can stay open for the full drain budget.
 
   Pools are isolated from each other: a draining pool that fails or hangs affects
   neither new queries nor the active pool.
@@ -64,7 +67,15 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
     field :next_recycle_at, integer() | nil, default: nil
     field :pool_opts_hash, binary() | nil, default: nil
     field :draining, %{optional(pid()) => pid()}, default: %{}
+    field :refresh, refresh() | nil, default: nil
   end
+
+  @typep refresh :: %{
+           task: Task.t(),
+           pool_pid: pid(),
+           waiters: [GenServer.from()],
+           outdated?: boolean()
+         }
 
   @doc """
   Starts a ClickHouse connection manager process for query operations.
@@ -196,32 +207,26 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
   end
 
   @doc """
-  Drains the backend's active pool for `label` when `backend` yields different
-  connection options than it was started with.
+  Replaces the backend's running pool for `label`, and drains the old one, when the
+  backend saved in the primary database yields different connection options. A deleted
+  backend's pool is drained without a replacement; a failed read keeps the pool.
 
-  The next query starts a new pool with the new options. The drained pool stops once
-  all its connections are ready and idle with no queued callers, or is killed when the
-  drain budget runs out, whichever comes first. Queries still running at that point
-  fail. A connection still connecting or reconnecting counts as busy, so an otherwise
-  idle pool can stay open for the full drain budget.
+  Returns once the pool reflects a read started after the call, so overlapping refreshes
+  can't roll it back. Queries keep using the current pool meanwhile, and a caller that
+  times out doesn't cancel the refresh. Without a running pool, returns at once.
   """
   @spec refresh_pool(Backend.t(), String.t() | nil) :: :ok
   def refresh_pool(%Backend{} = backend, label \\ nil) do
     backend
     |> connection_manager_via(label)
-    |> refresh_manager_pool(backend)
+    |> refresh_manager_pool()
   end
 
   @doc """
   Same as `refresh_pool/2`, for the connection manager running as `manager`.
-
-  A `nil` backend, such as one deleted since, always drains the pool. A backend
-  without a loaded `config` raises `FunctionClauseError`.
   """
-  @spec refresh_manager_pool(GenServer.server(), Backend.t() | nil) :: :ok
-  def refresh_manager_pool(manager, backend) when is_nil(backend) or is_map(backend.config) do
-    GenServer.call(manager, {:refresh_pool, backend})
-  end
+  @spec refresh_manager_pool(GenServer.server()) :: :ok
+  def refresh_manager_pool(manager), do: GenServer.call(manager, :refresh_pool)
 
   @doc """
   Gets the last activity timestamp for the connection manager.
@@ -353,21 +358,16 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
   end
 
   @impl true
-  def handle_call({:refresh_pool, backend}, _from, %__MODULE__{pool_pid: pool_pid} = state)
+  def handle_call(:refresh_pool, from, %__MODULE__{pool_pid: pool_pid} = state)
       when is_pid(pool_pid) do
-    cond do
-      not Process.alive?(pool_pid) ->
-        {:reply, :ok, clear_pool(state)}
-
-      pool_opts_current?(state, backend) ->
-        {:reply, :ok, state}
-
-      true ->
-        {:reply, :ok, drain_pool(state)}
+    if Process.alive?(pool_pid) do
+      {:noreply, request_refresh(state, from)}
+    else
+      {:reply, :ok, clear_pool(state)}
     end
   end
 
-  def handle_call({:refresh_pool, _backend}, _from, %__MODULE__{} = state) do
+  def handle_call(:refresh_pool, _from, %__MODULE__{} = state) do
     {:reply, :ok, clear_pool(state)}
   end
 
@@ -414,6 +414,20 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
   end
 
   @impl true
+  def handle_info({ref, result}, %__MODULE__{refresh: %{task: %Task{ref: ref}}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish_refresh(state, result)}
+  end
+
+  @impl true
+  def handle_info(
+        {:DOWN, ref, :process, _pid, reason},
+        %__MODULE__{refresh: %{task: %Task{ref: ref}}} = state
+      ) do
+    {:noreply, finish_refresh(state, {:error, reason})}
+  end
+
+  @impl true
   def handle_info({:EXIT, pid, reason}, %__MODULE__{pool_pid: pid} = state) when is_pid(pid) do
     Logger.warning("ClickHouse connection pool died",
       backend_id: state.backend_id,
@@ -456,9 +470,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
   end
 
   @spec start_pool(__MODULE__.t()) :: {:ok | {:error, term()}, __MODULE__.t()}
-  defp start_pool(%__MODULE__{backend_id: backend_id, label: label} = state) do
-    backend = Backends.Cache.get_backend(backend_id)
+  defp start_pool(%__MODULE__{backend_id: backend_id} = state),
+    do: start_pool(state, Backends.Cache.get_backend(backend_id))
 
+  @spec start_pool(__MODULE__.t(), Backend.t() | nil) :: {:ok | {:error, term()}, __MODULE__.t()}
+  defp start_pool(%__MODULE__{backend_id: backend_id, label: label} = state, backend) do
     with {:ok, ch_opts} <- build_ch_opts(backend, label),
          {:ok, pid} <- Ch.start_link(ch_opts) do
       Logger.info("Started ClickHouse connection pool",
@@ -490,6 +506,74 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
     end
   end
 
+  @spec request_refresh(__MODULE__.t(), GenServer.from()) :: __MODULE__.t()
+  defp request_refresh(%__MODULE__{refresh: nil} = state, from),
+    do: start_refresh_read(state, [from])
+
+  defp request_refresh(%__MODULE__{refresh: refresh} = state, from) do
+    %__MODULE__{state | refresh: %{refresh | waiters: [from | refresh.waiters], outdated?: true}}
+  end
+
+  @spec start_refresh_read(__MODULE__.t(), [GenServer.from()]) :: __MODULE__.t()
+  defp start_refresh_read(
+         %__MODULE__{backend_id: backend_id, pool_pid: pool_pid} = state,
+         waiters
+       ) do
+    task =
+      Task.Supervisor.async_nolink(
+        {:via, PartitionSupervisor, {Logflare.TaskSupervisors, self()}},
+        Backends,
+        :read_backend_from_primary,
+        [backend_id]
+      )
+
+    refresh = %{task: task, pool_pid: pool_pid, waiters: waiters, outdated?: false}
+    %__MODULE__{state | refresh: refresh}
+  end
+
+  @spec finish_refresh(__MODULE__.t(), {:ok, Backend.t() | nil} | {:error, term()}) ::
+          __MODULE__.t()
+  defp finish_refresh(%__MODULE__{pool_pid: pool_pid, refresh: refresh} = state, result) do
+    cond do
+      is_nil(pool_pid) or not Process.alive?(pool_pid) ->
+        state |> clear_pool() |> reply_refreshed()
+
+      refresh.outdated? or pool_pid != refresh.pool_pid ->
+        start_refresh_read(state, refresh.waiters)
+
+      true ->
+        state |> apply_refresh_result(result) |> reply_refreshed()
+    end
+  end
+
+  @spec reply_refreshed(__MODULE__.t()) :: __MODULE__.t()
+  defp reply_refreshed(%__MODULE__{refresh: %{waiters: waiters}} = state) do
+    Enum.each(waiters, &GenServer.reply(&1, :ok))
+    %__MODULE__{state | refresh: nil}
+  end
+
+  @spec apply_refresh_result(__MODULE__.t(), {:ok, Backend.t() | nil} | {:error, term()}) ::
+          __MODULE__.t()
+  defp apply_refresh_result(%__MODULE__{} = state, {:ok, nil}), do: drain_pool(state)
+
+  defp apply_refresh_result(%__MODULE__{} = state, {:ok, backend}) do
+    if pool_opts_current?(state, backend) do
+      state
+    else
+      {_result, new_state} = state |> drain_pool() |> start_pool(backend)
+      new_state
+    end
+  end
+
+  defp apply_refresh_result(%__MODULE__{} = state, {:error, reason}) do
+    Logger.warning("ClickHouse read pool refresh failed",
+      backend_id: state.backend_id,
+      error_string: inspect(reason)
+    )
+
+    state
+  end
+
   @spec clear_pool(__MODULE__.t()) :: __MODULE__.t()
   defp clear_pool(%__MODULE__{} = state) do
     publish_pool(%__MODULE__{
@@ -514,7 +598,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
     state
   end
 
-  @spec pool_opts_current?(__MODULE__.t(), Backend.t() | nil) :: boolean()
+  @spec pool_opts_current?(__MODULE__.t(), Backend.t()) :: boolean()
   defp pool_opts_current?(%__MODULE__{label: label} = state, backend) do
     case build_ch_opts(backend, label) do
       {:ok, ch_opts} -> pool_opts_hash(ch_opts) == state.pool_opts_hash

@@ -10,6 +10,7 @@ defmodule Logflare.TestUtils do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.DynamicPipeline
   alias Logflare.SingleTenant
@@ -541,6 +542,17 @@ defmodule Logflare.TestUtils do
       Enum.find(Backends.ConsolidatedSup.list_pipelines(), &(elem(&1, 0) == backend.id))
 
     pid
+  end
+
+  @doc """
+  Returns the sizes of a backend's running read pools on this node, keyed by read cluster
+  label.
+  """
+  @spec read_pool_sizes(Backends.Backend.t()) :: %{optional(String.t() | nil) => pos_integer()}
+  def read_pool_sizes(%Backends.Backend{id: backend_id}) do
+    for {^backend_id, label, _pool_pid, pool_size} <- QueryConnectionSup.list_read_pools(),
+        into: %{},
+        do: {label, pool_size}
   end
 
   @doc """

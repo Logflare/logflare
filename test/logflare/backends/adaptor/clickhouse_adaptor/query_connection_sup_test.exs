@@ -4,6 +4,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
+  alias Logflare.Backends.Backend
+  alias Logflare.ContextCache
 
   setup do
     insert(:plan, name: "Free")
@@ -101,8 +103,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
       api_pool = ConnectionManager.get_pool_pid(backend, "api")
       assert {backend.id, "api", api_pool, 32} in QueryConnectionSup.list_read_pools()
 
-      save_backend_config!(backend, %{labeled_read_pool_size: 2})
-      assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
+      :ok = GenServer.stop(api_pool)
 
       TestUtils.retry_assert(fn ->
         refute Enum.any?(QueryConnectionSup.list_read_pools(), fn {backend_id, _label, _pid,
@@ -192,7 +193,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
       save_backend_config!(backend, %{read_pool_size: 2})
       assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
 
-      refute ConnectionManager.pool_active?(backend)
+      assert %{nil => 2} == TestUtils.read_pool_sizes(backend)
     end
 
     test "cache still holding the backend from before a read pool size change", %{
@@ -206,8 +207,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
       save_backend_config!(backend, %{read_pool_size: 2})
 
       assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
 
-      refute ConnectionManager.pool_active?(backend)
+      assert %{nil => 2} == TestUtils.read_pool_sizes(backend)
     end
 
     test "backend saved with new batch limits", %{backend: backend} do
@@ -236,8 +238,69 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
       assert :ok == QueryConnectionSup.refresh_backend(backend)
 
       TestUtils.retry_assert(fn ->
-        refute ConnectionManager.pool_active?(backend)
+        assert %{nil => 2} == TestUtils.read_pool_sizes(backend)
       end)
+    end
+  end
+
+  describe "read pool refreshes delayed after reading an older config" do
+    setup %{backend: backend} do
+      {:ok, manager_pid} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
+
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
+
+      [manager_pid: manager_pid]
+    end
+
+    for {path, refresh} <- [
+          {"runbook refresh_backend/1",
+           quote(
+             do: fn backend, config ->
+               save_without_reading!(backend, config)
+               QueryConnectionSup.refresh_backend(backend.id)
+             end
+           )},
+          {"saved with update_backend/2",
+           quote(
+             do: fn backend, config ->
+               {:ok, _updated} = Backends.update_backend(backend, %{config: config})
+             end
+           )}
+        ] do
+      test "via #{path}", %{backend: backend, manager_pid: manager_pid} do
+        refresh = unquote(refresh)
+        test_pid = self()
+        read = &Mimic.call_original(Backends, :read_backend_from_primary, [&1])
+        stub(Backends, :read_backend_from_primary, read)
+
+        expect(Backends, :read_backend_from_primary, fn backend_id ->
+          older = read.(backend_id)
+          send(test_pid, {:read_older, self()})
+          receive do: (:resume -> older)
+        end)
+
+        older_refresh = Task.async(fn -> refresh.(backend, %{read_pool_size: 2}) end)
+        assert_receive {:read_older, older_reader}, 5_000
+
+        newer_refresh =
+          Task.async(fn ->
+            refresh.(backend, %{read_pool_size: 3})
+            ConnectionManager.ensure_pool_started(backend)
+          end)
+
+        TestUtils.retry_assert(fn ->
+          assert not Process.alive?(newer_refresh.pid) or
+                   waiting_for?(newer_refresh.pid, manager_pid)
+        end)
+
+        send(older_reader, :resume)
+        Task.await_many([older_refresh, newer_refresh])
+
+        TestUtils.retry_assert(fn ->
+          assert %{nil => 3} == TestUtils.read_pool_sizes(backend)
+        end)
+      end
     end
   end
 
@@ -259,19 +322,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
 
       TestUtils.retry_assert(fn ->
         refute {backend.id, manager_pid} in QueryConnectionSup.list_query_connection_managers()
-      end)
-    end
-  end
-
-  describe "terminate_backend/1" do
-    test "terminates managers across the cluster", %{backend: backend} do
-      {:ok, manager_pid} =
-        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
-
-      assert :ok == QueryConnectionSup.terminate_backend(backend)
-
-      TestUtils.retry_assert(fn ->
-        refute Process.alive?(manager_pid)
       end)
     end
   end
@@ -351,8 +401,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
       save_backend_config!(backend, %{labeled_read_pool_size: 2})
       assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
 
-      refute ConnectionManager.pool_active?(backend, "api")
-      refute ConnectionManager.pool_active?(backend, "mcp")
+      assert %{"api" => 2, "mcp" => 2} == TestUtils.read_pool_sizes(backend)
     end
 
     test "recycle_backend_local recycles every label's pool", %{backend: backend} do
@@ -362,6 +411,21 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
       assert :ok == ConnectionManager.ensure_pool_started(backend, "api")
       assert :ok == QueryConnectionSup.recycle_backend_local(backend.id)
       assert ConnectionManager.pool_active?(backend, "api")
+    end
+  end
+
+  defp save_without_reading!(backend, config_changes) do
+    backend
+    |> Backend.changeset(%{config: Map.merge(backend.config, config_changes)})
+    |> Repo.update!()
+
+    {:ok, _busted} = ContextCache.bust_keys([{Backends, backend.id}])
+  end
+
+  defp waiting_for?(pid, manager_pid) do
+    case Process.info(pid, [:status, :monitors]) do
+      [status: :waiting, monitors: monitors] -> {:process, manager_pid} in monitors
+      _running_or_exited -> false
     end
   end
 end
