@@ -212,16 +212,16 @@ defmodule LogflareWeb.DashboardLiveTest do
       insert(:saved_search, source: source, querystring: "previous-source-search")
       other_account_source = insert(:source, user: insert(:user))
       test_pid = self()
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
 
-      stub(SavedSearches.Cache, :list_saved_searches_by_source, fn source_id ->
+      stub(SavedSearches.Cache, :list_by_sources, fn source_ids ->
         send(test_pid, {:listing_saved_searches, self()})
 
         receive do
-          :continue -> SavedSearches.list_saved_searches_by_source(source_id)
+          :continue -> SavedSearches.list_by_sources(source_ids)
         end
       end)
 
-      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
       link = element(view, "#source-#{source.token} a[phx-click='show_live_modal']")
 
       render_click(link)
@@ -254,8 +254,11 @@ defmodule LogflareWeb.DashboardLiveTest do
 
       for id <- ["not-a-number", "9223372036854775808"] do
         view
-        |> element("#saved-search-#{saved_search.id} button")
-        |> render_click(%{"id" => id})
+        |> with_target("#saved-searches-modal")
+        |> render_click("update_saved_search", %{
+          "id" => id,
+          "saved_search" => %{"saved_by_user" => false}
+        })
 
         assert render(view) =~ "Saved search not found"
       end
@@ -295,7 +298,7 @@ defmodule LogflareWeb.DashboardLiveTest do
       |> render_click(%{"source-id" => to_string(foreign_source.id)})
 
       TestUtils.retry_assert(fn ->
-        assert has_element?(view, "#saved-searches-modal", "Failed to load saved searches")
+        assert has_element?(view, "#saved-searches-empty")
         refute has_element?(view, "#saved-search-#{foreign_search.id}")
         refute render(view) =~ foreign_search.querystring
       end)
@@ -822,7 +825,10 @@ defmodule LogflareWeb.DashboardLiveTest do
 
       view
       |> with_target("#saved-searches-modal")
-      |> render_click("delete_saved_search", %{"id" => -1})
+      |> render_click("update_saved_search", %{
+        "id" => -1,
+        "saved_search" => %{"saved_by_user" => false}
+      })
 
       assert render(view) =~ "Saved search not found"
     end
@@ -843,7 +849,10 @@ defmodule LogflareWeb.DashboardLiveTest do
 
       view
       |> with_target("#saved-searches-modal")
-      |> render_click("delete_saved_search", %{"id" => own_saved_search.id})
+      |> render_click("update_saved_search", %{
+        "id" => own_saved_search.id,
+        "saved_search" => %{"saved_by_user" => false}
+      })
 
       refute render(view) =~ "other_user_saved_query"
     end

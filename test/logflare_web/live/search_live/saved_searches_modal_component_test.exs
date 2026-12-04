@@ -76,7 +76,7 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponentTest do
 
     view = open_modal(conn, user, foreign_source)
 
-    assert has_element?(view, "#saved-searches-modal", "Failed to load saved searches")
+    assert has_element?(view, "#saved-searches-empty")
     refute render(view) =~ foreign_search.querystring
 
     for {event, attrs} <- [
@@ -98,7 +98,28 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponentTest do
     refute has_element?(view, "#saved-searches-list form")
   end
 
-  test "metadata updates ignore forged query fields for a source-authorized member", %{
+  test "admins can rename and favorite a saved search on another user's source", %{
+    conn: conn,
+    source: source
+  } do
+    admin = insert(:user, admin: true)
+    search = insert(:saved_search, source: source, name: "Original search")
+    view = open_modal(conn, admin, source)
+
+    view |> element("#edit-saved-search-name-#{search.id}") |> render_click()
+
+    view
+    |> form("#rename-saved-search-#{search.id}", saved_search: %{name: "Production errors"})
+    |> render_submit()
+
+    view |> element("#favorite-saved-search-#{search.id}") |> render_click()
+
+    assert has_element?(view, "#run-saved-search-#{search.id}", "Production errors")
+    assert has_element?(view, "#favorite-saved-search-#{search.id}[aria-pressed='true']")
+    assert %{name: "Production errors", favorite: true} = SavedSearches.get(search.id)
+  end
+
+  test "metadata updates only affect saved searches and ignore forged query fields", %{
     conn: conn,
     user: user,
     source: source
@@ -135,6 +156,21 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponentTest do
              lql_charts: ^lql_charts,
              tailing: false
            } = SavedSearches.get(search.id)
+
+    unsaved = insert(:saved_search, source: source, saved_by_user: false)
+
+    view
+    |> with_target("#saved-searches-modal")
+    |> render_click("update_saved_search", %{
+      "id" => to_string(unsaved.id),
+      "saved_search" => %{
+        "name" => "Forbidden rename",
+        "favorite" => true,
+        "saved_by_user" => true
+      }
+    })
+
+    assert %{name: nil, favorite: false, saved_by_user: false} = SavedSearches.get(unsaved.id)
   end
 
   test "source-authorized members can delete a saved search from its edit form", %{
@@ -318,7 +354,13 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponentTest do
     |> render_submit()
 
     assert has_element?(view, "#rename-saved-search-#{search.id}", "should be at most 255")
-    assert has_element?(view, "#saved-search-description-#{search.id}", description)
+
+    assert view
+           |> element("#saved-search-description-#{search.id}")
+           |> render()
+           |> Floki.parse_fragment!()
+           |> Floki.text()
+           |> String.trim() == description
 
     assert %{name: "Original errors", description: "Original context"} =
              SavedSearches.get(search.id)
@@ -331,7 +373,13 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponentTest do
 
     refute has_element?(view, "#rename-saved-search-#{search.id}")
     assert has_element?(view, "#run-saved-search-#{search.id}", "Production errors")
-    assert has_element?(view, "#saved-search-description-#{search.id}", description)
+
+    assert view
+           |> element("#saved-search-description-#{search.id}")
+           |> render()
+           |> Floki.parse_fragment!()
+           |> Floki.text()
+           |> String.trim() == description
 
     assert %{name: "Production errors", description: ^description, tailing: false} =
              updated = SavedSearches.get(search.id)

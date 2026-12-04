@@ -9,7 +9,6 @@ defmodule Logflare.SavedSearches do
   alias Logflare.Repo
   alias Logflare.SavedSearch
   alias Logflare.Sources.Source
-  alias Logflare.User
 
   @type lql_rule :: ChartRule.t() | FilterRule.t()
 
@@ -19,16 +18,6 @@ defmodule Logflare.SavedSearches do
   @spec get(number()) :: SavedSearch.t() | nil
   def get(id) do
     Repo.get(SavedSearch, id)
-  end
-
-  @spec get_by_user(User.t(), integer() | String.t()) :: SavedSearch.t() | nil
-  def get_by_user(%User{id: user_id}, id) do
-    Source
-    |> join(:inner, [source], search in assoc(source, :saved_searches))
-    |> where([source], source.user_id == ^user_id)
-    |> where([_source, search], search.id == ^id and search.saved_by_user == true)
-    |> select([_source, search], search)
-    |> Repo.one()
   end
 
   @doc """
