@@ -9,6 +9,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryTemplates
   alias Logflare.Backends.Backend
@@ -3667,6 +3668,82 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
     end
   end
 
+  describe "start_link/1" do
+    setup do
+      started_with =
+        insert(:backend,
+          type: :clickhouse,
+          user: insert(:user),
+          config: %{
+            url: "http://localhost",
+            port: 8123,
+            database: "db",
+            batch_size: 2_000,
+            batch_timeout: 1_500
+          }
+        )
+
+      save_backend_config!(started_with, %{batch_size: 3_000, batch_timeout: 2_500})
+
+      [backend: started_with]
+    end
+
+    test "backend saved since it was loaded", %{backend: backend} do
+      start_supervised!({ClickHouseAdaptor, backend})
+
+      assert %{batch_size: 3_000, batch_timeout: 2_500} =
+               TestUtils.clickhouse_batcher_state(backend)
+    end
+
+    for cache_failure <- [:missing, :database_unavailable, :query_error, :exit] do
+      test "cache lookup failing with #{cache_failure}", %{backend: backend} do
+        stub_cache_failure(unquote(cache_failure))
+        start_supervised!({ClickHouseAdaptor, backend})
+
+        assert %{batch_size: 3_000, batch_timeout: 2_500} =
+                 TestUtils.clickhouse_batcher_state(backend)
+      end
+
+      test "cache lookup of a deleted backend failing with #{cache_failure}", %{backend: backend} do
+        Repo.delete!(backend)
+        stub_cache_failure(unquote(cache_failure))
+        start_supervised!({ClickHouseAdaptor, backend})
+
+        assert DynamicPipeline.whereis(Backends.via_backend(backend, Pipeline)) == nil
+      end
+    end
+
+    for {cache_failure, primary_failure} <- [
+          missing: :connection_error,
+          database_unavailable: :connection_error,
+          query_error: :connection_error,
+          exit: :connection_error,
+          database_unavailable: :exit,
+          database_unavailable: :repo_not_started,
+          hang: :connection_error,
+          missing: :hang
+        ] do
+      test "cache lookup failing with #{cache_failure}, primary lookup with #{primary_failure}",
+           %{backend: backend} do
+        stub_cache_failure(unquote(cache_failure))
+
+        stub(Backends, :read_backend_from_primary, fn _backend_id ->
+          fail_lookup(unquote(primary_failure))
+        end)
+
+        log =
+          ExUnit.CaptureLog.capture_log([level: :error], fn ->
+            start_supervised!({ClickHouseAdaptor, backend})
+          end)
+
+        assert log =~ "starting with the last known config"
+
+        assert %{batch_size: 2_000, batch_timeout: 1_500} =
+                 TestUtils.clickhouse_batcher_state(backend)
+      end
+    end
+  end
+
   describe "resolve_pipeline_count/2" do
     test "scales up when every queue is above the scaling threshold" do
       state = %{pipeline_count: 3, last_count_decrease: nil}
@@ -3926,4 +4003,19 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
     |> Enum.map(fn _ -> Enum.random(alphanumeric) end)
     |> List.to_string()
   end
+
+  defp stub_cache_failure(failure) do
+    stub(Backends.Cache, :get_backend, fn _backend_id -> fail_lookup(failure) end)
+  end
+
+  defp fail_lookup(:missing), do: nil
+  defp fail_lookup(:hang), do: Process.sleep(:infinity)
+  defp fail_lookup(:database_unavailable), do: {:error, :database_unavailable}
+
+  defp fail_lookup(:connection_error),
+    do: {:error, %DBConnection.ConnectionError{message: "connection not available"}}
+
+  defp fail_lookup(:query_error), do: raise(Postgrex.Error, message: "terminating connection")
+  defp fail_lookup(:exit), do: exit({:noproc, {DBConnection.Holder, :checkout, []}})
+  defp fail_lookup(:repo_not_started), do: raise(ArgumentError, "unknown registry key")
 end

@@ -6,7 +6,8 @@ defmodule Logflare.Backends.DynamicPipeline do
   Options:
   - `:name` - name of the pipeline, required.
   - `:pipeline` - module of the pipeline, required.
-  - `:pipeline_args` - args of the pipeline, optional.
+  - `:pipeline_args` - args of the pipeline, optional. May be a zero-arity function, called on
+    every start of the supervisor; a `nil` result makes the start return `:ignore`.
   - `:max_pipelines` - max pipelines that can be scaled to.
   - `:min_pipelines` - max pipelines that can be scaled to, defaults to 0.
   - `:initial_count` - the initial number of pipelines to start. Defaults to :min_pipelines value.
@@ -52,6 +53,14 @@ defmodule Logflare.Backends.DynamicPipeline do
   end
 
   def init(args) do
+    case args |> Keyword.get(:pipeline_args, []) |> resolve_pipeline_args() do
+      nil -> :ignore
+      pipeline_args -> args |> Keyword.put(:pipeline_args, pipeline_args) |> init_children()
+    end
+  end
+
+  @spec init_children(keyword()) :: {:ok, {Supervisor.sup_flags(), [Supervisor.child_spec()]}}
+  defp init_children(args) do
     state =
       Enum.into(args, %{
         name: nil,
