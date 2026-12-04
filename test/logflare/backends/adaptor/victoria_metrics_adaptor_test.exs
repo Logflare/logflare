@@ -6,7 +6,15 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.SourceSup
+  alias Logflare.Logs.OtelMetric
+  alias Logflare.Logs.Processor
   alias Logflare.SystemMetrics.AllLogsLogged
+  alias Opentelemetry.Proto.Collector.Metrics.V1.ExportMetricsServiceRequest
+  alias Opentelemetry.Proto.Common.V1.AnyValue
+  alias Opentelemetry.Proto.Common.V1.InstrumentationScope
+  alias Opentelemetry.Proto.Common.V1.KeyValue
+  alias Opentelemetry.Proto.Metrics.V1, as: Otlp
+  alias Opentelemetry.Proto.Resource.V1.Resource
 
   @subject Logflare.Backends.Adaptor.VictoriaMetricsAdaptor
   @client Logflare.Backends.Adaptor.WebhookAdaptor.Client
@@ -656,7 +664,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       user = insert(:user)
 
       source =
-        insert(:source, user: user, name: "vm_e2e_#{System.unique_integer([:positive])}")
+        insert(:source, user: user, name: "vm_e2e_#{Ecto.UUID.generate()}")
 
       backend =
         insert(:backend,
@@ -676,29 +684,87 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     end
 
     @tag integration: false
-    test "metrics flow through the pipeline and are queryable",
-         %{source: source} do
-      metric_name = "logflare_e2e_#{System.unique_integer([:positive])}"
-      expected_value = 42.0
+    test "OTLP gauge and histogram reach the receiver with their labels and timestamps", %{
+      source: source
+    } do
+      timestamp_ms = System.system_time(:millisecond) - 10_000
+      timestamp_ns = timestamp_ms * 1_000_000 + 123_456
+      attrs = [%KeyValue{key: "env", value: %AnyValue{value: {:string_value, "test"}}}]
 
-      le =
-        build(:log_event,
-          source: source,
-          event_message: metric_name,
-          metric_type: "gauge",
-          value: expected_value,
-          timestamp: System.system_time(:nanosecond),
-          metadata: %{"type" => "metric"},
-          attributes: %{"env" => "test"}
-        )
+      gauge = %Otlp.Gauge{
+        data_points: [
+          %Otlp.NumberDataPoint{
+            time_unix_nano: timestamp_ns,
+            value: {:as_double, 42.0},
+            attributes: attrs
+          }
+        ]
+      }
 
-      assert {:ok, _} = Backends.ingest_logs([le], source)
+      histogram = %Otlp.Histogram{
+        aggregation_temporality: :AGGREGATION_TEMPORALITY_CUMULATIVE,
+        data_points: [
+          %Otlp.HistogramDataPoint{
+            time_unix_nano: timestamp_ns,
+            count: 3,
+            sum: 6.25,
+            bucket_counts: [1, 1, 1],
+            explicit_bounds: [1.0, 2.0],
+            attributes: attrs
+          }
+        ]
+      }
+
+      resource = %Resource{
+        attributes: [
+          %KeyValue{key: "service.name", value: %AnyValue{value: {:string_value, "checkout"}}}
+        ]
+      }
+
+      scope = %Otlp.ScopeMetrics{
+        scope: %InstrumentationScope{name: "vm-smoke-test"},
+        metrics: [
+          %Otlp.Metric{name: "vm.gauge", data: {:gauge, gauge}},
+          %Otlp.Metric{name: "vm.histogram", data: {:histogram, histogram}}
+        ]
+      }
+
+      request =
+        %ExportMetricsServiceRequest{
+          resource_metrics: [%Otlp.ResourceMetrics{resource: resource, scope_metrics: [scope]}]
+        }
+        |> ExportMetricsServiceRequest.encode()
+        |> ExportMetricsServiceRequest.decode()
+
+      assert {:ok, 2} = Processor.ingest(request.resource_metrics, OtelMetric, source)
+
+      params = URI.encode_query(%{"match[]" => ~s({source="#{source.name}"})})
 
       TestUtils.retry_assert(@vm_retry, fn ->
-        assert [%{"value" => ^expected_value, "source" => src, "env" => "test"} | _] =
-                 query_vm(metric_name)
+        assert {:ok, %{status_code: 200, body: body}} =
+                 HTTPoison.get(@vm_base_url <> "/api/v1/export?" <> params)
 
-        assert src == source.name
+        rows = String.split(body, "\n", trim: true)
+        assert length(rows) == 6
+
+        samples =
+          for line <- rows, into: %{} do
+            assert %{"metric" => labels, "timestamps" => [^timestamp_ms], "values" => [value]} =
+                     Jason.decode!(line)
+
+            assert %{"source" => source_name, "job" => "checkout", "env" => "test"} = labels
+            assert source_name == source.name
+            {{labels["__name__"], labels["le"]}, value}
+          end
+
+        assert samples == %{
+                 {"vm_gauge", nil} => 42,
+                 {"vm_histogram_count", nil} => 3,
+                 {"vm_histogram_sum", nil} => 6.25,
+                 {"vm_histogram_bucket", "1"} => 1,
+                 {"vm_histogram_bucket", "2"} => 2,
+                 {"vm_histogram_bucket", "+Inf"} => 3
+               }
       end)
     end
 
