@@ -206,20 +206,76 @@ defmodule LogflareWeb.Api.RuleControllerTest do
                |> json_response(400)
     end
 
-    test "returns 400 when a batched rule's sink source does not exist", %{
-      conn: conn,
-      source: source
-    } do
-      assert %{"errors" => ["sink does not exist"], "results" => []} =
+    test "returns 400 for a batched rule with an unknown sink and creates the rest of the batch",
+         %{
+           conn: conn,
+           backend: backend,
+           source: source
+         } do
+      backend_id = backend.id
+
+      assert %{"errors" => ["sink does not exist"], "results" => [%{"token" => token}]} =
                conn
                |> Plug.Conn.put_req_header("content-type", "application/json")
                |> post(
                  ~p"/api/rules",
                  Jason.encode!([
-                   %{source_id: source.id, sink: Ecto.UUID.generate(), lql_string: "test"}
+                   %{source_id: source.id, sink: Ecto.UUID.generate(), lql_string: "test"},
+                   %{source_id: source.id, backend_id: backend.id, lql_string: "test"}
                  ])
                )
                |> json_response(400)
+
+      assert %{"backend_id" => ^backend_id} =
+               conn
+               |> get(~p"/api/rules/#{token}")
+               |> json_response(200)
+    end
+
+    test "returns 400 for a batched rule on another user's backend and creates the rest of the batch",
+         %{conn: conn, backend: backend, source: source} do
+      backend_id = backend.id
+      other_backend = insert(:backend, user: insert(:user))
+
+      assert %{"errors" => ["Unauthorized"], "results" => [%{"token" => token}]} =
+               conn
+               |> Plug.Conn.put_req_header("content-type", "application/json")
+               |> post(
+                 ~p"/api/rules",
+                 Jason.encode!([
+                   %{source_id: source.id, backend_id: other_backend.id, lql_string: "test"},
+                   %{source_id: source.id, backend_id: backend.id, lql_string: "test"}
+                 ])
+               )
+               |> json_response(400)
+
+      assert %{"backend_id" => ^backend_id} =
+               conn
+               |> get(~p"/api/rules/#{token}")
+               |> json_response(200)
+    end
+
+    test "returns 400 for a batched rule on another user's source and creates the rest of the batch",
+         %{conn: conn, backend: backend, source: source} do
+      backend_id = backend.id
+      other_source = insert(:source, user: insert(:user))
+
+      assert %{"errors" => ["Unauthorized"], "results" => [%{"token" => token}]} =
+               conn
+               |> Plug.Conn.put_req_header("content-type", "application/json")
+               |> post(
+                 ~p"/api/rules",
+                 Jason.encode!([
+                   %{source_id: other_source.id, backend_id: backend.id, lql_string: "test"},
+                   %{source_id: source.id, backend_id: backend.id, lql_string: "test"}
+                 ])
+               )
+               |> json_response(400)
+
+      assert %{"backend_id" => ^backend_id} =
+               conn
+               |> get(~p"/api/rules/#{token}")
+               |> json_response(200)
     end
 
     test "returns 422 when updating a rule to a sink source that does not exist", %{
