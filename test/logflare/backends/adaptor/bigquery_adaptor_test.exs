@@ -5,6 +5,10 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
   import Ecto.Query
 
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest.ArrowData
+  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse
+  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse.AppendResult
+  alias Google.Cloud.Bigquery.Storage.V1.RowError
+  alias Google.Rpc.Status, as: RpcStatus
   alias GoogleApi.BigQuery.V2.Api.Jobs, as: BqJobs
   alias GoogleApi.BigQuery.V2.Api.Tabledata, as: BqTabledata
   alias GoogleApi.BigQuery.V2.Api.Tables, as: BqTables
@@ -95,7 +99,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
     } do
       Mimic.reject(BqTables, :bigquery_tables_get, 4)
       Mimic.reject(Google.BigQuery, :create_table, 4)
-      Mimic.reject(GoogleApiClient, :append_connection_test_row, 3)
+      Mimic.reject(GoogleApiClient, :append_rows_no_retry, 3)
 
       BqTabledata
       |> expect(:bigquery_tabledata_insert_all, fn _conn,
@@ -133,22 +137,62 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
     } do
       Mimic.reject(Google.BigQuery, :stream_batch!, 2)
 
+      accepted = {:ok, %AppendRowsResponse{response: {:append_result, %AppendResult{}}}}
+      row_rejected = {:ok, %AppendRowsResponse{row_errors: [%RowError{message: "bad row"}]}}
+      request_rejected = {:ok, %AppendRowsResponse{response: {:error, %RpcStatus{}}}}
+      table = BigQueryAdaptor.format_table_name(source.token)
+
       for {result, expected} <- [
-            {:ok, :ok},
-            {{:error, :insert_error}, {:error, :insert_error}},
-            {{:error, :missing_acknowledgement}, {:error, :unknown_error}}
+            {{:ok, [accepted]}, :ok},
+            {{:ok, [row_rejected]}, {:error, :insert_error}},
+            {{:ok, [request_rejected]}, {:error, :insert_error}},
+            {{:ok, []}, {:error, :unknown_error}},
+            {{:ok, [accepted, accepted]}, {:error, :unknown_error}},
+            {{:ok, [{:ok, %AppendRowsResponse{}}]}, {:error, :unknown_error}},
+            {{:ok, [{:error, "stream unavailable"}]}, {:error, :connection_error}},
+            {{:error, :not_connected}, {:error, :connection_error}}
           ] do
-        expect(GoogleApiClient, :append_connection_test_row, fn
-          {:arrow, [%ArrowData{rows: rows, writer_schema: schema}]}, context, table ->
+        expect(GoogleApiClient, :append_rows_no_retry, fn
+          {:arrow, [%ArrowData{rows: rows, writer_schema: schema}]}, context, ^table ->
+            assert context == [project_id: "test-project", dataset_id: "test_dataset"]
             assert byte_size(rows.serialized_record_batch) > 0
             assert byte_size(schema.serialized_schema) > 0
-            assert context == [project_id: "test-project", dataset_id: "test_dataset"]
-            assert table == BigQueryAdaptor.format_table_name(source.token)
             result
         end)
 
         assert BigQueryAdaptor.test_connection(backend) == expected
       end
+    end
+
+    @tag storage_write_api: true
+    test "requires one Arrow batch before opening the gRPC stream", %{backend: backend} do
+      Mimic.reject(Google.BigQuery, :stream_batch!, 2)
+      Mimic.reject(GoogleApiClient, :append_rows_no_retry, 3)
+
+      for rows <- [[], [%ArrowData{}, %ArrowData{}]] do
+        expect(GoogleApiClient, :encode_arrow_data, fn _ -> rows end)
+        assert {:error, :unknown_error} = BigQueryAdaptor.test_connection(backend)
+      end
+    end
+
+    @tag storage_write_api: true
+    test "times out a stalled gRPC append and terminates its linked response process", %{
+      backend: backend
+    } do
+      test_pid = self()
+
+      Mimic.reject(Google.BigQuery, :stream_batch!, 2)
+
+      expect(GoogleApiClient, :append_rows_no_retry, fn _arrow, _context, _table ->
+        {:ok, response_pid} = Task.start_link(fn -> Process.sleep(:infinity) end)
+        send(test_pid, {:response_pid, response_pid})
+        {:ok, Stream.map([:stalled], fn _ -> Process.sleep(:infinity) end)}
+      end)
+
+      assert {:error, :connection_error} = BigQueryAdaptor.test_connection(backend)
+      assert_received {:response_pid, response_pid}
+      monitor = Process.monitor(response_pid)
+      assert_receive {:DOWN, ^monitor, :process, ^response_pid, _reason}, 1_000
     end
 
     test "uses a rule source when no source is attached directly", %{user: user} do

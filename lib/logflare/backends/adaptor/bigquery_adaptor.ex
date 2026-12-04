@@ -12,6 +12,8 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
 
   alias Ecto.Changeset
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest.ArrowData
+  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse
+  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse.AppendResult
   alias GoogleApi.IAM.V1.Api.Projects, as: IAMProjects
   alias GoogleApi.IAM.V1.Model.CreateServiceAccountRequest
   alias GoogleApi.BigQuery.V2.Model
@@ -41,6 +43,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.User
   alias Logflare.Users
+  alias Logflare.Utils.Tasks
   alias Model.QueryParameter, as: Param
   alias Model.QueryParameterType, as: Type
   alias Model.QueryParameterValue, as: Value
@@ -50,6 +53,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   @timeout_error_regex ~r/timed out/i
   @search_query_timeout_ms 60_000
   @endpoint_query_timeout_ms 60_000
+  @connection_test_timeout to_timeout(second: 10)
 
   @impl Logflare.Backends.Adaptor
   def start_link({source, backend} = source_backend) do
@@ -185,16 +189,16 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   def test_connection(%Backend{} = backend) do
     with {:ok, config} <- validate_connection_test_config(backend),
          {:ok, source} <- fetch_connection_test_source(backend) do
-      stream_connection_test_row(backend, config, source)
+      append_connection_test_row(backend, config, source)
     end
   end
 
-  @spec stream_connection_test_row(
+  @spec append_connection_test_row(
           Backend.t(),
           %{project_id: String.t(), dataset_id: String.t()},
           Source.t()
         ) :: :ok | {:error, atom()}
-  defp stream_connection_test_row(
+  defp append_connection_test_row(
          %Backend{id: backend_id, user_id: user_id},
          %{project_id: project_id, dataset_id: dataset_id},
          %Source{token: source_token, bq_storage_write_api: storage_write_api?}
@@ -212,11 +216,11 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
 
     response =
       if storage_write_api? do
-        GoogleApiClient.append_connection_test_row(
-          {:arrow, encode_storage_write_rows([event])},
-          [project_id: project_id, dataset_id: dataset_id],
-          format_table_name(source_token)
-        )
+        rows = encode_storage_write_rows([event])
+        opts = [project_id: project_id, dataset_id: dataset_id]
+        table = format_table_name(source_token)
+
+        append_storage_write_test_row(rows, opts, table)
       else
         Google.BigQuery.stream_batch!(
           %{
@@ -288,6 +292,55 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
     end
   end
 
+  @spec append_storage_write_test_row([ArrowData.t()], keyword(), String.t()) ::
+          :ok | {:error, atom()}
+  defp append_storage_write_test_row([_row] = rows, opts, table) do
+    append = fn ->
+      response = GoogleApiClient.append_rows_no_retry({:arrow, rows}, opts, table)
+      check_storage_write_test_acknowledgement(response)
+    end
+
+    case Tasks.run_within(append, @connection_test_timeout) do
+      {:ok, result} -> result
+      _ -> {:error, :connection_error}
+    end
+  end
+
+  defp append_storage_write_test_row(_rows, _opts, _table), do: {:error, :invalid_test_rows}
+
+  @spec check_storage_write_test_acknowledgement({:ok, Enumerable.t()} | {:error, term()}) ::
+          :ok | {:error, atom()}
+  defp check_storage_write_test_acknowledgement({:ok, responses}) do
+    acknowledgements =
+      Enum.reduce(responses, [], fn
+        response, [] -> [response]
+        _response, _ -> :multiple_responses
+      end)
+
+    case acknowledgements do
+      [{:ok, %AppendRowsResponse{response: {:append_result, %AppendResult{}}, row_errors: []}}] ->
+        :ok
+
+      [{:ok, %AppendRowsResponse{row_errors: [_error | _rest]}}] ->
+        {:error, :insert_error}
+
+      [{:ok, %AppendRowsResponse{response: {:error, _status}}}] ->
+        {:error, :insert_error}
+
+      [{:error, _reason}] ->
+        {:error, :connection_error}
+
+      [] ->
+        {:error, :missing_acknowledgement}
+
+      _ ->
+        {:error, :unexpected_append_response}
+    end
+  end
+
+  defp check_storage_write_test_acknowledgement({:error, _reason}),
+    do: {:error, :connection_error}
+
   @spec validate_connection_test_config(Backend.t()) ::
           {:ok, %{project_id: String.t(), dataset_id: String.t()}}
           | {:error, :invalid_config | :invalid_project_id | :invalid_dataset_id}
@@ -308,10 +361,8 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   @spec fetch_connection_test_source(Backend.t()) ::
           {:ok, Source.t()} | {:error, :source_required}
   defp fetch_connection_test_source(%Backend{id: backend_id, user_id: user_id}) do
-    direct_source =
-      [backend_id: backend_id, user_id: user_id]
-      |> Sources.list_sources()
-      |> Enum.min_by(& &1.id, fn -> nil end)
+    sources = Sources.list_sources(backend_id: backend_id, user_id: user_id)
+    direct_source = Enum.min_by(sources, & &1.id, fn -> nil end)
 
     case direct_source do
       %Source{} = source ->
@@ -325,10 +376,8 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   @spec connection_test_rule_source(pos_integer(), pos_integer()) ::
           {:ok, Source.t()} | {:error, :source_required}
   defp connection_test_rule_source(backend_id, user_id) do
-    rule =
-      user_id
-      |> Rules.list_rules_by_user_id(backend_id)
-      |> Enum.min_by(& &1.source_id, fn -> nil end)
+    rules = Rules.list_rules_by_user_id(user_id, backend_id)
+    rule = Enum.min_by(rules, & &1.source_id, fn -> nil end)
 
     case rule do
       %{source_id: source_id} ->
