@@ -1642,6 +1642,41 @@ defmodule Logflare.SqlTest do
                 ]
               }} = PostgresAdaptor.execute_query(backend, transformed, [])
     end
+
+    test "CTE translation with CAST(timestamp AS DATETIME) executes on Postgres",
+         %{user: user, source: source, backend: backend} = ctx do
+      insert_log_event(ctx, %{
+        "event_message" => "something",
+        "metadata" => %{"level" => "info"}
+      })
+
+      bq_query = ~s"""
+      WITH auth_logs AS (
+        SELECT t.timestamp, t.id, t.event_message, t.metadata
+        FROM `#{source.name}` AS t
+      )
+      SELECT CAST(timestamp AS DATETIME) AS timestamp, event_message, metadata
+      FROM auth_logs
+      LIMIT 10
+      """
+
+      assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, bq_query)
+      refute translated =~ ~r/\bdatetime\b/i
+      assert {:ok, transformed} = Sql.transform(:pg_sql, translated, user)
+
+      assert {:ok,
+              %QueryResult{
+                rows: [
+                  %{
+                    "timestamp" => timestamp,
+                    "event_message" => "something",
+                    "metadata" => [%{"level" => "info"}]
+                  }
+                ]
+              }} = PostgresAdaptor.execute_query(backend, transformed, [])
+
+      assert is_integer(timestamp)
+    end
   end
 
   describe "bq -> pg translation" do
@@ -1851,6 +1886,25 @@ defmodule Logflare.SqlTest do
 
       assert {:ok, %QueryResult{rows: [%{"num" => 123, "missing" => 0}]}} =
                PostgresAdaptor.execute_query(backend, transformed, [])
+    end
+
+    test "CAST(timestamp AS DATETIME) on direct table executes on Postgres", %{
+      backend: backend,
+      user: user
+    } do
+      for bq_query <- [
+            "select cast(timestamp as datetime) as timestamp from `c.d.e`",
+            "select cast(t.timestamp as datetime) as timestamp from `c.d.e` t"
+          ] do
+        assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, bq_query)
+        refute translated =~ ~r/\bdatetime\b/i
+        assert {:ok, transformed} = Sql.transform(:pg_sql, translated, user)
+
+        assert {:ok, %QueryResult{rows: [%{"timestamp" => timestamp}]}} =
+                 PostgresAdaptor.execute_query(backend, transformed, [])
+
+        assert is_integer(timestamp)
+      end
     end
 
     test "countif into count-filter" do
