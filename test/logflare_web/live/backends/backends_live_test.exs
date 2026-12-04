@@ -163,6 +163,8 @@ defmodule LogflareWeb.BackendsLiveTest do
       {:ok, view, _html} = live(conn, ~p"/backends/#{team_backend.id}?t=#{team.id}")
 
       [
+        conn: conn,
+        team: team,
         view: view,
         owner: owner,
         member: member,
@@ -209,11 +211,11 @@ defmodule LogflareWeb.BackendsLiveTest do
     end
 
     test "can delete a team backend", %{view: view, owner: owner} do
-      other_team_backend = insert(:backend, user: owner)
+      second_backend = insert(:backend, user: owner)
 
-      render_hook(view, "delete", %{"backend_id" => to_string(other_team_backend.id)})
+      render_hook(view, "delete", %{"backend_id" => to_string(second_backend.id)})
 
-      refute Backends.get_backend(other_team_backend.id)
+      refute Backends.get_backend(second_backend.id)
     end
 
     test "cannot delete a backend only the team owner can access", %{
@@ -231,8 +233,7 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       render_hook(view, "add_alert", %{"alert" => %{"alert_id" => to_string(team_alert.id)}})
 
-      assert [%{id: alert_id}] = backend_alert_queries(team_backend)
-      assert alert_id == team_alert.id
+      assert backend_alert_ids(team_backend) == [team_alert.id]
     end
 
     test "cannot attach an alert only the team owner can access", %{
@@ -244,47 +245,111 @@ defmodule LogflareWeb.BackendsLiveTest do
                "alert" => %{"alert_id" => to_string(invited_alert.id)}
              }) =~ "You do not have access to that alert."
 
-      assert backend_alert_queries(team_backend) == []
+      assert backend_alert_ids(team_backend) == []
     end
 
-    test "cannot remove an alert only the team owner can access", %{
+    test "submitting the alert form without choosing an alert asks for one", %{
       view: view,
+      team_backend: team_backend
+    } do
+      assert render_hook(view, "add_alert", %{"alert" => %{"alert_id" => ""}}) =~
+               "Choose an alert."
+
+      assert backend_alert_ids(team_backend) == []
+    end
+
+    test "submitting the rule form without choosing a source asks for one", %{
+      view: view,
+      team_backend: team_backend
+    } do
+      assert render_hook(view, "save_rule", %{
+               "rule" => %{
+                 "source_id" => "",
+                 "backend_id" => to_string(team_backend.id),
+                 "lql_string" => "test"
+               }
+             }) =~ "Choose a source."
+    end
+
+    test "can remove any alert attached to the team backend", %{
+      conn: conn,
+      team: team,
       team_backend: team_backend,
       invited_alert: invited_alert
     } do
       :ok = Backends.add_alert_query(team_backend, invited_alert)
+      {:ok, view, _html} = live(conn, ~p"/backends/#{team_backend.id}?t=#{team.id}")
 
-      assert render_hook(view, "remove_alert", %{"alert_id" => to_string(invited_alert.id)}) =~
-               "You do not have access to that alert."
+      render_hook(view, "remove_alert", %{"alert_id" => to_string(invited_alert.id)})
 
-      assert [%{id: alert_id}] = backend_alert_queries(team_backend)
-      assert alert_id == invited_alert.id
+      assert backend_alert_ids(team_backend) == []
     end
 
-    test "cannot link resources from another of the member's teams", %{
+    test "cannot remove an alert that is not attached to the team backend", %{
+      view: view,
+      invited_backend: invited_backend,
+      invited_alert: invited_alert
+    } do
+      :ok = Backends.add_alert_query(invited_backend, invited_alert)
+
+      assert render_hook(view, "remove_alert", %{"alert_id" => to_string(invited_alert.id)}) =~
+               "Alert not found on this backend"
+
+      assert backend_alert_ids(invited_backend) == [invited_alert.id]
+    end
+
+    test "can route a source from another team the member belongs to", %{
       view: view,
       member: member,
       team_backend: team_backend
     } do
-      member_team = insert(:team)
-      insert(:team_user, team: member_team, email: member.email)
-      member_team_source = insert(:source, user: member_team.user)
-      member_team_backend = insert(:backend, user: member_team.user)
-      member_team_alert = insert(:alert, user: member_team.user)
+      member_team_source = insert(:source, user: member_team(member).user)
 
-      assert save_rule(view, member_team_source, team_backend) =~
-               "You do not have access to that source."
+      save_rule(view, member_team_source, team_backend)
 
-      assert render_hook(view, "delete", %{"backend_id" => to_string(member_team_backend.id)}) =~
-               "You do not have access to that backend."
+      assert [%{backend_id: backend_id}] = Rules.list_by_source_id(member_team_source.id)
+      assert backend_id == team_backend.id
+    end
 
-      assert render_hook(view, "add_alert", %{
-               "alert" => %{"alert_id" => to_string(member_team_alert.id)}
-             }) =~ "You do not have access to that alert."
+    test "can attach an alert from another team the member belongs to", %{
+      view: view,
+      member: member,
+      team_backend: team_backend
+    } do
+      member_team_alert = insert(:alert, user: member_team(member).user)
 
-      assert Rules.list_by_source_id(member_team_source.id) == []
-      assert Backends.get_backend(member_team_backend.id)
-      assert backend_alert_queries(team_backend) == []
+      render_hook(view, "add_alert", %{
+        "alert" => %{"alert_id" => to_string(member_team_alert.id)}
+      })
+
+      assert backend_alert_ids(team_backend) == [member_team_alert.id]
+    end
+
+    test "can delete a backend from another team the member belongs to", %{
+      view: view,
+      member: member
+    } do
+      member_team_backend = insert(:backend, user: member_team(member).user)
+
+      render_hook(view, "delete", %{"backend_id" => to_string(member_team_backend.id)})
+
+      refute Backends.get_backend(member_team_backend.id)
+    end
+
+    test "an owner on their home team can route a source from a team they were invited to", %{
+      owner: owner,
+      team_backend: team_backend,
+      invited_source: invited_source
+    } do
+      {:ok, view, _html} =
+        build_conn()
+        |> login_user(owner)
+        |> live_with_redirect(~p"/backends/#{team_backend.id}")
+
+      save_rule(view, invited_source, team_backend)
+
+      assert [%{backend_id: backend_id}] = Rules.list_by_source_id(invited_source.id)
+      assert backend_id == team_backend.id
     end
 
     test "an owner viewing a team they were invited to can route its resources", %{
@@ -314,11 +379,10 @@ defmodule LogflareWeb.BackendsLiveTest do
       })
     end
 
-    defp backend_alert_queries(backend) do
-      backend.id
-      |> Backends.get_backend()
-      |> Backends.preload_alerts()
-      |> Map.fetch!(:alert_queries)
+    defp member_team(member) do
+      member_team = insert(:team)
+      insert(:team_user, team: member_team, email: member.email)
+      member_team
     end
   end
 
@@ -1985,7 +2049,7 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       html = render_hook(view, "remove_alert", %{"alert_id" => to_string(foreign.id)})
 
-      assert html =~ "You do not have access to that alert."
+      assert html =~ "Alert not found on this backend"
       refute html =~ "other-tool"
       refute html =~ "github.com/other/secret"
       assert backend_alert_ids(backend) == [kept.id]

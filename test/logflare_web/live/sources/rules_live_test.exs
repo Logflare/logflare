@@ -60,7 +60,13 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
 
       conn = Plug.Test.init_test_session(conn, %{current_email: member.email})
 
-      [conn: conn, team: team, team_source: team_source, invited_source: invited_source]
+      [
+        conn: conn,
+        team: team,
+        member: member,
+        team_source: team_source,
+        invited_source: invited_source
+      ]
     end
 
     test "can open a team source's rules page", %{
@@ -71,6 +77,19 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
       {:ok, _view, html} = live(conn, ~p"/sources/#{team_source.id}/rules?t=#{team.id}")
 
       assert html =~ "team-source"
+    end
+
+    test "lists the source's own team as sinks for a source from another team the member belongs to",
+         %{conn: conn, team: team, member: member, team_source: team_source} do
+      member_team = insert(:team)
+      insert(:team_user, team: member_team, email: member.email)
+      member_team_source = insert(:source, user: member_team.user)
+      member_team_sink = insert(:source, user: member_team.user)
+
+      {:ok, view, _html} = live(conn, ~p"/sources/#{member_team_source.id}/rules?t=#{team.id}")
+
+      assert has_element?(view, "option[value='#{member_team_sink.token}']")
+      refute has_element?(view, "option[value='#{team_source.token}']")
     end
 
     test "cannot mount the rules page for a source only the team owner can access", %{

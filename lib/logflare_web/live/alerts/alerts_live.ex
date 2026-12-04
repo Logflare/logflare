@@ -16,6 +16,7 @@ defmodule LogflareWeb.AlertsLive do
   alias Logflare.ManagedBy
   alias Logflare.Repo
   alias Logflare.Sql
+  alias Logflare.Teams.TeamContext
   alias LogflareWeb.ManagedByHelpers
   alias LogflareWeb.QueryComponents
   alias LogflareWeb.QueryErrorHelpers
@@ -316,11 +317,15 @@ defmodule LogflareWeb.AlertsLive do
   def handle_event(
         "add-backend",
         %{"backend" => %{"backend_id" => backend_id}},
-        %{assigns: %{alert: alert, user: user}} = socket
+        %{assigns: %{alert: alert}} = socket
       ) do
     socket =
       with :ok <- ManagedBy.check_unmanaged(alert),
-           {:ok, backend} <- Backends.fetch_backend_by(id: backend_id, user_id: user.id),
+           %_{} = backend <-
+             Backends.get_backend_by_user_access(
+               TeamContext.effective_user(socket.assigns),
+               backend_id
+             ),
            {:ok, updated_alert} <-
              Alerting.update_alert_query(alert, %{backends: [backend | alert.backends]}) do
         socket
@@ -330,7 +335,7 @@ defmodule LogflareWeb.AlertsLive do
         {:error, {:managed, lock}} ->
           ManagedByHelpers.put_managed_flash(socket, lock)
 
-        {:error, :not_found} ->
+        nil ->
           put_flash(socket, :error, "Backend not found")
 
         {:error, %Ecto.Changeset{} = changeset} ->
@@ -347,11 +352,12 @@ defmodule LogflareWeb.AlertsLive do
   def handle_event(
         "remove-backend",
         %{"backend_id" => backend_id},
-        %{assigns: %{alert: alert, user: user}} = socket
+        %{assigns: %{alert: alert}} = socket
       ) do
     socket =
       with :ok <- ManagedBy.check_unmanaged(alert),
-           %_{} = backend <- Backends.get_backend_by_user_access(user, backend_id),
+           %_{} = backend <-
+             Enum.find(alert.backends, &(to_string(&1.id) == to_string(backend_id))),
            {:ok, updated_alert} <-
              Alerting.update_alert_query(alert, %{
                backends: Enum.filter(alert.backends, &(&1.id != backend.id))

@@ -164,7 +164,7 @@ defmodule LogflareWeb.EndpointsLive do
       |> preserve_unset_cache_settings(show_endpoint)
 
     with :ok <- ManagedBy.check_unmanaged(show_endpoint),
-         :ok <- authorize_backend_id(user, params),
+         :ok <- authorize_backend_id(origin, params),
          {:ok, endpoint} <- upsert_query(show_endpoint, user, origin, params) do
       verb = if show_endpoint, do: "updated", else: "created"
 
@@ -349,7 +349,9 @@ defmodule LogflareWeb.EndpointsLive do
       |> drop_unused_policy_inputs()
       |> preserve_unset_cache_settings(socket.assigns.show_endpoint)
 
-    with :ok <- authorize_backend_id(socket.assigns.user, endpoint_params) do
+    origin = socket.assigns[:team_user] || socket.assigns.user
+
+    with :ok <- authorize_backend_id(origin, endpoint_params) do
       changeset =
         socket.assigns.endpoint_changeset.data
         |> Endpoints.change_query(endpoint_params)
@@ -588,10 +590,9 @@ defmodule LogflareWeb.EndpointsLive do
         :ok
 
       backend_id ->
-        case Backends.fetch_backend_by(id: backend_id, user_id: user.id) do
-          {:ok, _backend} -> :ok
-          {:error, :not_found} -> {:error, :backend_not_found}
-        end
+        if Backends.get_backend_by_user_access(user, backend_id),
+          do: :ok,
+          else: {:error, :backend_not_found}
     end
   end
 

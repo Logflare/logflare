@@ -142,7 +142,7 @@ defmodule LogflareWeb.AlertsLiveTest do
       assert alert_backend_ids(alert) == []
     end
 
-    test "cannot attach a backend from another of the member's teams", %{
+    test "can attach a backend from another team the member belongs to", %{
       view: view,
       member: member,
       alert: alert
@@ -151,8 +151,9 @@ defmodule LogflareWeb.AlertsLiveTest do
       insert(:team_user, team: member_team, email: member.email)
       member_team_backend = insert(:backend, user: member_team.user, type: :incidentio)
 
-      assert add_backend(view, member_team_backend) =~ "Backend not found"
-      assert alert_backend_ids(alert) == []
+      add_backend(view, member_team_backend)
+
+      assert alert_backend_ids(alert) == [member_team_backend.id]
     end
 
     test "an owner viewing a team they were invited to can attach its backends", %{
@@ -170,6 +171,49 @@ defmodule LogflareWeb.AlertsLiveTest do
       add_backend(view, invited_backend)
 
       assert alert_backend_ids(invited_alert) == [invited_backend.id]
+    end
+
+    test "an owner on their home team can attach a backend from a team they were invited to", %{
+      owner: owner,
+      alert: alert,
+      owner_invited_team: owner_invited_team
+    } do
+      invited_backend = insert(:backend, user: owner_invited_team.user, type: :incidentio)
+
+      {:ok, view, _html} =
+        build_conn()
+        |> login_user(owner)
+        |> live_with_redirect(~p"/alerts/#{alert.id}")
+
+      add_backend(view, invited_backend)
+
+      assert alert_backend_ids(alert) == [invited_backend.id]
+    end
+
+    test "can remove a backend attached from another team the member belongs to", %{
+      view: view,
+      member: member,
+      alert: alert
+    } do
+      member_team = insert(:team)
+      insert(:team_user, team: member_team, email: member.email)
+      member_team_backend = insert(:backend, user: member_team.user, type: :incidentio)
+      add_backend(view, member_team_backend)
+
+      render_hook(view, "remove-backend", %{"backend_id" => to_string(member_team_backend.id)})
+
+      assert alert_backend_ids(alert) == []
+    end
+
+    test "removing a backend that is not attached to the alert shows a not found message", %{
+      view: view,
+      owner: owner,
+      alert: alert
+    } do
+      team_backend = insert(:backend, user: owner, type: :incidentio)
+
+      assert render_hook(view, "remove-backend", %{"backend_id" => to_string(team_backend.id)}) =~
+               "Backend not found"
     end
 
     test "submitting without choosing a backend shows a not found message", %{
