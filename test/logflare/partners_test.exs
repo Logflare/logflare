@@ -78,13 +78,7 @@ defmodule Logflare.PartnerTest do
 
   describe "delete_user/2" do
     test "deletes user and removes association with partner" do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       partner = insert(:partner)
 

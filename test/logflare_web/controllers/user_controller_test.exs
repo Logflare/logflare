@@ -160,13 +160,7 @@ defmodule LogflareWeb.UserControllerTest do
     end
 
     test "succeeds", %{conn: conn} do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       conn = delete(conn, ~p"/account")
       assert redirected_to(conn, 302) =~ ~p"/auth/login?user_deleted=true"
@@ -276,13 +270,7 @@ defmodule LogflareWeb.UserControllerTest do
     end
 
     test "logs when user account is deleted", %{conn: conn, user: user} do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       log =
         capture_log([level: :info], fn ->
@@ -349,13 +337,7 @@ defmodule LogflareWeb.UserControllerTest do
     end
 
     test "bug: should be able to delete a partner-provisioned account", %{conn: conn} do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       conn = delete(conn, ~p"/account")
       assert redirected_to(conn, 302) =~ ~p"/auth/login"

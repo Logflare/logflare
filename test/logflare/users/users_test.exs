@@ -90,17 +90,7 @@ defmodule Logflare.UsersTest do
     source = insert(:source, user: user)
     endpoint = insert(:endpoint, user: user)
 
-    expect(
-      GoogleApi.CloudResourceManager.V1.Api.Projects,
-      :cloudresourcemanager_projects_set_iam_policy,
-      fn _, _project_number, [body: _body] ->
-        {:ok,
-         %Tesla.Env{
-           status: 200,
-           body: ""
-         }}
-      end
-    )
+    TestUtils.expect_set_iam_policy()
 
     assert {:ok, _} = Users.delete_user(user)
 
@@ -114,11 +104,7 @@ defmodule Logflare.UsersTest do
     setup :attached_backend
 
     setup do
-      stub(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] -> {:ok, %Tesla.Env{status: 200, body: ""}} end
-      )
+      TestUtils.stub_set_iam_policy()
 
       :ok
     end
@@ -180,11 +166,7 @@ defmodule Logflare.UsersTest do
 
   describe "delete_user/1 source supervisors" do
     setup do
-      stub(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] -> {:ok, %Tesla.Env{status: 200, body: ""}} end
-      )
+      TestUtils.stub_set_iam_policy()
 
       :ok
     end
@@ -228,11 +210,7 @@ defmodule Logflare.UsersTest do
       insert(:billing_account, user: user)
     ]
 
-    stub(
-      GoogleApi.CloudResourceManager.V1.Api.Projects,
-      :cloudresourcemanager_projects_set_iam_policy,
-      fn _, _project_number, [body: _body] -> {:ok, %Tesla.Env{status: 200, body: ""}} end
-    )
+    TestUtils.stub_set_iam_policy()
 
     assert {:ok, _} = Users.delete_user(user)
 
