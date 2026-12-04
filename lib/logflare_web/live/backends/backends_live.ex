@@ -9,12 +9,10 @@ defmodule LogflareWeb.BackendsLive do
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
-  alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.HttpBased.Headers
   alias Logflare.Backends.Adaptor.WebhookAdaptor
   alias Logflare.Backends.Backend
-  alias Logflare.Google.BigQuery.Debug
   alias Logflare.ManagedBy
   alias Logflare.Rules
   alias Logflare.Rules.Rule
@@ -413,7 +411,6 @@ defmodule LogflareWeb.BackendsLive do
     |> assign(:backend, nil)
     |> assign(:managed_dependents, {[], 0})
     |> assign(:connection_status, nil)
-    |> assign(:connection_test_table, nil)
     |> assign(:form_type, nil)
     |> assign(:elastic_transport, "filebeat")
   end
@@ -445,7 +442,6 @@ defmodule LogflareWeb.BackendsLive do
     socket
     |> assign(:backend, backend)
     |> assign(:connection_status, nil)
-    |> assign(:connection_test_table, connection_test_table(socket.assigns.live_action, backend))
     |> assign(:form_type, Atom.to_string(backend.type))
     |> assign(:elastic_transport, elastic_transport)
     |> assign(:default_ingest_capable?, capable?)
@@ -453,28 +449,6 @@ defmodule LogflareWeb.BackendsLive do
     |> assign(:eligible_count, eligible_count)
     |> assign(:managed_dependents, ManagedBy.managed_dependents_of_backend(backend))
   end
-
-  @spec connection_test_table(atom(), Backend.t()) ::
-          %{name: String.t(), url: String.t()} | :temporary | nil
-  defp connection_test_table(:show, %Backend{type: :bigquery} = backend) do
-    case BigQueryAdaptor.connection_test_target(backend) do
-      {:ok, %{project_id: project_id, dataset_id: dataset_id}, %Source{token: token}} ->
-        table_id = BigQueryAdaptor.format_table_name(token)
-
-        %{
-          name: "#{project_id}.#{dataset_id}.#{table_id}",
-          url: Debug.table_url(project_id, dataset_id, table_id)
-        }
-
-      {:ok, _config, nil} ->
-        :temporary
-
-      {:error, _reason} ->
-        nil
-    end
-  end
-
-  defp connection_test_table(_action, _backend), do: nil
 
   defp default_ingest_counts(%Backend{user_id: user_id, default_ingest?: true}, true),
     do: Sources.count_default_ingest_opt_in(user_id)

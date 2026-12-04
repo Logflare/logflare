@@ -2,8 +2,6 @@ defmodule LogflareWeb.Api.BackendControllerTest do
   @moduledoc false
   use LogflareWeb.ConnCase
 
-  alias Logflare.Google.BigQuery
-
   setup do
     insert(:plan, name: "Free")
     user = insert(:user)
@@ -839,34 +837,6 @@ defmodule LogflareWeb.Api.BackendControllerTest do
         |> json_response(200)
 
       assert response == %{"connected?" => false, "reason" => "s3_write_failed"}
-    end
-
-    test "returns the reason when creating a temporary BigQuery table fails", %{
-      conn: conn,
-      user: user
-    } do
-      backend =
-        insert(:backend,
-          user: user,
-          type: :bigquery,
-          config: %{project_id: "test-project", dataset_id: "test_dataset"}
-        )
-
-      Mimic.expect(BigQuery, :create_connection_test_table, fn user_id,
-                                                               "test-project",
-                                                               "test_dataset",
-                                                               _table_id ->
-        assert user_id == user.id
-        {:error, %Tesla.Env{status: 403}}
-      end)
-
-      response =
-        conn
-        |> add_access_token(user, "private")
-        |> post("/api/backends/#{backend.token}/test")
-        |> json_response(200)
-
-      assert response == %{"connected?" => false, "reason" => "table_creation_error"}
     end
 
     test "returns 404 if backend doesn't exist or doesn't belong to user", %{

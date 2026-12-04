@@ -29,16 +29,6 @@
   <div>
     <.button variant="primary" phx-click="test_connection">Test connection</.button>
     <.status_indicator :if={@connection_status} status={@connection_status} />
-    <p :if={@backend.type == :bigquery} class="text-muted tw-text-sm tw-mt-2 tw-mb-0">
-      <%= case @connection_test_table do %>
-        <% %{name: name, url: url} -> %>
-          Sends one test event to <a href={url} class="tw-text-white tw-underline tw-break-words hover:tw-text-gray-300" target="_blank" rel="noopener noreferrer">{name}</a>.
-        <% :temporary -> %>
-          Creates a temporary BigQuery table, sends one test event using REST, and lets the table expire after one hour.
-        <% nil -> %>
-          Configure the BigQuery project and dataset before testing the connection.
-      <% end %>
-    </p>
   </div>
 </section>
 

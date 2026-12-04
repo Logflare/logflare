@@ -59,9 +59,8 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient do
     send_recv(requests)
   end
 
-  @spec build_append_requests([ArrowData.t()], keyword() | map(), String.t()) :: [
-          AppendRowsRequest.t()
-        ]
+  @spec build_append_requests([ArrowData.t()], keyword() | map(), String.t()) ::
+          [AppendRowsRequest.t()]
   defp build_append_requests(arrow_rows, context, table) do
     project = context[:project_id]
     dataset = context[:dataset_id]

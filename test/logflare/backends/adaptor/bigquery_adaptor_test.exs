@@ -9,7 +9,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse.AppendResult
   alias Google.Cloud.Bigquery.Storage.V1.RowError
   alias Google.Rpc.Status, as: RpcStatus
-  alias GoogleApi.BigQuery.V2.Api.Datasets, as: BqDatasets
   alias GoogleApi.BigQuery.V2.Api.Jobs, as: BqJobs
   alias GoogleApi.BigQuery.V2.Api.Tabledata, as: BqTabledata
   alias GoogleApi.BigQuery.V2.Api.Tables, as: BqTables
@@ -100,7 +99,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
     } do
       Mimic.reject(BqTables, :bigquery_tables_get, 4)
       Mimic.reject(Google.BigQuery, :create_table, 4)
-      Mimic.reject(Google.BigQuery, :create_connection_test_table, 4)
       Mimic.reject(GoogleApiClient, :append_rows_no_retry, 3)
 
       BqTabledata
@@ -138,7 +136,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       source: source
     } do
       Mimic.reject(Google.BigQuery, :stream_batch!, 2)
-      Mimic.reject(Google.BigQuery, :create_connection_test_table, 4)
 
       accepted = {:ok, %AppendRowsResponse{response: {:append_result, %AppendResult{}}}}
       row_rejected = {:ok, %AppendRowsResponse{row_errors: [%RowError{message: "bad row"}]}}
@@ -210,8 +207,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
 
       insert(:rule, backend: backend, source: source)
 
-      Mimic.reject(Google.BigQuery, :create_connection_test_table, 4)
-
       Google.BigQuery
       |> expect(:stream_batch!, fn context, [_row] ->
         assert context == %{
@@ -250,7 +245,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       assert :ok = BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
     end
 
-    test "selects the oldest directly attached source deterministically", %{user: user} do
+    test "selects the lowest-ID directly attached source", %{user: user} do
       first_source = insert(:source, user: user)
       second_source = insert(:source, user: user)
 
@@ -272,9 +267,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       assert :ok = BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
     end
 
-    test "writes to a new expiring table on each attempt without an eligible source", %{
-      user: user
-    } do
+    test "requires an attached direct or rule source", %{user: user} do
       backend =
         insert(:backend,
           type: :bigquery,
@@ -282,157 +275,12 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
           config: %{project_id: "test-project", dataset_id: "test_dataset"}
         )
 
-      Mimic.reject(GoogleApiClient, :append_rows_no_retry, 3)
+      Mimic.reject(BqTables, :bigquery_tables_get, 4)
+      Mimic.reject(Google.BigQuery, :create_table, 4)
+      Mimic.reject(Google.BigQuery, :stream_batch!, 2)
 
-      expect(BqDatasets, :bigquery_datasets_get, 2, fn _conn,
-                                                       "test-project",
-                                                       "test_dataset",
-                                                       opts ->
-        assert opts[:fields] == "labels"
-        {:ok, %Model.Dataset{labels: %{"logflare_account" => Integer.to_string(user.id)}}}
-      end)
-
-      backend = Backends.get_backend(backend.id)
-
-      table_ids =
-        for {insert_errors, expected} <- [
-              {[], :ok},
-              {[%{index: 0}], {:error, :insert_error}}
-            ] do
-          expect(BqTables, :bigquery_tables_insert, fn _conn, project_id, dataset_id, opts ->
-            assert project_id == "test-project"
-            assert dataset_id == "test_dataset"
-
-            assert %Model.Table{
-                     expirationTime: expiration,
-                     schema: %Model.TableSchema{fields: fields},
-                     tableReference: %Model.TableReference{
-                       projectId: ^project_id,
-                       datasetId: ^dataset_id,
-                       tableId: table_id
-                     }
-                   } = table = opts[:body]
-
-            assert table_id =~ ~r/\Alogflare_connection_test_[a-z0-9_]+\z/
-            assert {expires_at, ""} = Integer.parse(expiration)
-            now = System.system_time(:millisecond)
-            assert expires_at in (now + to_timeout(minute: 59))..(now + to_timeout(hour: 1))
-            assert Enum.sort(Enum.map(fields, & &1.name)) == ["event_message", "id", "timestamp"]
-
-            send(self(), {:created_table, table_id})
-            {:ok, table}
-          end)
-
-          expect(BqTabledata, :bigquery_tabledata_insert_all, fn _conn,
-                                                                 "test-project",
-                                                                 "test_dataset",
-                                                                 table_id,
-                                                                 opts ->
-            assert_received {:created_table, ^table_id}
-            assert [row] = opts[:body].rows
-
-            assert row.json["event_message"] ==
-                     "Logflare BigQuery connection test. No action required."
-
-            assert row.insertId == row.json["id"]
-            send(self(), {:wrote_to_table, table_id})
-            {:ok, %Model.TableDataInsertAllResponse{insertErrors: insert_errors}}
-          end)
-
-          assert BigQueryAdaptor.test_connection(backend) == expected
-          assert_received {:wrote_to_table, table_id}
-          table_id
-        end
-
-      assert [first, second] = table_ids
-      assert first != second
-    end
-
-    test "does not write when creating the temporary table fails", %{user: user} do
-      backend =
-        insert(:backend,
-          type: :bigquery,
-          user: user,
-          config: %{project_id: "test-project", dataset_id: "test_dataset"}
-        )
-
-      expect(BqDatasets, :bigquery_datasets_get, fn _conn,
-                                                    "test-project",
-                                                    "test_dataset",
-                                                    _opts ->
-        {:ok, %Model.Dataset{labels: %{"logflare_account" => Integer.to_string(user.id)}}}
-      end)
-
-      expect(BqTables, :bigquery_tables_insert, fn _conn, "test-project", "test_dataset", _opts ->
-        {:error, %Tesla.Env{status: 403, body: %{"error" => "forbidden"}}}
-      end)
-
-      Mimic.reject(BqTabledata, :bigquery_tabledata_insert_all, 5)
-
-      assert {:error, :table_creation_error} =
+      assert {:error, :source_required} =
                BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
-    end
-
-    test "does not create or write a temporary table without matching dataset ownership", %{
-      user: user
-    } do
-      other_user = insert(:user)
-
-      backend =
-        insert(:backend,
-          type: :bigquery,
-          user: user,
-          config: %{project_id: "test-project", dataset_id: "test_dataset"}
-        )
-
-      backend = Backends.get_backend(backend.id)
-
-      Mimic.reject(BqTables, :bigquery_tables_insert, 4)
-      Mimic.reject(BqTabledata, :bigquery_tabledata_insert_all, 5)
-
-      for dataset <- [
-            %Model.Dataset{},
-            %Model.Dataset{labels: %{}},
-            %Model.Dataset{labels: %{"logflare_account" => Integer.to_string(other_user.id)}},
-            %{}
-          ] do
-        expect(BqDatasets, :bigquery_datasets_get, fn _conn,
-                                                      "test-project",
-                                                      "test_dataset",
-                                                      _opts ->
-          {:ok, dataset}
-        end)
-
-        assert {:error, :dataset_not_owned} = BigQueryAdaptor.test_connection(backend)
-      end
-    end
-
-    test "retries when the newly created table is not visible to REST yet", %{user: user} do
-      backend =
-        insert(:backend,
-          type: :bigquery,
-          user: user,
-          config: %{project_id: "test-project", dataset_id: "test_dataset"}
-        )
-
-      expect(Google.BigQuery, :create_connection_test_table, fn user_id, _, _, table_id ->
-        assert user_id == user.id
-        send(self(), {:created_table, table_id})
-        {:ok, %Model.Table{}}
-      end)
-
-      expect(Google.BigQuery, :stream_batch!, fn %{table_id: table_id}, [row] ->
-        assert_received {:created_table, ^table_id}
-        send(self(), {:first_write, table_id, row})
-        {:error, %Tesla.Env{status: 404}}
-      end)
-
-      expect(Google.BigQuery, :stream_batch!, fn %{table_id: table_id}, [row] ->
-        assert_received {:first_write, ^table_id, ^row}
-        {:ok, %Model.TableDataInsertAllResponse{insertErrors: []}}
-      end)
-
-      assert :ok = BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
     end
 
     test "ignores source associations owned by another user", %{user: user} do
@@ -450,28 +298,10 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
 
       insert(:rule, backend: backend, source: rule_source)
 
-      expect(Google.BigQuery, :create_connection_test_table, fn user_id,
-                                                                "test-project",
-                                                                "test_dataset",
-                                                                table_id ->
-        assert user_id == user.id
-        assert table_id =~ "logflare_connection_test_"
-        send(self(), {:created_table, table_id})
-        {:ok, %Model.Table{}}
-      end)
+      Mimic.reject(Google.BigQuery, :stream_batch!, 2)
 
-      expect(Google.BigQuery, :stream_batch!, fn
-        %{
-          bigquery_project_id: "test-project",
-          bigquery_dataset_id: "test_dataset",
-          table_id: table_id
-        },
-        [_row] ->
-          assert_received {:created_table, ^table_id}
-          {:ok, %Model.TableDataInsertAllResponse{insertErrors: nil}}
-      end)
-
-      assert :ok = BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
+      assert {:error, :source_required} =
+               BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
     end
 
     test "normalizes REST insert responses to atom reasons", %{backend: backend} do
@@ -500,7 +330,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
     test "rejects incomplete configuration without making a request", %{backend: backend} do
       Mimic.reject(BqTables, :bigquery_tables_get, 4)
       Mimic.reject(Google.BigQuery, :create_table, 4)
-      Mimic.reject(Google.BigQuery, :create_connection_test_table, 4)
       Mimic.reject(Google.BigQuery, :stream_batch!, 2)
 
       for {config, reason} <- [
