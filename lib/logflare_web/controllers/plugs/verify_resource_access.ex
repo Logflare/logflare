@@ -75,6 +75,10 @@ defmodule LogflareWeb.Plugs.VerifyResourceAccess do
     conn
   end
 
+  def call(%{method: "OPTIONS", assigns: assigns} = conn, _)
+      when not is_map_key(assigns, :user),
+      do: conn
+
   def call(%{assigns: assigns} = conn, _) when is_map_key(assigns, :resource_type) do
     FallbackController.call(conn, {:error, :unauthorized})
   end
