@@ -180,7 +180,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
     |> Repo.stream()
     |> Stream.chunk_every(500)
     |> Enum.reduce(0, fn chunk, count ->
-      Cachex.put_many(Cache, Enum.map(chunk, &to_cache_entry/1))
+      chunk |> Enum.map(&to_cache_entry/1) |> Cache.put_unless_tombstoned()
       count + length(chunk)
     end)
   end
@@ -201,7 +201,10 @@ defmodule Logflare.KeyValues.CacheWarmer do
     key_values = KeyValue |> where([kv], kv.updated_at >= ^since) |> Repo.all()
 
     Enum.each(key_values, &KeyFilter.add(&1.user_id, &1.key))
-    if key_values != [], do: Cachex.put_many(Cache, Enum.map(key_values, &to_cache_entry/1))
+
+    if key_values != [],
+      do: key_values |> Enum.map(&to_cache_entry/1) |> Cache.put_unless_tombstoned()
+
     :persistent_term.put(@pt_recent_since, started_at)
   end
 
