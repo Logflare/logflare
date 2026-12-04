@@ -3,8 +3,10 @@ defmodule Logflare.LqlTest do
 
   import Ecto.Query
 
+  alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Google.BigQuery.SchemaUtils
   alias Logflare.Lql
+  alias Logflare.Lql.BackendTransformer.Postgres
   alias Logflare.Lql.Parser, as: LqlParser
   alias Logflare.Lql.Rules.ChartRule
   alias Logflare.Lql.Rules.FilterRule
@@ -488,6 +490,101 @@ defmodule Logflare.LqlTest do
   end
 
   describe "to_sandboxed_sql/3" do
+    test "countif translates nested conditions for every dialect" do
+      for {dialect, aggregate} <- [
+            {:bigquery, "COUNTIF("},
+            {:clickhouse, "countIf("},
+            {:postgres, "COUNT(*) FILTER (WHERE"}
+          ] do
+        assert {:ok, sql} =
+                 Lql.to_sandboxed_sql(
+                   ~s|c:countif(m.value:>5 m.is_available:false ~"thisisatest") c:group_by(t::minute)|,
+                   "events",
+                   dialect
+                 )
+
+        assert sql =~ aggregate
+        assert String.downcase(sql) =~ "group by"
+        assert {:ok, _} = SqlParser.parse(Atom.to_string(dialect), sql)
+      end
+    end
+
+    test "countif sandbox binds distinct inner and outer clauses and preserves event cardinality" do
+      assert {:ok, sql} =
+               Lql.to_sandboxed_sql(
+                 ~s|m.attempts.code:200 c:countif(~"thisisatest") keep|,
+                 "events",
+                 :bigquery
+               )
+
+      assert sql =~ "thisisatest"
+      assert sql =~ "keep"
+      assert sql =~ "200"
+      refute sql =~ "?"
+      refute sql =~ "FROM events AS e0 INNER JOIN"
+      assert sql =~ "AND (EXISTS"
+
+      assert {:ok, sql} =
+               Lql.to_sandboxed_sql(~s|c:countif(~"thisisatest") keep|, "events", :clickhouse)
+
+      assert sql =~ ~s|match(e0."event_message", 'thisisatest')|
+      assert sql =~ "'keep'"
+      refute sql =~ "{$"
+    end
+
+    test "countif negates ranges without changing existing outer filter behavior" do
+      for dialect <- [:bigquery, :clickhouse, :postgres],
+          path <- ["m.value", "event_message"],
+          negate? <- [false, true],
+          countif? <- [false, true] do
+        clause = "#{if negate?, do: "-"}#{path}:5..10"
+        lql = if countif?, do: "c:countif(#{clause})", else: clause
+        assert {:ok, sql} = Lql.to_sandboxed_sql(lql, "events", dialect)
+        negated_sql? = negate? and countif?
+
+        assert sql =~ "BETWEEN"
+        assert Regex.match?(~r/\bNOT\s*\(/i, sql) == negated_sql?
+
+        if dialect != :postgres or path == "event_message" do
+          assert String.contains?(sql, "IS NULL") == negated_sql?
+        end
+      end
+    end
+
+    test "countif counts matching PostgreSQL rows and retains zero-count buckets" do
+      events = """
+      WITH events(timestamp, event_message) AS (VALUES
+        ('2026-01-01 00:00:01'::timestamp, 'thisisatest'),
+        ('2026-01-01 00:00:02'::timestamp, 'other'),
+        ('2026-01-01 00:00:03'::timestamp, 'prefix thisisatest suffix'),
+        ('2026-01-01 00:01:01'::timestamp, 'other')
+      )
+      """
+
+      for {clause, expected_counts} <- [
+            {~s|~"thisisatest"|, [2, 0]},
+            {~s|~"thisisatest" -~"prefix"|, [1, 0]}
+          ] do
+        assert {:ok, [%ChartRule{filters: filters}]} = LqlParser.parse("c:countif(#{clause})")
+
+        query =
+          Postgres.transform_chart_rule(from("events"), :countif, filters, :minute, "timestamp")
+
+        assert {:ok, {sql, params}} = PostgresAdaptor.ecto_to_sql(query, [])
+        result = Repo.query!(events <> sql, params)
+        assert Enum.map(result.rows, &List.last/1) == expected_counts
+
+        filtered_query =
+          from("events")
+          |> Postgres.apply_filter_rules_to_query(filters)
+          |> Postgres.transform_chart_rule(:count, "timestamp", :minute, "timestamp")
+
+        assert {:ok, {sql, params}} = PostgresAdaptor.ecto_to_sql(filtered_query, [])
+        result = Repo.query!(events <> sql, params)
+        assert Enum.map(result.rows, &List.last/1) == Enum.reject(expected_counts, &(&1 == 0))
+      end
+    end
+
     test "converts simple select LQL to BigQuery SQL" do
       lql = "s:field1 s:field2"
       {:ok, sql} = Lql.to_sandboxed_sql(lql, "my_cte", :bigquery)
@@ -602,8 +699,7 @@ defmodule Logflare.LqlTest do
       {:ok, sql} = Lql.to_sandboxed_sql(lql, "traces", :bigquery)
 
       assert String.downcase(sql) =~ "approx_quantiles"
-      # Offset value is interpolated
-      assert sql =~ "OFFSET(?)"
+      assert sql =~ "OFFSET(95)"
     end
 
     test "converts chart p99 percentile to BigQuery SQL" do
@@ -611,7 +707,7 @@ defmodule Logflare.LqlTest do
       {:ok, sql} = Lql.to_sandboxed_sql(lql, "traces", :bigquery)
 
       assert String.downcase(sql) =~ "approx_quantiles"
-      assert sql =~ "OFFSET(?)"
+      assert sql =~ "OFFSET(99)"
     end
 
     test "converts chart aggregation with filters to BigQuery SQL" do

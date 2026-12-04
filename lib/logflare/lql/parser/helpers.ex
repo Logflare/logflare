@@ -46,12 +46,12 @@ defmodule Logflare.Lql.Parser.Helpers do
   end
 
   def to_rule(args, :quoted_event_message) do
-    FilterRule.build(
+    %FilterRule{
       path: "event_message",
       value: unescape_quoted_string(args[@isolated_string]),
       operator: args[:operator] || :string_contains,
       modifiers: %{quoted_string: true}
-    )
+    }
   end
 
   def to_rule(args, :event_message) do
@@ -152,11 +152,18 @@ defmodule Logflare.Lql.Parser.Helpers do
     Enum.map(rules, &maybe_apply_negation_modifier([:negate, &1]))
   end
 
-  def maybe_apply_negation_modifier([:negate, rule]) do
+  def maybe_apply_negation_modifier([:negate, %FilterRule{} = rule]) do
     update_in(rule.modifiers, &Map.put(&1, :negate, true))
   end
 
+  def maybe_apply_negation_modifier([:negate, _rule]),
+    do: throw("Negation only accepts LQL filters")
+
   def maybe_apply_negation_modifier(rule), do: rule
+
+  @spec invalid_countif(list()) :: no_return()
+  def invalid_countif(_tokens),
+    do: throw("Invalid countif argument: check quotes and closing parentheses")
 
   @spec unescape_quoted_string(String.t()) :: String.t()
   defp unescape_quoted_string(value) do

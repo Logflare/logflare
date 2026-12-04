@@ -62,16 +62,28 @@ Timestamps will be automatically converted to UTC if Logflare is set to display 
 
 Chart aggregations rules will display the aggregated trends in the chart. Chart rules use the special prefix `c`
 
-| Field | Aggregation                 | Example            |
-| ----- | --------------------------- | ------------------ |
-| c     | `count`                     | `c:count(*)`       |
-| c     | `countd` _(count distinct)_ | `c:countd(*)`      |
-| c     | `avg`                       | `c:avg(m.latency)` |
-| c     | `sum`                       | `c:sum(m.latency)` |
-| c     | `max`                       | `c:max(m.latency)` |
-| c     | `p50`                       | `c:p50(m.latency)` |
-| c     | `p95`                       | `c:p95(m.latency)` |
-| c     | `p99`                       | `c:p99(m.latency)` |
+| Field | Aggregation                     | Example                 |
+| ----- | ------------------------------- | ----------------------- |
+| c     | `count`                         | `c:count(*)`            |
+| c     | `countd` _(count distinct)_     | `c:countd(*)`           |
+| c     | `countif` _(conditional count)_ | `c:countif(m.value:>5)` |
+| c     | `avg`                           | `c:avg(m.latency)`      |
+| c     | `sum`                           | `c:sum(m.latency)`      |
+| c     | `max`                           | `c:max(m.latency)`      |
+| c     | `p50`                           | `c:p50(m.latency)`      |
+| c     | `p95`                           | `c:p95(m.latency)`      |
+| c     | `p99`                           | `c:p99(m.latency)`      |
+
+`countif` counts events matching a nested LQL clause within each time bucket:
+
+```text
+c:countif(m.value:>5)
+c:countif(m.is_available) # alias for c:countif(m.is_available:true)
+c:countif(m.is_available:false)
+c:countif(~"failed")
+```
+
+Multiple filters are combined with AND, for example `c:countif(m.value:>5 m.is_available)`. 
 
 #### AI-assisted search
 

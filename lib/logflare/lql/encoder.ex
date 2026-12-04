@@ -48,7 +48,6 @@ defmodule Logflare.Lql.Encoder do
             {:chart, chart_rules} ->
               chart_rules
               |> Enum.map_join(" ", &to_fragment/1)
-              |> String.replace("chart:timestamp", "")
 
             # `filter_rules` has at least 2 entries
             {"m.level", [_, _ | _] = filter_rules} ->
@@ -203,6 +202,10 @@ defmodule Logflare.Lql.Encoder do
     "#{path}:#{op}#{value}"
     |> String.replace_leading("timestamp:", "t:")
     |> String.replace_leading("metadata.", "m.")
+  end
+
+  defp to_fragment(%ChartRule{aggregate: :countif, filters: filters, period: period}) do
+    "c:countif(#{Enum.map_join(filters, " ", &to_fragment/1)}) c:group_by(t::#{period})"
   end
 
   defp to_fragment(%ChartRule{path: "timestamp", aggregate: agg, period: period}) do

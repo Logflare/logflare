@@ -9,6 +9,8 @@ defmodule Logflare.Lql.BackendTransformer do
   LQL `ChartRule`, `FilterRule`, and `SelectRule` structs.
   """
 
+  import Ecto.Query
+
   alias Logflare.Lql.Rules.FilterRule
   alias Logflare.Lql.Rules.SelectRule
   alias Logflare.Sources.Source
@@ -39,15 +41,16 @@ defmodule Logflare.Lql.BackendTransformer do
   This is the core function that converts LQL filtering logic into the
   appropriate query structure for the backend (Ecto dynamic query, raw SQL, etc.).
   """
-  @callback transform_filter_rule(FilterRule.t(), transformation_data()) :: term()
+  @callback transform_filter_rule(FilterRule.t(), transformation_data() | %{countif: true}) ::
+              term()
 
   @doc """
   Transforms a `ChartRule` into a backend-specific chart query with time-series aggregation.
   """
   @callback transform_chart_rule(
               query :: Ecto.Query.t(),
-              aggregate :: :count | :countd | :avg | :sum | :max | :p50 | :p95 | :p99,
-              field_path :: String.t(),
+              aggregate :: :count | :countd | :countif | :avg | :sum | :max | :p50 | :p95 | :p99,
+              field_path :: String.t() | [FilterRule.t()],
               period :: :second | :minute | :hour | :day,
               timestamp_field :: String.t()
             ) :: Ecto.Query.t()
@@ -109,6 +112,15 @@ defmodule Logflare.Lql.BackendTransformer do
   This function should handle accessing nested fields in the backend's native format.
   """
   @callback handle_nested_field_access(query :: term(), field_path :: String.t()) :: term()
+
+  @doc false
+  @spec countif_condition([FilterRule.t()], module()) :: Ecto.Query.dynamic_expr()
+  def countif_condition(filters, transformer) do
+    Enum.reduce(filters, dynamic(true), fn rule, condition ->
+      predicate = transformer.transform_filter_rule(rule, %{countif: true})
+      dynamic(^condition and ^predicate)
+    end)
+  end
 
   @doc """
   Returns the transformer module for a given dialect (atom or string).
