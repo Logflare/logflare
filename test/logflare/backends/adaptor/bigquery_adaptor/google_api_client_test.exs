@@ -4,6 +4,8 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClientTest do
   import ExUnit.CaptureLog
   import Mimic
 
+  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest
+  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest.ArrowData
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse
   alias Google.Cloud.Bigquery.Storage.V1.BigQueryWrite
   alias Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient
@@ -32,6 +34,51 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClientTest do
     stub(GRPC.Stub, :recv, fn _ -> {:ok, []} end)
 
     :ok
+  end
+
+  describe "append_rows_no_retry/3" do
+    test "sends the Arrow batches on one stream and returns the response enumerable" do
+      expect(BigQueryWrite.Stub, :append_rows, fn _ -> %GRPC.Client.Stream{} end)
+
+      expect(GRPC.Stub, :send_request, 2, fn stream, request ->
+        assert %AppendRowsRequest{
+                 write_stream:
+                   "projects/my-project/datasets/my-dataset/tables/my-table/streams/_default",
+                 rows: {:arrow_rows, %ArrowData{}},
+                 default_missing_value_interpretation: :NULL_VALUE
+               } = request
+
+        stream
+      end)
+
+      responses = Stream.map([{:ok, %AppendRowsResponse{}}], &Function.identity/1)
+      expect(GRPC.Stub, :recv, fn _ -> {:ok, responses} end)
+
+      result =
+        GoogleApiClient.append_rows_no_retry(
+          {:arrow, [%ArrowData{}, %ArrowData{}]},
+          [project_id: "my-project", dataset_id: "my-dataset"],
+          "my-table"
+        )
+
+      assert {:ok, ^responses} = result
+      refute_received {:sleep, _}
+    end
+
+    test "returns transport errors without retrying" do
+      error = {:error, %GRPC.RPCError{status: :unavailable, message: "service unavailable"}}
+      expect(GRPC.Stub, :recv, fn _ -> error end)
+
+      result =
+        GoogleApiClient.append_rows_no_retry(
+          {:arrow, [%ArrowData{}]},
+          [project_id: "my-project", dataset_id: "my-dataset"],
+          "my-table"
+        )
+
+      assert ^error = result
+      refute_received {:sleep, _}
+    end
   end
 
   describe "Succseeds on" do
