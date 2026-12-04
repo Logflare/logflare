@@ -7,6 +7,7 @@ defmodule LogflareWeb.DashboardLive.DashboardSourceComponents do
   alias Logflare.Backends.DynamicPipeline
   alias Logflare.Sources.Source.BigQuery.Pipeline, as: BigQueryPipeline
   alias Logflare.Sources.Source
+  alias Logflare.Utils.NumberFormat
   alias LogflareWeb.ModalLiveHelpers
   alias LogflareWeb.SearchLive.SavedSearchesModalComponent
   alias Phoenix.LiveView.JS
@@ -27,7 +28,7 @@ defmodule LogflareWeb.DashboardLive.DashboardSourceComponents do
       </div>
       <div>
         <div class="float-right">
-          <ModalLiveHelpers.modal_link component={SavedSearchesModalComponent} modal_id={:"saved-searches-#{@source.id}"} title="Saved Searches" class="dashboard-links tw-mr-2" phx-value-source-id={@source.id}>
+          <ModalLiveHelpers.modal_link component={SavedSearchesModalComponent} modal_id={"saved-searches-#{@source.id}"} title="Saved Searches" class="dashboard-links tw-mr-2" phx-value-source-id={@source.id}>
             <i class="fas fa-bookmark"></i>
           </ModalLiveHelpers.modal_link>
           <.team_link href={~p"/sources/#{@source}/edit"} team={@team} class="dashboard-links">
@@ -198,7 +199,7 @@ defmodule LogflareWeb.DashboardLive.DashboardSourceComponents do
 
     ~H"""
     <small class="my-badge my-badge-info tw-transition-colors tw-ease-in" id={@id} phx-mounted={if(@fade_in, do: JS.transition("tw-bg-blue-500", time: 500))}>
-      {Number.Delimit.number_to_delimited(@count)}
+      {NumberFormat.delimit(@count)}
     </small>
     """
   end

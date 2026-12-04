@@ -11,7 +11,9 @@ defmodule Logflare.NaturalLanguageLql.AnthropicClient do
   @max_output_tokens 16_000
   @receive_timeout 15_000
   @default_adapter {Tesla.Adapter.Finch,
-                    name: Logflare.FinchDefault, receive_timeout: @receive_timeout}
+                    name: Logflare.FinchDefault,
+                    receive_timeout: @receive_timeout,
+                    request_timeout: @receive_timeout}
   @response_schema %{
     "type" => "object",
     "additionalProperties" => false,

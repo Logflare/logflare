@@ -125,7 +125,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -163,7 +163,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -200,7 +200,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -230,7 +230,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -262,7 +262,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le = build(:log_event, source: source, metadata: %{"num" => metadata_val})
 
@@ -287,7 +287,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -332,7 +332,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -370,7 +370,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -408,7 +408,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -443,7 +443,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -503,7 +503,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -539,7 +539,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -579,7 +579,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -647,7 +647,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -689,7 +689,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,
@@ -749,7 +749,7 @@ defmodule Logflare.Sources.SourceRouterTest do
             ]
           }
 
-          source = insert(:source, token: TestUtils.gen_uuid(), rules: [rule], user: user)
+          source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [rule], user: user)
 
           le =
             build(:log_event,

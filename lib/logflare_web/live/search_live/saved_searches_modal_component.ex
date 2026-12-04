@@ -10,20 +10,22 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
   alias Logflare.SavedSearch
   alias Logflare.SavedSearches
   alias Logflare.Sources
+  alias Logflare.Sources.Source
+  alias Logflare.User
   alias LogflareWeb.ItemListComponents
   alias Phoenix.LiveView.AsyncResult
   alias Phoenix.LiveView.JS
 
   @spec update(map(), Phoenix.LiveView.Socket.t()) :: {:ok, Phoenix.LiveView.Socket.t()}
   def update(%{user: user} = assigns, socket) do
-    source_id = assigns.params["source-id"] |> String.to_integer()
+    source_id = accessible_source_id(assigns, String.to_integer(assigns.params["source-id"]))
     initial_edit_id = assigns.params["edit-search-id"]
-    context = {source_id, user, initial_edit_id}
+    context = {source_id, user, assigns[:team_user], initial_edit_id}
 
     socket =
       socket
       |> assign(source_id: source_id)
-      |> assign(user: user)
+      |> assign(user: user, team_user: assigns[:team_user])
       |> assign(team: assigns[:team])
 
     socket =
@@ -72,12 +74,12 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
          %{"id" => saved_search_id, "saved_search" => params},
          socket
        ) do
-    %{user: user, source_id: source_id} = socket.assigns
+    %{source_id: source_id} = socket.assigns
     params = Map.take(params, ["name", "description", "favorite", "saved_by_user"])
 
     socket =
-      with %SavedSearch{source_id: ^source_id} = saved_search <-
-             SavedSearches.get_by_user(user, saved_search_id),
+      with %SavedSearch{source_id: ^source_id, saved_by_user: true} = saved_search <-
+             SavedSearches.get(saved_search_id),
            {:ok, updated} <- SavedSearches.update(saved_search, params) do
         saved_searches = SavedSearches.list_by_sources([source_id])
         send(self(), {:saved_searches_updated, source_id, saved_searches})
@@ -315,10 +317,22 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
     end
   end
 
+  @spec accessible_source_id(map(), integer()) :: integer() | nil
+  defp accessible_source_id(%{user: %User{admin: true}}, source_id), do: source_id
+
+  defp accessible_source_id(assigns, source_id) do
+    with %Source{id: id} <-
+           Sources.get_by_user_access(assigns[:team_user] || assigns.user, source_id),
+         do: id
+  end
+
   @spec assign_saved_searches(Phoenix.LiveView.Socket.t()) :: Phoenix.LiveView.Socket.t()
+  defp assign_saved_searches(%{assigns: %{source_id: nil}} = socket) do
+    assign(socket, :saved_searches, AsyncResult.ok([]))
+  end
+
   defp assign_saved_searches(socket) do
-    %{user: %{id: user_id}, source_id: source_id, initial_edit_id: initial_edit_id} =
-      socket.assigns
+    %{source_id: source_id, initial_edit_id: initial_edit_id} = socket.assigns
 
     context = if initial_edit_id, do: SavedSearches, else: SavedSearches.Cache
 
@@ -326,12 +340,8 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
       socket,
       :saved_searches,
       fn ->
-        if Sources.exists?(id: source_id, user_id: user_id) do
-          saved_searches = context.list_by_sources([source_id])
-          {:ok, %{saved_searches: saved_searches}}
-        else
-          {:error, :not_found}
-        end
+        saved_searches = context.list_by_sources([source_id])
+        {:ok, %{saved_searches: saved_searches}}
       end
     )
   end

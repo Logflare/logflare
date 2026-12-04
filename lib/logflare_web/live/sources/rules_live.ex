@@ -8,10 +8,14 @@ defmodule LogflareWeb.Sources.RulesLive do
   import LogflareWeb.Utils, only: [stringify_changeset_errors: 1]
 
   alias Logflare.Lql
+  alias Logflare.ManagedBy
   alias Logflare.Rules
   alias Logflare.SourceSchemas
   alias Logflare.Sources
+  alias Logflare.Sources.Source
+  alias Logflare.Teams.TeamContext
   alias Logflare.Users
+  alias LogflareWeb.ManagedByHelpers
 
   @lql_dialect :routing
   @lql_string ""
@@ -19,22 +23,18 @@ defmodule LogflareWeb.Sources.RulesLive do
   @impl true
   def mount(%{"source_id" => source_id}, _session, socket) do
     %{assigns: %{user: user}} = socket
+    effective_user = TeamContext.effective_user(socket.assigns)
     source = Sources.get_by_and_preload(id: source_id) |> Sources.preload_rules()
 
     if source == nil or
-         (not user.admin and Sources.get_by_user_access(user, source.id) == nil) do
+         (not user.admin and Sources.get_by_user_access(effective_user, source.id) == nil) do
       raise LogflareWeb.ErrorsLive.InvalidResourceError
     end
 
-    user =
-      if user.admin do
-        Users.get_by_and_preload(id: source.user_id)
-      else
-        user
-      end
+    source_owner = Users.get_by_and_preload(id: source.user_id)
 
     sources =
-      for s <- user.sources do
+      for s <- source_owner.sources do
         if s.token == source.token do
           Map.put(s, :disabled, true)
         else
@@ -68,7 +68,9 @@ defmodule LogflareWeb.Sources.RulesLive do
     lqlstring = rule_params["lql_string"]
 
     socket =
-      with source_schema <- SourceSchemas.Cache.get_source_schema_by(source_id: source.id),
+      with :ok <- ManagedBy.check_unmanaged(source),
+           :ok <- check_rule_target(rule_params, source),
+           source_schema <- SourceSchemas.Cache.get_source_schema_by(source_id: source.id),
            schema <- Map.get(source_schema, :bigquery_schema),
            {:ok, lql_rules} <- Lql.Parser.parse(lqlstring, schema),
            {:warnings, nil} <-
@@ -86,6 +88,9 @@ defmodule LogflareWeb.Sources.RulesLive do
             put_flash(socket, :error, error_message)
         end
       else
+        {:error, {:managed, lock}} ->
+          ManagedByHelpers.put_managed_flash(socket, lock)
+
         {:error, error} ->
           put_flash(socket, :error, error)
 
@@ -100,9 +105,8 @@ defmodule LogflareWeb.Sources.RulesLive do
     source = socket.assigns.source
     rule = rule_id |> String.to_integer() |> Rules.get_rule()
 
-    if rule == nil or rule.source_id != source.id do
-      {:noreply, put_flash(socket, :error, "Rule not found on this source.")}
-    else
+    with {:rule, %{source_id: source_id}} when source_id == source.id <- {:rule, rule},
+         :ok <- ManagedBy.check_unmanaged(source) do
       {:ok, _rule} = Rules.delete_rule(rule)
       source = Sources.get_by_and_preload(token: source.token) |> Sources.preload_rules()
 
@@ -110,6 +114,28 @@ defmodule LogflareWeb.Sources.RulesLive do
        socket
        |> assign(:source, source)
        |> assign(:rules, source.rules)}
+    else
+      {:rule, _rule} ->
+        {:noreply, put_flash(socket, :error, "Rule not found on this source.")}
+
+      {:error, {:managed, lock}} ->
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
+    end
+  end
+
+  @spec check_rule_target(map(), Source.t()) :: :ok | {:error, String.t()}
+  defp check_rule_target(%{"backend_id" => backend_id}, _source)
+       when backend_id not in [nil, ""] do
+    {:error, "A source rule cannot route to a backend. Add the rule on the backend page."}
+  end
+
+  defp check_rule_target(rule_params, source) do
+    with {:ok, sink} <- Ecto.UUID.cast(rule_params["sink"]),
+         %Source{id: sink_id} when sink_id != source.id <-
+           Sources.get_by(token: sink, user_id: source.user_id) do
+      :ok
+    else
+      _invalid -> {:error, "Choose another source of this account as the sink."}
     end
   end
 end

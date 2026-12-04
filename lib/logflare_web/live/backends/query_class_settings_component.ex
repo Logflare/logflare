@@ -5,6 +5,7 @@ defmodule LogflareWeb.Backends.QueryClassSettingsComponent do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassSettings
+  alias LogflareWeb.Backends.ReadClusterOverridesComponent
 
   @fields [
     {"priority", "Priority"},
@@ -95,9 +96,17 @@ defmodule LogflareWeb.Backends.QueryClassSettingsComponent do
       {:ok, backend} ->
         policy = backend.config.query_class_settings
 
+        if Backends.read_routing_writes_enabled?() do
+          send_update(ReadClusterOverridesComponent,
+            id: ReadClusterOverridesComponent.dom_id(backend.id),
+            target_config: backend.config
+          )
+        end
+
         {message, input_revisions} =
           if policy == %{} do
-            {"Query-class policy disabled", fresh_input_revisions()}
+            {"Saved query-class settings cleared. Built-in quarantine limits remain active.",
+             fresh_input_revisions()}
           else
             {"Query-class settings saved", socket.assigns.input_revisions}
           end
