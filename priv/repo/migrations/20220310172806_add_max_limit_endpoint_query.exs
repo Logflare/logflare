@@ -3,7 +3,7 @@ defmodule Logflare.Repo.Migrations.AddMaxLimitEndpointQuery do
 
   def change do
     alter table(:endpoint_queries) do
-      add :max_limit, :integer, default: 1_000, nullable: false
+      add :max_limit, :integer, default: 1_000
     end
   end
 end
