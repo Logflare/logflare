@@ -28,9 +28,10 @@ defmodule LogflareWeb.Search.QueryDebugComponent do
           nil
       end)
       |> assign_new(:search_op, fn
-        %{id: :modal_debug_error_link} -> assigns.search_op_error
-        %{id: :modal_debug_log_events_link} -> assigns.search_op_log_events
-        %{id: :modal_debug_log_aggregates_link} -> assigns.search_op_log_aggregates
+        %{id: "modal_debug_error_link"} -> assigns.search_op_error
+        %{id: "modal_debug_log_events_link"} -> assigns.search_op_log_events
+        %{id: "modal_debug_log_aggregates_link"} -> assigns.search_op_log_aggregates
+        _ -> nil
       end)
       |> assign_new(:sql_query, fn
         %{search_op: search_op} when not is_nil(search_op) ->

@@ -84,6 +84,21 @@ defmodule Logflare.SourcesTest do
       assert Sources.get(already_in.id).default_ingest_backend_enabled? == false
     end
 
+    test "set_default_ingest_opt_in/2 skips sources managed by IaC", %{user: user} do
+      unmanaged = insert(:source, user: user, default_ingest_backend_enabled?: false)
+
+      managed =
+        insert(:source,
+          user: user,
+          default_ingest_backend_enabled?: false,
+          managed_by: "logflare-iac"
+        )
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert Sources.get(unmanaged.id).default_ingest_backend_enabled? == true
+      assert Sources.get(managed.id).default_ingest_backend_enabled? == false
+    end
+
     test "set_default_ingest_opt_in/2 busts the cached source", %{user: user} do
       source = insert(:source, user: user, default_ingest_backend_enabled?: false)
       assert Sources.Cache.get_by_id(source.id).default_ingest_backend_enabled? == false
@@ -138,6 +153,31 @@ defmodule Logflare.SourcesTest do
 
       assert {:ok, 2} = Sources.set_default_ingest_opt_in(user.id, true)
       assert %{eligible: 3, opted_in: 3} = Sources.count_default_ingest_opt_in(user.id)
+    end
+
+    test "count_default_ingest_opt_in/1 leaves out sources managed by IaC", %{user: user} do
+      insert(:source, user: user, default_ingest_backend_enabled?: false)
+      insert(:source, user: user, default_ingest_backend_enabled?: true)
+
+      insert(:source,
+        user: user,
+        default_ingest_backend_enabled?: false,
+        managed_by: "logflare-iac"
+      )
+
+      insert(:source,
+        user: user,
+        default_ingest_backend_enabled?: true,
+        managed_by: "logflare-iac"
+      )
+
+      assert %{eligible: 2, opted_in: 1} = Sources.count_default_ingest_opt_in(user.id)
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert %{eligible: 2, opted_in: 2} = Sources.count_default_ingest_opt_in(user.id)
+
+      assert {:ok, 2} = Sources.set_default_ingest_opt_in(user.id, false)
+      assert %{eligible: 2, opted_in: 0} = Sources.count_default_ingest_opt_in(user.id)
     end
   end
 

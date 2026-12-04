@@ -6,6 +6,8 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
 
   alias Logflare.SavedSearches
   alias Logflare.Sources
+  alias Logflare.Sources.Source
+  alias Logflare.User
   alias Phoenix.LiveView.AsyncResult
   alias Phoenix.LiveView.JS
 
@@ -15,8 +17,8 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
 
     socket =
       socket
-      |> assign(source_id: source_id)
-      |> assign(user: assigns.user)
+      |> assign(source_id: accessible_source_id(assigns, source_id))
+      |> assign(user: assigns.user, team_user: assigns[:team_user])
 
     {:ok, assign_saved_searches(socket)}
   end
@@ -24,28 +26,33 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
   @spec handle_event(String.t(), map(), Phoenix.LiveView.Socket.t()) ::
           {:noreply, Phoenix.LiveView.Socket.t()}
   def handle_event("delete_saved_search", %{"id" => saved_search_id}, socket) do
-    %{user: user, source_id: source_id} = socket.assigns
+    %{user: user, team_user: team_user, source_id: source_id} = socket.assigns
 
     socket =
       with %Logflare.SavedSearch{} = saved_search <- SavedSearches.get(saved_search_id),
-           true <- Sources.get_by_user_access(user, saved_search.source_id) |> is_struct(),
+           true <-
+             Sources.get_by_user_access(team_user || user, saved_search.source_id) |> is_struct(),
            {:ok, _response} <- SavedSearches.delete_by_user(saved_search) do
         send(self(), {:set_flash, {:info, "Saved search deleted"}})
 
         updated_searches =
-          SavedSearches.list_saved_searches_by_source(source_id)
+          source_id
+          |> list_saved_searches()
           |> AsyncResult.ok()
 
         assign(socket, :saved_searches, updated_searches)
       else
         nil ->
           send(self(), {:set_flash, {:error, "Saved search not found"}})
+          socket
 
         false ->
           send(
             self(),
             {:set_flash, {:error, "You don't have permission to delete this saved search"}}
           )
+
+          socket
       end
 
     {:noreply, socket}
@@ -118,7 +125,24 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
     """
   end
 
+  @spec accessible_source_id(map(), integer()) :: integer() | nil
+  defp accessible_source_id(%{user: %User{admin: true}}, source_id), do: source_id
+
+  defp accessible_source_id(assigns, source_id) do
+    with %Source{id: id} <-
+           Sources.get_by_user_access(assigns[:team_user] || assigns.user, source_id),
+         do: id
+  end
+
+  @spec list_saved_searches(integer() | nil) :: [Logflare.SavedSearch.t()]
+  defp list_saved_searches(nil), do: []
+  defp list_saved_searches(source_id), do: SavedSearches.list_saved_searches_by_source(source_id)
+
   @spec assign_saved_searches(Phoenix.LiveView.Socket.t()) :: Phoenix.LiveView.Socket.t()
+  defp assign_saved_searches(%{assigns: %{source_id: nil}} = socket) do
+    assign(socket, :saved_searches, AsyncResult.ok([]))
+  end
+
   defp assign_saved_searches(socket) do
     source_id =
       socket.assigns.source_id

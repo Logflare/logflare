@@ -73,6 +73,33 @@ defmodule LogflareWeb.DashboardLiveTest do
 
       assert view |> has_element?(".modal-title", "Saved Searches")
     end
+
+    test "rendering a source's saved searches link creates no atom", %{
+      conn: conn,
+      source: source
+    } do
+      modal_id = "saved-searches-#{source.id}"
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      assert view
+             |> has_element?("#source-#{source.token} a[phx-value-id='#{modal_id}']")
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(modal_id) end
+    end
+
+    test "opens a modal for an id that is not an existing atom", %{conn: conn, source: source} do
+      modal_id = "saved-searches-#{Ecto.UUID.generate()}"
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"id" => modal_id})
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-searches-modal")
+
+      assert view |> has_element?(".modal-title", "Saved Searches")
+      assert_raise ArgumentError, fn -> String.to_existing_atom(modal_id) end
+    end
   end
 
   describe "dashboard single tenant" do
@@ -408,6 +435,142 @@ defmodule LogflareWeb.DashboardLiveTest do
           ] do
         assert html =~ ~r/#{path}[^"<]*t=#{team_user.team_id}/
       end
+    end
+  end
+
+  describe "saved searches modal access" do
+    setup {TestUtils, :attach_wait_for_render}
+
+    setup do
+      other_source = insert(:source, user: insert(:user))
+      insert(:saved_search, source: other_source, querystring: "other_user_saved_query")
+      [other_source: other_source]
+    end
+
+    test "lists the source's saved searches", %{conn: conn, source: source} do
+      insert(:saved_search, source: source, querystring: "own_saved_query")
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#saved-searches-list")
+
+      assert view |> has_element?("#saved-searches-list", "own_saved_query")
+    end
+
+    test "lists nothing for another user's source id", %{
+      conn: conn,
+      source: source,
+      other_source: other_source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"source-id" => to_string(other_source.id)})
+
+      TestUtils.wait_for_render(view, "#saved-searches-empty")
+
+      refute render(view) =~ "other_user_saved_query"
+    end
+
+    test "deleting an unknown saved search shows a not found message", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#saved-searches-empty")
+
+      view
+      |> with_target("#saved-searches-modal")
+      |> render_click("delete_saved_search", %{"id" => -1})
+
+      assert render(view) =~ "Saved search not found"
+    end
+
+    test "deleting a saved search does not list another user's saved searches", %{
+      conn: conn,
+      source: source,
+      other_source: other_source
+    } do
+      own_saved_search = insert(:saved_search, source: source)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"source-id" => to_string(other_source.id)})
+
+      TestUtils.wait_for_render(view, "#saved-searches-empty")
+
+      view
+      |> with_target("#saved-searches-modal")
+      |> render_click("delete_saved_search", %{"id" => own_saved_search.id})
+
+      refute render(view) =~ "other_user_saved_query"
+    end
+  end
+
+  describe "saved searches modal as a team member" do
+    setup {TestUtils, :attach_wait_for_render}
+
+    setup %{conn: conn} do
+      team = insert(:team)
+      team_source = insert(:source, user: team.user)
+      insert(:saved_search, source: team_source, querystring: "team_saved_query")
+      team_user = insert(:team_user, team: team)
+      conn = Plug.Test.init_test_session(conn, %{current_email: team_user.email})
+
+      owner_invited_team = insert(:team)
+      insert(:team_user, team: owner_invited_team, email: team.user.email)
+      owner_invited_source = insert(:source, user: owner_invited_team.user)
+      insert(:saved_search, source: owner_invited_source, querystring: "owner_invited_query")
+
+      [
+        conn: conn,
+        team: team,
+        team_source: team_source,
+        owner_invited_source: owner_invited_source
+      ]
+    end
+
+    test "lists the team source's saved searches", %{
+      conn: conn,
+      team: team,
+      team_source: team_source
+    } do
+      {:ok, view, _html} = live(conn, ~p"/dashboard?t=#{team.id}")
+
+      view
+      |> element("#source-#{team_source.token} a[phx-click='show_live_modal']")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#saved-searches-list")
+
+      assert view |> has_element?("#saved-searches-list", "team_saved_query")
+    end
+
+    test "lists nothing for a source only the team owner can access", %{
+      conn: conn,
+      team: team,
+      team_source: team_source,
+      owner_invited_source: owner_invited_source
+    } do
+      {:ok, view, _html} = live(conn, ~p"/dashboard?t=#{team.id}")
+
+      view
+      |> element("#source-#{team_source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"source-id" => to_string(owner_invited_source.id)})
+
+      TestUtils.wait_for_render(view, "#saved-searches-empty")
+
+      refute render(view) =~ "owner_invited_query"
     end
   end
 end

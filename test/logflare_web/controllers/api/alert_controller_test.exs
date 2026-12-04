@@ -6,6 +6,8 @@ defmodule LogflareWeb.Api.AlertControllerTest do
   alias LogflareWeb.OpenApiSchemas.AlertApiCreateParams
   alias LogflareWeb.OpenApiSchemas.AlertApiSchema
   alias LogflareWeb.OpenApiSchemas.AlertApiUpdateParams
+  alias LogflareWeb.OpenApiSchemas.ManagedBy
+  alias LogflareWeb.OpenApiSchemas.ManagedByUrl
   alias OpenApiSpex.Schema
 
   setup %{conn: conn} do
@@ -459,6 +461,155 @@ defmodule LogflareWeb.Api.AlertControllerTest do
       assert conn
              |> get(~p"/api/alerts/#{alert.token}")
              |> json_response(200)
+    end
+  end
+
+  describe "managed_by" do
+    test "is documented on create, update and read schemas" do
+      for schema <- [AlertApiCreateParams, AlertApiUpdateParams, AlertApiSchema] do
+        assert schema.schema().properties.managed_by == ManagedBy
+        assert schema.schema().properties.managed_by_url == ManagedByUrl
+      end
+
+      assert %Schema{type: :string, nullable: true, maxLength: 2048} = ManagedByUrl.schema()
+
+      assert %Schema{type: :string, nullable: true, maxLength: 64} = ManagedBy.schema()
+    end
+
+    test "create sets it and read returns it", %{conn: conn} do
+      response =
+        conn
+        |> post(~p"/api/alerts", %{
+          name: "managed alert",
+          query: "select current_date() as date",
+          cron: "0 0 1 * *",
+          managed_by: "logflare-iac"
+        })
+        |> json_response(201)
+
+      assert response["managed_by"] == "logflare-iac"
+
+      assert %{"managed_by" => "logflare-iac"} =
+               conn
+               |> get(~p"/api/alerts/#{response["token"]}")
+               |> json_response(200)
+    end
+
+    test "update of a managed alert succeeds and null clears it", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user, name: "initial", managed_by: "logflare-iac")
+
+      assert %{"name" => "adjusted", "managed_by" => "logflare-iac"} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{name: "adjusted"})
+               |> json_response(200)
+
+      assert %{"managed_by" => nil} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{managed_by: nil})
+               |> json_response(200)
+
+      assert Alerting.get_alert_query_by(id: alert.id).managed_by == nil
+    end
+
+    test "rejects an invalid value", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{managed_by: "bad value!"})
+               |> json_response(422)
+    end
+
+    test "managed_by_url is set on create, read, updated and cleared with null", %{conn: conn} do
+      response =
+        conn
+        |> post(~p"/api/alerts", %{
+          name: "managed alert",
+          query: "select current_date() as date",
+          cron: "0 0 1 * *",
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        })
+        |> json_response(201)
+
+      assert response["managed_by_url"] == "https://github.com/acme/infra"
+
+      assert %{"managed_by_url" => "https://github.com/acme/infra"} =
+               conn
+               |> get(~p"/api/alerts/#{response["token"]}")
+               |> json_response(200)
+
+      assert %{"managed_by_url" => "https://github.com/acme/other"} =
+               conn
+               |> put(~p"/api/alerts/#{response["token"]}", %{
+                 managed_by_url: "https://github.com/acme/other"
+               })
+               |> json_response(200)
+
+      assert %{"managed_by" => "logflare-iac", "managed_by_url" => nil} =
+               conn
+               |> put(~p"/api/alerts/#{response["token"]}", %{managed_by_url: nil})
+               |> json_response(200)
+    end
+
+    test "an empty string returns 422 and keeps the stored values", %{conn: conn, user: user} do
+      alert =
+        insert(:alert,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      for field <- [:managed_by, :managed_by_url] do
+        assert %{"errors" => %{} = errors} =
+                 conn
+                 |> put(~p"/api/alerts/#{alert.token}", %{field => ""})
+                 |> json_response(422)
+
+        assert Map.has_key?(errors, Atom.to_string(field))
+      end
+
+      assert %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"} =
+               Alerting.get_alert_query_by(id: alert.id)
+    end
+
+    test "accepts an http managed_by_url and rejects another scheme", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      assert %{"managed_by_url" => "http://git.internal/infra"} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{
+                 managed_by_url: "http://git.internal/infra"
+               })
+               |> json_response(200)
+
+      assert %{"errors" => %{"managed_by_url" => [_ | _]}} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{managed_by_url: "ftp://example.com"})
+               |> json_response(422)
+    end
+
+    test "managed_by_url without managed_by returns 422", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{
+                 managed_by_url: "https://github.com/acme/infra"
+               })
+               |> json_response(422)
+
+      assert Alerting.get_alert_query_by(id: alert.id).managed_by_url == nil
+    end
+
+    test "delete of a managed alert succeeds", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      conn
+      |> delete(~p"/api/alerts/#{alert.token}")
+      |> text_response(204)
+
+      refute Alerting.get_alert_query_by(id: alert.id)
     end
   end
 end

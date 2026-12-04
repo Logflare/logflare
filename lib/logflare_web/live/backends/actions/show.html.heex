@@ -53,12 +53,12 @@
   </div>
 
   <div :if={@default_ingest_capable? and @backend.default_ingest?} class="tw-flex tw-flex-col tw-gap-2">
-    <span>{@opted_in_count} of {@eligible_count} sources opted in</span>
+    <span>{@opted_in_count} of {@eligible_count} sources opted in. System sources and sources managed by IaC are not counted.</span>
     <div class="tw-flex tw-gap-2">
-      <.button :if={@opted_in_count < @eligible_count} phx-click="opt_in_all_sources" variant="secondary" data-confirm={"Opt in all #{@eligible_count} sources? System sources are skipped."}>
+      <.button :if={@opted_in_count < @eligible_count} phx-click="opt_in_all_sources" variant="secondary" data-confirm={"Opt in all #{@eligible_count} sources? System sources and sources managed by IaC are skipped."}>
         Opt in all sources
       </.button>
-      <.button :if={@opted_in_count > 0} phx-click="opt_out_all_sources" variant="danger" data-confirm={"Opt out all #{@opted_in_count} sources?"}>
+      <.button :if={@opted_in_count > 0} phx-click="opt_out_all_sources" variant="danger" data-confirm={"Opt out all #{@opted_in_count} sources? System sources and sources managed by IaC are skipped."}>
         Opt out all sources
       </.button>
     </div>
