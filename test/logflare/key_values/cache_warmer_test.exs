@@ -14,11 +14,16 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
   @pt_warmed_at {CacheWarmer, :warmed_at}
   @pt_filter_built_at {CacheWarmer, :filter_built_at}
   @pt_recent_since {CacheWarmer, :recent_since}
+  @pt_first_run_done {CacheWarmer, :first_run_done}
 
   setup do
     for key <- [@pt_key, @pt_warmed_at, @pt_filter_built_at, @pt_recent_since] do
       :persistent_term.erase(key)
     end
+
+    warm_done? = :persistent_term.get(@pt_first_run_done, false)
+    if warm_done?, do: on_exit(fn -> :persistent_term.put(@pt_first_run_done, true) end)
+    :persistent_term.erase(@pt_first_run_done)
 
     Process.delete({CacheWarmer, :filter_retry_task})
     KeyFilter.clear()
@@ -87,6 +92,25 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       insert(:key_value, user: user, key: "k1", value: %{"v" => "1"})
 
       assert :ignore = CacheWarmer.execute(nil)
+    end
+  end
+
+  describe "first_run_done?/0" do
+    test "is false before the first run and true once it has finished" do
+      refute CacheWarmer.first_run_done?()
+
+      CacheWarmer.execute(nil)
+
+      assert CacheWarmer.first_run_done?()
+    end
+
+    test "is true once a first run that failed has finished" do
+      stub(CacheWarmer, :warm_top_n, fn -> raise RuntimeError, "test" end)
+
+      capture_log(fn -> CacheWarmer.execute(nil) end)
+
+      refute :persistent_term.get(@pt_key, false)
+      assert CacheWarmer.first_run_done?()
     end
   end
 

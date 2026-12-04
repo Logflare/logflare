@@ -9,8 +9,11 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
   alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.Backends.Spool.Storage.GCS, as: StorageMod
+  alias Logflare.KeyValues.CacheWarmer
   alias Logflare.Readiness
   alias Logflare.TestUtils
+
+  @pt_first_run_done {CacheWarmer, :first_run_done}
 
   setup :set_mimic_global
 
@@ -35,6 +38,11 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
     start_supervised!(MemoryMonitor)
     :sys.get_state(MemoryMonitor)
+
+    warm_done? = CacheWarmer.first_run_done?()
+    :persistent_term.put(@pt_first_run_done, true)
+
+    on_exit(fn -> unless warm_done?, do: :persistent_term.erase(@pt_first_run_done) end)
 
     :ok
   end
@@ -357,6 +365,30 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
       assert_receive {:telemetry_event, [:logflare, :backends, :spool, :queue, :nack], %{},
                       %{reason: :unsupported_version}}
+    end
+  end
+
+  describe "consumer readiness" do
+    test "does not fetch until the spool consumer is ready" do
+      :persistent_term.erase(@pt_first_run_done)
+      spool = Application.get_env(:logflare, :spool, [])
+      timeout = :timer.hours(24)
+      Application.put_env(:logflare, :spool, Keyword.put(spool, :consumer_ready_timeout, timeout))
+
+      stub_ack_nack(self())
+      stub_queue([queue_message("h1", "0/a.v3.etf")])
+      stub_storage(%{"0/a.v3.etf" => framed_etf_body([%{"id" => "e1"}])})
+
+      pid = start_producer()
+      task = Task.async(fn -> GenStage.stream([{pid, max_demand: 10}]) |> Enum.take(1) end)
+
+      refute Task.yield(task, 300)
+      assert :sys.get_state(pid).state.prefetch == nil
+
+      :persistent_term.put(@pt_first_run_done, true)
+
+      assert {:ok, [_segment] = events} = Task.yield(task, 2000)
+      assert emitted_ids(events) == ["e1"]
     end
   end
 

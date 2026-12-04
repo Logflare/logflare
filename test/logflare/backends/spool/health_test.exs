@@ -4,6 +4,9 @@ defmodule Logflare.Backends.Spool.HealthTest do
   use ExUnit.Case, async: false
 
   alias Logflare.Backends.Spool.Health
+  alias Logflare.KeyValues.CacheWarmer
+
+  @pt_first_run_done {CacheWarmer, :first_run_done}
 
   setup do
     # Guards against a straggler async health report from an unrelated test
@@ -122,5 +125,37 @@ defmodule Logflare.Backends.Spool.HealthTest do
 
     Health.report_recovery!(:upload)
     assert_receive {^ref, %{healthy: 1, failure_count: 0}, %{scope: :upload}}
+  end
+
+  describe "consumer_ready?/0" do
+    setup do
+      warm_done? = CacheWarmer.first_run_done?()
+      :persistent_term.erase(@pt_first_run_done)
+      on_exit(fn -> if warm_done?, do: :persistent_term.put(@pt_first_run_done, true) end)
+      :ok
+    end
+
+    test "is false until the first key-value cache warm has finished, without affecting healthy?/1" do
+      put_spool_config(consumer_ready_timeout: :timer.hours(24))
+
+      refute Health.consumer_ready?()
+      assert Health.healthy?(:disk)
+      assert Health.healthy?(:upload)
+
+      :persistent_term.put(@pt_first_run_done, true)
+
+      assert Health.consumer_ready?()
+    end
+
+    test "is true once the node has been up for consumer_ready_timeout" do
+      put_spool_config(consumer_ready_timeout: 0)
+
+      assert Health.consumer_ready?()
+    end
+  end
+
+  defp put_spool_config(opts) do
+    spool = Keyword.merge(Application.get_env(:logflare, :spool, []), opts)
+    Application.put_env(:logflare, :spool, spool)
   end
 end

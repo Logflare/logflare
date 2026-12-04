@@ -27,6 +27,11 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   destination) or `capped_by_in_flight?/1` is true. Fetching and emitting
   both pause entirely while `over_limit?/0` holds.
 
+  ## Consumer readiness
+
+  Fetching waits until `Spool.Health.consumer_ready?/0`, re-checking every `@throttle_interval`.
+  Nothing is emitted before the first fetch.
+
   ## max_in_flight
 
   Emitting to Broadway is capped by a byte budget (`max_in_flight`),
@@ -72,6 +77,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   require Logger
 
   alias Logflare.Backends.Spool.Encoder
+  alias Logflare.Backends.Spool.Health, as: SpoolHealth
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.Readiness
@@ -288,6 +294,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
     effective_delay =
       cond do
         over_limit?() -> @throttle_interval
+        not SpoolHealth.consumer_ready?() -> @throttle_interval
         capped_by_in_flight?(state) -> @min_backoff
         true -> delay
       end
@@ -367,7 +374,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   # The only place safe_fetch_next runs — always in a background Task,
   # never inline in this process.
   defp maybe_start_prefetch(%{prefetch: nil, receiving: true} = state) do
-    if Readiness.draining?() or over_limit?() do
+    if Readiness.draining?() or over_limit?() or not SpoolHealth.consumer_ready?() do
       state
     else
       parent = self()
