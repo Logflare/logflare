@@ -29,8 +29,6 @@ defmodule LogflareWeb.ModalLiveHelpers do
             module_or_template
           end
 
-        id = String.to_existing_atom(id)
-
         view =
           if v = params["view"] do
             String.to_existing_atom(v)
@@ -103,14 +101,14 @@ defmodule LogflareWeb.ModalLiveHelpers do
 
   ## Example
 
-      <.modal_link component={LogflareWeb.MyComponent} modal_id={:my_modal} title="My Modal">
+      <.modal_link component={LogflareWeb.MyComponent} modal_id="my_modal" title="My Modal">
         <span>Open Modal</span>
       </.modal_link>
   """
   attr :component, :atom, default: nil
   attr :live_view, :atom, default: nil
   attr :template, :string, default: nil
-  attr :modal_id, :atom, required: true
+  attr :modal_id, :string, required: true
   attr :title, :string, required: true
   attr :view, :atom, default: nil
   attr :return_to, :string, default: nil
