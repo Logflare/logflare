@@ -4,9 +4,23 @@ defmodule LogflareWeb.ModalLiveHelpers do
   """
   use Phoenix.Component
 
-  import Logflare.Utils.Guards, only: [is_non_empty_binary: 1]
+  import Logflare.Utils.Guards, only: [is_db_id: 1, is_non_empty_binary: 1]
 
+  alias LogflareWeb.DashboardLive
+  alias LogflareWeb.Search.LogEventViewerComponent
+  alias LogflareWeb.Search.QueryDebugComponent
+  alias LogflareWeb.SearchLive.EventContextComponent
+  alias LogflareWeb.SearchLive.SavedSearchesModalComponent
+  alias LogflareWeb.SharedView
+  alias LogflareWeb.Source.SearchLV
+  alias LogflareWeb.SourceBqSchemaComponent
+  alias LogflareWeb.Sources.RulesLive
   alias Phoenix.LiveView.JS
+
+  @modal_live_views [SearchLV, DashboardLive, RulesLive]
+  @log_event_modals [LogEventViewerComponent, EventContextComponent]
+
+  @typep modals :: %{{module() | String.t(), module() | nil} => [String.t()]}
 
   defmacro __using__(_context) do
     quote do
@@ -15,7 +29,7 @@ defmodule LogflareWeb.ModalLiveHelpers do
       end
 
       def handle_event("show_live_modal", params, socket) do
-        case LogflareWeb.ModalLiveHelpers.fetch_modal(params) do
+        case LogflareWeb.ModalLiveHelpers.fetch_modal(params, socket.view) do
           {:ok, modal} -> {:noreply, assign(socket, show_modal: true, modal: modal)}
           :error -> {:noreply, socket}
         end
@@ -24,12 +38,15 @@ defmodule LogflareWeb.ModalLiveHelpers do
   end
 
   @doc false
-  @spec fetch_modal(map()) :: {:ok, map()} | :error
+  @spec fetch_modal(map(), module()) :: {:ok, map()} | :error
   def fetch_modal(
-        %{"type" => type, "module-or-template" => name, "id" => id, "title" => title} = params
+        %{"type" => type, "module-or-template" => name, "id" => id, "title" => title} = params,
+        live_view
       )
       when is_non_empty_binary(id) and is_non_empty_binary(title) do
-    with {:ok, module_or_template, view} <- fetch_modal_body(type, name, params["view"], id) do
+    with {:ok, module_or_template, view} <-
+           fetch_modal_body(modals(live_view), type, name, params["view"], id),
+         :ok <- validate_params(module_or_template, params) do
       {:ok,
        %{
          body: %{
@@ -45,7 +62,7 @@ defmodule LogflareWeb.ModalLiveHelpers do
     end
   end
 
-  def fetch_modal(_params), do: :error
+  def fetch_modal(_params, _live_view), do: :error
 
   def live_modal(template, opts)
       when is_binary(template) do
@@ -87,9 +104,10 @@ defmodule LogflareWeb.ModalLiveHelpers do
   @doc """
   Creates a link to show a modal when clicked.
 
-  Only components and templates on the modal allowlist open, each with the modal IDs listed for it:
-  `show_live_modal` ignores any other request, so rendering a link to one raises. Add a new modal and
-  its modal IDs to `modals/0`.
+  Only components and templates on a LiveView's modal allowlist open there, each with the modal IDs
+  listed for it: `show_live_modal` ignores any other request, so rendering a link to a modal that no
+  LiveView allows raises. Add a new modal and its modal IDs to `modals/1` for each LiveView that renders
+  it.
 
   ## Customize click behaviour
   You can optionally assign a custom JS command to `click` which will be executed before showing the modal.
@@ -105,7 +123,6 @@ defmodule LogflareWeb.ModalLiveHelpers do
   attr :modal_id, :string, required: true
   attr :title, :string, required: true
   attr :view, :atom, default: nil
-  attr :return_to, :string, default: nil
   attr :click, JS, default: nil
   attr :close, JS, default: nil
   attr :class, :string, default: nil
@@ -120,7 +137,9 @@ defmodule LogflareWeb.ModalLiveHelpers do
         true -> raise "Must provide one of :component or :template"
       end
 
-    if assigns.modal_id not in Map.get(modals(), {module_or_template, assigns.view}, []) do
+    if not Enum.any?(@modal_live_views, fn live_view ->
+         assigns.modal_id in Map.get(modals(live_view), {module_or_template, assigns.view}, [])
+       end) do
       raise ArgumentError,
             "#{inspect(type)} #{inspect(module_or_template)} with view #{inspect(assigns.view)} " <>
               "and modal ID #{inspect(assigns.modal_id)} is not on the modal allowlist"
@@ -139,16 +158,16 @@ defmodule LogflareWeb.ModalLiveHelpers do
       |> assign(:type, type)
 
     ~H"""
-    <.link href="#" class={@class} phx-click={@phx_click} phx-value-close={@close} phx-value-module-or-template={@module_or_template} phx-value-type={@type} phx-value-id={@modal_id} phx-value-title={@title} phx-value-return-to={@return_to} phx-value-view={@view} {@rest}>
+    <.link href="#" class={@class} phx-click={@phx_click} phx-value-close={@close} phx-value-module-or-template={@module_or_template} phx-value-type={@type} phx-value-id={@modal_id} phx-value-title={@title} phx-value-view={@view} {@rest}>
       {render_slot(@inner_block)}
     </.link>
     """
   end
 
-  @spec fetch_modal_body(term(), term(), term(), String.t()) ::
+  @spec fetch_modal_body(modals(), term(), term(), term(), String.t()) ::
           {:ok, module() | String.t(), module() | nil} | :error
-  defp fetch_modal_body(type, name, view, id) do
-    case Enum.find(modals(), fn {modal, ids} ->
+  defp fetch_modal_body(modals, type, name, view, id) do
+    case Enum.find(modals, fn {modal, ids} ->
            request_fields(modal) == {type, name, view} and id in ids
          end) do
       nil -> :error
@@ -168,19 +187,62 @@ defmodule LogflareWeb.ModalLiveHelpers do
   defp binary_or_nil(value) when is_binary(value), do: value
   defp binary_or_nil(_value), do: nil
 
-  @spec modals() :: %{{module() | String.t(), module() | nil} => [String.t()]}
-  defp modals do
-    %{
-      {LogflareWeb.Search.LogEventViewerComponent, nil} => ["log_event_viewer"],
-      {LogflareWeb.Search.QueryDebugComponent, nil} => [
+  @spec validate_params(module() | String.t(), map()) :: :ok | :error
+  defp validate_params(component, %{"log-event-id" => id, "log-event-timestamp" => timestamp})
+       when component in @log_event_modals and is_non_empty_binary(id) do
+    with {:ok, microseconds} <- parse_integer(timestamp),
+         {:ok, _datetime} <- DateTime.from_unix(microseconds, :microsecond) do
+      :ok
+    else
+      _invalid -> :error
+    end
+  end
+
+  defp validate_params(component, _params) when component in @log_event_modals, do: :error
+
+  defp validate_params(SavedSearchesModalComponent, %{"source-id" => source_id}) do
+    case parse_integer(source_id) do
+      {:ok, source_id} when is_db_id(source_id) -> :ok
+      _invalid -> :error
+    end
+  end
+
+  defp validate_params(SavedSearchesModalComponent, _params), do: :error
+  defp validate_params(_module_or_template, _params), do: :ok
+
+  @spec parse_integer(term()) :: {:ok, integer()} | :error
+  defp parse_integer(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {integer, ""} -> {:ok, integer}
+      _invalid -> :error
+    end
+  end
+
+  defp parse_integer(_value), do: :error
+
+  @spec modals(module()) :: modals()
+  defp modals(SearchLV) do
+    Map.merge(query_help_modals(), %{
+      {LogEventViewerComponent, nil} => ["log_event_viewer"],
+      {QueryDebugComponent, nil} => [
         "modal_debug_error_link",
         "modal_debug_log_events_link",
         "modal_debug_log_aggregates_link"
       ],
-      {LogflareWeb.SearchLive.EventContextComponent, nil} => ["log_event_context_viewer"],
-      {LogflareWeb.SearchLive.SavedSearchesModalComponent, nil} => ["saved_searches_link"],
-      {LogflareWeb.SourceBqSchemaComponent, nil} => ["bq_schema_link"],
-      {"lql_help.html", LogflareWeb.SharedView} => ["lql_help_link"]
+      {EventContextComponent, nil} => ["log_event_context_viewer"],
+      {SavedSearchesModalComponent, nil} => ["saved_searches_link"]
+    })
+  end
+
+  defp modals(DashboardLive), do: %{{SavedSearchesModalComponent, nil} => ["saved_searches_link"]}
+  defp modals(RulesLive), do: query_help_modals()
+  defp modals(_live_view), do: %{}
+
+  @spec query_help_modals() :: modals()
+  defp query_help_modals do
+    %{
+      {SourceBqSchemaComponent, nil} => ["bq_schema_link"],
+      {"lql_help.html", SharedView} => ["lql_help_link"]
     }
   end
 end

@@ -16,9 +16,11 @@ defmodule LogflareWeb.Source.SearchLVTest do
   alias Logflare.Google.BigQuery.SchemaUtils
   alias Logflare.Logs.EventPage
   alias Logflare.Logs.LogEvents
+  alias Logflare.Logs.SearchOperation
   alias Logflare.Logs.SearchQueryExecutor
   alias Logflare.Lql.Rules
   alias Logflare.NaturalLanguageLql.AnthropicClient
+  alias Logflare.SavedSearches
   alias Logflare.SingleTenant
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.Sources.Source.BigQuery.SchemaBuilder
@@ -659,6 +661,74 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
       assert view
              |> has_element?("#logflare-modal #saved-searches-list", saved_search.querystring)
+    end
+
+    test "subheader - saved searches stay listed while new search results refresh them", %{
+      conn: conn,
+      source: source
+    } do
+      saved_search = insert(:saved_search, source: source)
+      test_pid = self()
+      {:ok, hold_refresh} = Agent.start_link(fn -> false end)
+
+      stub(SavedSearches.Cache, :list_saved_searches_by_source, fn source_id ->
+        if Agent.get(hold_refresh, & &1) do
+          send(test_pid, {:refreshing_saved_searches, self()})
+
+          receive do
+            :continue -> :ok
+          end
+        end
+
+        SavedSearches.list_saved_searches_by_source(source_id)
+      end)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
+      %{executor_pid: search_executor_pid} = get_view_assigns(view)
+      allow_sandbox(search_executor_pid)
+
+      view |> element(".subhead a", "saved") |> render_click()
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-search-#{saved_search.id}")
+
+      Agent.update(hold_refresh, fn _ -> true end)
+
+      aggregates =
+        SearchOperation.new(%{
+          source: source,
+          querystring: "",
+          lql_rules: [],
+          tailing?: true,
+          partition_by: :timestamp,
+          type: :aggregates
+        })
+
+      send(view.pid, {:search_result, %{aggregates: aggregates}})
+      assert_receive {:refreshing_saved_searches, refresh}, 1_000
+
+      assert has_element?(view, "#saved-search-#{saved_search.id}")
+
+      send(refresh, :continue)
+    end
+
+    test "ignores a log event modal request with a timestamp that is not a number", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
+      %{executor_pid: search_executor_pid} = get_view_assigns(view)
+      allow_sandbox(search_executor_pid)
+
+      render_hook(view, "show_live_modal", %{
+        "type" => "component",
+        "module-or-template" => "Elixir.LogflareWeb.Search.LogEventViewerComponent",
+        "id" => "log_event_viewer",
+        "title" => "Log Event",
+        "log-event-id" => Ecto.UUID.generate(),
+        "log-event-timestamp" => "not-a-number"
+      })
+
+      assert has_element?(view, ".subhead")
+      refute has_element?(view, ".modal-title")
     end
 
     test "load page", %{conn: conn, source: source} do

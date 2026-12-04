@@ -4,6 +4,7 @@ defmodule LogflareWeb.DashboardLiveTest do
 
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Repo
+  alias Logflare.SavedSearch
   alias Logflare.Sources.UserMetricsPoller
 
   setup %{conn: conn} do
@@ -158,6 +159,74 @@ defmodule LogflareWeb.DashboardLiveTest do
       view |> element(".phx-modal-close") |> render_click()
 
       refute view |> has_element?(".modal-title")
+    end
+
+    test "ignores a modal that the dashboard does not render", %{conn: conn} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      render_hook(view, "show_live_modal", %{
+        "type" => "template",
+        "module-or-template" => "lql_help.html",
+        "view" => "Elixir.LogflareWeb.SharedView",
+        "id" => "lql_help_link",
+        "title" => "Logflare Query Language"
+      })
+
+      assert view |> has_element?("#dashboard-container")
+      refute view |> has_element?(".modal-title")
+    end
+
+    test "ignores a saved searches request whose source id is not a number", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"source-id" => "not-a-number"})
+
+      assert view |> has_element?("#dashboard-container")
+      refute view |> has_element?(".modal-title")
+    end
+
+    test "ignores a saved searches request whose source id is out of range", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"source-id" => "9223372036854775808"})
+
+      assert view |> has_element?("#dashboard-container")
+      refute view |> has_element?(".modal-title")
+    end
+
+    test "reports a saved search id that is not a stored id as not found", %{
+      conn: conn,
+      source: source
+    } do
+      saved_search = insert(:saved_search, source: source)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click()
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-search-#{saved_search.id}")
+
+      for id <- ["not-a-number", "9223372036854775808"] do
+        view
+        |> element("#saved-search-#{saved_search.id} button")
+        |> render_click(%{"id" => id})
+
+        assert render(view) =~ "Saved search not found"
+      end
+
+      assert Repo.get(SavedSearch, saved_search.id).saved_by_user
     end
   end
 

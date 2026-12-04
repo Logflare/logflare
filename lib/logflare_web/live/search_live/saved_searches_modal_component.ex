@@ -4,6 +4,9 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
   """
   use LogflareWeb, :live_component
 
+  import Logflare.Utils.Guards, only: [is_db_id: 1]
+
+  alias Logflare.SavedSearch
   alias Logflare.SavedSearches
   alias Logflare.Sources
   alias Logflare.Sources.Source
@@ -13,14 +16,15 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
 
   @spec update(map(), Phoenix.LiveView.Socket.t()) :: {:ok, Phoenix.LiveView.Socket.t()}
   def update(assigns, socket) do
-    source_id = assigns.params["source-id"] |> String.to_integer()
+    source_id = accessible_source_id(assigns, String.to_integer(assigns.params["source-id"]))
+    source_changed? = source_id != socket.assigns[:source_id]
 
     socket =
       socket
-      |> assign(source_id: accessible_source_id(assigns, source_id))
+      |> assign(source_id: source_id)
       |> assign(user: assigns.user, team_user: assigns[:team_user])
 
-    {:ok, assign_saved_searches(socket)}
+    {:ok, assign_saved_searches(socket, source_changed?)}
   end
 
   @spec handle_event(String.t(), map(), Phoenix.LiveView.Socket.t()) ::
@@ -29,7 +33,7 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
     %{user: user, team_user: team_user, source_id: source_id} = socket.assigns
 
     socket =
-      with %Logflare.SavedSearch{} = saved_search <- SavedSearches.get(saved_search_id),
+      with %SavedSearch{} = saved_search <- fetch_saved_search(saved_search_id),
            true <-
              Sources.get_by_user_access(team_user || user, saved_search.source_id) |> is_struct(),
            {:ok, _response} <- SavedSearches.delete_by_user(saved_search) do
@@ -125,6 +129,20 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
     """
   end
 
+  @spec fetch_saved_search(term()) :: SavedSearch.t() | nil
+  defp fetch_saved_search(saved_search_id) when is_binary(saved_search_id) do
+    case Integer.parse(saved_search_id) do
+      {id, ""} when is_db_id(id) -> SavedSearches.get(id)
+      _invalid -> nil
+    end
+  end
+
+  defp fetch_saved_search(saved_search_id) when is_db_id(saved_search_id) do
+    SavedSearches.get(saved_search_id)
+  end
+
+  defp fetch_saved_search(_saved_search_id), do: nil
+
   @spec accessible_source_id(map(), integer()) :: integer() | nil
   defp accessible_source_id(%{user: %User{admin: true}}, source_id), do: source_id
 
@@ -134,29 +152,26 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
          do: id
   end
 
-  @spec list_saved_searches(integer() | nil) :: [Logflare.SavedSearch.t()]
+  @spec list_saved_searches(integer() | nil) :: [SavedSearch.t()]
   defp list_saved_searches(nil), do: []
   defp list_saved_searches(source_id), do: SavedSearches.list_saved_searches_by_source(source_id)
 
-  @spec assign_saved_searches(Phoenix.LiveView.Socket.t()) :: Phoenix.LiveView.Socket.t()
-  defp assign_saved_searches(%{assigns: %{source_id: nil}} = socket) do
+  @spec assign_saved_searches(Phoenix.LiveView.Socket.t(), boolean()) ::
+          Phoenix.LiveView.Socket.t()
+  defp assign_saved_searches(%{assigns: %{source_id: nil}} = socket, _source_changed?) do
     assign(socket, :saved_searches, AsyncResult.ok([]))
   end
 
-  defp assign_saved_searches(socket) do
-    source_id =
-      socket.assigns.source_id
+  defp assign_saved_searches(socket, source_changed?) do
+    source_id = socket.assigns.source_id
 
-    socket
-    |> assign_async(
+    assign_async(
+      socket,
       :saved_searches,
       fn ->
-        saved_searches =
-          SavedSearches.Cache.list_saved_searches_by_source(source_id)
-
-        {:ok, %{saved_searches: saved_searches}}
+        {:ok, %{saved_searches: SavedSearches.Cache.list_saved_searches_by_source(source_id)}}
       end,
-      reset: true
+      reset: source_changed?
     )
   end
 end

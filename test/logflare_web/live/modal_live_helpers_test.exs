@@ -67,7 +67,7 @@ defmodule LogflareWeb.ModalLiveHelpersTest do
       source = insert(:source, user: user)
       {:ok, view, _html} = conn |> login_user(user) |> live(~p"/sources/#{source}/rules")
 
-      {:ok, view: view}
+      {:ok, view: view, source: source}
     end
 
     test "opens the LQL help template from its link", %{view: view} do
@@ -163,6 +163,21 @@ defmodule LogflareWeb.ModalLiveHelpersTest do
       view |> element(".log-settings a[phx-value-id=lql_help_link]") |> render_click()
 
       assert has_element?(view, ".modal-title", "Logflare Query Language")
+    end
+
+    test "ignores a known modal that the rules page does not render", %{
+      view: view,
+      source: source
+    } do
+      params =
+        "component"
+        |> modal_params("Elixir.LogflareWeb.SearchLive.SavedSearchesModalComponent")
+        |> Map.merge(%{"id" => "saved_searches_link", "source-id" => to_string(source.id)})
+
+      render_hook(view, "show_live_modal", params)
+
+      assert has_element?(view, "#lql-rules-container")
+      refute has_element?(view, ".modal-title")
     end
 
     test "keeps an open modal open when an unknown one is requested", %{view: view} do
