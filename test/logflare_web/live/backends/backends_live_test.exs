@@ -449,7 +449,7 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert html =~ "#{backend.type}"
     end
 
-    test "BigQuery connection tests show the standard error when a source is missing", %{
+    test "BigQuery connection tests can succeed without an attached source", %{
       conn: conn,
       user: user
     } do
@@ -460,12 +460,51 @@ defmodule LogflareWeb.BackendsLiveTest do
           config: %{project_id: "test-project", dataset_id: "test_dataset"}
         )
 
-      reject(BigQuery, :stream_batch!, 2)
-
       {:ok, view, html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
 
-      assert html =~ "Sends one test event to an existing BigQuery table."
-      assert html =~ "A source must be attached to this backend or routed to it by a drain rule."
+      assert html =~ "Creates a temporary BigQuery table"
+      refute has_element?(view, ~s(a[href^="https://console.cloud.google.com/bigquery"]))
+
+      expect(BigQuery, :create_connection_test_table, fn user_id,
+                                                         "test-project",
+                                                         "test_dataset",
+                                                         table_id ->
+        assert user_id == user.id
+        assert String.starts_with?(table_id, "logflare_connection_test_")
+        {:ok, %Model.Table{}}
+      end)
+
+      expect(BigQuery, :stream_batch!, fn %{table_id: "logflare_connection_test_" <> _}, [_row] ->
+        {:ok, %Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      view
+      |> element("button", "Test connection")
+      |> render_click()
+
+      html = render_async(view)
+      assert html =~ "fa-check"
+      refute html =~ "fa-times"
+    end
+
+    test "BigQuery connection tests show the standard error when table creation fails", %{
+      conn: conn,
+      user: user
+    } do
+      backend =
+        insert(:backend,
+          user: user,
+          type: :bigquery,
+          config: %{project_id: "test-project", dataset_id: "test_dataset"}
+        )
+
+      expect(BigQuery, :create_connection_test_table, fn _, _, _, _ ->
+        {:error, %Tesla.Env{status: 403}}
+      end)
+
+      reject(BigQuery, :stream_batch!, 2)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
 
       view
       |> element("button", "Test connection")
@@ -478,25 +517,39 @@ defmodule LogflareWeb.BackendsLiveTest do
       refute html =~ "fa-check"
     end
 
-    test "BigQuery connection tests display success after inserting an event", %{
+    test "BigQuery connection tests link to the attached source table and insert there", %{
       conn: conn,
       source: source,
       user: user
     } do
+      attached_source = insert(:source, user: user, bq_storage_write_api: false)
+
       backend =
         insert(:backend,
-          sources: [source],
+          sources: [attached_source],
           user: user,
           type: :bigquery,
           config: %{project_id: "test-project", dataset_id: "test_dataset"}
         )
 
+      insert(:rule, source_id: source.id, backend_id: backend.id)
+
       expect(BigQuery, :stream_batch!, fn %{source_token: source_token}, [_row] ->
-        assert source_token == source.token
+        assert source_token == attached_source.token
         {:ok, %Model.TableDataInsertAllResponse{insertErrors: nil}}
       end)
 
       {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+      table_id = Sources.Source.format_table_name(attached_source.token)
+
+      table_url =
+        "https://console.cloud.google.com/bigquery?project=test-project&p=test-project&d=test_dataset&t=#{table_id}&page=table"
+
+      assert has_element?(
+               view,
+               ~s(a[href="#{table_url}"]),
+               "test-project.test_dataset.#{table_id}"
+             )
 
       view
       |> element("button", "Test connection")
@@ -599,8 +652,17 @@ defmodule LogflareWeb.BackendsLiveTest do
       user: user,
       source: source
     } do
-      backend = insert(:backend, rules: [], user: user)
+      backend =
+        insert(:backend,
+          rules: [],
+          user: user,
+          type: :bigquery,
+          config: %{project_id: "test-project", dataset_id: "test_dataset"}
+        )
+
       {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+      table_link = ~s(a[href^="https://console.cloud.google.com/bigquery"])
+      refute has_element?(view, table_link)
 
       assert view
              |> element("button", "Add a drain rule")
@@ -621,6 +683,12 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert html =~ "my:value"
       assert html =~ source.name
 
+      assert has_element?(
+               view,
+               table_link,
+               "test-project.test_dataset.#{Sources.Source.format_table_name(source.token)}"
+             )
+
       html =
         view
         |> element("ul li button", "Delete rule")
@@ -628,6 +696,7 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       refute html =~ "my:value"
       refute html =~ source.name
+      refute has_element?(view, table_link)
     end
 
     test "add/delete an alert", %{conn: conn, user: user} do
