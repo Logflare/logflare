@@ -29,7 +29,8 @@
   <div>
     <.button variant="primary" phx-click="test_connection">Test connection</.button>
     <span :if={@backend.type == :bigquery} class="text-muted tw-text-sm tw-ml-2">
-      Sends a test event.
+      Sends one test event to an existing BigQuery table.
+      A source must be attached to this backend or routed to it by a drain rule.
     </span>
     <.status_indicator :if={@connection_status} status={@connection_status} />
   </div>

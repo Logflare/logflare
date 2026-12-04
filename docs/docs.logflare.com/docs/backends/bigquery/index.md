@@ -25,11 +25,11 @@ Click **Test connection** on the backend page to insert a test event into the ex
 
 Logflare first chooses a source that has this backend attached. If there are none, it chooses a source with a [drain rule](/concepts/rules#drain-rules) targeting this backend. The test requires the table to exist and does not create datasets or tables.
 
+The connection-test API returns `invalid_project_id` or `invalid_dataset_id` when the corresponding setting is missing, empty, or a non-string value.
+
 The event's `event_message` is `Logflare BigQuery connection test. No action required.` It remains in the table under the normal retention policy.
 
-The result identifies the source and the exact `project.dataset.table` tested. If BigQuery cannot find the destination, verify that all three exist in the backend's configured project. If BigQuery denies the insert, check the service account's write permissions and the project's billing and quotas.
-
-The test uses REST streaming inserts, including for sources configured to use the Storage Write API. Success confirms that BigQuery accepted this REST insert; it does not validate the full ingestion pipeline, querying, or resource provisioning.
+The test uses the selected source's write transport. Sources with the Storage Write API setting enabled use gRPC `AppendRows`. Other sources use REST `tabledata.insertAll`. Success confirms that BigQuery accepted the test row in the existing table.
 
 ### Partitioning and Retention
 

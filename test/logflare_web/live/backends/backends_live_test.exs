@@ -3,7 +3,6 @@ defmodule LogflareWeb.BackendsLiveTest do
 
   alias GoogleApi.BigQuery.V2.Model
   alias Logflare.Backends
-  alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
   alias Logflare.Backends.DynamicPipeline
@@ -208,7 +207,7 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert html =~ "#{backend.type}"
     end
 
-    test "BigQuery connection tests explain the test event and missing source", %{
+    test "BigQuery connection tests show the standard error when a source is missing", %{
       conn: conn,
       user: user
     } do
@@ -223,7 +222,8 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       {:ok, view, html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
 
-      assert html =~ "Sends a test event."
+      assert html =~ "Sends one test event to an existing BigQuery table."
+      assert html =~ "A source must be attached to this backend or routed to it by a drain rule."
 
       view
       |> element("button", "Test connection")
@@ -231,9 +231,9 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       html = render_async(view)
 
-      assert html =~ "Attach a source or add a drain rule before testing this connection."
+      assert html =~ "Backend error! Retry your query."
       assert html =~ "fa-times"
-      refute html =~ "Backend error! Retry your query."
+      refute html =~ "fa-check"
     end
 
     test "BigQuery connection tests display success after inserting an event", %{
@@ -263,59 +263,7 @@ defmodule LogflareWeb.BackendsLiveTest do
       html = render_async(view)
 
       assert html =~ "fa-check"
-      assert html =~ "REST insert accepted."
-      assert html =~ source.name
-
-      assert html =~
-               "test-project.test_dataset.#{BigQueryAdaptor.format_table_name(source.token)}"
-
       refute html =~ "fa-times"
-      refute html =~ "Attach a source or add a drain rule before testing this connection."
-    end
-
-    test "BigQuery connection tests show the attempted target and actionable REST errors", %{
-      conn: conn,
-      source: source,
-      user: user
-    } do
-      backend =
-        insert(:backend,
-          sources: [source],
-          user: user,
-          type: :bigquery,
-          config: %{project_id: "test-project", dataset_id: "test_dataset"}
-        )
-
-      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
-
-      for {status, message, hint} <- [
-            {404, "BigQuery could not find the destination.",
-             "Check that the project, dataset, and source table exist."},
-            {403, "BigQuery denied the REST insert.",
-             "Check write permissions, billing, and quotas."}
-          ] do
-        expect(BigQuery, :stream_batch!, fn %{source_token: source_token}, [_row] ->
-          assert source_token == source.token
-          {:error, %Tesla.Env{status: status, body: "sensitive-provider-body"}}
-        end)
-
-        view
-        |> element("button", "Test connection")
-        |> render_click()
-
-        html = render_async(view)
-
-        assert html =~ "fa-times"
-        assert html =~ source.name
-
-        assert html =~
-                 "test-project.test_dataset.#{BigQueryAdaptor.format_table_name(source.token)}"
-
-        assert html =~ message
-        assert html =~ hint
-        refute html =~ "sensitive-provider-body"
-        refute html =~ "REST insert accepted."
-      end
     end
 
     test "redacts certain config attributes from display", %{
