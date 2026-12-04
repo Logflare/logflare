@@ -4,6 +4,8 @@ defmodule LogflareWeb.DashboardLiveTest do
 
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Repo
+  alias Logflare.SavedSearch
+  alias Logflare.SavedSearches
   alias Logflare.Sources.UserMetricsPoller
 
   setup %{conn: conn} do
@@ -74,31 +76,191 @@ defmodule LogflareWeb.DashboardLiveTest do
       assert view |> has_element?(".modal-title", "Saved Searches")
     end
 
-    test "rendering a source's saved searches link creates no atom", %{
+    test "opens a source's saved searches modal with an id that is not an existing atom", %{
       conn: conn,
       source: source
     } do
-      modal_id = "saved-searches-#{source.id}"
-      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
-
-      assert view
-             |> has_element?("#source-#{source.token} a[phx-value-id='#{modal_id}']")
-
-      assert_raise ArgumentError, fn -> String.to_existing_atom(modal_id) end
-    end
-
-    test "opens a modal for an id that is not an existing atom", %{conn: conn, source: source} do
-      modal_id = "saved-searches-#{Ecto.UUID.generate()}"
       {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
 
       view
-      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
-      |> render_click(%{"id" => modal_id})
+      |> element("#source-#{source.token} a[phx-value-id='saved_searches_link']")
+      |> render_click()
 
       Logflare.TestUtils.wait_for_render(view, "#saved-searches-modal")
 
       assert view |> has_element?(".modal-title", "Saved Searches")
-      assert_raise ArgumentError, fn -> String.to_existing_atom(modal_id) end
+      assert_raise ArgumentError, fn -> String.to_existing_atom("saved_searches_link") end
+    end
+
+    test "shows only the selected source's saved searches when the modal switches sources",
+         %{conn: conn, user: user, source: source} do
+      other_source = insert(:source, user: user)
+      first_search = insert(:saved_search, source: source, querystring: "first-source-search")
+
+      other_search =
+        insert(:saved_search, source: other_source, querystring: "other-source-search")
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click()
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-search-#{first_search.id}")
+
+      html =
+        view
+        |> element("#source-#{other_source.token} a[phx-click='show_live_modal']")
+        |> render_click()
+
+      refute html =~ "saved-search-#{first_search.id}"
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-search-#{other_search.id}")
+
+      refute view |> has_element?("#saved-search-#{first_search.id}")
+    end
+
+    test "ignores a saved searches modal request with an id the modal does not use", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"id" => "saved-searches-#{Ecto.UUID.generate()}"})
+
+      refute view |> has_element?(".modal-title")
+    end
+
+    test "opens the saved searches modal when the client sends a close command that is not a string",
+         %{conn: conn, source: source} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"close" => %{"a" => 1}})
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-searches-modal")
+
+      assert view |> has_element?(".modal-title", "Saved Searches")
+    end
+
+    test "closes the saved searches modal in place whatever return-to the client sends", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"return-to" => "https://example.com/"})
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-searches-modal")
+      view |> element(".phx-modal-close") |> render_click()
+
+      refute view |> has_element?(".modal-title")
+    end
+
+    test "ignores a modal that the dashboard does not render", %{conn: conn} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      render_hook(view, "show_live_modal", %{
+        "type" => "template",
+        "module-or-template" => "lql_help.html",
+        "view" => "Elixir.LogflareWeb.SharedView",
+        "id" => "lql_help_link",
+        "title" => "Logflare Query Language"
+      })
+
+      assert view |> has_element?("#dashboard-container")
+      refute view |> has_element?(".modal-title")
+    end
+
+    test "ignores a saved searches request whose source id is not a number", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"source-id" => "not-a-number"})
+
+      assert view |> has_element?("#dashboard-container")
+      refute view |> has_element?(".modal-title")
+    end
+
+    test "ignores a saved searches request whose source id is out of range", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"source-id" => "9223372036854775808"})
+
+      assert view |> has_element?("#dashboard-container")
+      refute view |> has_element?(".modal-title")
+    end
+
+    test "a late load for the previous source does not replace a cleared selection", %{
+      conn: conn,
+      source: source
+    } do
+      insert(:saved_search, source: source, querystring: "previous-source-search")
+      other_account_source = insert(:source, user: insert(:user))
+      test_pid = self()
+
+      stub(SavedSearches.Cache, :list_saved_searches_by_source, fn source_id ->
+        send(test_pid, {:listing_saved_searches, self()})
+
+        receive do
+          :continue -> SavedSearches.list_saved_searches_by_source(source_id)
+        end
+      end)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+      link = element(view, "#source-#{source.token} a[phx-click='show_live_modal']")
+
+      render_click(link)
+      assert_receive {:listing_saved_searches, first_load}, 1_000
+
+      render_click(link, %{"source-id" => to_string(other_account_source.id)})
+      Logflare.TestUtils.wait_for_render(view, "#saved-searches-empty")
+
+      first_load_ref = Process.monitor(first_load)
+      send(first_load, :continue)
+      assert_receive {:DOWN, ^first_load_ref, :process, _pid, _reason}, 1_000
+
+      assert has_element?(view, "#saved-searches-empty")
+      refute render(view) =~ "previous-source-search"
+    end
+
+    test "reports a saved search id that is not a stored id as not found", %{
+      conn: conn,
+      source: source
+    } do
+      saved_search = insert(:saved_search, source: source)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click()
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-search-#{saved_search.id}")
+
+      for id <- ["not-a-number", "9223372036854775808"] do
+        view
+        |> element("#saved-search-#{saved_search.id} button")
+        |> render_click(%{"id" => id})
+
+        assert render(view) =~ "Saved search not found"
+      end
+
+      assert Repo.get(SavedSearch, saved_search.id).saved_by_user
     end
   end
 
