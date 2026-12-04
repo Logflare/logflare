@@ -184,7 +184,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
     end
   end
 
-  test "connection fallback retains the requested API policy", context do
+  test "pre-send failover retains the requested API policy", context do
     assert {:ok, backend} =
              Backends.update_backend(context.backend, %{
                config: %{
@@ -195,12 +195,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
                }
              })
 
-    stub(Ch, :query, fn pool, sql, params, opts ->
-      if pool == ConnectionManager.get_pool_pid(backend, "api_paid") do
-        {:error, %DBConnection.ConnectionError{message: "unreachable"}}
-      else
-        Mimic.call_original(Ch, :query, [pool, sql, params, opts])
-      end
+    backend_id = backend.id
+
+    stub(ConnectionManager, :fetch_pool, fn
+      %{id: ^backend_id}, "api_paid" -> {:error, :pool_start_failed}
+      backend, label -> Mimic.call_original(ConnectionManager, :fetch_pool, [backend, label])
     end)
 
     log =

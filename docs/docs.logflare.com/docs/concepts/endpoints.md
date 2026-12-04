@@ -183,6 +183,8 @@ All endpoint queries by default are set to cache results for 3,600 seconds. The 
 
 To disable the cache, set the cache duration to `0`. The management API also accepts an explicit `null` for `cache_duration_seconds` to disable caching. To prevent stale data while keeping the cache warm, use proactive requerying.
 
+If the ClickHouse connection closes during a proactive refresh, Logflare can keep serving the previous result until the cache's original expiry. Logflare does not immediately retry that query or extend the cache duration. If no result is cached, the connection error is returned to the caller.
+
 If an existing endpoint has a `null` cache duration or refresh interval, leaving that field blank in the dashboard preserves the setting. Blank fields on a new endpoint still use the defaults.
 
 Caching is performed on a query parameter basis. As such, if there are three API requests sent to an endpoint, `?path=123`, `?path=223`, and `?other=value`, this will result in 3 different caches being created.
