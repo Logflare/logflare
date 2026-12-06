@@ -12,6 +12,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
   alias Logflare.Repo
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.TestUtils
+  alias Logflare.TestUtils.Peer
   alias Logflare.TestUtils.Toxiproxy
   alias Logflare.User
   alias Logflare.Users
@@ -31,12 +32,12 @@ defmodule Logflare.DbOutageToxiproxyTest do
     db_proxy = Toxiproxy.create!(upstream)
     peer = start_peer(db_proxy, Repo.config())
 
-    assert %User{id: id} = call(peer, Users.Cache, :get, [user.id])
+    assert %User{id: id} = Peer.call(peer, Users.Cache, :get, [user.id])
     assert id == user.id
 
     processes =
       for name <- [Logflare.Supervisor, Repo, Users.Cache], into: %{} do
-        pid = call(peer, Process, :whereis, [name])
+        pid = Peer.call(peer, Process, :whereis, [name])
         assert is_pid(pid)
         {name, pid}
       end
@@ -58,10 +59,10 @@ defmodule Logflare.DbOutageToxiproxyTest do
       attributes: %{timeout: 0}
     })
 
-    assert %User{id: ^id} = call(peer, Users.Cache, :get, [id])
-    assert {:ok, true} = call(peer, Cachex, :del, [Users.Cache, {:get, [id]}])
-    assert {:error, :database_unavailable} = call(peer, Users.Cache, :get, [id])
-    assert {:ok, nil} = call(peer, Cachex, :get, [Users.Cache, {:get, [id]}])
+    assert %User{id: ^id} = Peer.call(peer, Users.Cache, :get, [id])
+    assert {:ok, true} = Peer.call(peer, Cachex, :del, [Users.Cache, {:get, [id]}])
+    assert {:error, :database_unavailable} = Peer.call(peer, Users.Cache, :get, [id])
+    assert {:ok, nil} = Peer.call(peer, Cachex, :get, [Users.Cache, {:get, [id]}])
     assert_processes_unchanged(peer, processes)
 
     Toxiproxy.remove_toxic!(db_proxy, "disconnect")
@@ -69,7 +70,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
     assert_user_recovers(peer, id, System.monotonic_time(:millisecond) + 20_000)
 
     assert {:ok, {:cached, %User{id: ^id}}} =
-             call(peer, Cachex, :get, [Users.Cache, {:get, [id]}])
+             Peer.call(peer, Cachex, :get, [Users.Cache, {:get, [id]}])
 
     assert_processes_unchanged(peer, processes)
   end
@@ -82,7 +83,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
          processes: processes
        } do
     assert {:ok, %{rows: [[1]]}} =
-             call(peer, Repo, :query, ["SELECT 1", [], [timeout: 1_000, queue: false]])
+             Peer.call(peer, Repo, :query, ["SELECT 1", [], [timeout: 1_000, queue: false]])
 
     Toxiproxy.add_toxic!(db_proxy, %{
       name: "stall",
@@ -94,11 +95,11 @@ defmodule Logflare.DbOutageToxiproxyTest do
 
     task =
       Task.async(fn ->
-        call(peer, Repo, :query, ["SELECT 1", [], [timeout: 500, queue: false]])
+        Peer.call(peer, Repo, :query, ["SELECT 1", [], [timeout: 500, queue: false]])
       end)
 
     assert Task.yield(task, 100) == nil
-    assert %User{id: ^id} = call(peer, Users.Cache, :get, [id])
+    assert %User{id: ^id} = Peer.call(peer, Users.Cache, :get, [id])
     result = Task.yield(task, 600)
     assert_processes_unchanged(peer, processes)
 
@@ -107,7 +108,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
     Toxiproxy.enable!(db_proxy, true)
 
     assert {:ok, {:error, %DBConnection.ConnectionError{}}} = result || Task.yield(task, 10_000)
-    assert {:ok, true} = call(peer, Cachex, :del, [Users.Cache, {:get, [id]}])
+    assert {:ok, true} = Peer.call(peer, Cachex, :del, [Users.Cache, {:get, [id]}])
     assert_user_recovers(peer, id, System.monotonic_time(:millisecond) + 20_000)
     assert_processes_unchanged(peer, processes)
   end
@@ -121,19 +122,19 @@ defmodule Logflare.DbOutageToxiproxyTest do
     ch = start_supervised!({Ch, clickhouse_opts(backend)})
 
     google = Application.fetch_env!(:logflare, Logflare.Google) |> Keyword.put(:project_id, nil)
-    assert :ok = call(peer, Application, :put_env, [:logflare, Logflare.Google, google])
+    assert :ok = Peer.call(peer, Application, :put_env, [:logflare, Logflare.Google, google])
 
     assert {:ok, _} =
-             call(peer, Agent, :start, [
+             Peer.call(peer, Agent, :start, [
                AllLogsLogged,
                :create,
                [:total_logs_logged],
                [name: AllLogsLogged]
              ])
 
-    assert :ok = call(peer, ClickHouseAdaptor, :provision_ingest_tables, [backend])
-    assert {:ok, _} = call(peer, ConsolidatedSup, :start_pipeline, [backend])
-    assert {:ok, {{127, 0, 0, 1}, port}} = call(peer, Endpoint, :server_info, [:http])
+    assert :ok = Peer.call(peer, ClickHouseAdaptor, :provision_ingest_tables, [backend])
+    assert {:ok, _} = Peer.call(peer, ConsolidatedSup, :start_pipeline, [backend])
+    assert {:ok, {{127, 0, 0, 1}, port}} = Peer.call(peer, Endpoint, :server_info, [:http])
     url = "http://127.0.0.1:#{port}/logs?source=#{source.token}"
     table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
 
@@ -142,7 +143,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
     Toxiproxy.enable!(db_proxy, false)
 
     assert {:error, %DBConnection.ConnectionError{}} =
-             call(peer, Repo, :query, ["SELECT 1", [], [timeout: 1_000, queue: false]])
+             Peer.call(peer, Repo, :query, ["SELECT 1", [], [timeout: 1_000, queue: false]])
 
     assert_ingested(url, user.api_key, ch, table, "during outage")
   end
@@ -218,27 +219,6 @@ defmodule Logflare.DbOutageToxiproxyTest do
 
   @spec start_peer(Toxiproxy.proxy(), keyword()) :: pid()
   defp start_peer(db_proxy, config) do
-    {:ok, peer, _node} =
-      :peer.start(%{
-        connection: :standard_io,
-        args: [~c"+S", ~c"2:2"],
-        wait_boot: 60_000
-      })
-
-    on_exit(fn ->
-      if Process.alive?(peer), do: :peer.stop(peer)
-    end)
-
-    :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
-    {:ok, _apps} = :peer.call(peer, :application, :ensure_all_started, [:elixir])
-
-    environment =
-      for {app, _description, _version} <- Application.loaded_applications() do
-        {app, Application.get_all_env(app)}
-      end
-
-    :ok = call(peer, Application, :put_all_env, [environment, [persistent: true]])
-
     repo_config =
       config
       |> Keyword.drop([:url, :socket, :socket_dir, :name])
@@ -252,41 +232,24 @@ defmodule Logflare.DbOutageToxiproxyTest do
         timeout: 30_000
       )
 
-    for {key, value} <- [
-          {Repo, repo_config},
-          {:env, :test},
-          {:read_replicas, []},
-          {:enable_cainophile, false},
-          {:single_tenant, false},
-          {:supabase_mode, false},
-          {Endpoint,
-           Application.fetch_env!(:logflare, Endpoint)
-           |> Keyword.merge(server: true, http: [ip: {127, 0, 0, 1}, port: 0])}
-        ] do
-      :ok = call(peer, Application, :put_env, [:logflare, key, value, [persistent: true]])
-    end
+    endpoint_opts =
+      Application.fetch_env!(:logflare, Endpoint)
+      |> Keyword.merge(server: true, http: [ip: {127, 0, 0, 1}, port: 0])
 
-    :ok =
-      call(peer, Application, :put_env, [
-        :logger,
-        :default_handler,
-        [filters: [], level: :error],
-        [persistent: true]
-      ])
-
-    {:ok, _apps} = :peer.call(peer, Application, :ensure_all_started, [:logflare], 60_000)
-    peer
-  end
-
-  @spec call(pid(), module(), atom(), list()) :: term()
-  defp call(peer, module, function, args) do
-    :peer.call(peer, module, function, args, 40_000)
+    Peer.start!(%{}, [
+      {Repo, repo_config},
+      {Endpoint, endpoint_opts},
+      env: :test,
+      read_replicas: [],
+      single_tenant: false,
+      supabase_mode: false
+    ])
   end
 
   @spec assert_processes_unchanged(pid(), %{module() => pid()}) :: :ok
   defp assert_processes_unchanged(peer, processes) do
     for {name, pid} <- processes do
-      assert call(peer, Process, :whereis, [name]) == pid
+      assert Peer.call(peer, Process, :whereis, [name]) == pid
     end
 
     :ok
@@ -294,7 +257,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
 
   @spec assert_user_recovers(pid(), integer(), integer()) :: :ok
   defp assert_user_recovers(peer, id, deadline) do
-    case call(peer, Users.Cache, :get, [id]) do
+    case Peer.call(peer, Users.Cache, :get, [id]) do
       %User{id: ^id} ->
         :ok
 
