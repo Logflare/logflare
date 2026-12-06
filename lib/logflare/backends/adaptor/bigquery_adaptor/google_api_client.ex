@@ -52,15 +52,11 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient do
     try_call(requests)
   end
 
-  @spec append_rows_no_retry({:arrow, [ArrowData.t()]}, keyword() | map(), String.t()) ::
-          {:ok, Enumerable.t()} | {:error, term()}
   def append_rows_no_retry({:arrow, arrow_rows}, context, table) do
     requests = build_append_requests(arrow_rows, context, table)
     send_recv(requests)
   end
 
-  @spec build_append_requests([ArrowData.t()], keyword() | map(), String.t()) ::
-          [AppendRowsRequest.t()]
   defp build_append_requests(arrow_rows, context, table) do
     project = context[:project_id]
     dataset = context[:dataset_id]
@@ -102,8 +98,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient do
     end
   end
 
-  @spec send_recv([AppendRowsRequest.t()]) ::
-          {:ok, Enumerable.t()} | {:error, term()}
   defp send_recv(requests) do
     with {:ok, channel} <- GrpcPool.get_channel(connetion_pool_name()),
          {:ok, stream} <- send_requests(requests, channel) do

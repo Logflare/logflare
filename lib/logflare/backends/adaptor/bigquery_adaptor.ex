@@ -174,17 +174,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   end
 
   @impl Logflare.Backends.Adaptor
-  @spec test_connection(Backend.t()) :: :ok | {:error, reason}
-        when reason:
-               :connection_error
-               | :http_client_error
-               | :http_server_error
-               | :insert_error
-               | :invalid_config
-               | :invalid_dataset_id
-               | :invalid_project_id
-               | :source_required
-               | :unknown_error
+  @spec test_connection(Backend.t()) :: :ok | {:error, atom()}
   def test_connection(%Backend{} = backend) do
     with {:ok, config} <- validate_connection_test_config(backend),
          {:ok, source} <- fetch_connection_test_source(backend) do
@@ -238,101 +228,54 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
       {:ok, %Model.TableDataInsertAllResponse{insertErrors: errors}} when errors in [nil, []] ->
         :ok
 
-      failure ->
-        {reason, details} =
-          case failure do
-            {:ok, %Model.TableDataInsertAllResponse{insertErrors: errors}}
-            when is_list(errors) ->
-              {:insert_error, [insert_error_count: length(errors)]}
-
-            {:ok, %Model.TableDataInsertAllResponse{}} ->
-              {:insert_error, []}
-
-            {:error, %Tesla.Env{status: status}} when status in 400..499 ->
-              {:http_client_error, [http_status: status]}
-
-            {:error, %Tesla.Env{status: status}} when status in 500..599 ->
-              {:http_server_error, [http_status: status]}
-
-            {:error, %Tesla.Env{status: status}} when is_integer(status) ->
-              {:unknown_error, [http_status: status]}
-
-            {:error, error} when error in [:closed, :emfile, :timeout] ->
-              {:connection_error, [transport_error: error]}
-
-            {:error, reason}
-            when storage_write_api? and reason in [:connection_error, :insert_error] ->
-              {reason, []}
-
-            {:error, reason}
-            when storage_write_api? and
-                   reason in [
-                     :missing_acknowledgement,
-                     :unexpected_append_response,
-                     :invalid_test_rows
-                   ] ->
-              {:unknown_error, [storage_write_error: reason]}
-
-            _ ->
-              {:unknown_error, []}
-          end
-
-        Logger.warning(
-          "BigQuery connection test failed.",
-          [
-            backend_id: backend_id,
-            user_id: user_id,
-            table_name: format_table_name(source_token),
-            reason: reason
-          ] ++ details
+      {:error, %Tesla.Env{status: status}} when is_integer(status) ->
+        Logger.warning("BigQuery connection test failed.",
+          backend_id: backend_id,
+          user_id: user_id,
+          http_status: status
         )
 
-        {:error, reason}
+        {:error, :insert_error}
+
+      {:error, %GRPC.RPCError{status: status}} ->
+        cond do
+          status == GRPC.Status.deadline_exceeded() -> {:error, :timeout}
+          status == GRPC.Status.unavailable() -> {:error, :connection_error}
+          true -> {:error, :insert_error}
+        end
+
+      {:error, reason} = error when is_atom(reason) ->
+        error
+
+      :timeout ->
+        {:error, :timeout}
+
+      _ ->
+        {:error, :insert_error}
     end
   end
 
   @spec append_storage_write_test_row([ArrowData.t()], keyword(), String.t()) ::
-          :ok | {:error, atom()}
-  defp append_storage_write_test_row([_row] = rows, opts, table) do
+          :ok | :timeout | :error | {:error, term()}
+  defp append_storage_write_test_row(rows, opts, table) do
     append = fn ->
-      response = GoogleApiClient.append_rows_no_retry({:arrow, rows}, opts, table)
-      check_storage_write_test_acknowledgement(response)
-    end
-
-    case Tasks.run_within(append, to_timeout(second: 10)) do
-      {:ok, result} -> result
-      _ -> {:error, :connection_error}
-    end
-  end
-
-  defp append_storage_write_test_row(_rows, _opts, _table), do: {:error, :invalid_test_rows}
-
-  @spec check_storage_write_test_acknowledgement({:ok, Enumerable.t()} | {:error, term()}) ::
-          :ok | {:error, atom()}
-  defp check_storage_write_test_acknowledgement(result) do
-    with {:ok, responses} <- result do
-      case Enum.to_list(responses) do
-        [{:ok, %AppendRowsResponse{response: {:append_result, %AppendResult{}}, row_errors: []}}] ->
-          :ok
-
-        [{:ok, %AppendRowsResponse{row_errors: [_error | _rest]}}] ->
-          {:error, :insert_error}
-
-        [{:ok, %AppendRowsResponse{response: {:error, _status}}}] ->
-          {:error, :insert_error}
-
-        [{:error, _reason}] ->
-          {:error, :connection_error}
-
-        [] ->
-          {:error, :missing_acknowledgement}
-
-        _ ->
-          {:error, :unexpected_append_response}
+      with {:ok, responses} <- GoogleApiClient.append_rows_no_retry({:arrow, rows}, opts, table),
+           [
+             {:ok,
+              %AppendRowsResponse{response: {:append_result, %AppendResult{}}, row_errors: []}}
+           ] <-
+             Enum.to_list(responses) do
+        :ok
+      else
+        {:error, _reason} = error -> error
+        [{:error, _reason} = error] -> error
+        _ -> {:error, :insert_error}
       end
-    else
-      {:error, _reason} -> {:error, :connection_error}
     end
+
+    # Mint can wait indefinitely for bidirectional gRPC responses.
+    # Terminating the task at the deadline cancels the stream.
+    with {:ok, result} <- Tasks.run_within(append, to_timeout(second: 10)), do: result
   end
 
   @spec validate_connection_test_config(Backend.t()) ::

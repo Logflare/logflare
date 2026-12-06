@@ -140,17 +140,22 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       accepted = {:ok, %AppendRowsResponse{response: {:append_result, %AppendResult{}}}}
       row_rejected = {:ok, %AppendRowsResponse{row_errors: [%RowError{message: "bad row"}]}}
       request_rejected = {:ok, %AppendRowsResponse{response: {:error, %RpcStatus{}}}}
+      unavailable = {:error, GRPC.RPCError.exception(:unavailable, "stream unavailable")}
+      deadline = {:error, GRPC.RPCError.exception(:deadline_exceeded, "deadline exceeded")}
+      denied = {:error, GRPC.RPCError.exception(:permission_denied, "permission denied")}
       table = BigQueryAdaptor.format_table_name(source.token)
 
       for {result, expected} <- [
             {{:ok, [accepted]}, :ok},
             {{:ok, [row_rejected]}, {:error, :insert_error}},
             {{:ok, [request_rejected]}, {:error, :insert_error}},
-            {{:ok, []}, {:error, :unknown_error}},
-            {{:ok, [accepted, accepted]}, {:error, :unknown_error}},
-            {{:ok, [{:ok, %AppendRowsResponse{}}]}, {:error, :unknown_error}},
-            {{:ok, [{:error, "stream unavailable"}]}, {:error, :connection_error}},
-            {{:error, :not_connected}, {:error, :connection_error}}
+            {{:ok, []}, {:error, :insert_error}},
+            {{:ok, [accepted, accepted]}, {:error, :insert_error}},
+            {{:ok, [{:ok, %AppendRowsResponse{}}]}, {:error, :insert_error}},
+            {{:ok, [unavailable]}, {:error, :connection_error}},
+            {{:ok, [deadline]}, {:error, :timeout}},
+            {denied, {:error, :insert_error}},
+            {{:error, :not_connected}, {:error, :not_connected}}
           ] do
         expect(GoogleApiClient, :append_rows_no_retry, fn
           {:arrow, [%ArrowData{rows: rows, writer_schema: schema}]}, context, ^table ->
@@ -161,17 +166,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
         end)
 
         assert BigQueryAdaptor.test_connection(backend) == expected
-      end
-    end
-
-    @tag storage_write_api: true
-    test "requires one Arrow batch before opening the gRPC stream", %{backend: backend} do
-      Mimic.reject(Google.BigQuery, :stream_batch!, 2)
-      Mimic.reject(GoogleApiClient, :append_rows_no_retry, 3)
-
-      for rows <- [[], [%ArrowData{}, %ArrowData{}]] do
-        expect(GoogleApiClient, :encode_arrow_data, fn _ -> rows end)
-        assert {:error, :unknown_error} = BigQueryAdaptor.test_connection(backend)
       end
     end
 
@@ -189,7 +183,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
         {:ok, Stream.map([:stalled], fn _ -> Process.sleep(:infinity) end)}
       end)
 
-      assert {:error, :connection_error} = BigQueryAdaptor.test_connection(backend)
+      assert {:error, :timeout} = BigQueryAdaptor.test_connection(backend)
       assert_received {:response_pid, response_pid}
       monitor = Process.monitor(response_pid)
       assert_receive {:DOWN, ^monitor, :process, ^response_pid, _reason}, 1_000
@@ -308,14 +302,12 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       responses = [
         {{:ok, %Model.TableDataInsertAllResponse{insertErrors: []}}, :ok},
         {{:ok, %Model.TableDataInsertAllResponse{insertErrors: [%{index: 0}]}}, :insert_error},
-        {{:error, %Tesla.Env{status: 404, body: %{"error" => "not found"}}}, :http_client_error},
-        {{:error, %Tesla.Env{status: 403, body: %{"error" => "forbidden"}}}, :http_client_error},
-        {{:error, %Tesla.Env{status: 503, body: %{"error" => "unavailable"}}},
-         :http_server_error},
-        {{:error, :timeout}, :connection_error},
-        {{:error, :unexpected}, :unknown_error},
-        {:ok, :unknown_error},
-        {{:ok, :unexpected}, :unknown_error}
+        {{:error, %Tesla.Env{status: 404, body: %{"error" => "not found"}}}, :insert_error},
+        {{:error, :timeout}, :timeout},
+        {{:error, :closed}, :closed},
+        {{:error, :unexpected}, :unexpected},
+        {:ok, :insert_error},
+        {{:ok, :unexpected}, :insert_error}
       ]
 
       for {response, expected_reason} <- responses do
@@ -358,7 +350,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       log =
         ExUnit.CaptureLog.capture_log(
           [format: "$metadata$message", metadata: [:http_status, :error_string]],
-          fn -> assert {:error, :http_client_error} = BigQueryAdaptor.test_connection(backend) end
+          fn -> assert {:error, :insert_error} = BigQueryAdaptor.test_connection(backend) end
         )
 
       assert log =~ "http_status=403"
