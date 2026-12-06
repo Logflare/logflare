@@ -56,11 +56,12 @@ defmodule Logflare.TestUtils.Toxiproxy do
   defp request!(api_url, method, path, body \\ nil) do
     url = String.trim_trailing(api_url, "/") <> path
     body = if body, do: JSON.encode!(body)
+    timeout = to_timeout(second: 5)
 
     response =
       method
       |> Finch.build(url, [{"content-type", "application/json"}], body)
-      |> Finch.request!(Logflare.FinchDefault, receive_timeout: to_timeout(second: 5))
+      |> Finch.request!(Logflare.FinchDefault, receive_timeout: timeout, request_timeout: timeout)
 
     case response do
       %Finch.Response{status: 204} ->
