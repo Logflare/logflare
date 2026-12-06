@@ -132,8 +132,8 @@ defmodule Logflare.Sources do
   end
 
   @doc """
-  Selects the source whose table will receive a BigQuery connection test event.
-  Prefers an attached source and falls back to a source routed through a drain rule.
+  Returns the lowest-ID source attached to the backend. If none is attached,
+  returns the lowest-ID source routed to it through a drain rule, or `nil` if none exists.
   """
   @spec get_first_source_for_backend(Backends.Backend.t()) :: Source.t() | nil
   def get_first_source_for_backend(backend) do
