@@ -634,7 +634,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
   # End-to-end tests against the docker-compose `vm` service.
   #
-  # Requires `docker compose up -d vm`. Only the write/query smoke test runs by default.
+  # Requires `docker compose up -d vm`. These tests are opt-in.
   #
   # Run with:
   #   mix test test/logflare/backends/adaptor/victoria_metrics_adaptor_test.exs --include integration
@@ -683,7 +683,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       assert :ok = @subject.test_connection(backend)
     end
 
-    @tag integration: false
     test "OTLP gauge and histogram reach the receiver with their labels and timestamps", %{
       source: source
     } do
