@@ -1,11 +1,14 @@
 defmodule Logflare.TestUtils.Toxiproxy do
   @moduledoc """
-  Controls a native Toxiproxy server through its HTTP API.
+  Controls a Toxiproxy service through its HTTP API.
 
-  Set `TOXIPROXY_URL` to override `http://127.0.0.1:8474`. Each proxy gets a
-  unique name and an OS-assigned localhost port, and is deleted on test exit.
-  Faults affect only that proxy; the shared server is never reset.
+  Set `TOXIPROXY_URL` to override `http://127.0.0.1:8474`. The service publishes
+  the proxy listener on port 15474. Each test deletes its proxy on exit.
   """
+
+  alias Logflare.JSON
+
+  @proxy_port 15_474
 
   @type proxy :: %{
           name: String.t(),
@@ -19,19 +22,17 @@ defmodule Logflare.TestUtils.Toxiproxy do
     api_url = System.get_env("TOXIPROXY_URL", "http://127.0.0.1:8474")
     name = "logflare-" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
 
-    response =
-      request!(api_url, :post, "/proxies", %{
-        name: name,
-        listen: "127.0.0.1:0",
-        upstream: upstream
-      })
+    request!(api_url, :post, "/proxies", %{
+      name: name,
+      listen: "0.0.0.0:#{@proxy_port}",
+      upstream: upstream
+    })
 
     ExUnit.Callbacks.on_exit({__MODULE__, name}, fn ->
       request!(api_url, :delete, "/proxies/#{name}")
     end)
 
-    [host, port] = String.split(response["listen"], ":")
-    %{name: name, host: host, port: String.to_integer(port), api_url: api_url}
+    %{name: name, host: URI.new!(api_url).host, port: @proxy_port, api_url: api_url}
   end
 
   @spec enable!(proxy, boolean) :: :ok
@@ -53,21 +54,23 @@ defmodule Logflare.TestUtils.Toxiproxy do
 
   @spec request!(String.t(), atom, String.t(), map | nil) :: term
   defp request!(api_url, method, path, body \\ nil) do
-    options = [
-      base_url: api_url,
-      url: path,
-      method: method,
-      retry: false,
-      receive_timeout: to_timeout(second: 5)
-    ]
+    url = String.trim_trailing(api_url, "/") <> path
+    body = if body, do: JSON.encode!(body)
 
-    options = if body, do: Keyword.put(options, :json, body), else: options
-    response = Req.request!(options)
+    response =
+      method
+      |> Finch.build(url, [{"content-type", "application/json"}], body)
+      |> Finch.request!(Logflare.FinchDefault, receive_timeout: to_timeout(second: 5))
 
-    if response.status in 200..299 do
-      response.body
-    else
-      raise "Toxiproxy #{method} #{path} returned #{response.status}: #{inspect(response.body)}"
+    case response do
+      %Finch.Response{status: 204} ->
+        :ok
+
+      %Finch.Response{status: status, body: body} when status in 200..299 ->
+        JSON.decode!(body)
+
+      %Finch.Response{status: status, body: body} ->
+        raise "Toxiproxy #{method} #{path} returned #{status}: #{body}"
     end
   end
 end

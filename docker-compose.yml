@@ -10,6 +10,17 @@ services:
     volumes:
       - ./priv/setup.sql:/docker-entrypoint-initdb.d/setup.sql
       - pg-data:/var/lib/postgresql/data
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    profiles: [test]
+    ports:
+      - "127.0.0.1:8474:8474"
+      - "127.0.0.1:15474:15474"
+    healthcheck:
+      test: [CMD, /toxiproxy-cli, list]
+      interval: 1s
+      timeout: 1s
+      retries: 10
   base:
     build:
       dockerfile: ./Dockerfile.base
