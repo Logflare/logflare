@@ -84,9 +84,7 @@ toxiproxy-server -host 127.0.0.1
 With the usual test databases running, enable the otherwise excluded tests:
 
 ```bash
-mix test --include toxiproxy \
-  test/logflare/test_utils/toxiproxy_test.exs \
-  test/logflare/db_outage_toxiproxy_test.exs
+mix test --include toxiproxy test/logflare/db_outage_toxiproxy_test.exs
 ```
 
 The helper uses `TOXIPROXY_URL` (default `http://127.0.0.1:8474`). Each test creates
