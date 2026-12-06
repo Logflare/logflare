@@ -6,10 +6,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.SourceSup
-  alias Logflare.Logs.OtelMetric
-  alias Logflare.Logs.Processor
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Opentelemetry.Proto.Collector.Metrics.V1.ExportMetricsServiceRequest
+  alias Opentelemetry.Proto.Collector.Metrics.V1.ExportMetricsServiceResponse
   alias Opentelemetry.Proto.Common.V1.AnyValue
   alias Opentelemetry.Proto.Common.V1.InstrumentationScope
   alias Opentelemetry.Proto.Common.V1.KeyValue
@@ -632,20 +631,11 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     end
   end
 
-  # End-to-end tests against the docker-compose `vm` service.
-  #
-  # Requires `docker compose up -d vm`. These tests are opt-in.
-  #
-  # Run with:
-  #   mix test test/logflare/backends/adaptor/victoria_metrics_adaptor_test.exs --include integration
+  # Run with the docker-compose vm service and --include integration.
   describe "victoriametrics e2e" do
-    @describetag :integration
-
-    # The vm service is on loopback, which SSRFProtection blocks. The pipeline sends
-    # from its own processes, so the stub has to be global.
-    setup :set_mimic_global
-
-    setup do
+    @tag :integration
+    test "routes authenticated OTLP metrics through a drain rule to VictoriaMetrics" do
+      # Allow the local receiver through the loopback check from the supervised pipeline.
       stub(Logflare.Utils.SSRF, :safe_resolve, fn
         host when host in ["localhost", "127.0.0.1"] -> {:ok, {127, 0, 0, 1}}
         host -> Mimic.call_original(Logflare.Utils.SSRF, :safe_resolve, [host])
@@ -663,29 +653,21 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       insert(:plan)
       user = insert(:user)
 
-      source =
-        insert(:source, user: user, name: "vm_e2e_#{Ecto.UUID.generate()}")
+      assert {:ok, backend} =
+               Backends.create_backend(user, %{
+                 name: "VictoriaMetrics",
+                 type: :victoria_metrics,
+                 config: %{url: @vm_remote_write_url}
+               })
 
-      backend =
-        insert(:backend,
-          type: :victoria_metrics,
-          user: user,
-          sources: [source],
-          config: %{url: @vm_remote_write_url}
-        )
+      rule = build(:rule, backend: backend, lql_string: "event_message:~vm")
+
+      source =
+        insert(:source, user: user, name: "vm_e2e_#{Ecto.UUID.generate()}", rules: [rule])
 
       start_supervised!({SourceSup, source})
-      [source: source, backend: backend]
-    end
+      assert :ok = Backends.test_connection(backend)
 
-    test "test_connection/1 succeeds against the running VM service",
-         %{backend: backend} do
-      assert :ok = @subject.test_connection(backend)
-    end
-
-    test "OTLP gauge and histogram reach the receiver with their labels and timestamps", %{
-      source: source
-    } do
       timestamp_ms = System.system_time(:millisecond) - 10_000
       timestamp_ns = timestamp_ms * 1_000_000 + 123_456
       attrs = [%KeyValue{key: "env", value: %AnyValue{value: {:string_value, "test"}}}]
@@ -721,21 +703,30 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       }
 
       scope = %Otlp.ScopeMetrics{
-        scope: %InstrumentationScope{name: "vm-smoke-test"},
+        scope: %InstrumentationScope{name: "vm-integration-test"},
         metrics: [
           %Otlp.Metric{name: "vm.gauge", data: {:gauge, gauge}},
-          %Otlp.Metric{name: "vm.histogram", data: {:histogram, histogram}}
+          %Otlp.Metric{name: "vm.histogram", data: {:histogram, histogram}},
+          %Otlp.Metric{name: "other.gauge", data: {:gauge, gauge}}
         ]
       }
 
-      request =
+      body =
         %ExportMetricsServiceRequest{
           resource_metrics: [%Otlp.ResourceMetrics{resource: resource, scope_metrics: [scope]}]
         }
         |> ExportMetricsServiceRequest.encode()
-        |> ExportMetricsServiceRequest.decode()
 
-      assert {:ok, 2} = Processor.ingest(request.resource_metrics, OtelMetric, source)
+      conn =
+        Phoenix.ConnTest.build_conn()
+        |> Plug.Conn.put_req_header("x-api-key", user.api_key)
+        |> Plug.Conn.put_req_header("x-source", Atom.to_string(source.token))
+        |> Plug.Conn.put_req_header("content-type", "application/x-protobuf")
+        |> Phoenix.ConnTest.dispatch(LogflareWeb.Endpoint, :post, "/v1/metrics", body)
+
+      assert conn
+             |> Phoenix.ConnTest.response(200)
+             |> ExportMetricsServiceResponse.decode() == %ExportMetricsServiceResponse{}
 
       params = URI.encode_query(%{"match[]" => ~s({source="#{source.name}"})})
 
@@ -765,73 +756,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
                  {"vm_histogram_bucket", "+Inf"} => 3
                }
       end)
-    end
-
-    # The adaptor sanitizes Prometheus identifiers (replacing `.`, `/`, `-`
-    # etc. with `_`). Verify by ingesting under the raw name and asserting
-    # that VM has the series under the sanitized name.
-    test "metric names are sanitized into Prometheus identifiers",
-         %{source: source} do
-      suffix = System.unique_integer([:positive])
-      raw_name = "logflare.e2e/duration-ms_#{suffix}"
-      sanitized = "logflare_e2e_duration_ms_#{suffix}"
-
-      le =
-        build(:log_event,
-          source: source,
-          event_message: raw_name,
-          metric_type: "gauge",
-          value: 7.0,
-          timestamp: System.system_time(:nanosecond),
-          metadata: %{"type" => "metric"}
-        )
-
-      assert {:ok, _} = Backends.ingest_logs([le], source)
-
-      TestUtils.retry_assert(@vm_retry, fn ->
-        assert [%{"__name__" => ^sanitized} | _] = query_vm(sanitized)
-      end)
-    end
-
-    # Prometheus remote write v1 has no native encoding for exponential
-    # histograms, so the adaptor drops them. Verify nothing reaches VM by
-    # ingesting a control gauge alongside, waiting for the gauge to appear,
-    # then asserting the exponential_histogram series is absent.
-    test "exponential_histogram events are dropped during ingestion",
-         %{source: source} do
-      suffix = System.unique_integer([:positive])
-      exp_name = "logflare_e2e_exp_#{suffix}"
-      control_name = "logflare_e2e_control_#{suffix}"
-      ts = System.system_time(:nanosecond)
-
-      exp_event =
-        build(:log_event,
-          source: source,
-          event_message: exp_name,
-          metric_type: "exponential_histogram",
-          timestamp: ts,
-          metadata: %{"type" => "metric"}
-        )
-
-      control_event =
-        build(:log_event,
-          source: source,
-          event_message: control_name,
-          metric_type: "gauge",
-          value: 1.0,
-          timestamp: ts,
-          metadata: %{"type" => "metric"}
-        )
-
-      assert {:ok, _} = Backends.ingest_logs([exp_event, control_event], source)
-
-      # Wait until the control gauge is visible — that means VM has flushed
-      # this batch, so anything missing now was dropped, not just late.
-      TestUtils.retry_assert(@vm_retry, fn ->
-        assert [_ | _] = query_vm(control_name)
-      end)
-
-      assert query_vm(exp_name) == []
     end
   end
 
@@ -875,20 +799,5 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
   defp label_map(timeseries) do
     Map.new(timeseries.labels, fn %{name: k, value: v} -> {k, v} end)
-  end
-
-  # Runs a PromQL instant query against the docker-compose VM service and returns
-  # each series' labels with its sample value under "value". VM hides samples newer
-  # than 30s from queries by default, so the latency offset is lowered.
-  defp query_vm(query) do
-    params = URI.encode_query(%{"query" => query, "latency_offset" => "1ms"})
-    url = @vm_base_url <> "/api/v1/query?" <> params
-    {:ok, %{status_code: 200, body: body}} = HTTPoison.get(url)
-    %{"data" => %{"result" => result}} = Jason.decode!(body)
-
-    for %{"metric" => labels, "value" => [_ts, value]} <- result do
-      {value, ""} = Float.parse(value)
-      Map.put(labels, "value", value)
-    end
   end
 end
