@@ -132,13 +132,21 @@ defmodule Logflare.Sources do
   end
 
   @doc """
-  Returns the lowest-ID source attached to the backend. If none is attached,
-  returns the lowest-ID source routed to it through a drain rule, or `nil` if none exists.
+  Fetches the lowest-ID source attached to the backend, falling back to the lowest-ID
+  source routed through a drain rule. Returns `{:error, :source_missing}` if neither exists.
   """
-  @spec get_first_source_for_backend(Backends.Backend.t()) :: Source.t() | nil
-  def get_first_source_for_backend(backend) do
-    first_associated_source(backend, :sources) ||
-      first_associated_source(backend, [:rules, :source])
+  @spec fetch_first_source_for_backend(Backends.Backend.t()) ::
+          {:ok, Source.t()} | {:error, :source_missing}
+  def fetch_first_source_for_backend(backend) do
+    source =
+      first_associated_source(backend, :sources) ||
+        first_associated_source(backend, [:rules, :source])
+
+    if source do
+      {:ok, source}
+    else
+      {:error, :source_missing}
+    end
   end
 
   defp first_associated_source(backend, association) do

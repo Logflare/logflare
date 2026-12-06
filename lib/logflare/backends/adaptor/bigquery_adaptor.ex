@@ -176,7 +176,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   def test_connection(%Backend{id: id, user_id: user_id, config: config} = backend)
       when is_integer(id) and is_integer(user_id) do
     with {:ok, write_config} <- validate_test_config(config),
-         {:ok, source} <- fetch_test_source(backend) do
+         {:ok, source} <- Sources.fetch_first_source_for_backend(backend) do
       append_test_row(write_config, source)
     end
   end
@@ -280,15 +280,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
 
       true ->
         {:ok, Map.take(config, [:project_id, :dataset_id])}
-    end
-  end
-
-  @spec fetch_test_source(Backend.t()) :: {:ok, Source.t()} | {:error, :source_missing}
-  defp fetch_test_source(backend) do
-    if source = Sources.get_first_source_for_backend(backend) do
-      {:ok, source}
-    else
-      {:error, :source_missing}
     end
   end
 
