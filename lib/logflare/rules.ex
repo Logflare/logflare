@@ -53,11 +53,10 @@ defmodule Logflare.Rules do
   def rules_tree_by_source_id(id) do
     rules =
       Repo.all(
-        from(r in Rule,
+        from r in Rule,
           left_join: b in Backend,
           on: r.backend_id == b.id,
           where: r.source_id == ^id and (is_nil(r.backend_id) or b.enabled)
-        )
       )
 
     RulesTree.build(rules)
@@ -180,7 +179,7 @@ defmodule Logflare.Rules do
     # Query once on the sending node so receiving nodes only evict cached entries.
     source_ids =
       Repo.all(
-        from(r in Rule, where: r.backend_id == ^backend_id, select: r.source_id, distinct: true)
+        from r in Rule, where: r.backend_id == ^backend_id, select: r.source_id, distinct: true
       )
 
     if source_ids != [] do
