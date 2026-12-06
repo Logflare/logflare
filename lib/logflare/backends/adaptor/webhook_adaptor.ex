@@ -186,6 +186,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
         validate_no_ssrf(changeset)
 
       {:ok, %URI{}} ->
+        # Finch ignores URL userinfo when building the request.
         Ecto.Changeset.add_error(
           changeset,
           :url,
