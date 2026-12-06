@@ -590,8 +590,7 @@ defmodule LogflareWeb.BackendsLiveTest do
     end
 
     test "can create victoria_metrics backend", %{conn: conn, user: user} do
-      url = "https://example-user:example-password@example.com/api/v1/write"
-      masked_url = "https://REDACTED@example.com/api/v1/write"
+      url = "https://example.com/api/v1/write"
       {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/new")
 
       assert view
@@ -615,8 +614,7 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       assert html =~ "Successfully created backend"
       assert html =~ "my vm"
-      assert html =~ masked_url
-      refute html =~ "example-password"
+      assert html =~ url
       refute html =~ "Bearer token"
 
       [backend] = Backends.list_backends_by_user_access(user, type: :victoria_metrics)
@@ -625,14 +623,13 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       assert %{
                "config" => %{
-                 "url" => ^masked_url,
+                 "url" => ^url,
                  "headers" => %{"authorization" => "REDACTED"}
                }
              } = backend |> Jason.encode!() |> Jason.decode!()
 
       {:ok, _edit, edit_html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
-      assert edit_html =~ masked_url
-      refute edit_html =~ "example-password"
+      assert edit_html =~ url
       assert edit_html =~ "REDACTED"
       refute edit_html =~ "Bearer token"
     end

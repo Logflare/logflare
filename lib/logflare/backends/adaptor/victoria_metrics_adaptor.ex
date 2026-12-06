@@ -46,7 +46,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   @reserved_labels ["__name__", "le", "source", "job", "instance"]
   @config_types %{url: :string, headers: :map, labels: :map}
-  @redacted_value Headers.redacted_value()
   @max_float 1.7_976_931_348_623_157e308
   # Snappy encoding of an empty WriteRequest. snappyer returns "" for empty input,
   # which strict snappy decoders reject.
@@ -131,15 +130,28 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   @impl Logflare.Backends.Adaptor
   @spec validate_config(Ecto.Changeset.t()) :: Ecto.Changeset.t()
   def validate_config(changeset) do
-    changeset
-    |> Ecto.Changeset.validate_required([:url])
-    |> Ecto.Changeset.validate_format(:url, ~r/https?\:\/\/.+/)
-    |> Ecto.Changeset.validate_change(:url, fn :url, url ->
-      if URI.parse(url).userinfo == @redacted_value,
-        do: [url: "re-enter URL credentials or remove them"],
-        else: []
-    end)
-    |> WebhookAdaptor.validate_no_ssrf()
+    changeset = Ecto.Changeset.validate_required(changeset, [:url])
+
+    with url when is_binary(url) and url != "" <- Ecto.Changeset.get_field(changeset, :url),
+         {:ok, %URI{scheme: scheme, host: host, port: port, userinfo: userinfo}}
+         when scheme in ["http", "https"] and is_binary(host) and host != "" and port in 1..65_535 <-
+           URI.new(url) do
+      if is_nil(userinfo) do
+        WebhookAdaptor.validate_no_ssrf(changeset)
+      else
+        Ecto.Changeset.add_error(
+          changeset,
+          :url,
+          "remove credentials from the URL and use the Authorization header"
+        )
+      end
+    else
+      blank when blank in [nil, ""] ->
+        changeset
+
+      _ ->
+        Ecto.Changeset.add_error(changeset, :url, "must be a valid HTTP or HTTPS URL with a host")
+    end
   end
 
   @impl Logflare.Backends.Adaptor

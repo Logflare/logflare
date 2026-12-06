@@ -36,8 +36,27 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       assert Adaptor.cast_and_validate_config(@subject, %{"url" => @vm_remote_write_url}).valid?
     end
 
-    test "rejects invalid url" do
-      refute Adaptor.cast_and_validate_config(@subject, %{"url" => "not-a-url"}).valid?
+    test "rejects invalid remote write URLs" do
+      for url <- [
+            "not-a-url",
+            "ftp://example.com/api/v1/write",
+            "https:///api/v1/write",
+            "https://example.com:65536/api/v1/write",
+            "https://example.com/api/v1/write with spaces"
+          ] do
+        changeset = Adaptor.cast_and_validate_config(@subject, %{url: url})
+        assert %{url: ["must be a valid HTTP or HTTPS URL with a host"]} = errors_on(changeset)
+      end
+    end
+
+    test "requires URL credentials to be supplied as an Authorization header" do
+      changeset =
+        Adaptor.cast_and_validate_config(@subject, %{
+          url: "https://example-user:example-password@example.com/api/v1/write"
+        })
+
+      assert %{url: ["remove credentials from the URL and use the Authorization header"]} =
+               errors_on(changeset)
     end
 
     test "accepts optional labels map" do
@@ -49,7 +68,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
     test "partial updates preserve omitted fields and restore masked credentials" do
       existing = %{
-        url: "https://user:secret@vm.example.com/api/v1/write",
+        url: "https://vm.example.com/api/v1/write",
         headers: %{"authorization" => "Bearer token"},
         labels: %{"env" => "prod"}
       }
@@ -68,15 +87,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       assert partial.valid?
       assert Ecto.Changeset.apply_changes(partial) == %{existing | url: url}
-
-      changed_destination =
-        Adaptor.cast_and_validate_config(
-          @subject,
-          %{url: "https://REDACTED@another.example.com/api/v1/write"},
-          existing
-        )
-
-      assert {"re-enter URL credentials or remove them", _} = changed_destination.errors[:url]
     end
   end
 
