@@ -5,6 +5,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
 
   use Supervisor
 
+  import Ecto.Query, only: [from: 2]
   import Logflare.Utils.Guards
 
   require Logger
@@ -35,7 +36,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.Google.CloudResourceManager
   alias Logflare.LogEvent
-  alias Logflare.Rules
+  alias Logflare.Repo
   alias Logflare.Sources
   alias Logflare.Sources.Source
   alias Logflare.Sources.Source.BigQuery.Pipeline
@@ -182,6 +183,9 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
     end
   end
 
+  # The built-in backend has no database ID to scope the probe's source lookup.
+  def test_connection(%Backend{id: nil}), do: {:error, :not_implemented}
+
   defp append_test_row(config, source) do
     %Source{token: source_token, bq_storage_write_api: storage_write_api?} = source
     id = Ecto.UUID.generate()
@@ -282,30 +286,19 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   end
 
   @spec fetch_test_source(Backend.t()) :: {:ok, Source.t()} | {:error, :source_missing}
-  defp fetch_test_source(%Backend{id: backend_id, user_id: user_id} = backend) do
-    case Sources.list_sources(backend_id: backend_id, user_id: user_id) do
-      [] ->
-        connection_test_rule_source(backend)
-
-      sources ->
-        {:ok, Enum.min_by(sources, & &1.id)}
-    end
+  defp fetch_test_source(backend) do
+    source = first_test_source(backend, :sources) || first_test_source(backend, [:rules, :source])
+    if source, do: {:ok, source}, else: {:error, :source_missing}
   end
 
-  @spec connection_test_rule_source(Backend.t()) :: {:ok, Source.t()} | {:error, :source_missing}
-  defp connection_test_rule_source(%Backend{id: backend_id, user_id: user_id}) do
-    case Rules.list_rules_by_user_id(user_id, backend_id) do
-      [] ->
-        {:error, :source_missing}
-
-      rules ->
-        %{source_id: source_id} = Enum.min_by(rules, & &1.source_id)
-
-        case Sources.fetch_source_by(id: source_id, user_id: user_id) do
-          {:ok, %Source{} = source} -> {:ok, source}
-          {:error, :not_found} -> {:error, :source_missing}
-        end
-    end
+  @spec first_test_source(Backend.t(), atom() | [atom()]) :: Source.t() | nil
+  defp first_test_source(backend, association) do
+    Repo.one(
+      from s in Ecto.assoc(backend, association),
+        where: s.user_id == ^backend.user_id,
+        order_by: s.id,
+        limit: 1
+    )
   end
 
   @impl Logflare.Backends.Adaptor

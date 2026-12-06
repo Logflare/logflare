@@ -8,6 +8,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
   alias GoogleApi.BigQuery.V2.Api.Jobs, as: BqJobs
   alias GoogleApi.BigQuery.V2.Api.Tabledata, as: BqTabledata
   alias GoogleApi.BigQuery.V2.Model
+  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient
   alias Logflare.Backends.Adaptor.QueryResult
@@ -69,9 +70,29 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       [user: insert(:user), config: %{project_id: "test-project", dataset_id: "test_dataset"}]
     end
 
-    test "writes one test row to the attached source table", %{user: user, config: config} do
+    test "returns :not_implemented for the built-in BigQuery backend", %{user: user} do
+      backend = Backends.get_default_backend(user)
+
+      assert {:error, :not_implemented} = Backends.test_connection(backend)
+    end
+
+    test "writes one row to the lowest-ID attached source even with an older rule source", %{
+      user: user,
+      config: config
+    } do
+      rule_source = insert(:source, user: user)
       source = insert(:source, user: user, bq_storage_write_api: false)
-      backend = insert(:backend, type: :bigquery, user: user, config: config, sources: [source])
+      newer_source = insert(:source, user: user)
+
+      backend =
+        insert(:backend,
+          type: :bigquery,
+          user: user,
+          config: config,
+          sources: [newer_source, source]
+        )
+
+      insert(:rule, backend: backend, source: rule_source)
       table = source.token |> Atom.to_string() |> String.replace("-", "_")
 
       expect(
@@ -93,9 +114,9 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       user: user,
       config: config
     } do
-      insert(:plan, name: "Free")
       backend = insert(:backend, type: :bigquery, user: user, config: config)
       source = insert(:source, user: user, bq_storage_write_api: false)
+      newer_source = insert(:source, user: user)
       table = source.token |> Atom.to_string() |> String.replace("-", "_")
 
       expect(BqTabledata, :bigquery_tabledata_insert_all, fn _conn,
@@ -108,6 +129,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
 
       assert {:error, :source_missing} = BigQueryAdaptor.test_connection(backend)
 
+      insert(:rule, backend: backend, source: newer_source)
       insert(:rule, backend: backend, source: source)
 
       assert :ok = BigQueryAdaptor.test_connection(backend)
