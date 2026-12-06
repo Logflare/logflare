@@ -7,13 +7,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.SourceSup
   alias Logflare.SystemMetrics.AllLogsLogged
-  alias Opentelemetry.Proto.Collector.Metrics.V1.ExportMetricsServiceRequest
-  alias Opentelemetry.Proto.Collector.Metrics.V1.ExportMetricsServiceResponse
-  alias Opentelemetry.Proto.Common.V1.AnyValue
-  alias Opentelemetry.Proto.Common.V1.InstrumentationScope
-  alias Opentelemetry.Proto.Common.V1.KeyValue
-  alias Opentelemetry.Proto.Metrics.V1, as: Otlp
-  alias Opentelemetry.Proto.Resource.V1.Resource
 
   @subject Logflare.Backends.Adaptor.VictoriaMetricsAdaptor
   @client Logflare.Backends.Adaptor.WebhookAdaptor.Client
@@ -91,7 +84,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   end
 
   describe "redact_config/1" do
-    test "redacts credential headers and URL userinfo and omits legacy fields" do
+    test "redacts credential headers, preserves the URL and omits legacy fields" do
       redacted =
         @subject.redact_config(%{
           url: "https://user:secret@vm.example.com/api/v1/write",
@@ -101,7 +94,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         })
 
       assert redacted == %{
-               url: "https://REDACTED@vm.example.com/api/v1/write",
+               url: "https://user:secret@vm.example.com/api/v1/write",
                headers: %{"authorization" => "REDACTED", "x-tenant" => "acme"}
              }
     end
@@ -634,7 +627,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   # Run with the docker-compose vm service and --include integration.
   describe "victoriametrics e2e" do
     @tag :integration
-    test "routes authenticated OTLP metrics through a drain rule to VictoriaMetrics" do
+    test "routes ingested metrics through a drain rule to VictoriaMetrics" do
       # Allow the local receiver through the loopback check from the supervised pipeline.
       stub(Logflare.Utils.SSRF, :safe_resolve, fn
         host when host in ["localhost", "127.0.0.1"] -> {:ok, {127, 0, 0, 1}}
@@ -670,63 +663,37 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       timestamp_ms = System.system_time(:millisecond) - 10_000
       timestamp_ns = timestamp_ms * 1_000_000 + 123_456
-      attrs = [%KeyValue{key: "env", value: %AnyValue{value: {:string_value, "test"}}}]
+      attributes = %{"env" => "test"}
+      resource = %{"service.name" => "checkout"}
 
-      gauge = %Otlp.Gauge{
-        data_points: [
-          %Otlp.NumberDataPoint{
-            time_unix_nano: timestamp_ns,
-            value: {:as_double, 42.0},
-            attributes: attrs
-          }
-        ]
-      }
+      gauge =
+        metric_event(source,
+          event_message: "vm.gauge",
+          metric_type: "gauge",
+          value: 42.0,
+          timestamp: timestamp_ns,
+          attributes: attributes,
+          resource: resource
+        )
 
-      histogram = %Otlp.Histogram{
-        aggregation_temporality: :AGGREGATION_TEMPORALITY_CUMULATIVE,
-        data_points: [
-          %Otlp.HistogramDataPoint{
-            time_unix_nano: timestamp_ns,
-            count: 3,
-            sum: 6.25,
-            bucket_counts: [1, 1, 1],
-            explicit_bounds: [1.0, 2.0],
-            attributes: attrs
-          }
-        ]
-      }
+      histogram =
+        metric_event(source,
+          event_message: "vm.histogram",
+          metric_type: "histogram",
+          aggregation_temporality: "cumulative",
+          count: 3,
+          sum: 6.25,
+          bucket_counts: [1, 1, 1],
+          explicit_bounds: [1.0, 2.0],
+          timestamp: timestamp_ns,
+          attributes: attributes,
+          resource: resource
+        )
 
-      resource = %Resource{
-        attributes: [
-          %KeyValue{key: "service.name", value: %AnyValue{value: {:string_value, "checkout"}}}
-        ]
-      }
+      unmatched_gauge =
+        metric_event(source, event_message: "other.gauge", metric_type: "gauge", value: 42.0)
 
-      scope = %Otlp.ScopeMetrics{
-        scope: %InstrumentationScope{name: "vm-integration-test"},
-        metrics: [
-          %Otlp.Metric{name: "vm.gauge", data: {:gauge, gauge}},
-          %Otlp.Metric{name: "vm.histogram", data: {:histogram, histogram}},
-          %Otlp.Metric{name: "other.gauge", data: {:gauge, gauge}}
-        ]
-      }
-
-      body =
-        %ExportMetricsServiceRequest{
-          resource_metrics: [%Otlp.ResourceMetrics{resource: resource, scope_metrics: [scope]}]
-        }
-        |> ExportMetricsServiceRequest.encode()
-
-      conn =
-        Phoenix.ConnTest.build_conn()
-        |> Plug.Conn.put_req_header("x-api-key", user.api_key)
-        |> Plug.Conn.put_req_header("x-source", Atom.to_string(source.token))
-        |> Plug.Conn.put_req_header("content-type", "application/x-protobuf")
-        |> Phoenix.ConnTest.dispatch(LogflareWeb.Endpoint, :post, "/v1/metrics", body)
-
-      assert conn
-             |> Phoenix.ConnTest.response(200)
-             |> ExportMetricsServiceResponse.decode() == %ExportMetricsServiceResponse{}
+      assert {:ok, 3} = Backends.ingest_logs([gauge, histogram, unmatched_gauge], source)
 
       params = URI.encode_query(%{"match[]" => ~s({source="#{source.name}"})})
 

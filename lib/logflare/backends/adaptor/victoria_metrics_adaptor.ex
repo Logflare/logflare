@@ -36,6 +36,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   require Logger
 
+  alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.HttpBased.Headers
   alias Logflare.Backends.Adaptor.VictoriaMetricsAdaptor.RemoteWrite
   alias Logflare.Backends.Adaptor.WebhookAdaptor
@@ -46,7 +47,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   @reserved_labels ["__name__", "le", "source", "job", "instance"]
   @config_types %{url: :string, headers: :map, labels: :map}
-  @redacted_value Headers.redacted_value()
   @max_float 1.7_976_931_348_623_157e308
   # Snappy encoding of an empty WriteRequest. snappyer returns "" for empty input,
   # which strict snappy decoders reject.
@@ -134,11 +134,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     changeset
     |> Ecto.Changeset.validate_required([:url])
     |> Ecto.Changeset.validate_format(:url, ~r/https?\:\/\/.+/)
-    |> Ecto.Changeset.validate_change(:url, fn :url, url ->
-      if URI.parse(url).userinfo == @redacted_value,
-        do: [url: "re-enter URL credentials or remove them"],
-        else: []
-    end)
     |> WebhookAdaptor.validate_no_ssrf()
   end
 
@@ -147,7 +142,12 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   def redact_config(config) do
     config
     |> Map.take(Map.keys(@config_types))
-    |> WebhookAdaptor.redact_config()
+    |> Map.update(:headers, %{}, &Headers.redact/1)
+  end
+
+  @impl Logflare.Backends.Adaptor
+  def sanitize_config_for_display(config) do
+    Adaptor.mask_config_values(config, except: [:url])
   end
 
   @impl Logflare.Backends.Adaptor
