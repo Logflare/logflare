@@ -176,28 +176,41 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   @spec validate_http_url(Ecto.Changeset.t()) :: Ecto.Changeset.t()
   def validate_http_url(changeset) do
     changeset = Ecto.Changeset.validate_required(changeset, [:url])
+    url = Ecto.Changeset.get_field(changeset, :url)
 
-    with url when is_binary(url) and url != "" <- Ecto.Changeset.get_field(changeset, :url),
-         {:ok, %URI{scheme: scheme, host: host, port: port, userinfo: userinfo}}
-         when scheme in ["http", "https"] and is_binary(host) and host != "" and port in 1..65_535 <-
-           URI.new(url) do
-      if is_nil(userinfo) do
+    case parse_http_url(url) do
+      :blank ->
+        changeset
+
+      {:ok, %URI{userinfo: nil}} ->
         validate_no_ssrf(changeset)
-      else
+
+      {:ok, %URI{}} ->
         Ecto.Changeset.add_error(
           changeset,
           :url,
           "remove credentials from the URL and use the Authorization header"
         )
-      end
-    else
-      blank when blank in [nil, ""] ->
-        changeset
 
-      _ ->
+      :error ->
         Ecto.Changeset.add_error(changeset, :url, "must be a valid HTTP or HTTPS URL with a host")
     end
   end
+
+  defp parse_http_url(url) when url in [nil, ""], do: :blank
+
+  defp parse_http_url(url) when is_binary(url) do
+    case URI.new(url) do
+      {:ok, %URI{scheme: scheme, host: host, port: port} = uri}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" and port in 1..65_535 ->
+        {:ok, uri}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp parse_http_url(_), do: :error
 
   @doc """
   Adds a `:url` error when the configured host is private, reserved or unresolvable.
