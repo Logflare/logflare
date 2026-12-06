@@ -171,6 +171,35 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   end
 
   @doc """
+  Validates an HTTP endpoint URL for a Finch-backed adaptor that uses headers for authentication.
+  """
+  @spec validate_http_url(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  def validate_http_url(changeset) do
+    changeset = Ecto.Changeset.validate_required(changeset, [:url])
+
+    with url when is_binary(url) and url != "" <- Ecto.Changeset.get_field(changeset, :url),
+         {:ok, %URI{scheme: scheme, host: host, port: port, userinfo: userinfo}}
+         when scheme in ["http", "https"] and is_binary(host) and host != "" and port in 1..65_535 <-
+           URI.new(url) do
+      if is_nil(userinfo) do
+        validate_no_ssrf(changeset)
+      else
+        Ecto.Changeset.add_error(
+          changeset,
+          :url,
+          "remove credentials from the URL and use the Authorization header"
+        )
+      end
+    else
+      blank when blank in [nil, ""] ->
+        changeset
+
+      _ ->
+        Ecto.Changeset.add_error(changeset, :url, "must be a valid HTTP or HTTPS URL with a host")
+    end
+  end
+
+  @doc """
   Adds a `:url` error when the configured host is private, reserved or unresolvable.
   """
   @spec validate_no_ssrf(Ecto.Changeset.t()) :: Ecto.Changeset.t()

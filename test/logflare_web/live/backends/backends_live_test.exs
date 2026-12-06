@@ -621,6 +621,7 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert backend.config.url == url
       assert backend.config.headers == %{"authorization" => "Bearer token"}
 
+      # The backend's JSON encoder applies API redaction. Decode to assert on its fields.
       assert %{
                "config" => %{
                  "url" => ^url,

@@ -527,10 +527,7 @@
         <% "victoria_metrics" -> %>
           <div class="form-group">
             {label(f_config, :url, "Remote Write URL (Required)")}
-            {text_input(f_config, :url,
-              class: "form-control",
-              value: Logflare.Backends.Adaptor.VictoriaMetricsAdaptor.redact_config(%{url: input_value(f_config, :url)}).url
-            )}
+            {text_input(f_config, :url, class: "form-control")}
             <small class="form-text text-muted">
               The Prometheus remote write endpoint, e.g. <code>https://victoriametrics.example.com/api/v1/write</code>. Only metric events are sent
             </small>

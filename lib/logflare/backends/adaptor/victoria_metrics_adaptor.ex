@@ -129,30 +129,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   @impl Logflare.Backends.Adaptor
   @spec validate_config(Ecto.Changeset.t()) :: Ecto.Changeset.t()
-  def validate_config(changeset) do
-    changeset = Ecto.Changeset.validate_required(changeset, [:url])
-
-    with url when is_binary(url) and url != "" <- Ecto.Changeset.get_field(changeset, :url),
-         {:ok, %URI{scheme: scheme, host: host, port: port, userinfo: userinfo}}
-         when scheme in ["http", "https"] and is_binary(host) and host != "" and port in 1..65_535 <-
-           URI.new(url) do
-      if is_nil(userinfo) do
-        WebhookAdaptor.validate_no_ssrf(changeset)
-      else
-        Ecto.Changeset.add_error(
-          changeset,
-          :url,
-          "remove credentials from the URL and use the Authorization header"
-        )
-      end
-    else
-      blank when blank in [nil, ""] ->
-        changeset
-
-      _ ->
-        Ecto.Changeset.add_error(changeset, :url, "must be a valid HTTP or HTTPS URL with a host")
-    end
-  end
+  def validate_config(changeset), do: WebhookAdaptor.validate_http_url(changeset)
 
   @impl Logflare.Backends.Adaptor
   @spec redact_config(map()) :: map()
