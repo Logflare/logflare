@@ -23,7 +23,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     * `source` - the source name
     * `job` and `instance` - from the `service.namespace`/`service.name` and
       `service.instance.id` resource attributes, when present
-    * data point attributes with non-empty string, number or boolean values; list
+    * data point attributes with non-empty UTF-8 strings, numbers or booleans; list
       and map values are skipped. Names are as stored by Logflare, which normalizes
       keys at ingest (e.g. `http.route` becomes `_http_route`)
     * the optional `labels` config map, which wins over attributes on collision
@@ -107,13 +107,11 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
     batch_config = %{labels: Map.get(config, :labels), backend_id: Map.get(backend, :id)}
 
-    %{
-      url: config.url,
-      headers: headers,
-      format_batch: &format_batch(&1, batch_config),
-      gzip: false,
-      http: "http1"
-    }
+    WebhookAdaptor.http1_batch_config(
+      config.url,
+      headers,
+      &format_webhook_batch(&1, batch_config)
+    )
   end
 
   @impl Logflare.Backends.Adaptor
@@ -130,7 +128,14 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   @impl Logflare.Backends.Adaptor
   @spec validate_config(Ecto.Changeset.t()) :: Ecto.Changeset.t()
   def validate_config(changeset) do
-    WebhookAdaptor.validate_http_url(changeset)
+    changeset = WebhookAdaptor.validate_http_url(changeset)
+    headers = Ecto.Changeset.get_field(changeset, :headers) || %{}
+
+    if Enum.all?(Map.values(headers), &is_binary/1) do
+      changeset
+    else
+      Ecto.Changeset.add_error(changeset, :headers, "values must be strings")
+    end
   end
 
   @impl Logflare.Backends.Adaptor
@@ -153,6 +158,13 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   def test_connection(%Backend{} = backend) do
     backend = %{backend | config: transform_config(backend)}
     WebhookAdaptor.test_connection(backend, @empty_write_request)
+  end
+
+  defp format_webhook_batch(events, config) do
+    case format_batch(events, config) do
+      "" -> :skip
+      payload -> payload
+    end
   end
 
   defp encode_write_request(series) do
@@ -182,7 +194,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   defp labeled_samples(%{event_type: :metric, body: body} = event, context) do
     with {:ok, kind} <- series_kind(body),
-         {:ok, name} <- metric_name(body["event_message"]),
+         {:ok, name} <- metric_name(body["event_message"] || body["metric"]),
          {:ok, point} <- data_point(kind, body) do
       labels = series_labels(body, Map.get(context.source_names, event.source_id), context)
       {:ok, samples(point, name, labels, micro_to_ms(body["timestamp"]))}
@@ -191,13 +203,22 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   defp labeled_samples(_event, _context), do: {:drop, :not_a_metric}
 
-  defp series_kind(%{"metric_type" => "gauge"}), do: {:ok, :value}
+  defp series_kind(%{"metric_type" => "gauge"}), do: {:ok, :gauge}
   defp series_kind(%{"metric_type" => "sum"} = body), do: cumulative_kind(body, :value)
   defp series_kind(%{"metric_type" => "histogram"} = body), do: cumulative_kind(body, :histogram)
+  defp series_kind(%{"metric_type" => type}) when not is_nil(type), do: {:drop, :unsupported_type}
+
+  defp series_kind(%{"metric" => name, "gauge" => _value}) when is_binary(name) and name != "",
+    do: {:ok, :gauge}
+
   defp series_kind(_body), do: {:drop, :unsupported_type}
 
   # Events without a temporality did not come from OTLP and are taken as cumulative.
   defp cumulative_kind(%{"aggregation_temporality" => temporality}, _kind)
+       when temporality not in [nil, "cumulative"],
+       do: {:drop, :non_cumulative}
+
+  defp cumulative_kind(%{"aggregationTemporality" => temporality}, _kind)
        when temporality not in [nil, "cumulative"],
        do: {:drop, :non_cumulative}
 
@@ -206,12 +227,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   defp metric_name(name) when is_binary(name) and name != "", do: {:ok, sanitize_name(name, true)}
   defp metric_name(_name), do: {:drop, :invalid}
 
-  defp data_point(:value, body) do
-    case sample_value(body["value"]) do
-      {:ok, value} -> {:ok, {:value, value}}
-      :error -> {:drop, :invalid}
-    end
-  end
+  defp data_point(:gauge, body), do: value_point(Map.get(body, "value", body["gauge"]))
+  defp data_point(:value, body), do: value_point(body["value"])
 
   # Ingest strips empty lists and nils, so absent buckets or sum arrive as missing keys.
   defp data_point(:histogram, body) do
@@ -227,6 +244,13 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
       {:ok, {:histogram, count, sum, cumulative_buckets(counts, bounds)}}
     else
       _ -> {:drop, :invalid}
+    end
+  end
+
+  defp value_point(value) do
+    case sample_value(value) do
+      {:ok, value} -> {:ok, {:value, value}}
+      :error -> {:drop, :invalid}
     end
   end
 
@@ -330,10 +354,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   defp resource_labels(_resource), do: %{}
 
   defp string_attr(map, key, normalized_key) do
-    case Map.get(map, key) || Map.get(map, normalized_key) do
-      value when is_binary(value) and value != "" -> value
-      _ -> nil
-    end
+    value = Map.get(map, key) || Map.get(map, normalized_key)
+    if is_binary(value) and value != "" and String.valid?(value), do: value
   end
 
   # Repeats the prefix when `exported_<name>` is itself taken, as Prometheus does.
@@ -366,7 +388,10 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   defp flat_labels(_labels), do: %{}
 
-  defp label_value(value) when is_binary(value) and value != "", do: {:ok, value}
+  defp label_value(value) when is_binary(value) and value != "" do
+    if String.valid?(value), do: {:ok, value}, else: :error
+  end
+
   defp label_value(value) when is_float(value), do: {:ok, format_float(value)}
   defp label_value(value) when is_integer(value) or is_boolean(value), do: {:ok, to_string(value)}
   defp label_value(_value), do: :error

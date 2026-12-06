@@ -6,6 +6,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.SourceSup
+  alias Logflare.LogEvent
   alias Logflare.SystemMetrics.AllLogsLogged
 
   @subject Logflare.Backends.Adaptor.VictoriaMetricsAdaptor
@@ -65,6 +66,18 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       assert %{url: ["remove credentials from the URL and use the Authorization header"]} =
                errors_on(changeset)
+    end
+
+    test "rejects non-string header values" do
+      for value <- [42, nil] do
+        changeset =
+          Adaptor.cast_and_validate_config(@subject, %{
+            url: @vm_remote_write_url,
+            headers: %{"x-retry" => value}
+          })
+
+        assert %{headers: ["values must be strings"]} = errors_on(changeset)
+      end
     end
 
     test "accepts optional labels map" do
@@ -237,6 +250,24 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              } = label_map(ts)
     end
 
+    test "exports native JSON gauges", %{source: source} do
+      timestamp_ms = 1_700_000_000_123
+
+      params = %{
+        "metric" => "queue.depth",
+        "gauge" => 42.5,
+        "timestamp" => timestamp_ms * 1_000_000
+      }
+
+      le =
+        params |> LogEvent.make(%{source: source}) |> LogEvent.apply_custom_event_message(source)
+
+      assert le.event_type == :metric
+      assert [ts] = decode([le])
+      assert %{"__name__" => "queue_depth", "source" => "myservice"} = label_map(ts)
+      assert [%{value: 42.5, timestamp: ^timestamp_ms}] = ts.samples
+    end
+
     test "sum samples share a series sorted by timestamp", %{source: source} do
       events =
         for {offset, value} <- [{0, 100}, {2, 300}, {1, 200}] do
@@ -349,16 +380,18 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              } = label_map(ts)
     end
 
-    test "skips list and map attribute values instead of crashing", %{source: source} do
+    test "omits attribute values that cannot be encoded as labels", %{source: source} do
       le =
         metric_event(source,
           event_message: "jobs",
           metric_type: "gauge",
           value: 1.0,
+          resource: %{"service.name" => "checkout", "service.instance.id" => <<255>>},
           attributes: %{
-            "queue" => "default",
+            "queue" => "défaut",
             "retry" => true,
             "ratio" => 1000.0,
+            "raw" => <<255>>,
             "tags" => ["a", 0.3],
             "http" => %{"method" => "GET"}
           }
@@ -367,7 +400,11 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       assert [ts] = decode([le])
       labels = label_map(ts)
 
-      assert %{"queue" => "default", "retry" => "true", "ratio" => "1000"} = labels
+      assert %{"queue" => "défaut", "retry" => "true", "ratio" => "1000", "job" => "checkout"} =
+               labels
+
+      refute Map.has_key?(labels, "raw")
+      refute Map.has_key?(labels, "instance")
       refute Map.has_key?(labels, "tags")
       refute Map.has_key?(labels, "http")
     end
@@ -393,8 +430,20 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     test "drops unrepresentable events with a warning and telemetry", %{source: source} do
       attach_drop_handler()
 
+      json_delta =
+        LogEvent.make(
+          %{
+            "event_message" => "native.delta",
+            "metric_type" => "sum",
+            "aggregationTemporality" => "delta",
+            "value" => 9
+          },
+          %{source: source}
+        )
+
       events = [
         build(:log_event, source: source, event_message: "hello"),
+        json_delta,
         metric_event(source, metric_type: "exponential_histogram", count: 1),
         metric_event(source,
           metric_type: "sum",
@@ -420,10 +469,10 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       log = capture_log(fn -> assert [_ts] = decode(events) end)
 
-      assert log =~ "Dropping 4 of 6 VictoriaMetrics metric event(s)"
+      assert log =~ "Dropping 5 of 7 VictoriaMetrics metric event(s)"
       assert_received {:drop, %{count: 1}, %{reason: :not_a_metric}}
       assert_received {:drop, %{count: 1}, %{reason: :unsupported_type}}
-      assert_received {:drop, %{count: 3}, %{reason: :non_cumulative}}
+      assert_received {:drop, %{count: 4}, %{reason: :non_cumulative}}
     end
 
     test "drops malformed data points without losing the batch", %{source: source} do
@@ -508,16 +557,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       assert %{"1" => [%{value: 1.0}], "2" => [%{value: 3.0}], "+Inf" => [%{value: 9.0}]} =
                buckets(timeseries, "overflow_bucket")
-    end
-
-    test "does not warn for log and trace events", %{source: source} do
-      attach_drop_handler()
-      le = build(:log_event, source: source, event_message: "hello")
-
-      # capture_log also sees other test modules' processes, so only this adaptor's
-      # warning is checked for.
-      refute capture_log(fn -> assert [] = decode([le]) end) =~ "VictoriaMetrics"
-      assert_received {:drop, %{count: 1}, %{reason: :not_a_metric}}
     end
 
     test "skips empty label names and values", %{source: source} do
@@ -606,15 +645,40 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       insert(:plan)
       source = insert(:source, user: insert(:user), name: "pipeline_source")
 
-      insert(:backend,
-        type: :victoria_metrics,
-        user: source.user,
-        sources: [source],
-        config: %{url: @vm_remote_write_url, labels: %{"env" => "test"}}
-      )
+      backend =
+        insert(:backend,
+          type: :victoria_metrics,
+          user: source.user,
+          sources: [source],
+          config: %{url: @vm_remote_write_url, labels: %{"env" => "test"}}
+        )
 
       start_supervised!({SourceSup, source})
-      [source: source]
+      [source: source, backend: backend]
+    end
+
+    test "quietly filters batches containing only logs and traces", %{
+      source: source,
+      backend: backend
+    } do
+      attach_drop_handler()
+      reject(&@client.send/1)
+
+      pipeline =
+        Backends.via_source(source, Logflare.Backends.Adaptor.WebhookAdaptor.Pipeline, backend)
+
+      log = build(:log_event, source: source, event_message: "hello")
+      trace = build(:log_event, source: source, metadata: %{"type" => "span"})
+
+      output =
+        capture_log(fn ->
+          ref = Broadway.test_batch(pipeline, [log, trace])
+          assert_receive {:ack, ^ref, [_, _], []}, 5_000
+        end)
+
+      assert_received {:drop, %{count: 2}, %{reason: :not_a_metric}}
+      refute output =~ "Skipped webhook batch"
+      refute output =~ "VictoriaMetrics metric event(s)"
     end
 
     test "sends metric batches as snappy remote write requests", %{source: source} do

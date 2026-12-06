@@ -271,10 +271,23 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   end
 
   @doc """
+  Builds HTTP/1 configuration for a Webhook pipeline with a custom batch formatter.
+  """
+  def http1_batch_config(url, headers, format_batch, opts \\ []) do
+    %{
+      url: url,
+      headers: headers,
+      format_batch: format_batch,
+      gzip: Keyword.get(opts, :gzip, false),
+      http: "http1"
+    }
+  end
+
+  @doc """
   Builds the request body for a batch of log events.
 
   Uses the config's `:format_batch` function when one is set, and otherwise falls
-  back to the list of event bodies.
+  back to the list of event bodies. A formatter can return `:skip` to discard a batch quietly.
   """
   @spec format_payload(map(), [LogEvent.t()]) :: term()
   def format_payload(config, events) do
@@ -531,32 +544,33 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
       events = for %{data: le} <- messages, do: le
       payload = WebhookAdaptor.format_payload(config, events)
 
-      if empty_payload?(payload) do
-        Logger.warning(
-          "Skipped webhook batch: all #{length(messages)} log events were dropped",
-          source_id: context.source_id,
-          backend_id: context.backend_id
-        )
-      else
-        case process_data(payload, config, backend_metadata, context) do
-          {:error, {Tesla.Middleware.JSON, :encode, _reason}} ->
-            Logger.warning(
-              "Dropped #{length(messages)} log events from webhook batch: JSON encoding failed",
-              source_id: context.source_id,
-              backend_id: context.backend_id
-            )
+      case payload do
+        :skip ->
+          :ok
 
-          _ ->
-            :ok
-        end
+        empty when empty in ["", []] ->
+          Logger.warning(
+            "Skipped webhook batch: all #{length(messages)} log events were dropped",
+            source_id: context.source_id,
+            backend_id: context.backend_id
+          )
+
+        payload ->
+          case process_data(payload, config, backend_metadata, context) do
+            {:error, {Tesla.Middleware.JSON, :encode, _reason}} ->
+              Logger.warning(
+                "Dropped #{length(messages)} log events from webhook batch: JSON encoding failed",
+                source_id: context.source_id,
+                backend_id: context.backend_id
+              )
+
+            _ ->
+              :ok
+          end
       end
 
       messages
     end
-
-    @spec empty_payload?(term()) :: boolean()
-    defp empty_payload?(payload) when payload in ["", []], do: true
-    defp empty_payload?(_payload), do: false
 
     defp process_data(payload, config, backend_metadata, context) do
       backend_meta =
