@@ -5,7 +5,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
 
   use Supervisor
 
-  import Ecto.Query, only: [from: 2]
   import Logflare.Utils.Guards
 
   require Logger
@@ -36,7 +35,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.Google.CloudResourceManager
   alias Logflare.LogEvent
-  alias Logflare.Repo
   alias Logflare.Sources
   alias Logflare.Sources.Source
   alias Logflare.Sources.Source.BigQuery.Pipeline
@@ -287,18 +285,11 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
 
   @spec fetch_test_source(Backend.t()) :: {:ok, Source.t()} | {:error, :source_missing}
   defp fetch_test_source(backend) do
-    source = first_test_source(backend, :sources) || first_test_source(backend, [:rules, :source])
-    if source, do: {:ok, source}, else: {:error, :source_missing}
-  end
-
-  @spec first_test_source(Backend.t(), atom() | [atom()]) :: Source.t() | nil
-  defp first_test_source(backend, association) do
-    Repo.one(
-      from s in Ecto.assoc(backend, association),
-        where: s.user_id == ^backend.user_id,
-        order_by: s.id,
-        limit: 1
-    )
+    if source = Sources.get_first_source_for_backend(backend) do
+      {:ok, source}
+    else
+      {:error, :source_missing}
+    end
   end
 
   @impl Logflare.Backends.Adaptor
