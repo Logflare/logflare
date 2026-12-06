@@ -171,7 +171,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   end
 
   @doc """
-  Validates an HTTP endpoint URL for a Finch-backed adaptor that uses headers for authentication.
+  Validates an HTTP or HTTPS endpoint URL and rejects embedded credentials (userinfo).
   """
   @spec validate_http_url(Ecto.Changeset.t()) :: Ecto.Changeset.t()
   def validate_http_url(changeset) do
