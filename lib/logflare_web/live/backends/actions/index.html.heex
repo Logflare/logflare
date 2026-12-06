@@ -28,10 +28,10 @@
       <p :if={backend.description} class="tw-pb-0 tw-mb-0 tw-text-sm text-muted">
         {backend.description}
       </p>
-      <div class="tw-flex tw-gap-2 tw-mt-1">
-        <span class="badge badge-pill badge-secondary tw-leading-normal">{backend.type}</span>
-        <span :if={backend.default_ingest?} class="badge badge-pill badge-info tw-leading-normal">default ingest</span>
-        <span id={"backend-status-#{backend.id}"} class={"badge badge-pill tw-leading-normal #{if backend.enabled, do: "badge-success", else: "badge-secondary"}"}>
+      <div class="tw-flex tw-items-center tw-gap-2 tw-mt-1">
+        <span class="badge badge-pill badge-secondary">{backend.type}</span>
+        <span :if={backend.default_ingest?} class="badge badge-pill badge-info">default ingest</span>
+        <span id={"backend-status-#{backend.id}"} class={"badge badge-pill #{if backend.enabled, do: "badge-success", else: "badge-secondary"}"}>
           {if backend.enabled, do: "Enabled", else: "Disabled"}
         </span>
         <.button
@@ -40,7 +40,7 @@
           phx-value-backend_id={backend.id}
           phx-value-enabled={to_string(!backend.enabled)}
           variant={if backend.enabled, do: "warning", else: "success"}
-          class="btn-sm"
+          class="btn-sm tw-mr-0 tw-px-2 tw-py-0.5 tw-text-xs tw-leading-normal"
           data-confirm={
             if backend.enabled,
               do: "Disable this destination? New events will stop being routed after the change propagates. Queued or in-flight events may still be delivered."
