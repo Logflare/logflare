@@ -23,8 +23,6 @@ Due to this streaming requirement, BYOB GCP projects **must have billing enabled
 
 Click **Test connection** on the backend page to send one test event to an existing BigQuery table. A source must be attached to the backend or routed to it through a [drain rule](/concepts/rules#drain-rules).
 
-For gRPC writes, a `permission_denied` reason in the API response indicates that BigQuery denied write access.
-
 ### Partitioning and Retention
 
 All tables are partitioned by the **timestamp** field, and are partitioned by **day**. This means that all queries across the BigQuery table must have a filter over the timestamp field.
