@@ -129,7 +129,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   @impl Logflare.Backends.Adaptor
   @spec validate_config(Ecto.Changeset.t()) :: Ecto.Changeset.t()
-  def validate_config(changeset), do: WebhookAdaptor.validate_http_url(changeset)
+  def validate_config(changeset) do
+    WebhookAdaptor.validate_http_url(changeset)
+  end
 
   @impl Logflare.Backends.Adaptor
   @spec redact_config(map()) :: map()
