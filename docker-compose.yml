@@ -121,7 +121,7 @@ services:
       - loki
       - vm
   vm:
-    image: victoriametrics/victoria-metrics:v1.157.0
+    image: victoriametrics/victoria-metrics:latest
     ports:
       - "8428:8428"
     command:
