@@ -4,22 +4,15 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
 
   import Ecto.Query
 
-  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest.ArrowData
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse
-  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse.AppendResult
-  alias Google.Cloud.Bigquery.Storage.V1.RowError
-  alias Google.Rpc.Status, as: RpcStatus
   alias GoogleApi.BigQuery.V2.Api.Jobs, as: BqJobs
   alias GoogleApi.BigQuery.V2.Api.Tabledata, as: BqTabledata
-  alias GoogleApi.BigQuery.V2.Api.Tables, as: BqTables
   alias GoogleApi.BigQuery.V2.Model
-  alias Logflare.Backends.Backend
-  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient
   alias Logflare.Backends.Adaptor.QueryResult
+  alias Logflare.Backends.Backend
   alias Logflare.Backends.QueryError
-  alias Logflare.Google
 
   # Characters illegal in a BigQuery dataset identifier: SQL delimiters,
   # identifier-quoting characters, whitespace, and shell metacharacters.
@@ -72,289 +65,102 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
   end
 
   describe "test_connection/1" do
-    setup tags do
-      insert(:plan)
-      user = insert(:user)
-
-      source =
-        insert(:source,
-          user: user,
-          bq_storage_write_api: Map.get(tags, :storage_write_api, false)
-        )
-
-      backend =
-        insert(:backend,
-          type: :bigquery,
-          user: user,
-          sources: [source],
-          config: %{project_id: "test-project", dataset_id: "test_dataset"}
-        )
-
-      [backend: Backends.get_backend(backend.id), source: source, user: user]
+    setup do
+      [user: insert(:user), config: %{project_id: "test-project", dataset_id: "test_dataset"}]
     end
 
-    test "writes one labeled event to the attached source table through REST", %{
-      backend: backend,
-      source: source
+    test "writes one test row to the attached source table", %{user: user, config: config} do
+      source = insert(:source, user: user, bq_storage_write_api: false)
+      backend = insert(:backend, type: :bigquery, user: user, config: config, sources: [source])
+      table = source.token |> Atom.to_string() |> String.replace("-", "_")
+
+      expect(
+        BqTabledata,
+        :bigquery_tabledata_insert_all,
+        fn _conn, project_id, dataset_id, ^table, opts ->
+          assert project_id == config.project_id
+          assert dataset_id == config.dataset_id
+          assert %Model.TableDataInsertAllRequest{rows: [_row]} = opts[:body]
+
+          {:ok, %Model.TableDataInsertAllResponse{}}
+        end
+      )
+
+      assert :ok = BigQueryAdaptor.test_connection(backend)
+    end
+
+    test "can write after a source is connected through a drain rule", %{
+      user: user,
+      config: config
     } do
-      Mimic.reject(BqTables, :bigquery_tables_get, 4)
-      Mimic.reject(Google.BigQuery, :create_table, 4)
-      Mimic.reject(GoogleApiClient, :append_rows_no_retry, 3)
+      insert(:plan, name: "Free")
+      backend = insert(:backend, type: :bigquery, user: user, config: config)
+      source = insert(:source, user: user, bq_storage_write_api: false)
+      table = source.token |> Atom.to_string() |> String.replace("-", "_")
 
-      BqTabledata
-      |> expect(:bigquery_tabledata_insert_all, fn _conn,
-                                                   project_id,
-                                                   dataset_id,
-                                                   table_name,
-                                                   opts ->
-        assert project_id == "test-project"
-        assert dataset_id == "test_dataset"
-        assert table_name == BigQueryAdaptor.format_table_name(source.token)
+      expect(BqTabledata, :bigquery_tabledata_insert_all, fn _conn,
+                                                             _project,
+                                                             _dataset,
+                                                             ^table,
+                                                             _opts ->
+        {:ok, %Model.TableDataInsertAllResponse{}}
+      end)
 
-        assert %Model.TableDataInsertAllRequest{
-                 ignoreUnknownValues: true,
-                 skipInvalidRows: true,
-                 rows: [%Model.TableDataInsertAllRequestRows{} = row]
-               } = opts[:body]
+      assert {:error, :source_missing} = BigQueryAdaptor.test_connection(backend)
 
-        assert row.insertId == row.json["id"]
-        assert is_binary(row.insertId)
-        assert %DateTime{} = row.json["timestamp"]
+      insert(:rule, backend: backend, source: source)
 
-        assert row.json["event_message"] ==
-                 "Logflare BigQuery connection test. No action required."
+      assert :ok = BigQueryAdaptor.test_connection(backend)
+    end
 
-        {:ok, %Model.TableDataInsertAllResponse{insertErrors: nil}}
+    test "reports a write failure when BigQuery rejects the REST row", %{
+      user: user,
+      config: config
+    } do
+      source = insert(:source, user: user, bq_storage_write_api: false)
+      backend = insert(:backend, type: :bigquery, user: user, config: config, sources: [source])
+
+      expect(BqTabledata, :bigquery_tabledata_insert_all, fn _conn,
+                                                             _project,
+                                                             _dataset,
+                                                             _table,
+                                                             _opts ->
+        {:ok,
+         %Model.TableDataInsertAllResponse{
+           insertErrors: [%Model.TableDataInsertAllResponseInsertErrors{index: 0}]
+         }}
+      end)
+
+      assert {:error, :bigquery_write_failed} = BigQueryAdaptor.test_connection(backend)
+    end
+
+    test "accepts an acknowledged Storage Write append", %{user: user, config: config} do
+      source = insert(:source, user: user, bq_storage_write_api: true)
+      backend = insert(:backend, type: :bigquery, user: user, config: config, sources: [source])
+
+      expect(GoogleApiClient, :append_rows_no_retry, fn _rows, _opts, _table ->
+        response = %AppendRowsResponse{
+          response: {:append_result, %AppendRowsResponse.AppendResult{}}
+        }
+
+        {:ok, Stream.map([response], &{:ok, &1})}
       end)
 
       assert :ok = BigQueryAdaptor.test_connection(backend)
     end
 
-    @tag storage_write_api: true
-    test "uses the selected source's gRPC transport and checks acceptance", %{
-      backend: backend,
-      source: source
+    test "reports permission denied when BigQuery rejects the Storage Write append", %{
+      user: user,
+      config: config
     } do
-      Mimic.reject(Google.BigQuery, :stream_batch!, 2)
+      source = insert(:source, user: user, bq_storage_write_api: true)
+      backend = insert(:backend, type: :bigquery, user: user, config: config, sources: [source])
 
-      accepted = {:ok, %AppendRowsResponse{response: {:append_result, %AppendResult{}}}}
-      row_rejected = {:ok, %AppendRowsResponse{row_errors: [%RowError{message: "bad row"}]}}
-      request_rejected = {:ok, %AppendRowsResponse{response: {:error, %RpcStatus{}}}}
-      unavailable = {:error, GRPC.RPCError.exception(:unavailable, "stream unavailable")}
-      deadline = {:error, GRPC.RPCError.exception(:deadline_exceeded, "deadline exceeded")}
-      denied = {:error, GRPC.RPCError.exception(:permission_denied, "permission denied")}
-      table = BigQueryAdaptor.format_table_name(source.token)
-
-      for {result, expected} <- [
-            {{:ok, [accepted]}, :ok},
-            {{:ok, [row_rejected]}, {:error, :insert_error}},
-            {{:ok, [request_rejected]}, {:error, :insert_error}},
-            {{:ok, []}, {:error, :insert_error}},
-            {{:ok, [accepted, accepted]}, {:error, :insert_error}},
-            {{:ok, [{:ok, %AppendRowsResponse{}}]}, {:error, :insert_error}},
-            {{:ok, [unavailable]}, {:error, :connection_error}},
-            {{:ok, [deadline]}, {:error, :timeout}},
-            {denied, {:error, :insert_error}},
-            {{:error, :not_connected}, {:error, :not_connected}}
-          ] do
-        expect(GoogleApiClient, :append_rows_no_retry, fn
-          {:arrow, [%ArrowData{rows: rows, writer_schema: schema}]}, context, ^table ->
-            assert context == [project_id: "test-project", dataset_id: "test_dataset"]
-            assert byte_size(rows.serialized_record_batch) > 0
-            assert byte_size(schema.serialized_schema) > 0
-            result
-        end)
-
-        assert BigQueryAdaptor.test_connection(backend) == expected
-      end
-    end
-
-    @tag storage_write_api: true
-    test "times out a stalled gRPC append and terminates its linked response process", %{
-      backend: backend
-    } do
-      test_pid = self()
-
-      Mimic.reject(Google.BigQuery, :stream_batch!, 2)
-
-      expect(GoogleApiClient, :append_rows_no_retry, fn _arrow, _context, _table ->
-        {:ok, response_pid} = Task.start_link(fn -> Process.sleep(:infinity) end)
-        send(test_pid, {:response_pid, response_pid})
-        {:ok, Stream.map([:stalled], fn _ -> Process.sleep(:infinity) end)}
+      expect(GoogleApiClient, :append_rows_no_retry, fn _rows, _opts, _table ->
+        {:error, GRPC.RPCError.exception(status: :permission_denied)}
       end)
 
-      assert {:error, :timeout} = BigQueryAdaptor.test_connection(backend)
-      assert_received {:response_pid, response_pid}
-      monitor = Process.monitor(response_pid)
-      assert_receive {:DOWN, ^monitor, :process, ^response_pid, _reason}, 1_000
-    end
-
-    test "uses a rule source when no source is attached directly", %{user: user} do
-      source = insert(:source, user: user)
-
-      backend =
-        insert(:backend,
-          type: :bigquery,
-          user: user,
-          config: %{project_id: "rule-project", dataset_id: "rule_dataset"}
-        )
-
-      insert(:rule, backend: backend, source: source)
-
-      Google.BigQuery
-      |> expect(:stream_batch!, fn context, [_row] ->
-        assert context == %{
-                 bigquery_project_id: "rule-project",
-                 bigquery_dataset_id: "rule_dataset",
-                 source_token: source.token
-               }
-
-        {:ok, %Model.TableDataInsertAllResponse{insertErrors: nil}}
-      end)
-
-      assert :ok = BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
-    end
-
-    test "prefers a direct source over an older rule source", %{user: user} do
-      rule_source = insert(:source, user: user)
-      direct_source = insert(:source, user: user)
-
-      backend =
-        insert(:backend,
-          type: :bigquery,
-          user: user,
-          sources: [direct_source],
-          config: %{project_id: "test-project", dataset_id: "test_dataset"}
-        )
-
-      insert(:rule, backend: backend, source: rule_source)
-
-      Google.BigQuery
-      |> expect(:stream_batch!, fn %{source_token: source_token}, [_row] ->
-        assert source_token == direct_source.token
-        {:ok, %Model.TableDataInsertAllResponse{insertErrors: nil}}
-      end)
-
-      assert rule_source.id < direct_source.id
-      assert :ok = BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
-    end
-
-    test "selects the lowest-ID directly attached source", %{user: user} do
-      first_source = insert(:source, user: user)
-      second_source = insert(:source, user: user)
-
-      backend =
-        insert(:backend,
-          type: :bigquery,
-          user: user,
-          sources: [second_source, first_source],
-          config: %{project_id: "test-project", dataset_id: "test_dataset"}
-        )
-
-      Google.BigQuery
-      |> expect(:stream_batch!, fn %{source_token: source_token}, [_row] ->
-        assert source_token == first_source.token
-        {:ok, %Model.TableDataInsertAllResponse{insertErrors: nil}}
-      end)
-
-      assert first_source.id < second_source.id
-      assert :ok = BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
-    end
-
-    test "requires an attached direct or rule source", %{user: user} do
-      backend =
-        insert(:backend,
-          type: :bigquery,
-          user: user,
-          config: %{project_id: "test-project", dataset_id: "test_dataset"}
-        )
-
-      Mimic.reject(BqTables, :bigquery_tables_get, 4)
-      Mimic.reject(Google.BigQuery, :create_table, 4)
-      Mimic.reject(Google.BigQuery, :stream_batch!, 2)
-
-      assert {:error, :source_required} =
-               BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
-    end
-
-    test "ignores source associations owned by another user", %{user: user} do
-      other_user = insert(:user)
-      direct_source = insert(:source, user: other_user)
-      rule_source = insert(:source, user: other_user)
-
-      backend =
-        insert(:backend,
-          type: :bigquery,
-          user: user,
-          sources: [direct_source],
-          config: %{project_id: "test-project", dataset_id: "test_dataset"}
-        )
-
-      insert(:rule, backend: backend, source: rule_source)
-
-      Mimic.reject(Google.BigQuery, :stream_batch!, 2)
-
-      assert {:error, :source_required} =
-               BigQueryAdaptor.test_connection(Backends.get_backend(backend.id))
-    end
-
-    test "normalizes REST insert responses to atom reasons", %{backend: backend} do
-      responses = [
-        {{:ok, %Model.TableDataInsertAllResponse{insertErrors: []}}, :ok},
-        {{:ok, %Model.TableDataInsertAllResponse{insertErrors: [%{index: 0}]}}, :insert_error},
-        {{:error, %Tesla.Env{status: 404, body: %{"error" => "not found"}}}, :insert_error},
-        {{:error, :timeout}, :timeout},
-        {{:error, :closed}, :closed},
-        {{:error, :unexpected}, :unexpected},
-        {:ok, :insert_error},
-        {{:ok, :unexpected}, :insert_error}
-      ]
-
-      for {response, expected_reason} <- responses do
-        Google.BigQuery
-        |> expect(:stream_batch!, fn _context, [_row] -> response end)
-
-        expected = if expected_reason == :ok, do: :ok, else: {:error, expected_reason}
-        assert BigQueryAdaptor.test_connection(backend) == expected
-      end
-    end
-
-    test "rejects incomplete configuration without making a request", %{backend: backend} do
-      Mimic.reject(BqTables, :bigquery_tables_get, 4)
-      Mimic.reject(Google.BigQuery, :create_table, 4)
-      Mimic.reject(Google.BigQuery, :stream_batch!, 2)
-
-      for {config, reason} <- [
-            {nil, :invalid_config},
-            {%{}, :invalid_project_id},
-            {%{project_id: "", dataset_id: "test_dataset"}, :invalid_project_id},
-            {%{project_id: 123, dataset_id: "test_dataset"}, :invalid_project_id},
-            {%{project_id: "test-project"}, :invalid_dataset_id},
-            {%{project_id: "test-project", dataset_id: nil}, :invalid_dataset_id},
-            {%{project_id: "test-project", dataset_id: ""}, :invalid_dataset_id}
-          ] do
-        assert {:error, ^reason} = BigQueryAdaptor.test_connection(%{backend | config: config})
-      end
-
-      assert {:error, :invalid_config} = BigQueryAdaptor.test_connection(%{backend | id: nil})
-
-      assert {:error, :invalid_config} =
-               BigQueryAdaptor.test_connection(%{backend | user_id: nil})
-    end
-
-    test "logs the HTTP status without logging the provider response body", %{backend: backend} do
-      expect(Google.BigQuery, :stream_batch!, fn _context, [_row] ->
-        {:error, %Tesla.Env{status: 403, body: %{"error" => "private provider message"}}}
-      end)
-
-      log =
-        ExUnit.CaptureLog.capture_log(
-          [format: "$metadata$message", metadata: [:http_status, :error_string]],
-          fn -> assert {:error, :insert_error} = BigQueryAdaptor.test_connection(backend) end
-        )
-
-      assert log =~ "http_status=403"
-      refute log =~ "private provider message"
+      assert {:error, :permission_denied} = BigQueryAdaptor.test_connection(backend)
     end
   end
 

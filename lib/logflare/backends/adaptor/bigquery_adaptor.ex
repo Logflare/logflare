@@ -13,7 +13,6 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   alias Ecto.Changeset
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest.ArrowData
   alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse
-  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse.AppendResult
   alias GoogleApi.IAM.V1.Api.Projects, as: IAMProjects
   alias GoogleApi.IAM.V1.Model.CreateServiceAccountRequest
   alias GoogleApi.BigQuery.V2.Model
@@ -174,24 +173,17 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   end
 
   @impl Logflare.Backends.Adaptor
-  @spec test_connection(Backend.t()) :: :ok | {:error, atom()}
-  def test_connection(%Backend{} = backend) do
-    with {:ok, config} <- validate_connection_test_config(backend),
-         {:ok, source} <- fetch_connection_test_source(backend) do
-      append_connection_test_row(backend, config, source)
+  @spec test_connection(Backend.t()) :: :ok | {:error, atom}
+  def test_connection(%Backend{id: id, user_id: user_id, config: config} = backend)
+      when is_integer(id) and is_integer(user_id) do
+    with {:ok, write_config} <- validate_test_config(config),
+         {:ok, source} <- fetch_test_source(backend) do
+      append_test_row(write_config, source)
     end
   end
 
-  @spec append_connection_test_row(
-          Backend.t(),
-          %{project_id: String.t(), dataset_id: String.t()},
-          Source.t()
-        ) :: :ok | {:error, atom()}
-  defp append_connection_test_row(
-         %Backend{id: backend_id, user_id: user_id},
-         %{project_id: project_id, dataset_id: dataset_id},
-         %Source{token: source_token, bq_storage_write_api: storage_write_api?}
-       ) do
+  defp append_test_row(config, source) do
+    %Source{token: source_token, bq_storage_write_api: storage_write_api?} = source
     id = Ecto.UUID.generate()
 
     event = %LogEvent{
@@ -203,101 +195,94 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
       }
     }
 
-    response =
-      if storage_write_api? do
-        rows = encode_storage_write_rows([event])
-        opts = [project_id: project_id, dataset_id: dataset_id]
-        table = format_table_name(source_token)
+    if storage_write_api? do
+      append_storage_write_test_row(config, event, source_token)
+    else
+      append_rest_test_row(config, event, source_token)
+    end
+  end
 
-        append_storage_write_test_row(rows, opts, table)
-      else
-        Google.BigQuery.stream_batch!(
-          %{
-            bigquery_project_id: project_id,
-            bigquery_dataset_id: dataset_id,
-            source_token: source_token
-          },
-          [Pipeline.le_to_bq_row(event)]
-        )
-      end
+  defp append_rest_test_row(config, event, source_token) do
+    %{project_id: project_id, dataset_id: dataset_id} = config
+    rows = [Pipeline.le_to_bq_row(event)]
 
-    case response do
-      :ok when storage_write_api? ->
-        :ok
+    context = %{
+      bigquery_project_id: project_id,
+      bigquery_dataset_id: dataset_id,
+      source_token: source_token
+    }
 
+    case Google.BigQuery.stream_batch!(context, rows) do
       {:ok, %Model.TableDataInsertAllResponse{insertErrors: errors}} when errors in [nil, []] ->
         :ok
 
-      {:error, %Tesla.Env{status: status}} when is_integer(status) ->
-        Logger.warning("BigQuery connection test failed.",
-          backend_id: backend_id,
-          user_id: user_id,
-          http_status: status
-        )
+      {:error, reason} = error when is_atom(reason) ->
+        error
 
-        {:error, :insert_error}
+      _ ->
+        {:error, :bigquery_write_failed}
+    end
+  end
 
-      {:error, %GRPC.RPCError{status: status}} ->
+  defp append_storage_write_test_row(config, event, source_token) do
+    %{project_id: project_id, dataset_id: dataset_id} = config
+    rows = {:arrow, encode_storage_write_rows([event])}
+    opts = [project_id: project_id, dataset_id: dataset_id]
+    table = format_table_name(source_token)
+
+    append_fun = fn ->
+      with {:ok, responses} <- GoogleApiClient.append_rows_no_retry(rows, opts, table),
+           [reply] <- Enum.to_list(responses) do
+        reply
+      else
+        {:error, _reason} = error -> error
+        _ -> {:error, :bigquery_write_failed}
+      end
+    end
+
+    # Reading Mint's bidirectional response stream can wait indefinitely.
+    # Terminating the task at the deadline cancels the stream.
+    case Tasks.run_within(append_fun, to_timeout(second: 5)) do
+      {:ok, {:ok, %AppendRowsResponse{response: {:append_result, _}, row_errors: []}}} ->
+        :ok
+
+      {:ok, {:error, %GRPC.RPCError{status: status}}} ->
         cond do
           status == GRPC.Status.deadline_exceeded() -> {:error, :timeout}
           status == GRPC.Status.unavailable() -> {:error, :connection_error}
-          true -> {:error, :insert_error}
+          status == GRPC.Status.permission_denied() -> {:error, :permission_denied}
+          true -> {:error, :bigquery_write_failed}
         end
 
-      {:error, reason} = error when is_atom(reason) ->
+      {:ok, {:error, reason} = error} when is_atom(reason) ->
         error
 
       :timeout ->
         {:error, :timeout}
 
       _ ->
-        {:error, :insert_error}
+        {:error, :bigquery_write_failed}
     end
   end
 
-  @spec append_storage_write_test_row([ArrowData.t()], keyword(), String.t()) ::
-          :ok | :timeout | :error | {:error, term()}
-  defp append_storage_write_test_row(rows, opts, table) do
-    append = fn ->
-      with {:ok, responses} <- GoogleApiClient.append_rows_no_retry({:arrow, rows}, opts, table),
-           [
-             {:ok,
-              %AppendRowsResponse{response: {:append_result, %AppendResult{}}, row_errors: []}}
-           ] <-
-             Enum.to_list(responses) do
-        :ok
-      else
-        {:error, _reason} = error -> error
-        [{:error, _reason} = error] -> error
-        _ -> {:error, :insert_error}
-      end
-    end
-
-    # Mint can wait indefinitely for bidirectional gRPC responses.
-    # Terminating the task at the deadline cancels the stream.
-    with {:ok, result} <- Tasks.run_within(append, to_timeout(second: 10)), do: result
-  end
-
-  @spec validate_connection_test_config(Backend.t()) ::
-          {:ok, %{project_id: String.t(), dataset_id: String.t()}}
-          | {:error, :invalid_config | :invalid_project_id | :invalid_dataset_id}
-  defp validate_connection_test_config(%Backend{id: id, user_id: user_id, config: config})
-       when is_integer(id) and is_integer(user_id) and is_map(config) do
-    project_id = Map.get(config, :project_id)
-    dataset_id = Map.get(config, :dataset_id)
-
+  defp validate_test_config(config) do
     cond do
-      not is_non_empty_binary(project_id) -> {:error, :invalid_project_id}
-      not is_non_empty_binary(dataset_id) -> {:error, :invalid_dataset_id}
-      true -> {:ok, %{project_id: project_id, dataset_id: dataset_id}}
+      not is_map(config) ->
+        {:error, :invalid_config}
+
+      not is_non_empty_binary(Map.get(config, :project_id)) ->
+        {:error, :invalid_project_id}
+
+      not is_non_empty_binary(Map.get(config, :dataset_id)) ->
+        {:error, :invalid_dataset_id}
+
+      true ->
+        {:ok, Map.take(config, [:project_id, :dataset_id])}
     end
   end
 
-  defp validate_connection_test_config(%Backend{}), do: {:error, :invalid_config}
-
-  @spec fetch_connection_test_source(Backend.t()) ::
-          {:ok, Source.t()} | {:error, :source_required}
-  defp fetch_connection_test_source(%Backend{id: backend_id, user_id: user_id} = backend) do
+  @spec fetch_test_source(Backend.t()) :: {:ok, Source.t()} | {:error, :source_missing}
+  defp fetch_test_source(%Backend{id: backend_id, user_id: user_id} = backend) do
     case Sources.list_sources(backend_id: backend_id, user_id: user_id) do
       [] ->
         connection_test_rule_source(backend)
@@ -307,19 +292,18 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
     end
   end
 
-  @spec connection_test_rule_source(Backend.t()) ::
-          {:ok, Source.t()} | {:error, :source_required}
+  @spec connection_test_rule_source(Backend.t()) :: {:ok, Source.t()} | {:error, :source_missing}
   defp connection_test_rule_source(%Backend{id: backend_id, user_id: user_id}) do
     case Rules.list_rules_by_user_id(user_id, backend_id) do
       [] ->
-        {:error, :source_required}
+        {:error, :source_missing}
 
       rules ->
         %{source_id: source_id} = Enum.min_by(rules, & &1.source_id)
 
         case Sources.fetch_source_by(id: source_id, user_id: user_id) do
           {:ok, %Source{} = source} -> {:ok, source}
-          {:error, :not_found} -> {:error, :source_required}
+          {:error, :not_found} -> {:error, :source_missing}
         end
     end
   end
