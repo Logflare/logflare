@@ -53,7 +53,14 @@ defmodule Logflare.TestUtils.Toxiproxy do
 
   @spec request!(String.t(), atom, String.t(), map | nil) :: term
   defp request!(api_url, method, path, body \\ nil) do
-    options = [base_url: api_url, url: path, method: method, retry: false, receive_timeout: 5_000]
+    options = [
+      base_url: api_url,
+      url: path,
+      method: method,
+      retry: false,
+      receive_timeout: to_timeout(second: 5)
+    ]
+
     options = if body, do: Keyword.put(options, :json, body), else: options
     response = Req.request!(options)
 
