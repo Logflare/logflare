@@ -131,13 +131,16 @@ defmodule Logflare.Sources do
     end
   end
 
+  @doc """
+  Selects the source whose table will receive a BigQuery connection test event.
+  Prefers an attached source and falls back to a source routed through a drain rule.
+  """
   @spec get_first_source_for_backend(Backends.Backend.t()) :: Source.t() | nil
   def get_first_source_for_backend(backend) do
     first_associated_source(backend, :sources) ||
       first_associated_source(backend, [:rules, :source])
   end
 
-  @spec first_associated_source(Backends.Backend.t(), atom() | [atom()]) :: Source.t() | nil
   defp first_associated_source(backend, association) do
     Repo.one(
       from s in Ecto.assoc(backend, association),

@@ -171,18 +171,25 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       assert :ok = BigQueryAdaptor.test_connection(backend)
     end
 
-    test "reports permission denied when BigQuery rejects the Storage Write append", %{
+    test "maps Storage Write RPC errors to connection test results", %{
       user: user,
       config: config
     } do
       source = insert(:source, user: user, bq_storage_write_api: true)
       backend = insert(:backend, type: :bigquery, user: user, config: config, sources: [source])
 
-      expect(GoogleApiClient, :append_rows_no_retry, fn _rows, _opts, _table ->
-        {:error, GRPC.RPCError.exception(status: :permission_denied)}
-      end)
+      for {status, reason} <- [
+            deadline_exceeded: :timeout,
+            unavailable: :connection_error,
+            permission_denied: :permission_denied,
+            internal: :bigquery_write_failed
+          ] do
+        expect(GoogleApiClient, :append_rows_no_retry, fn _rows, _opts, _table ->
+          {:error, GRPC.RPCError.exception(status: status)}
+        end)
 
-      assert {:error, :permission_denied} = BigQueryAdaptor.test_connection(backend)
+        assert {:error, ^reason} = BigQueryAdaptor.test_connection(backend)
+      end
     end
   end
 
