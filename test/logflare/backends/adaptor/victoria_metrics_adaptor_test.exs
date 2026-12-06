@@ -63,11 +63,20 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       assert Ecto.Changeset.apply_changes(changeset) == %{existing | labels: labels}
 
-      url = "https://another.example.com/api/v1/write"
+      url = "https://vm.example.com/api/v1/another"
       partial = Adaptor.cast_and_validate_config(@subject, %{url: url}, existing)
 
       assert partial.valid?
       assert Ecto.Changeset.apply_changes(partial) == %{existing | url: url}
+
+      changed_destination =
+        Adaptor.cast_and_validate_config(
+          @subject,
+          %{url: "https://REDACTED@another.example.com/api/v1/write"},
+          existing
+        )
+
+      assert {"re-enter URL credentials or remove them", _} = changed_destination.errors[:url]
     end
   end
 
@@ -84,7 +93,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   end
 
   describe "redact_config/1" do
-    test "redacts credential headers, preserves the URL and omits legacy fields" do
+    test "redacts credentials in headers and URL userinfo and omits legacy fields" do
       redacted =
         @subject.redact_config(%{
           url: "https://user:secret@vm.example.com/api/v1/write",
@@ -94,7 +103,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         })
 
       assert redacted == %{
-               url: "https://user:secret@vm.example.com/api/v1/write",
+               url: "https://REDACTED@vm.example.com/api/v1/write",
                headers: %{"authorization" => "REDACTED", "x-tenant" => "acme"}
              }
     end
