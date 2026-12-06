@@ -180,7 +180,8 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     if Keyword.has_key?(changeset.errors, :url) do
       changeset
     else
-      validate_http_url(changeset, Ecto.Changeset.get_field(changeset, :url))
+      url = Ecto.Changeset.get_field(changeset, :url)
+      validate_http_url(changeset, url)
     end
   end
 
