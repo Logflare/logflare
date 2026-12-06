@@ -51,13 +51,16 @@ defmodule Logflare.Rules do
 
   @spec rules_tree_by_source_id(pos_integer()) :: RulesTree.t()
   def rules_tree_by_source_id(id) do
-    from(r in Rule,
-      left_join: b in Backend,
-      on: r.backend_id == b.id,
-      where: r.source_id == ^id and (is_nil(r.backend_id) or b.enabled)
-    )
-    |> Repo.all()
-    |> RulesTree.build()
+    rules =
+      Repo.all(
+        from(r in Rule,
+          left_join: b in Backend,
+          on: r.backend_id == b.id,
+          where: r.source_id == ^id and (is_nil(r.backend_id) or b.enabled)
+        )
+      )
+
+    RulesTree.build(rules)
   end
 
   @doc """
@@ -176,8 +179,9 @@ defmodule Logflare.Rules do
   def sync_rules_across_cluster(backend_id) do
     # Query once on the sending node so receiving nodes only evict cached entries.
     source_ids =
-      from(r in Rule, where: r.backend_id == ^backend_id, select: r.source_id, distinct: true)
-      |> Repo.all()
+      Repo.all(
+        from(r in Rule, where: r.backend_id == ^backend_id, select: r.source_id, distinct: true)
+      )
 
     if source_ids != [] do
       Cluster.Utils.rpc_multicast(__MODULE__, :sync_rules_local, [source_ids])
