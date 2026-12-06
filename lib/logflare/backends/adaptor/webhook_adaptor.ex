@@ -176,12 +176,16 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   @spec validate_http_url(Ecto.Changeset.t()) :: Ecto.Changeset.t()
   def validate_http_url(changeset) do
     changeset = Ecto.Changeset.validate_required(changeset, [:url])
-    url = Ecto.Changeset.get_field(changeset, :url)
 
+    if Keyword.has_key?(changeset.errors, :url) do
+      changeset
+    else
+      validate_http_url(changeset, Ecto.Changeset.get_field(changeset, :url))
+    end
+  end
+
+  defp validate_http_url(changeset, url) do
     case parse_http_url(url) do
-      :blank ->
-        changeset
-
       {:ok, %URI{userinfo: nil}} ->
         validate_no_ssrf(changeset)
 
@@ -197,8 +201,6 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
         Ecto.Changeset.add_error(changeset, :url, "must be a valid HTTP or HTTPS URL with a host")
     end
   end
-
-  defp parse_http_url(url) when url in [nil, ""], do: :blank
 
   defp parse_http_url(url) when is_binary(url) do
     case URI.new(url) do

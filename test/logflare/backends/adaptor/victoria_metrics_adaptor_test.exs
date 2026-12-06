@@ -28,8 +28,16 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       :ok
     end
 
-    test "url is required" do
-      refute Adaptor.cast_and_validate_config(@subject, %{}).valid?
+    test "skips further validation when the URL already has an error" do
+      reject(&Logflare.Utils.SSRF.safe_resolve/1)
+
+      missing = Adaptor.cast_and_validate_config(@subject, %{})
+      assert %{url: ["can't be blank"]} = errors_on(missing)
+
+      invalid =
+        Adaptor.cast_and_validate_config(@subject, %{url: 42}, %{url: @vm_remote_write_url})
+
+      assert %{url: ["is invalid"]} = errors_on(invalid)
     end
 
     test "valid with url only" do
