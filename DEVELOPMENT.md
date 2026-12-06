@@ -90,9 +90,9 @@ mix test --include toxiproxy \
 ```
 
 The helper uses `TOXIPROXY_URL` (default `http://127.0.0.1:8474`). Each test creates
-its own named proxy on an OS-assigned port and removes it afterward. CI starts
-Toxiproxy and includes these tests automatically. Run Toxiproxy on the same host
-as the tests: Docker bridge networking does not expose newly assigned proxy ports.
+its own named proxy on an OS-assigned port and removes it afterward. CI runs the
+Toxiproxy container with host networking so the Ubuntu runner can reach those
+ports, and includes these tests automatically.
 
 The database outage tests start a separate BEAM instance with Logflare's test
 supervision tree and a normal connection pool routed through the proxy. The
