@@ -30,10 +30,10 @@ defmodule LogflareWeb.Backends.Components do
     ~H"""
     <div :for={{{key, value}, i} <- Enum.with_index(@fields, 1)} class="form-group">
       {label(@form, "header#{i}_key", "Custom header #{i} - Key")}
-      {text_input(@form, "header#{i}_key", value: key, class: "form-control")}
+      {text_input(@form, "header#{i}_key", value: input_value(@form, "header#{i}_key") || key, class: "form-control")}
       {label(@form, "header#{i}_value", "Custom header #{i} - Value", class: "tw-mt-2")}
-      {text_input(@form, "header#{i}_value", value: Headers.mask_value(value), class: "form-control")}
-      {hidden_input(@form, "header#{i}_stored_key", value: key)}
+      {text_input(@form, "header#{i}_value", value: input_value(@form, "header#{i}_value") || Headers.mask_value(value), class: "form-control")}
+      {hidden_input(@form, "header#{i}_stored_key", value: input_value(@form, "header#{i}_stored_key") || key)}
     </div>
     """
   end
