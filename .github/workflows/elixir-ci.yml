@@ -314,6 +314,11 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
+      toxiproxy:
+        image: ghcr.io/shopify/toxiproxy:2.12.0
+        ports:
+          - 127.0.0.1:8474:8474
+          - 127.0.0.1:15474:15474
       clickhouse:
         image: clickhouse/clickhouse-server:26.6
         ports:
@@ -401,7 +406,11 @@ jobs:
         run: epmd -daemon
 
       - name: Run tests
-        run: mix test.coverage.ci
+        env:
+          TOXIPROXY_UPSTREAM: postgres:5432
+        run: |
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused --max-time 1 http://127.0.0.1:8474/version
+          mix test.coverage.ci --include toxiproxy
 
       - name: Upload coverage
         uses: coverallsapp/github-action@v2
