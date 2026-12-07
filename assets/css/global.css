@@ -304,37 +304,3 @@ mark.log-level-notice {
   margin-top: 1em;
   max-width: 90%;
 }
-
-.flash-text {
-  animation: flashText ease 1s;
-  -webkit-animation: flashText ease 1s;
-  -moz-animation: flashText ease 1s;
-  -o-animation: flashText ease 1s;
-  -ms-animation: flashText ease 1s;
-}
-
-@keyframes flashText {
-  0% {
-    color: #2a6cce;
-  }
-}
-@-moz-keyframes flashText {
-  0% {
-    color: #3787ff;
-  }
-}
-@-webkit-keyframes flashText {
-  0% {
-    color: #3787ff;
-  }
-}
-@-o-keyframes flashText {
-  0% {
-    color: #3787ff;
-  }
-}
-@-ms-keyframes flashText {
-  0% {
-    color: #3787ff;
-  }
-}

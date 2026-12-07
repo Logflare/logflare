@@ -1,14 +1,5 @@
-#saved-searches li {
-  word-break: break-word;
-  margin-bottom: 0.5em;
-}
-
 #team-members li {
   margin-bottom: 0.5em;
-}
-
-#new-source-button {
-  margin-left: 2em;
 }
 
 .list-unstyled img {

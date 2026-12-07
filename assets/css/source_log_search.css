@@ -10,13 +10,6 @@
   min-height: 63vh;
 }
 
-.v-align-icon-button {
-  vertical-align: text-top;
-}
-
-.source-logs-search-container .search-control .source-name {
-  text-align: left;
-}
 .source-logs-search-container .alert {
   margin: 10px 10px 0 0;
 }
