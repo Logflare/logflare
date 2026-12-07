@@ -109,10 +109,22 @@ defmodule Logflare.Mapper.OtelDefaults do
         ]
       ),
       Field.string("trace_id",
-        paths: ["$.trace_id", "$.traceId", "$.otel_trace_id", "$.metadata.otel_trace_id"]
+        paths: [
+          "$.trace_id",
+          "$.traceId",
+          "$.otel_trace_id",
+          "$.metadata.otel_trace_id",
+          "$.metadata.trace_id"
+        ]
       ),
       Field.string("span_id",
-        paths: ["$.span_id", "$.spanId", "$.otel_span_id", "$.metadata.otel_span_id"]
+        paths: [
+          "$.span_id",
+          "$.spanId",
+          "$.otel_span_id",
+          "$.metadata.otel_span_id",
+          "$.metadata.span_id"
+        ]
       ),
       Field.uint8("trace_flags",
         paths: ["$.trace_flags", "$.traceFlags", "$.flags", "$.metadata.otel_trace_flags"],
@@ -451,10 +463,10 @@ defmodule Logflare.Mapper.OtelDefaults do
         ]
       ),
       Field.string("trace_id",
-        paths: ["$.trace_id", "$.traceId", "$.otel_trace_id"]
+        paths: ["$.trace_id", "$.traceId", "$.otel_trace_id", "$.metadata.trace_id"]
       ),
       Field.string("span_id",
-        paths: ["$.span_id", "$.spanId", "$.otel_span_id"]
+        paths: ["$.span_id", "$.spanId", "$.otel_span_id", "$.metadata.span_id"]
       ),
       Field.string("parent_span_id",
         paths: ["$.parent_span_id", "$.parentSpanId"]

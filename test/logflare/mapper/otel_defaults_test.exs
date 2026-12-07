@@ -78,6 +78,51 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
       assert result["timestamp"] == 1_700_000_000_000_000_000
     end
 
+    test "resolves trace_id and span_id nested under metadata", %{log: compiled} do
+      payload = %{
+        "event_message" => "tenant initialized",
+        "metadata" => %{
+          "span_id" => "871fc6072c5b6002",
+          "trace_id" => "01a242e4a2c47e0cb8f64e0b6a1a22a6"
+        }
+      }
+
+      result = Mapper.map(payload, compiled)
+
+      assert result["trace_id"] == "01a242e4a2c47e0cb8f64e0b6a1a22a6"
+      assert result["span_id"] == "871fc6072c5b6002"
+    end
+
+    test "prefers top-level and metadata.otel_* trace ids over metadata.trace_id", %{
+      log: compiled
+    } do
+      metadata = %{"trace_id" => "meta-trace", "span_id" => "meta-span"}
+
+      top_level =
+        Mapper.map(
+          %{"trace_id" => "top-trace", "span_id" => "top-span", "metadata" => metadata},
+          compiled
+        )
+
+      assert top_level["trace_id"] == "top-trace"
+      assert top_level["span_id"] == "top-span"
+
+      otel =
+        Mapper.map(
+          %{
+            "metadata" =>
+              Map.merge(metadata, %{
+                "otel_trace_id" => "otel-trace",
+                "otel_span_id" => "otel-span"
+              })
+          },
+          compiled
+        )
+
+      assert otel["trace_id"] == "otel-trace"
+      assert otel["span_id"] == "otel-span"
+    end
+
     test "applies defaults for missing fields", %{log: compiled} do
       result = Mapper.map(%{"event_message" => "hello"}, compiled)
 
@@ -1033,6 +1078,24 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
       assert result["span_id"] == "span-1"
       assert result["parent_span_id"] == "parent-1"
       assert result["trace_state"] == "some-state"
+    end
+
+    test "falls back to trace_id and span_id nested under metadata", %{trace: compiled} do
+      metadata = %{"trace_id" => "meta-trace", "span_id" => "meta-span"}
+
+      nested = Mapper.map(%{"metadata" => metadata}, compiled)
+
+      assert nested["trace_id"] == "meta-trace"
+      assert nested["span_id"] == "meta-span"
+
+      top_level =
+        Mapper.map(
+          %{"trace_id" => "top-trace", "span_id" => "top-span", "metadata" => metadata},
+          compiled
+        )
+
+      assert top_level["trace_id"] == "top-trace"
+      assert top_level["span_id"] == "top-span"
     end
 
     test "defaults string fields to empty string", %{trace: compiled} do
