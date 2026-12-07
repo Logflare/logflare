@@ -84,6 +84,21 @@ defmodule Logflare.SourcesTest do
       assert Sources.get(already_in.id).default_ingest_backend_enabled? == false
     end
 
+    test "set_default_ingest_opt_in/2 skips sources managed by IaC", %{user: user} do
+      unmanaged = insert(:source, user: user, default_ingest_backend_enabled?: false)
+
+      managed =
+        insert(:source,
+          user: user,
+          default_ingest_backend_enabled?: false,
+          managed_by: "logflare-iac"
+        )
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert Sources.get(unmanaged.id).default_ingest_backend_enabled? == true
+      assert Sources.get(managed.id).default_ingest_backend_enabled? == false
+    end
+
     test "set_default_ingest_opt_in/2 busts the cached source", %{user: user} do
       source = insert(:source, user: user, default_ingest_backend_enabled?: false)
       assert Sources.Cache.get_by_id(source.id).default_ingest_backend_enabled? == false
@@ -138,6 +153,31 @@ defmodule Logflare.SourcesTest do
 
       assert {:ok, 2} = Sources.set_default_ingest_opt_in(user.id, true)
       assert %{eligible: 3, opted_in: 3} = Sources.count_default_ingest_opt_in(user.id)
+    end
+
+    test "count_default_ingest_opt_in/1 leaves out sources managed by IaC", %{user: user} do
+      insert(:source, user: user, default_ingest_backend_enabled?: false)
+      insert(:source, user: user, default_ingest_backend_enabled?: true)
+
+      insert(:source,
+        user: user,
+        default_ingest_backend_enabled?: false,
+        managed_by: "logflare-iac"
+      )
+
+      insert(:source,
+        user: user,
+        default_ingest_backend_enabled?: true,
+        managed_by: "logflare-iac"
+      )
+
+      assert %{eligible: 2, opted_in: 1} = Sources.count_default_ingest_opt_in(user.id)
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert %{eligible: 2, opted_in: 2} = Sources.count_default_ingest_opt_in(user.id)
+
+      assert {:ok, 2} = Sources.set_default_ingest_opt_in(user.id, false)
+      assert %{eligible: 2, opted_in: 0} = Sources.count_default_ingest_opt_in(user.id)
     end
   end
 
@@ -400,6 +440,49 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "lookups by token string" do
+    setup do
+      insert(:plan)
+      source = insert(:source, user: insert(:user))
+      {:ok, source: source}
+    end
+
+    test "an unknown token returns nil without creating an atom" do
+      token = Ecto.UUID.generate()
+
+      assert Sources.get_by(token: token) == nil
+      assert Sources.Cache.get_by(token: token) == nil
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+    end
+
+    test "a known token returns the source with its atom token", %{source: source} do
+      source_id = source.id
+      token = Atom.to_string(source.token)
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.get_by(token: token)
+      assert token_atom == source.token
+      assert %Source{id: ^source_id} = Sources.Cache.get_by(token: token)
+    end
+
+    test "a stored token with no atom on this node returns the source with an atom token" do
+      token = Ecto.UUID.generate()
+      %Source{id: source_id} = insert(:source, token: token, user: insert(:user))
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.get_by(token: token)
+      assert token_atom == String.to_existing_atom(token)
+    end
+
+    test "a cached lookup of a stored token with no atom on this node returns the source" do
+      token = Ecto.UUID.generate()
+      %Source{id: source_id} = insert(:source, token: token, user: insert(:user))
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.Cache.get_by(token: token)
+      assert token_atom == String.to_existing_atom(token)
+    end
+  end
+
   describe "get_source_by_user_access_and_preload/2" do
     test "get_source_by_user_access_and_preload/2" do
       insert(:plan)
@@ -426,7 +509,7 @@ defmodule Logflare.SourcesTest do
   describe "get_bq_schema/1" do
     setup do
       user = Users.get_by(email: System.get_env("LOGFLARE_TEST_USER_WITH_SET_IAM"))
-      source = insert(:source, token: TestUtils.gen_uuid(), rules: [], user_id: user.id)
+      source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [], user_id: user.id)
       plan = insert(:plan, limit_source_fields_limit: 500)
 
       start_supervised!(Schema,

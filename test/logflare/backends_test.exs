@@ -501,6 +501,19 @@ defmodule Logflare.BackendsTest do
     end
   end
 
+  describe "read_backend_from_primary/1" do
+    test "a saved backend" do
+      %Backend{id: backend_id} = insert(:backend, type: :webhook, config: %{url: "https://x.io"})
+
+      assert {:ok, %Backend{id: ^backend_id, config: %{url: "https://x.io"}}} =
+               Backends.read_backend_from_primary(backend_id)
+    end
+
+    test "a missing backend" do
+      assert {:ok, nil} = Backends.read_backend_from_primary(-1)
+    end
+  end
+
   describe "get_default_backend/1" do
     test "defaults dataset_id even when bigquery_project_id is set but bigquery_dataset_id is nil" do
       user = insert(:user, bigquery_project_id: "some-project", bigquery_dataset_id: nil)
@@ -3639,5 +3652,100 @@ defmodule Logflare.BackendsTest do
         password: "pass"
       }
     }
+  end
+
+  describe "add_alert_query/3 and remove_alert_query/3" do
+    setup do
+      user = insert(:user)
+      [user: user, backend: insert(:backend, user: user, type: :incidentio)]
+    end
+
+    test "change one dependent alert and keep the others", %{user: user, backend: backend} do
+      kept = insert(:alert, user: user, backends: [backend])
+      alert = insert(:alert, user: user)
+
+      assert :ok = Backends.add_alert_query(backend, alert)
+      assert :ok = Backends.add_alert_query(backend, alert)
+      assert dependent_alert_ids(backend) == Enum.sort([kept.id, alert.id])
+
+      assert :ok = Backends.remove_alert_query(backend, alert)
+      assert dependent_alert_ids(backend) == [kept.id]
+    end
+
+    test "return an error when the backend no longer exists", %{user: user, backend: backend} do
+      alert = insert(:alert, user: user)
+      Repo.delete!(backend)
+
+      for result <- [
+            Backends.add_alert_query(backend, alert),
+            Backends.remove_alert_query(backend, alert)
+          ] do
+        assert {:error, %Ecto.Changeset{errors: [base: {"Backend no longer exists", []}]}} =
+                 result
+      end
+    end
+
+    test "add returns an error when the alert no longer exists", %{user: user, backend: backend} do
+      alert = insert(:alert, user: user)
+      Repo.delete!(alert)
+
+      assert {:error, %Ecto.Changeset{errors: [base: {"Alert no longer exists", []}]}} =
+               Backends.add_alert_query(backend, alert)
+
+      assert dependent_alert_ids(backend) == []
+    end
+
+    test "remove returns an error for an alert that is not a dependent", %{
+      user: user,
+      backend: backend
+    } do
+      kept = insert(:alert, user: user, backends: [backend])
+      managed = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      assert {:error, %Ecto.Changeset{errors: [base: {"Alert not found on this backend", []}]}} =
+               Backends.remove_alert_query(backend, managed, guard_managed: true)
+
+      assert dependent_alert_ids(backend) == [kept.id]
+    end
+
+    test "guard_managed checks the locked alert; without it the change works", %{
+      user: user,
+      backend: backend
+    } do
+      alert = insert(:alert, user: user, backends: [backend])
+      other = insert(:alert, user: user)
+
+      for managed <- [alert, other] do
+        Repo.update!(
+          Ecto.Changeset.change(managed,
+            managed_by: "logflare-iac",
+            managed_by_url: "https://github.com/acme/infra"
+          )
+        )
+      end
+
+      lock = %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"}
+
+      assert {:error, {:managed, ^lock}} =
+               Backends.remove_alert_query(backend, alert, guard_managed: true)
+
+      assert {:error, {:managed, ^lock}} =
+               Backends.add_alert_query(backend, other, guard_managed: true)
+
+      assert dependent_alert_ids(backend) == [alert.id]
+
+      assert :ok = Backends.add_alert_query(backend, other)
+      assert :ok = Backends.remove_alert_query(backend, alert)
+      assert dependent_alert_ids(backend) == [other.id]
+    end
+  end
+
+  defp dependent_alert_ids(backend) do
+    backend.id
+    |> Backends.get_backend()
+    |> Backends.preload_alerts()
+    |> Map.get(:alert_queries)
+    |> Enum.map(& &1.id)
+    |> Enum.sort()
   end
 end

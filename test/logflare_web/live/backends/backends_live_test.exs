@@ -6,6 +6,7 @@ defmodule LogflareWeb.BackendsLiveTest do
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
   alias Logflare.Backends.DynamicPipeline
   alias Logflare.Cluster.Utils, as: ClusterUtils
+  alias Logflare.Repo
   alias Logflare.Rules
   alias Logflare.Sources
 
@@ -143,6 +144,247 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert Backends.get_backend(attacker_backend.id).default_ingest? == false
       assert Sources.get(victim_source.id).default_ingest_backend_enabled? == true
       assert Backends.get_backend(victim_backend.id).default_ingest? == true
+    end
+  end
+
+  describe "team member access" do
+    setup %{conn: conn} do
+      owner = insert(:user, endpoints_beta: true)
+      team = insert(:team, user: owner)
+      member = insert(:team_user, team: team)
+      team_backend = insert(:backend, user: owner, type: :incidentio)
+      team_source = insert(:source, user: owner)
+
+      invited_team = insert(:team)
+      insert(:team_user, team: invited_team, email: owner.email)
+      invited_owner = invited_team.user
+
+      member_conn = login_user(conn, owner, member)
+      {:ok, view, _html} = live(member_conn, ~p"/backends/#{team_backend.id}?t=#{team.id}")
+
+      [
+        member_conn: member_conn,
+        team: team,
+        view: view,
+        owner: owner,
+        member: member,
+        invited_team: invited_team,
+        team_backend: team_backend,
+        team_source: team_source,
+        invited_source: insert(:source, user: invited_owner),
+        invited_backend: insert(:backend, user: invited_owner, type: :incidentio),
+        invited_alert: insert(:alert, user: invited_owner)
+      ]
+    end
+
+    test "can route a team source to a team backend", %{
+      view: view,
+      team_backend: team_backend,
+      team_source: team_source
+    } do
+      save_rule(view, team_source, team_backend)
+
+      assert [%{backend_id: backend_id}] = Rules.list_by_source_id(team_source.id)
+      assert backend_id == team_backend.id
+    end
+
+    test "cannot route a source only the team owner can access", %{
+      view: view,
+      team_backend: team_backend,
+      invited_source: invited_source
+    } do
+      assert save_rule(view, invited_source, team_backend) =~
+               "You do not have access to that source."
+
+      assert Rules.list_by_source_id(invited_source.id) == []
+    end
+
+    test "cannot route to a backend only the team owner can access", %{
+      view: view,
+      team_source: team_source,
+      invited_backend: invited_backend
+    } do
+      assert save_rule(view, team_source, invited_backend) =~
+               "You do not have access to that backend."
+
+      assert Rules.list_by_source_id(team_source.id) == []
+    end
+
+    test "can delete a team backend", %{view: view, owner: owner} do
+      second_backend = insert(:backend, user: owner)
+
+      render_hook(view, "delete", %{"backend_id" => to_string(second_backend.id)})
+
+      refute Backends.get_backend(second_backend.id)
+    end
+
+    test "cannot delete a backend only the team owner can access", %{
+      view: view,
+      invited_backend: invited_backend
+    } do
+      assert render_hook(view, "delete", %{"backend_id" => to_string(invited_backend.id)}) =~
+               "You do not have access to that backend."
+
+      assert Backends.get_backend(invited_backend.id)
+    end
+
+    test "can attach a team alert", %{view: view, owner: owner, team_backend: team_backend} do
+      team_alert = insert(:alert, user: owner)
+
+      render_hook(view, "add_alert", %{"alert" => %{"alert_id" => to_string(team_alert.id)}})
+
+      assert backend_alert_ids(team_backend) == [team_alert.id]
+    end
+
+    test "cannot attach an alert only the team owner can access", %{
+      view: view,
+      team_backend: team_backend,
+      invited_alert: invited_alert
+    } do
+      assert render_hook(view, "add_alert", %{
+               "alert" => %{"alert_id" => to_string(invited_alert.id)}
+             }) =~ "You do not have access to that alert."
+
+      assert backend_alert_ids(team_backend) == []
+    end
+
+    test "submitting the alert form without choosing an alert asks for one", %{
+      view: view,
+      team_backend: team_backend
+    } do
+      assert render_hook(view, "add_alert", %{"alert" => %{"alert_id" => ""}}) =~
+               "Choose an alert."
+
+      assert backend_alert_ids(team_backend) == []
+    end
+
+    test "submitting the rule form without choosing a source asks for one", %{
+      view: view,
+      team_backend: team_backend
+    } do
+      assert render_hook(view, "save_rule", %{
+               "rule" => %{
+                 "source_id" => "",
+                 "backend_id" => to_string(team_backend.id),
+                 "lql_string" => "test"
+               }
+             }) =~ "Choose a source."
+    end
+
+    test "can remove any alert attached to the team backend", %{
+      member_conn: member_conn,
+      team: team,
+      team_backend: team_backend,
+      invited_alert: invited_alert
+    } do
+      :ok = Backends.add_alert_query(team_backend, invited_alert)
+      {:ok, view, _html} = live(member_conn, ~p"/backends/#{team_backend.id}?t=#{team.id}")
+
+      render_hook(view, "remove_alert", %{"alert_id" => to_string(invited_alert.id)})
+
+      assert backend_alert_ids(team_backend) == []
+    end
+
+    test "cannot remove an alert that is not attached to the team backend", %{
+      view: view,
+      invited_backend: invited_backend,
+      invited_alert: invited_alert
+    } do
+      :ok = Backends.add_alert_query(invited_backend, invited_alert)
+
+      assert render_hook(view, "remove_alert", %{"alert_id" => to_string(invited_alert.id)}) =~
+               "Alert not found on this backend"
+
+      assert backend_alert_ids(invited_backend) == [invited_alert.id]
+    end
+
+    test "can route a source from another team the member belongs to", %{
+      view: view,
+      member: member,
+      team_backend: team_backend
+    } do
+      member_team_source = insert(:source, user: member_team(member).user)
+
+      save_rule(view, member_team_source, team_backend)
+
+      assert [%{backend_id: backend_id}] = Rules.list_by_source_id(member_team_source.id)
+      assert backend_id == team_backend.id
+    end
+
+    test "can attach an alert from another team the member belongs to", %{
+      view: view,
+      member: member,
+      team_backend: team_backend
+    } do
+      member_team_alert = insert(:alert, user: member_team(member).user)
+
+      render_hook(view, "add_alert", %{
+        "alert" => %{"alert_id" => to_string(member_team_alert.id)}
+      })
+
+      assert backend_alert_ids(team_backend) == [member_team_alert.id]
+    end
+
+    test "can delete a backend from another team the member belongs to", %{
+      view: view,
+      member: member
+    } do
+      member_team_backend = insert(:backend, user: member_team(member).user)
+
+      render_hook(view, "delete", %{"backend_id" => to_string(member_team_backend.id)})
+
+      refute Backends.get_backend(member_team_backend.id)
+    end
+
+    test "an owner on their home team can route a source from a team they were invited to", %{
+      conn: conn,
+      owner: owner,
+      team_backend: team_backend,
+      invited_source: invited_source
+    } do
+      {:ok, view, _html} =
+        conn
+        |> login_user(owner)
+        |> live_with_redirect(~p"/backends/#{team_backend.id}")
+
+      save_rule(view, invited_source, team_backend)
+
+      assert [%{backend_id: backend_id}] = Rules.list_by_source_id(invited_source.id)
+      assert backend_id == team_backend.id
+    end
+
+    test "an owner viewing a team they were invited to can route its resources", %{
+      conn: conn,
+      owner: owner,
+      invited_team: invited_team,
+      invited_source: invited_source,
+      invited_backend: invited_backend
+    } do
+      {:ok, view, _html} =
+        conn
+        |> login_user(owner)
+        |> live(~p"/backends/#{invited_backend.id}?t=#{invited_team.id}")
+
+      save_rule(view, invited_source, invited_backend)
+
+      assert [%{backend_id: backend_id}] = Rules.list_by_source_id(invited_source.id)
+      assert backend_id == invited_backend.id
+    end
+
+    defp save_rule(view, source, backend) do
+      render_hook(view, "save_rule", %{
+        "rule" => %{
+          "source_id" => to_string(source.id),
+          "backend_id" => to_string(backend.id),
+          "lql_string" => "test"
+        }
+      })
+    end
+
+    defp member_team(member) do
+      member_team = insert(:team)
+      insert(:team_user, team: member_team, email: member.email)
+      member_team
     end
   end
 
@@ -1712,6 +1954,293 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert view
              |> render() =~ "There are still sources connected to this backend"
     end
+  end
+
+  describe "managed by IaC" do
+    setup :log_in_user_with_source
+
+    test "refuses rule changes on a managed source", %{conn: conn, user: user} do
+      source = insert(:source, user: user, managed_by: "logflare-iac")
+      backend = insert(:backend, user: user)
+      rule = insert(:rule, source: source, backend: backend, lql_string: "testing")
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      assert render_hook(view, "save_rule", %{
+               "rule" => %{
+                 "source_id" => to_string(source.id),
+                 "backend_id" => to_string(backend.id),
+                 "lql_string" => "testing"
+               }
+             }) =~ "Managed by logflare-iac"
+
+      assert render_hook(view, "delete_rule", %{"rule_id" => to_string(rule.id)}) =~
+               "Managed by logflare-iac"
+
+      assert [%{id: id}] = Rules.list_by_source_id(source.id)
+      assert id == rule.id
+    end
+
+    test "refuses alert changes on a managed alert", %{conn: conn, user: user} do
+      backend = insert(:backend, user: user, type: :incidentio)
+      attached = insert(:alert, user: user, managed_by: "logflare-iac")
+      detached = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      {:ok, _backend} = Backends.update_backend(backend, %{alert_queries: [attached]})
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      assert render_hook(view, "add_alert", %{"alert" => %{"alert_id" => to_string(detached.id)}}) =~
+               "Managed by logflare-iac"
+
+      assert render_hook(view, "remove_alert", %{"alert_id" => to_string(attached.id)}) =~
+               "Managed by logflare-iac"
+
+      alert_ids =
+        backend.id
+        |> Backends.get_backend()
+        |> Backends.preload_alerts()
+        |> Map.get(:alert_queries)
+        |> Enum.map(& &1.id)
+
+      assert alert_ids == [attached.id]
+    end
+
+    test "a managed alert attached after mount survives changes to other alerts", %{
+      conn: conn,
+      user: user
+    } do
+      backend = insert(:backend, user: user, type: :incidentio)
+      attached = insert(:alert, user: user)
+      added = insert(:alert, user: user)
+      :ok = Backends.add_alert_query(backend, attached)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      managed = insert(:alert, user: user, managed_by: "logflare-iac")
+      {:ok, _alert} = Logflare.Alerting.update_alert_query(managed, %{backends: [backend]})
+
+      render_hook(view, "add_alert", %{"alert" => %{"alert_id" => to_string(added.id)}})
+      assert backend_alert_ids(backend) == Enum.sort([attached.id, added.id, managed.id])
+
+      render_hook(view, "remove_alert", %{"alert_id" => to_string(attached.id)})
+      assert backend_alert_ids(backend) == Enum.sort([added.id, managed.id])
+
+      assert render_hook(view, "remove_alert", %{"alert_id" => to_string(managed.id)}) =~
+               "Managed by logflare-iac"
+
+      assert backend_alert_ids(backend) == Enum.sort([added.id, managed.id])
+    end
+
+    test "remove of an alert in another account shows no lock metadata and changes nothing", %{
+      conn: conn,
+      user: user
+    } do
+      backend = insert(:backend, user: user, type: :incidentio)
+      kept = insert(:alert, user: user)
+      :ok = Backends.add_alert_query(backend, kept)
+
+      foreign =
+        insert(:alert,
+          user: insert(:user),
+          managed_by: "other-tool",
+          managed_by_url: "https://github.com/other/secret"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      html = render_hook(view, "remove_alert", %{"alert_id" => to_string(foreign.id)})
+
+      assert html =~ "Alert not found on this backend"
+      refute html =~ "other-tool"
+      refute html =~ "github.com/other/secret"
+      assert backend_alert_ids(backend) == [kept.id]
+      assert Repo.reload(foreign).managed_by == "other-tool"
+    end
+
+    test "remove of a managed alert that is not a dependent shows no lock metadata", %{
+      conn: conn,
+      user: user
+    } do
+      backend = insert(:backend, user: user, type: :incidentio)
+      kept = insert(:alert, user: user)
+      :ok = Backends.add_alert_query(backend, kept)
+
+      unrelated =
+        insert(:alert,
+          user: user,
+          managed_by: "other-tool",
+          managed_by_url: "https://github.com/acme/other"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      html = render_hook(view, "remove_alert", %{"alert_id" => to_string(unrelated.id)})
+
+      assert html =~ "Alert not found on this backend"
+      refute html =~ "other-tool"
+      refute html =~ "github.com/acme/other"
+      assert backend_alert_ids(backend) == [kept.id]
+    end
+
+    test "a page loaded before the lock cannot save a rule", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+      backend = insert(:backend, user: user)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+
+      Repo.update!(Ecto.Changeset.change(source, managed_by: "logflare-iac"))
+      stub(Sources, :get_by_user_access, fn _user, _id -> source end)
+
+      assert render_hook(view, "save_rule", %{
+               "rule" => %{
+                 "source_id" => to_string(source.id),
+                 "backend_id" => to_string(backend.id),
+                 "lql_string" => "testing"
+               }
+             }) =~ "Managed by logflare-iac"
+
+      assert Rules.list_by_source_id(source.id) == []
+    end
+  end
+
+  describe "deleting a backend that managed resources use" do
+    setup :log_in_user_with_source
+
+    setup %{user: user} do
+      backend =
+        insert(:backend,
+          user: user,
+          type: :webhook,
+          config: %{url: "http://localhost:1234"}
+        )
+
+      [backend: backend]
+    end
+
+    test "is refused while a managed alert sends to it", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      alert =
+        insert(:alert,
+          user: user,
+          name: "prod.errors",
+          managed_by: "logflare-iac",
+          backends: [backend]
+        )
+
+      assert_delete_refused(conn, backend, ~s(alert &quot;prod.errors&quot;))
+
+      alert_ids =
+        backend.id
+        |> Backends.get_backend()
+        |> Backends.preload_alerts()
+        |> Map.get(:alert_queries)
+        |> Enum.map(& &1.id)
+
+      assert alert_ids == [alert.id]
+    end
+
+    test "links the managed_by_url of each managed resource", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      insert(:alert,
+        user: user,
+        name: "prod.errors",
+        managed_by: "logflare-iac",
+        managed_by_url: "https://github.com/acme/infra",
+        backends: [backend]
+      )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+
+      assert view
+             |> element(
+               "a[href='https://github.com/acme/infra']",
+               "https://github.com/acme/infra"
+             )
+             |> has_element?()
+    end
+
+    test "is refused while a managed endpoint queries it", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          name: "logs.all",
+          managed_by: "logflare-iac",
+          backend: backend
+        )
+
+      assert_delete_refused(conn, backend, ~s(endpoint &quot;logs.all&quot;))
+      assert Logflare.Endpoints.get_endpoint_query(endpoint.id).backend_id == backend.id
+    end
+
+    test "is refused while a managed source has a routing rule to it", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      source = insert(:source, user: user, name: "prod.logs", managed_by: "logflare-iac")
+      rule = insert(:rule, source: source, backend: backend)
+
+      assert_delete_refused(conn, backend, ~s(source &quot;prod.logs&quot;))
+      assert [%{id: id}] = Rules.list_by_source_id(source.id)
+      assert id == rule.id
+    end
+
+    test "is allowed when only unmanaged resources depend on it", %{
+      conn: conn,
+      user: user,
+      team: team,
+      backend: backend
+    } do
+      insert(:alert, user: user, backends: [backend])
+      insert(:endpoint, user: user, backend: backend)
+      insert(:rule, source: insert(:source, user: user), backend: backend)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+
+      refute render(view) =~ "Managed resources depend on this backend"
+
+      view
+      |> element("button", "Delete")
+      |> render_click()
+
+      assert_patched(view, ~p"/backends?t=#{team.id}")
+      assert render(view) =~ "Successfully deleted backend"
+      refute Backends.get_backend(backend.id)
+    end
+  end
+
+  defp backend_alert_ids(backend) do
+    backend.id
+    |> Backends.get_backend()
+    |> Backends.preload_alerts()
+    |> Map.get(:alert_queries)
+    |> Enum.map(& &1.id)
+    |> Enum.sort()
+  end
+
+  defp assert_delete_refused(conn, backend, managed_name) do
+    {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+
+    refute has_element?(view, "button", "Delete")
+
+    assert render(view) =~ "Managed resources depend on this backend: #{managed_name}"
+
+    html = render_hook(view, "delete", %{"backend_id" => to_string(backend.id)})
+
+    assert html =~ "Managed resources depend on this backend: #{managed_name}"
+    assert html =~ "Change them in code before you delete the backend."
+    assert Backends.get_backend(backend.id)
   end
 
   describe "default ingest" do
