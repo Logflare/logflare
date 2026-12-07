@@ -943,7 +943,8 @@ defmodule Logflare.Backends do
   @doc """
   Syncs a loaded backend and its linked sources on this node.
 
-  Older nodes can still call this function by RPC during a rolling upgrade.
+  Older nodes can still call this function by RPC during a rolling upgrade. Once all nodes
+  that can send that RPC have been upgraded, the sync can be inlined into `sync_backend_local/1`.
   """
   @spec sync_backends_local(Backend.t(), [Source.t()]) :: :ok
   def sync_backends_local(%Backend{} = backend, sources) do
