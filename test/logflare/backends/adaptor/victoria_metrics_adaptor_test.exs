@@ -8,6 +8,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   alias Logflare.Backends.SourceSup
   alias Logflare.LogEvent
   alias Logflare.SystemMetrics.AllLogsLogged
+  alias Logflare.Utils.SSRF
 
   @subject Logflare.Backends.Adaptor.VictoriaMetricsAdaptor
   @client Logflare.Backends.Adaptor.WebhookAdaptor.Client
@@ -25,12 +26,12 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
   describe "cast_config/validate_config" do
     setup do
-      stub(Logflare.Utils.SSRF, :safe_resolve, fn _ -> {:ok, {1, 2, 3, 4}} end)
+      stub(SSRF, :safe_resolve, fn _ -> {:ok, {1, 2, 3, 4}} end)
       :ok
     end
 
     test "skips further validation when the URL already has an error" do
-      reject(&Logflare.Utils.SSRF.safe_resolve/1)
+      reject(&SSRF.safe_resolve/1)
 
       missing = Adaptor.cast_and_validate_config(@subject, %{})
       assert %{url: ["can't be blank"]} = errors_on(missing)
@@ -726,9 +727,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     @tag :integration
     test "routes ingested metrics through a drain rule to VictoriaMetrics" do
       # Allow the local receiver through the loopback check from the supervised pipeline.
-      stub(Logflare.Utils.SSRF, :safe_resolve, fn
+      stub(SSRF, :safe_resolve, fn
         host when host in ["localhost", "127.0.0.1"] -> {:ok, {127, 0, 0, 1}}
-        host -> Mimic.call_original(Logflare.Utils.SSRF, :safe_resolve, [host])
+        host -> Mimic.call_original(SSRF, :safe_resolve, [host])
       end)
 
       stub(Finch, :request, fn
