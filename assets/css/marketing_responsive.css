@@ -184,21 +184,6 @@
     line-height: 26px;
     margin-top: 10px;
   }
-  .fordesktoppricingplan {
-    display: none;
-  }
-  .formobilepricingplan {
-    display: block;
-  }
-  .scale .tablescale .col1 h2,
-  .scale .tablescale .col1 h3,
-  .scale .tablescale .col2 h2,
-  .scale .tablescale .col2 h3,
-  .scale .tablescale .col3 h2,
-  .scale .tablescale .col3 h3 {
-    padding-left: 6px;
-    padding-right: 6px;
-  }
   .navbar-expand-lg {
     min-height: auto;
   }
@@ -392,36 +377,6 @@
   .heropricing .heropr .sign-up {
     margin-top: 40px;
   }
-  .formobilepricingplan {
-    margin-top: 110px;
-  }
-  .formobilepricingplan .maxwidthplan .tablecol1 p i {
-    margin-top: 13px;
-  }
-  .heropricing .tablescalerowpricing h1 {
-    color: #FFFFFF;
-    font-size: 26px;
-    font-weight: bold;
-    line-height: 39px;
-    text-align: center;
-    margin-top: 110px;
-    margin-bottom: 0;
-  }
-  .heropricing .tablescalerowpricing h2 .openpopup i {
-    color: #969696;
-    position: absolute;
-    top: 4px;
-    font-size: 18px;
-    right: 10px;
-  }
-  .heropricing .tablescalerowpricing h2 {
-    height: 26px;
-    color: #969696;
-    font-size: 18px;
-    font-weight: bold;
-    line-height: 26px;
-    margin-top: 20px;
-  }
   .heropricing .trialwork h1 {
     color: #FFFFFF;
     font-size: 26px;
@@ -536,26 +491,6 @@
     margin-bottom: 40px;
     margin-top: 40px;
   }
-  .scale .tablescale .col1 h2,
-  .scale .tablescale .col2 h2,
-  .scale .tablescale .col3 h2 {
-    font-size: 16px;
-    padding-bottom: 10px;
-    padding-left: 0;
-    padding-right: 0;
-  }
-  .scale .tablescale .col1 h3,
-  .scale .tablescale .col2 h3,
-  .scale .tablescale .col3 h3 {
-    font-size: 14px;
-    padding-left: 0;
-    padding-right: 0;
-  }
-  .scale .tablescale .col1,
-  .scale .tablescale .col2,
-  .scale .tablescale .col3 {
-    min-height: 370px;
-  }
   .scale p {
     margin-top: 0;
   }
@@ -599,56 +534,7 @@
   }
 }
 @media screen and (max-width: 640px) {
-  .formobilepricingplan .maxwidthplan .tablecol .btn a {
-    min-width: 100%;
-    max-width: 171px;
-    width: 100%;
-  }
-  .formobilepricingplan .plansforslider {
-    position: absolute;
-    right: 0;
-    top: -29px;
-    width: 46%;
-  }
-  .formobilepricingplan .maxwidthplan .carousel-indicators {
-    bottom: 80px;
-  }
-  .formobilepricingplan .maxwidthplan .nom {
-    margin-top: -70px;
-  }
-}
-@media screen and (max-width: 640px) {
-  .scale .tablescale .col1 h3 i,
-  .scale .tablescale .col2 h3 i,
-  .scale .tablescale .col3 h3 i {
-    font-size: 19px;
-  }
-  .formobilepricingplan .maxwidthplan .tablecol p,
-  .formobilepricingplan .maxwidthplan .tablecol1 p {
-    font-size: 14px;
-    height: 29px;
-  }
   .forphone .firstline p {
-    font-size: 12px;
-  }
-  .heropricing .tablescalerowpricing .tablescale .col1 h2,
-  .heropricing .tablescalerowpricing .tablescale .col2 h2,
-  .heropricing .tablescalerowpricing .tablescale .col3 h2 {
-    font-size: 13px;
-    padding-left: 0;
-    padding-right: 0;
-  }
-  .heropricing .tablescalerowpricing .tablescale .col1 h3,
-  .heropricing .tablescalerowpricing .tablescale .col2 h3,
-  .heropricing .tablescalerowpricing .tablescale .col3 h3,
-  .scale .tablescale .col1 h2,
-  .scale .tablescale .col1 h3,
-  .scale .tablescale .col2 h2,
-  .scale .tablescale .col2 h3,
-  .scale .tablescale .col3 h2,
-  .scale .tablescale .col3 h3 {
-    padding-left: 0;
-    padding-right: 0;
     font-size: 12px;
   }
 }
@@ -661,29 +547,7 @@
   }
 }
 @media screen and (max-width: 640px) {
-  .scale .tablescale .col1 h2,
-  .scale .tablescale .col2 h2,
-  .scale .tablescale .col3 h2 {
-    font-size: 15px;
-  }
   .contentguidepage .cont .ifreamvideo iframe {
     height: 190px;
-  }
-}
-@media screen and (max-width: 640px) {
-  .scale .tablescale .col1 h2,
-  .scale .tablescale .col2 h2,
-  .scale .tablescale .col3 h2 {
-    font-size: 12px;
-    padding-bottom: 10px;
-    padding-left: 2px;
-    padding-right: 2px;
-  }
-  .scale .tablescale .col1 h3,
-  .scale .tablescale .col2 h3,
-  .scale .tablescale .col3 h3 {
-    font-size: 11px;
-    padding-left: 2px;
-    padding-right: 2px;
   }
 }
