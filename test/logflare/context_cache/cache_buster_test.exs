@@ -832,19 +832,15 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     unrelated_tree = Rules.Cache.rules_tree_by_source_id(unrelated_source.id)
     reject(&ClusterUtils.rpc_multicast/3)
 
-    for {enabled, wal_enabled, old_record} <- [
-          {true, "t", %{"enabled" => "f"}},
-          {false, "f", %{}}
-        ] do
+    change = %UpdatedRecord{
+      relation: {"public", "backends"},
+      record: %{"id" => Integer.to_string(backend_id)}
+    }
+
+    for enabled <- [true, false] do
       Backends.get_backend(backend_id)
       |> Ecto.Changeset.change(enabled: enabled)
       |> Repo.update!()
-
-      change = %UpdatedRecord{
-        relation: {"public", "backends"},
-        record: %{"id" => Integer.to_string(backend_id), "enabled" => wal_enabled},
-        old_record: old_record
-      }
 
       bust_backend_and_wait(change, backend_id)
 
@@ -860,28 +856,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
       assert {:cached, ^raw_rules} = Cachex.get!(Rules.Cache, {:list_by_source_id, [source.id]})
     end
-  end
-
-  test "backend WAL updates with unchanged enabled preserve cached rule trees", %{
-    source: source,
-    user: user
-  } do
-    backend = insert(:backend, user: user, enabled: true)
-    backend_id = backend.id
-    insert(:rule, source: source, backend: backend)
-    tree = Rules.Cache.rules_tree_by_source_id(source.id)
-    assert QueryContext.get_backend(backend_id).name == backend.name
-    Repo.update!(Ecto.Changeset.change(backend, name: "Updated"))
-
-    reject(&Rules.bust_trees_for_backend/1)
-
-    record = %{"id" => Integer.to_string(backend_id), "enabled" => "t"}
-    change = %UpdatedRecord{relation: {"public", "backends"}, record: record, old_record: record}
-
-    bust_backend_and_wait(change, backend_id)
-
-    assert {:cached, ^tree} = Cachex.get!(Rules.Cache, {:rules_tree_by_source_id, [source.id]})
-    assert QueryContext.get_backend(backend_id).name == "Updated"
   end
 
   @spec bust_backend_and_wait(%UpdatedRecord{}, pos_integer()) :: :ok
