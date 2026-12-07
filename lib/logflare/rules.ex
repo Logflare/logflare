@@ -49,7 +49,7 @@ defmodule Logflare.Rules do
     where(query, [r], r.backend_id == ^backend_id)
   end
 
-  @spec rules_tree_by_source_id(pos_integer()) :: RulesTree.t()
+  @spec rules_tree_by_source_id(pos_integer) :: RulesTree.t()
   def rules_tree_by_source_id(id) do
     rules =
       Repo.all(
@@ -170,11 +170,7 @@ defmodule Logflare.Rules do
     :ok
   end
 
-  @doc """
-  Invalidates locally cached routing trees for sources with drain rules
-  targeting this backend, including trees cached as empty while it was disabled.
-  """
-  @spec bust_trees_for_backend(pos_integer()) :: :ok
+  @spec bust_trees_for_backend(pos_integer) :: :ok
   def bust_trees_for_backend(backend_id) do
     source_ids =
       Repo.all(
