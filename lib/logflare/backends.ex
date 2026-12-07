@@ -52,7 +52,7 @@ defmodule Logflare.Backends do
 
   @type one_or_list_or_nil :: Backend.t() | [Backend.t()] | nil
   @type change :: %{
-          pipelines: :restart | :replace | :keep,
+          pipelines: :start | :restart | :replace | :keep,
           config_changed?: boolean(),
           cache: [{term(), term()}]
         }
@@ -247,16 +247,16 @@ defmodule Logflare.Backends do
       |> Backend.changeset(attrs)
       |> Repo.insert()
 
-    with {:ok, updated} <- backend do
-      QueryContext.invalidate_backend(updated)
-      backend = Repo.preload(updated, :sources)
-      Enum.each(backend.sources, &restart_source_sup(&1))
+    with {:ok, created} <- backend do
+      QueryContext.invalidate_backend(created)
+      if created.default_ingest?, do: default_ingest_flag_changed(created)
 
-      if updated.default_ingest?, do: default_ingest_flag_changed(updated)
+      created
+      |> preload_sources()
+      |> typecast_config_string_map_to_atom_map()
+      |> apply_backend_change(%{pipelines: :start, config_changed?: false, cache: []})
 
-      maybe_start_consolidated_pipeline(updated)
-
-      {:ok, typecast_config_string_map_to_atom_map(updated)}
+      {:ok, typecast_config_string_map_to_atom_map(created)}
     end
   end
 
@@ -944,8 +944,8 @@ defmodule Logflare.Backends do
   @doc """
   Applies a saved backend change to its processes on the local node.
 
-  Restarts the `SourceSup` of each linked source running here, and restarts or replaces the
-  consolidated pipelines as `change` says. A replacement first waits a random delay of up
+  Restarts the `SourceSup` of each linked source running here, and starts, restarts or
+  replaces the consolidated pipelines as `change` says. A replacement first waits a random delay of up
   to 5 s, which blocks the caller. Notifies the adaptor when the configuration changed.
   Expects `backend` with its sources loaded. The saved rows in `change` are cached first, so
   restarted processes don't read them from a lagging read replica.
@@ -1710,7 +1710,8 @@ defmodule Logflare.Backends do
     end
   end
 
-  @spec apply_pipeline_change(Backend.t(), :restart | :replace | :keep) :: :ok
+  @spec apply_pipeline_change(Backend.t(), :start | :restart | :replace | :keep) :: :ok
+  defp apply_pipeline_change(backend, :start), do: maybe_start_consolidated_pipeline(backend)
   defp apply_pipeline_change(backend, :restart), do: maybe_restart_consolidated_pipeline(backend)
 
   defp apply_pipeline_change(backend, :replace) do

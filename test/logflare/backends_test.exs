@@ -117,6 +117,33 @@ defmodule Logflare.BackendsTest do
       Backends.ConsolidatedSup.stop_pipeline(backend)
     end
 
+    test "create_backend/2 with other nodes in the cluster", %{user: user} do
+      test_pid = self()
+
+      stub(ClusterUtils, :rpc_multicast, fn mod, fun, args ->
+        send(test_pid, {:multicast, {mod, fun, args}})
+        :ok
+      end)
+
+      assert {:ok, %Backend{id: backend_id}} =
+               Backends.create_backend(user, clickhouse_backend_attrs())
+
+      assert_received {:multicast,
+                       {Backends, :apply_backend_change_local,
+                        [%Backend{id: ^backend_id}, %{pipelines: :start}]}}
+    end
+
+    test "create_backend/2 while the read replica lags", %{user: user} do
+      stub_lagging_replica(:get_backend, fn [_backend_id] -> {:ok, nil} end)
+
+      assert {:ok, %Backend{id: backend_id} = backend} =
+               Backends.create_backend(user, clickhouse_backend_attrs())
+
+      on_exit(fn -> Backends.ConsolidatedSup.stop_pipeline(backend_id) end)
+      assert %Backend{id: ^backend_id} = Backends.Cache.get_backend(backend_id)
+      assert Backends.ConsolidatedSup.pipeline_running?(backend)
+    end
+
     test "create_backend/2 does not start pipeline for non-consolidated backend", %{user: user} do
       attrs = %{
         type: :webhook,
