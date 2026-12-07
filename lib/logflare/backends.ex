@@ -923,9 +923,6 @@ defmodule Logflare.Backends do
 
   Starts backend children on running `SourceSup` instances and clears the linked sources'
   cached backend lists. Account default ingest dispatch is independent of source links.
-
-  The WAL worker runs this in an unlinked process so a source supervisor call can exit
-  without logging the backend credentials in its start request.
   """
   @spec sync_backend_local(integer()) :: :ok
   def sync_backend_local(backend_id) when is_integer(backend_id) do

@@ -80,7 +80,9 @@ defmodule Logflare.ContextCache.CacheBusterWorker do
   end
 
   defp maybe_sync({Backends, backend_id}) when is_integer(backend_id) do
-    spawn(fn -> Backends.sync_backend_local(backend_id) end)
+    Utils.Tasks.start_child(fn ->
+      Backends.sync_backend_local(backend_id)
+    end)
   end
 
   defp maybe_sync({Rules, rule_id}) when is_integer(rule_id) do
