@@ -1929,6 +1929,40 @@ defmodule Logflare.BackendsTest do
       assert SourceSup.backend_child_started?(default_backend.id, source.id)
     end
 
+    test "enabled-only updates preserve SourceSup while combined updates restart it", %{
+      source: source,
+      user: user
+    } do
+      backend =
+        insert(:backend,
+          sources: [source],
+          type: :webhook,
+          config: %{url: "https://example.com"},
+          user: user
+        )
+
+      assert :ok = Backends.start_source_sup(source)
+      on_exit(fn -> Backends.stop_source_sup(source) end)
+
+      assert {:ok, source_sup_pid} = Backends.lookup(SourceSup, source)
+      assert {:ok, disabled_backend} = Backends.update_backend(backend, %{enabled: false})
+      assert {:ok, ^source_sup_pid} = Backends.lookup(SourceSup, source)
+
+      assert {:ok, %{enabled: false}} =
+               Backends.update_backend(backend, %{"enabled" => false})
+
+      assert {:ok, ^source_sup_pid} = Backends.lookup(SourceSup, source)
+
+      assert {:ok, _enabled_backend} =
+               Backends.update_backend(disabled_backend, %{
+                 enabled: true,
+                 config: %{url: "http://changed.com"}
+               })
+
+      assert {:ok, restarted_source_sup_pid} = Backends.lookup(SourceSup, source)
+      refute restarted_source_sup_pid == source_sup_pid
+    end
+
     test "SourceSup filters out consolidated backends", %{source: source, user: user} do
       consolidated_backend =
         insert(:backend,
