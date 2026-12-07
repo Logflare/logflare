@@ -127,7 +127,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
     assert Backends.Cache.get_backend(backend.id).name == backend.name
     refute SourceSup.backend_child_started?(backend.id, source.id)
-    backend = Repo.update!(Ecto.Changeset.change(backend, name: "Updated"))
+    backend = backend |> Ecto.Changeset.change(name: "Updated") |> Repo.update!()
 
     test_pid = self()
 

@@ -2859,19 +2859,6 @@ defmodule Logflare.BackendsTest do
       assert :ok = Backends.sync_backend_local(non_existent_id)
     end
 
-    test "handles a linked source without a running supervisor", %{source: source, user: user} do
-      backend =
-        insert(:backend,
-          user: user,
-          sources: [source],
-          type: :webhook,
-          config: %{url: "http://test.com"}
-        )
-
-      refute Backends.source_sup_started?(source)
-      assert :ok = Backends.sync_backend_local(backend.id)
-    end
-
     test "does not start children for an account default with no explicit links", %{
       source: source,
       user: user
