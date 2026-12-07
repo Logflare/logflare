@@ -2,6 +2,8 @@ name: Docker Build Check
 
 on:
   workflow_dispatch:
+  push:
+    branches: ["hotfix/**"]
   pull_request:
     branches: [main]
     paths:

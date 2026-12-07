@@ -25,8 +25,8 @@ defmodule Logflare.Sources do
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
   alias Logflare.Users
+  alias Logflare.Utils.NumberFormat
   alias Logflare.LogEvent
-  alias Number.Delimit
 
   require Logger
 
@@ -131,18 +131,31 @@ defmodule Logflare.Sources do
     end
   end
 
+  @type in_transaction() :: (Source.t() -> {:ok, term()} | {:error, term()})
+
   @spec create_source(map(), User.t()) :: {:ok, Source.t()} | {:error, Ecto.Changeset.t()}
-  def create_source(source_params, user) do
+  def create_source(source_params, user),
+    do: create_source_with(source_params, user, &{:ok, &1})
+
+  @doc """
+  Like `create_source/2`, but also runs `in_transaction` on the new source in the insert's
+  transaction. An error from it rolls back the insert. The BigQuery schema is created and the
+  source started only after commit.
+  """
+  @spec create_source_with(map(), User.t(), in_transaction()) ::
+          {:ok, Source.t()} | {:error, term()}
+  def create_source_with(source_params, user, in_transaction) do
     source_params =
       source_params
-      |> Enum.map(fn {k, v} -> {to_string(k), v} end)
-      |> Map.new()
+      |> Map.new(fn {k, v} -> {to_string(k), v} end)
+      |> Map.put_new("default_ingest_backend_enabled?", true)
 
-    with {:ok, source} <-
-           user
-           |> Ecto.build_assoc(:sources)
-           |> Source.update_by_user_changeset(source_params)
-           |> Repo.insert() do
+    changeset =
+      user
+      |> Ecto.build_assoc(:sources)
+      |> Source.update_by_user_changeset(source_params)
+
+    with {:ok, source} <- write_with(&Repo.insert/1, changeset, in_transaction) do
       if !SingleTenant.postgres_backend?() do
         create_big_query_schema_and_start_source(source)
       end
@@ -290,15 +303,43 @@ defmodule Logflare.Sources do
 
   defp post_update(res, _prev), do: res
 
-  def update_source_by_user(source, attrs) do
+  def update_source_by_user(source, attrs),
+    do: update_source_by_user_with(source, attrs, &{:ok, &1})
+
+  @doc """
+  Like `update_source_by_user/2`, but also runs `in_transaction` on the updated source in the
+  update's transaction. An error from it rolls back the update. BigQuery table patches run only
+  after commit.
+  """
+  @spec update_source_by_user_with(Source.t(), map(), in_transaction()) ::
+          {:ok, Source.t()} | {:error, term()}
+  def update_source_by_user_with(source, attrs, in_transaction) do
     source
     |> Source.update_by_user_changeset(attrs)
-    |> Repo.update()
+    |> then(&write_with(fn changeset -> Repo.update(changeset) end, &1, in_transaction))
     |> post_update(source)
+  end
+
+  @spec write_with(
+          (Ecto.Changeset.t() -> {:ok, Source.t()} | {:error, Ecto.Changeset.t()}),
+          Ecto.Changeset.t(),
+          in_transaction()
+        ) :: {:ok, Source.t()} | {:error, term()}
+  defp write_with(write, changeset, in_transaction) do
+    Repo.transaction(fn ->
+      with {:ok, source} <- write.(changeset),
+           {:ok, _result} <- in_transaction.(source) do
+        source
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
   @doc """
   Counts the user's non-system sources and how many of them participate in default ingest.
+  Leaves out sources that an IaC tool manages (`managed_by` is set), because
+  `set_default_ingest_opt_in/2` skips them.
   """
   @spec count_default_ingest_opt_in(pos_integer()) :: %{
           eligible: non_neg_integer(),
@@ -316,7 +357,8 @@ defmodule Logflare.Sources do
 
   @doc """
   Flips default-ingest participation for every non-system source owned by the user.
-  Returns the number of sources updated.
+  Skips sources that an IaC tool manages (`managed_by` is set), because only the UI
+  calls this function. Returns the number of sources updated.
   """
   @spec set_default_ingest_opt_in(pos_integer(), boolean()) :: {:ok, non_neg_integer()}
   def set_default_ingest_opt_in(user_id, opt_in?)
@@ -337,9 +379,11 @@ defmodule Logflare.Sources do
     {:ok, count}
   end
 
+  @spec default_ingest_eligible_query(pos_integer()) :: Ecto.Query.t()
   defp default_ingest_eligible_query(user_id) do
     from(s in Source,
-      where: s.user_id == ^user_id and (s.system_source == false or is_nil(s.system_source))
+      where: s.user_id == ^user_id and (s.system_source == false or is_nil(s.system_source)),
+      where: is_nil(s.managed_by)
     )
   end
 
@@ -401,7 +445,7 @@ defmodule Logflare.Sources do
     |> put_retention_days()
   end
 
-  @spec get_by_user_access(User.t() | TeamUser.t(), atom()) :: Source.t() | nil
+  @spec get_by_user_access(User.t() | TeamUser.t(), integer() | String.t()) :: Source.t() | nil
   def get_by_user_access(user, id) do
     Source
     |> Logflare.Teams.filter_by_user_access(user)
@@ -428,9 +472,8 @@ defmodule Logflare.Sources do
     end
   end
 
-  def delete_source(source) do
-    Repo.delete(source)
-  end
+  @spec delete_source(Source.t()) :: {:ok, Source.t()} | {:error, Ecto.Changeset.t()}
+  def delete_source(%Source{} = source), do: Repo.delete(source)
 
   def node_rate_limiter_failsafe(node_metrics, cluster_size) do
     %{
@@ -513,7 +556,7 @@ defmodule Logflare.Sources do
     rates = PubSubRates.Cache.get_cluster_rates(token)
     buffer = PubSubRates.Cache.get_cluster_buffers(source.id)
     inserts = PubSubRates.Cache.get_cluster_inserts(token)
-    inserts_string = Delimit.number_to_delimited(inserts)
+    inserts_string = NumberFormat.delimit(inserts)
 
     rejected_count = RejectedLogEvents.count(source)
     latest = Backends.fetch_latest_timestamp(source)
@@ -697,9 +740,14 @@ defmodule Logflare.Sources do
   @spec extract_labels(map(), LogEvent.t()) :: map()
   def extract_labels(mapping, log_event) do
     for {label, path} <- mapping, into: %{} do
-      {label, get_in(log_event.body, path)}
+      {label, label_value(log_event.body, path)}
     end
   end
+
+  @spec label_value(term(), [String.t()]) :: term()
+  defp label_value(value, []), do: value
+  defp label_value(%{} = map, [key | rest]), do: map |> Map.get(key) |> label_value(rest)
+  defp label_value(_value, _path), do: nil
 
   def get_labels_mapping(%{labels: nil}), do: %{}
   def get_labels_mapping(%{labels: ""}), do: %{}

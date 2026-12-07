@@ -165,15 +165,13 @@ make setup
 make start
 make start.{orange|pink}
 make start.{st|sb}.{bq|pg}
-make decrypt.{dev|staging|prod}
-make encrypt.{dev|staging|prod}
+make decrypt.dev
+make encrypt.dev
 make reset
 make grpc.protoc
 make grpc.protoc.bq
-make deploy.staging.{main|versioned}
-make deploy.prod.versioned
 make tag-versioned
-make ssl.{prod|staging|telegraf}
+make ssl.telegraf
 ```
 
 ## Release Management
@@ -226,6 +224,50 @@ Version bumping policy is as follows:
 - **Minor**: Non-breaking external API changes, changes in config, major changes
   to core features.
 - **Major**: External API breaking changes, major code changes.
+
+### Hotfix Patch Releases
+
+A hotfix ships a patch on top of an existing release without pulling in
+unreleased work from `main`. The examples below patch `v1.56.0` to `v1.56.1`.
+
+1. **Branch from the release tag.**
+
+   ```bash
+   git fetch --tags origin
+   git switch -c hotfix/1-56-1 v1.56.0
+   ```
+
+2. **Cherry-pick the fixes.** Every fix must already be merged to `main` as a
+   squashed commit. Cherry-pick each one, oldest first. Do not author new
+   changes on the hotfix branch; if a fix does not apply cleanly, resolve the
+   conflict minimally or land a backport-friendly fix on `main` first.
+
+   ```bash
+   git cherry-pick -x <sha>
+   ```
+
+3. **Bump the version and push.**
+
+   ```bash
+   elixir scripts/bump_release.exs 1.56.1
+   git commit -am "chore: release v1.56.1"
+   git push -u origin hotfix/1-56-1
+   ```
+
+4. **Verify.** Pushing to `hotfix/**` runs the full CI suite against the branch
+   head; do not open a PR to `main`. Run the affected tests and verify the fix
+   locally.
+
+5. **Cut the release** once CI passes and the fix is verified:
+   1. Run the [Docker CI Multi-Platform](https://github.com/Logflare/logflare/actions/workflows/docker-ci-amd-and-arm.yml)
+      workflow on `hotfix/1-56-1` to build `supabase/logflare:dev-<short_sha>`.
+   2. Run the [Docker Retag Dev Image to Versioned Image](https://github.com/Logflare/logflare/actions/workflows/docker-retag-versioned.yml)
+      workflow on `hotfix/1-56-1` to publish `supabase/logflare:1.56.1`.
+   3. Create the GitHub release `v1.56.1` targeting `hotfix/1-56-1`, listing
+      the cherry-picked PRs.
+
+6. **Roll out** `1.56.1` through the usual deployment flow, verifying on dev,
+   then staging, then production.
 
 ## Development Code Style
 

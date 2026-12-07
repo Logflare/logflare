@@ -5,6 +5,7 @@ config :logflare,
   cache_stats: true,
   sql_sandbox: true,
   static_gzip: false,
+  sigterm_shutdown_grace_period_ms: 0,
   encryption_key_default: "Q+IS7ogkzRxsj+zAIB1u6jNFquxkFzSrBZXItN27K/Q="
 
 config :logflare, LogflareWeb.Endpoint,
@@ -82,6 +83,8 @@ config :tesla, GoogleApi.PubSub.V1.Connection, adapter: Logflare.Tesla.GoogleApi
 config :logflare, Oban, testing: :manual
 
 config :phoenix_test, otp_app: :logflare, endpoint: LogflareWeb.Endpoint
+
+config :phoenix_live_view, :test_warnings, missing_form_id: :raise
 
 config :opentelemetry,
   sdk_disabled: false,

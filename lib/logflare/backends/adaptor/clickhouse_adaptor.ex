@@ -28,6 +28,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias Ecto.Changeset
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
   alias Logflare.Ecto.ClickHouse, as: EctoClickHouse
   alias Logflare.Backends.Backend
   alias Logflare.Backends.DynamicPipeline
@@ -36,6 +37,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints.ClickHouseSettings
+  alias Logflare.Endpoints.ClickHouseSqlSettings
   alias Logflare.LogEvent
   alias Logflare.LogEvent.TypeDetection
   alias Logflare.Sources.Source
@@ -62,6 +64,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     :read_only_urls,
     :default_read_cluster,
     :query_class_settings,
+    :read_cluster_overrides,
     :query_user,
     :query_password,
     :replica_routing_param
@@ -101,9 +104,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @spec default_async_insert_busy_timeout_max_ms() :: pos_integer()
   def default_async_insert_busy_timeout_max_ms, do: @default_async_insert_busy_timeout_max_ms
 
-  defdelegate connection_pool_via(arg), to: ConnectionManager
-  defdelegate connection_pool_via(arg, label), to: ConnectionManager
-
   @doc false
   def child_spec(arg) do
     %{
@@ -117,6 +117,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   @impl Logflare.Backends.Adaptor
   def on_backend_config_changed(%Backend{id: backend_id}) do
+    Provisioner.config_changed(backend_id)
     QueryConnectionSup.refresh_backend(backend_id)
   end
 
@@ -136,16 +137,22 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     name = Backends.via_backend(backend, Pipeline)
 
     case GenServer.whereis(name) do
-      nil -> :ok
-      _pid -> DynamicPipeline.replace_pipelines(name, fn -> latest_pipeline_args(backend_id) end)
+      pid when is_pid(pid) ->
+        DynamicPipeline.replace_pipelines(name, fn -> changed_pipeline_args(name, backend_id) end)
+
+      nil ->
+        :ok
     end
   end
 
-  @spec latest_pipeline_args(pos_integer()) :: keyword() | nil
-  defp latest_pipeline_args(backend_id) do
-    case Backends.get_backend(backend_id) do
-      nil -> nil
-      backend -> [backend: backend]
+  @spec changed_pipeline_args(GenServer.name(), pos_integer()) :: keyword() | nil
+  defp changed_pipeline_args(name, backend_id) do
+    with %Backend{} = backend <- Backends.get_backend(backend_id),
+         %{pipeline_args: running_args} <- DynamicPipeline.get_state(name),
+         false <- Pipeline.batch_opts(running_args[:backend]) == Pipeline.batch_opts(backend) do
+      [backend: backend]
+    else
+      _deleted_or_unchanged -> nil
     end
   end
 
@@ -172,7 +179,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   def redact_config(config) do
     config
     |> Map.put(:password, "REDACTED")
-    |> Map.delete(:query_class_settings)
+    |> Map.drop([:query_class_settings, :read_cluster_overrides])
     |> redact_query_password()
   end
 
@@ -350,6 +357,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
        read_only_urls: {:map, :string},
        default_read_cluster: :string,
        query_class_settings: :map,
+       read_cluster_overrides: {:array, :map},
        use_async_inserts_for_small_batches: :boolean,
        use_async_inserts_only: :boolean,
        async_insert_cluster_url: :string,
@@ -374,6 +382,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       :read_only_urls,
       :default_read_cluster,
       :query_class_settings,
+      :read_cluster_overrides,
       :use_async_inserts_for_small_batches,
       :use_async_inserts_only,
       :async_insert_cluster_url,
@@ -463,6 +472,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     |> validate_read_only_urls()
     |> validate_default_read_cluster()
     |> validate_query_class_settings()
+    |> validate_read_cluster_overrides()
     |> validate_user_pass()
     |> validate_query_user_pass()
     |> validate_number(:read_pool_size,
@@ -795,10 +805,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   def execute_ch_query(%Backend{} = backend, statement, params, opts)
       when is_list_or_map(params) and is_list(opts) do
-    with {:ok, statement} <- prepare_query(backend, statement, opts) do
-      requested = Keyword.get(opts, :read_cluster)
-      label = resolve_read_cluster_label(backend, requested)
+    requested = Keyword.get(opts, :read_cluster)
+    label = resolve_read_cluster_label(backend, requested)
 
+    with {:ok, statement} <- prepare_query_result(backend, statement, opts) do
       warn_on_unconfigured_read_cluster(backend, requested, label)
       headers = Keyword.get(opts, :headers, [])
 
@@ -824,17 +834,26 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
           %{count: 1},
           %{
             backend_id: backend.id,
-            read_cluster:
-              read_cluster_tag(
-                resolve_read_cluster_label(backend, Keyword.get(opts, :read_cluster))
-              ),
+            read_cluster: read_cluster_tag(label),
             error_kind: :policy_rejection
           }
         )
 
-        {:error, %{query_error(:invalid_query, reason) | description: reason}}
+        {:error, query_policy_error(reason, requested)}
     end
   end
+
+  @spec query_policy_error(String.t() | ClickHouseSqlSettings.missing_baseline_error(), term()) ::
+          QueryError.t()
+  defp query_policy_error({:missing_clickhouse_sql_baseline, message}, requested_class) do
+    %{
+      query_error(:invalid_query, {:missing_clickhouse_sql_baseline, requested_class})
+      | description: message
+    }
+  end
+
+  defp query_policy_error(reason, _requested_class),
+    do: %{query_error(:invalid_query, reason) | description: reason}
 
   @doc """
   Applies policy to reads. Recognized raw maintenance statements pass through
@@ -842,7 +861,17 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   """
   @spec prepare_query(Backend.t(), iodata(), Keyword.t()) ::
           {:ok, String.t()} | {:error, String.t()}
-  def prepare_query(%Backend{config: config}, statement, opts \\ []) do
+  def prepare_query(%Backend{} = backend, statement, opts \\ []) do
+    case prepare_query_result(backend, statement, opts) do
+      {:error, {:missing_clickhouse_sql_baseline, message}} -> {:error, message}
+      result -> result
+    end
+  end
+
+  @spec prepare_query_result(Backend.t(), iodata(), keyword()) ::
+          {:ok, String.t()}
+          | {:error, String.t() | ClickHouseSqlSettings.missing_baseline_error()}
+  defp prepare_query_result(%Backend{config: config}, statement, opts) do
     statement = IO.iodata_to_binary(statement)
 
     if raw_maintenance_query?(statement, opts) do
@@ -853,7 +882,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   @spec prepare_read_query(map(), String.t(), keyword()) ::
-          {:ok, String.t()} | {:error, String.t()}
+          {:ok, String.t()}
+          | {:error, String.t() | ClickHouseSqlSettings.missing_baseline_error()}
   defp prepare_read_query(config, statement, opts) do
     classes = Map.get(config, :query_class_settings) || %{}
     endpoint_settings = Keyword.get(opts, :enforced_clickhouse_settings, %{})
@@ -866,10 +896,16 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
            ) do
       settings = Map.merge(Keyword.get(opts, :filesystem_cache_settings, %{}), settings)
 
-      if Keyword.get(opts, :validated_clickhouse_sql, false) do
-        ClickHouseSettings.enforce_validated(statement, settings)
-      else
-        ClickHouseSettings.enforce(statement, settings)
+      cond do
+        Keyword.get(opts, :query_type) == :endpoint and
+            Keyword.get(opts, :allow_clickhouse_sql_settings, false) ->
+          ClickHouseSqlSettings.enforce(statement, settings, opts)
+
+        Keyword.get(opts, :validated_clickhouse_sql, false) ->
+          ClickHouseSettings.enforce_validated(statement, settings)
+
+        true ->
+          ClickHouseSettings.enforce(statement, settings)
       end
     end
   end
@@ -887,7 +923,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   @spec validate_query_class_settings(Changeset.t()) :: Changeset.t()
-  defp validate_query_class_settings(changeset) do
+  defp validate_query_class_settings(
+         %Changeset{params: %{"query_class_settings" => _}} = changeset
+       ) do
     case Changeset.get_field(changeset, :query_class_settings) do
       nil ->
         changeset
@@ -900,6 +938,20 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     end
   end
 
+  defp validate_query_class_settings(changeset), do: changeset
+
+  @spec validate_read_cluster_overrides(Changeset.t()) :: Changeset.t()
+  defp validate_read_cluster_overrides(changeset) do
+    rules = Changeset.get_field(changeset, :read_cluster_overrides) || []
+    urls = Changeset.get_field(changeset, :read_only_urls) || %{}
+    policies = Changeset.get_field(changeset, :query_class_settings) || %{}
+
+    case ReadClusterOverrides.validate(rules, urls, policies) do
+      :ok -> changeset
+      {:error, reason} -> Changeset.add_error(changeset, :read_cluster_overrides, reason)
+    end
+  end
+
   @spec do_ch_query_on_label(
           Backend.t(),
           iodata(),
@@ -909,15 +961,13 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
         ) ::
           {:ok, {[map()], non_neg_integer() | :not_supported}} | {:error, term()}
   defp do_ch_query_on_label(%Backend{} = backend, statement, params, label, headers) do
-    pool_via = connection_pool_via(backend, label)
-
     timeout = if Application.get_env(:logflare, :env) == :test, do: 1_000, else: 60_000
 
     backend_id = backend.id
     log_fun = fn entry -> handle_read_pool_log(entry, backend_id, label) end
 
     ch_opts = [decode: false, timeout: timeout, log: log_fun, headers: headers]
-    query = fn -> Ch.query(pool_via, statement, params, ch_opts) end
+    query = fn pool -> Ch.query(pool, statement, params, ch_opts) end
 
     case query_pool(backend, label, query) do
       {:ok, %Ch.Result{} = result} ->
@@ -936,18 +986,19 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @spec query_pool(
           Backend.t(),
           String.t() | nil,
-          (-> {:ok, Ch.Result.t()} | {:error, Exception.t()}),
+          (pid() -> {:ok, Ch.Result.t()} | {:error, Exception.t()}),
           boolean()
         ) :: {:ok, Ch.Result.t()} | {:error, Exception.t()} | {:connection_error, term()}
   defp query_pool(%Backend{} = backend, label, query, retry? \\ true) do
     case ensure_query_connection_manager_started(backend, label) do
-      :ok -> query.()
+      {:ok, pool} -> query.(pool)
       {:error, reason} -> {:connection_error, reason}
     end
   catch
     # DBConnection exits the caller, rather than returning an error, when the
-    # pool stops mid-checkout. A refresh or idle stop exits with :normal, or
-    # :noproc if the pool is gone before checkout; both are worth one retry.
+    # pool stops mid-checkout. A pool stopped once drained after a refresh, or
+    # when idle, exits with :normal, or :noproc if the pool is gone before
+    # checkout; both are worth one retry.
     # Backend deletion exits with :shutdown and must not restart the pool.
     # The shape comes from the private DBConnection.Holder, so recheck it
     # on upgrades.
@@ -1170,20 +1221,31 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     case Ch.start_link(ch_opts) do
       {:ok, pid} ->
         try do
-          case Ch.query(pid, statement, [], decode: false, timeout: timeout) do
-            {:ok, %Ch.Result{} = result} ->
-              {:ok, decode_ch_result(result)}
-
-            {:error, error} ->
-              {:error, to_query_error(error)}
-          end
+          run_direct_query(pid, statement, timeout)
         after
-          GenServer.stop(pid)
+          stop_direct_pool(pid)
         end
 
       {:error, error} ->
         {:error, to_query_error(error)}
     end
+  end
+
+  @spec run_direct_query(pid(), String.t(), timeout()) :: {:ok, list()} | {:error, QueryError.t()}
+  defp run_direct_query(pid, statement, timeout) do
+    case Ch.query(pid, statement, [], decode: false, timeout: timeout) do
+      {:ok, %Ch.Result{} = result} -> {:ok, decode_ch_result(result)}
+      {:error, error} -> {:error, to_query_error(error)}
+    end
+  catch
+    :exit, {_reason, {DBConnection.Holder, :checkout, _args}} = reason ->
+      {:error, query_error(:connection_error, reason)}
+  end
+
+  defp stop_direct_pool(pid) do
+    GenServer.stop(pid)
+  catch
+    :exit, {:noproc, {GenServer, :stop, _args}} -> :ok
   end
 
   @doc """
@@ -1380,7 +1442,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
     children =
       if(Application.get_env(:logflare, :env) != :test,
-        do: [Provisioner.child_spec(backend)],
+        do: [Provisioner.child_spec(backend.id)],
         else: []
       ) ++
         [
@@ -1771,7 +1833,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   @spec ensure_query_connection_manager_started(Backend.t(), String.t() | nil) ::
-          :ok | {:error, term()}
+          {:ok, pid()} | {:error, term()}
   defp ensure_query_connection_manager_started(%Backend{id: backend_id} = backend, label) do
     via = Backends.via_backend(backend, ConnectionManager, label)
 
@@ -1817,10 +1879,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   defp maybe_start_query_connection_manager(_pid, _backend_id, _label), do: :ok
 
-  @spec ensure_pool_and_notify(Backend.t(), String.t() | nil) :: :ok | {:error, term()}
+  @spec ensure_pool_and_notify(Backend.t(), String.t() | nil) :: {:ok, pid()} | {:error, term()}
   defp ensure_pool_and_notify(%Backend{} = backend, label) do
-    with :ok <- ConnectionManager.ensure_pool_started(backend, label) do
+    with {:ok, pool} <- ConnectionManager.fetch_pool(backend, label) do
       ConnectionManager.notify_activity(backend, label)
+      {:ok, pool}
     end
   end
 end

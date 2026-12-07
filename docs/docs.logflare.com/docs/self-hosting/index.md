@@ -47,10 +47,11 @@ All browser authentication will be disabled when in single-tenant mode.
 | `RDS_CA_CERT_PATH`                             | String, defaults to the container bundle path                           | Additional AWS RDS CA bundle for primary or replica IAM connections, and for `LOGFLARE_CACHE_BUSTER_DB_URL` connections. Set it outside container images and for non-commercial AWS partitions.                                                                                                                          |
 | `LOGFLARE_LOG_LEVEL`                           | String, defaults to `info`. <br/>Options: `error`,`warning`, `info`     | Allows runtime configuration of log level.                                                                                                                                                                                                                           |
 | `LOGFLARE_NODE_HOST`                           | string, defaults to `127.0.0.1`                                         | Sets node host on startup, which affects the node name `logflare@<host>`                                                                                                                                                                                             |
-| `LOGFLARE_METADATA_CLUSTER`                    | string, defaults to `nil`                                               | Sets global logging/tracing metadata for the cluster name and affects the release node name (e.g., `logflare-production@<host>`). Useful for filtering logs by cluster name and distinguishing nodes in multi-cluster setups. See the [metadata](#Metadata) section. |
+| `LOGFLARE_METADATA_CLUSTER`                    | string, defaults to `nil`                                               | Sets global logging/tracing metadata for the cluster name and affects the release node name (e.g., `logflare-production@<host>`). Useful for filtering logs by cluster name and distinguishing nodes in multi-cluster setups. See the [metadata](#metadata) section. |
 | `LOGFLARE_PUBSUB_POOL_SIZE`                    | Integer, defaults to `10`                                               | Sets the number of `Phoenix.PubSub.PG2` partitions to be created. Should be configured to the number of cores of your server for optimal multi-node performance.                                                                                                     |
 | `LOGFLARE_ALERTS_ENABLED`                      | Boolean, defaults to `true`                                             | Flag for enabling and disabling query alerts.                                                                                                                                                                                                                        |
 | `LOGFLARE_MIN_CLUSTER_SIZE`                    | Integer, defaults to `1`                                                | Sets the target cluster size, and emits a warning log periodically if the cluster is below the set number of nodes..                                                                                                                                                 |
+| `LOGFLARE_GRPC_MAX_BODY_SIZE`                  | Integer in bytes, defaults to `12000000`                                | Maximum request body size accepted by the OTLP gRPC server. Larger requests are rejected. Matches the 12 MB limit of the HTTP ingestion endpoints.                                                                                                                   |
 | `LOGFLARE_OTEL_ENDPOINT`                       | String, defaults to `nil`                                               | Sets the OpenTelemetry Endpoint to send traces to via gRPC. Port number can be included, such as `https://logflare.app:443`                                                                                                                                          |
 | `LOGFLARE_OTEL_SOURCE_UUID`                    | String, defaults to `nil`, optionally required for OpenTelemetry.       | Sets the appropriate header for ingesting OpenTelemetry events into a Logflare source.                                                                                                                                                                               |
 | `LOGFLARE_OTEL_ACCESS_TOKEN`                   | String, defaults to `nil`, optionally required for OpenTelemetry.       | Sets the appropriate authentication header for ingesting OpenTelemetry events into a Logflare source.                                                                                                                                                                |
@@ -77,6 +78,10 @@ Additional environment variable configurations for the OpenTelemetry libraries u
 
 When upgrading an existing installation, Oban structures are created in the configured schema. Existing jobs and Oban objects in `public` are not copied or removed automatically. Stop all Logflare nodes before manually migrating jobs that must be preserved.
 
+#### Upcoming release
+
+Oban is upgraded to 2.24, which requires PostgreSQL 14 or newer. Upgrade PostgreSQL before upgrading Logflare. The new migration brings the Oban tables in the configured schema to Oban schema version 14, which adds a `suspended` job state. Rolling the migration back restores the previous indexes, but the `suspended` value stays in the `oban_job_state` type, because PostgreSQL cannot remove an enum value.
+
 #### Health Checks
 
 Logflare has a health check endpoint `/health`, which is used to ensure that the system is functioning correctly with sufficient resources for normal functions.
@@ -86,6 +91,27 @@ Until an instance has passed every check once, `/health` includes the database c
 Use `/ready` for readiness probes. It always performs every check, database included, and returns `503` as soon as graceful shutdown begins so load balancers can stop routing new traffic to the instance.
 
 Environment variables that influence the logic are prefixed with `LOGFLARE_HEALTH_*`. Refer to above table for customizing the values.
+
+#### Graceful shutdown
+
+On SIGTERM or SIGQUIT, Logflare immediately fails readiness and asks OTP to stop. A supervised drainer shuts down before the endpoints and ingestion workers. It asks spool producers to stop fetching without waiting for outstanding queue nacks, then continues serving during the withdrawal window so load balancers can remove the instance. It then closes application admission (including requests on existing HTTP/2 connections, RPCs, and websocket ingestion batches), attempts to suspend TCP listeners within a bounded phase, waits for admitted work, seals ingestion writes, and, if configured, waits for ingestion queues and flushes the spool. A stalled listener cannot use the time set aside for the write barrier and spool flush. Requests that haven't acquired a write lease when writes are sealed receive a retryable error; a multi-source batch uses one lease for all its source groups. If an in-progress handoff does not finish in time, Logflare records a timeout and skips the queue drain. When configured, Logflare still attempts a bounded best-effort spool sync for already enqueued work and uses the cleanup budget to release outstanding spool receipts for redelivery. The sync does not cover handoffs that arrive after it completes. Liveness remains independent of readiness while the endpoints are still running.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LOGFLARE_SHUTDOWN_WITHDRAWAL_TIMEOUT_MS` | `15000` | Requested traffic withdrawal window. Logflare shortens it if needed to leave time for listener suspension, admitted work, and any configured final drain. |
+| `LOGFLARE_SHUTDOWN_REQUEST_TIMEOUT_MS` | `30000` | Maximum wait for admitted requests/RPC callbacks after closing admission. When the final drain is enabled, up to half of the overall budget is reserved for spool sync and cleanup; this can shorten the withdrawal and request waits. |
+| `LOGFLARE_SHUTDOWN_DRAIN_TIMEOUT_MS` | Unset | Enables final queue/spool draining and caps its queue-wait phase. |
+| `LOGFLARE_SHUTDOWN_TIMEOUT_MS` | Larger of withdrawal and configured drain timeout, plus `20000` | Maximum shutdown time for the drainer, shared by withdrawal, request draining, spool synchronization, and cleanup. Zero closes admission immediately and skips drain waits. |
+
+After admission closes, new application requests receive HTTP 503 or gRPC UNAVAILABLE; websocket ingestion batches receive a retryable source-unavailable error. Already admitted HTTP requests remain tracked until Bandit completes their responses, avoiding interruption of active HTTP/2 streams at VM shutdown. RPC callbacks are tracked during the request wait. After the ingestion drainer, Cowboy starts graceful shutdown on all gRPC connections concurrently. HTTP/2 connections have up to 5 seconds to finish, within one shared 6-second wire-drain budget independent of the request wait. Ranch drops remaining connections during server teardown. Repeated termination signals do not restart the sequence or extend its deadline.
+
+Set Kubernetes `terminationGracePeriodSeconds` above the drainer timeout **plus** headroom for the rest of OTP shutdown and any pre-stop hook. For example, a 60-second drain setting defaults to an 80-second drainer budget; a 120-second Kubernetes grace period leaves 40 seconds for server teardown and any pre-stop hook. The 60-second queue wait is a cap, not a reservation: with a spool buffer, a 15-second withdrawal and 30-second request wait can leave only about 15 seconds to wait for queues. If the drainer exceeds its budget, OTP kills it and continues shutting down. A timeout can interrupt unfinished work: this is not a durability guarantee under forced termination.
+
+An empty ingestion queue is not proof of direct backend delivery. A backend may already have claimed a batch that is still being inserted or retried. The drainer does not verify completion of those direct deliveries; backend pipelines continue their own OTP shutdown.
+
+Shutdown reports failed spool partition commits separately from sync timeouts. In WAL mode, a successful shutdown sync confirms only the local WAL commit, not upload or queue publication. Undelivered WAL files are recoverable only if the WAL volume survives termination; a Kubernetes `emptyDir` does not survive pod deletion.
+
+These controls improve termination safety; they do not make Argo blue/green ALB target replacement atomic.
 
 #### Metadata
 
@@ -385,7 +411,7 @@ Using docker compose is the **recommended method** for self-hosting.
 ```yaml
 services:
   db:
-    image: postgres:13.4-alpine
+    image: postgres:15-alpine
     environment:
       POSTGRES_PASSWORD: postgres
       POSTGRES_USER: postgres
@@ -502,7 +528,7 @@ To deploy OpenTelemetry to Cloudflare + GCP successfully, the following need to 
 
 1. Expose instance group named port 50051 (or whatever it is set on the server.)
 2. Set load balancer to send `otel.logflare.app:443` to the above named port on the designated backend. Backend must be set to HTTP/2 protocol.
-3. Between instances and load balancer, connections need to be TLS encrypted. Can be self-signed. Generate self-signed certs with `make ssl.prod` and `make ssl.staging`. No CA cert needs to be used when self-signing, can use public certs.
+3. Between instances and load balancer, connections need to be TLS encrypted. Can be self-signed, e.g. `openssl req -x509 -newkey rsa:2048 -keyout cert.key -out cert.pem -days 3650 -nodes -subj "/CN=<your-domain>"`. No CA cert needs to be used when self-signing, can use public certs.
 4. Between CF and GCP, connections should have Full SSL (optionally strict). Generate an origin cert on CF and use it on the load balancer. SSL is terminated at the load balancer.
 5. Connecting client should not need an SSL cert to connect (unless you want to encrypt the traffic between client and instance)
 

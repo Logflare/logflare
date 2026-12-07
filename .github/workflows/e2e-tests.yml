@@ -2,6 +2,8 @@ name: E2E Tests (with Playwright)
 
 on:
   workflow_dispatch:
+  push:
+    branches: ["hotfix/**"]
   schedule:
     - cron: "0 0 * * SUN"
   pull_request:

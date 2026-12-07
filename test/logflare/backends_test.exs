@@ -142,10 +142,57 @@ defmodule Logflare.BackendsTest do
       }
 
       assert {:ok, backend} = Backends.create_backend(user, attrs)
-      assert Backends.ConsolidatedSup.pipeline_running?(backend)
+      {_, pid} = List.keyfind(Backends.ConsolidatedSup.list_pipelines(), backend.id, 0)
+      ref = Process.monitor(pid)
 
       assert {:ok, _} = Backends.delete_backend(backend)
-      refute Backends.ConsolidatedSup.pipeline_running?(backend.id)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
+    end
+
+    test "delete_user_backends/1 deletes the user's backends and stops their pipelines", %{
+      user: user
+    } do
+      attrs = %{
+        type: :clickhouse,
+        name: "Test ClickHouse",
+        config: %{
+          url: "http://localhost",
+          port: 8123,
+          database: "test_db",
+          username: "user",
+          password: "pass"
+        }
+      }
+
+      assert {:ok, backend} = Backends.create_backend(user, attrs)
+      source = insert(:source, user: user)
+      linked = insert(:backend, user: user, sources: [source])
+      other = insert(:backend, user: insert(:user))
+
+      {_, pid} = List.keyfind(Backends.ConsolidatedSup.list_pipelines(), backend.id, 0)
+      ref = Process.monitor(pid)
+
+      assert {2, _deleted} = Backends.delete_user_backends(user)
+
+      refute Repo.reload(backend)
+      refute Repo.reload(linked)
+      assert Repo.reload(source)
+      assert Repo.reload(other)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
+    end
+
+    test "delete_user_backends/1 runs every backend's hooks when one raises", %{user: user} do
+      [first, second] = insert_pair(:backend, user: user)
+      test_pid = self()
+
+      stub(Adaptor, :on_backend_deleted, fn
+        %{id: id} when id == first.id -> raise "boom"
+        %{id: id} -> send(test_pid, {:deleted, id})
+      end)
+
+      assert {2, _} = Backends.delete_user_backends(user)
+      second_id = second.id
+      assert_receive {:deleted, ^second_id}
     end
 
     test "update_backend/2 keeps consolidated pipeline running", %{user: user} do
@@ -328,6 +375,23 @@ defmodule Logflare.BackendsTest do
       Backends.ConsolidatedSup.stop_pipeline(backend)
     end
 
+    for {scenario, config_changes} <- [
+          {"unchanged config", %{}},
+          {"a changed database", %{database: "other_db"}}
+        ] do
+      test "replace_pipelines_with_latest/1 for a backend saved with #{scenario}", %{user: user} do
+        assert {:ok, backend} = Backends.create_backend(user, clickhouse_backend_attrs())
+        on_exit(fn -> Backends.ConsolidatedSup.stop_pipeline(backend) end)
+        pipeline_sup = Backends.via_backend(backend, ClickHousePipeline)
+        pipelines = DynamicPipeline.list_pipelines(pipeline_sup)
+        save_backend_config!(backend, unquote(Macro.escape(config_changes)))
+
+        assert :ok = Backends.replace_pipelines_with_latest(backend.id)
+
+        assert ^pipelines = DynamicPipeline.list_pipelines(pipeline_sup)
+      end
+    end
+
     test "replace_pipelines_with_latest/1 is a no-op for a deleted backend" do
       assert :ok = Backends.replace_pipelines_with_latest(-1)
     end
@@ -383,7 +447,7 @@ defmodule Logflare.BackendsTest do
                    database: "logflare_test",
                    username: "logflare",
                    password: "logflare",
-                   pool_size: 5
+                   read_pool_size: 5
                  }
                })
 
@@ -394,15 +458,21 @@ defmodule Logflare.BackendsTest do
       Backends.ConsolidatedSup.stop_pipeline(updated)
     end
 
-    test "update_backend/2 leaves read pools running when config is unchanged", %{
-      backend: backend
-    } do
-      assert {:ok, updated} = Backends.update_backend(backend, %{name: "Updated Name"})
+    for {scenario, attrs} <- [
+          {"a new name", %{name: "Updated Name"}},
+          {"new batch limits", %{config: %{batch_size: 1_000, batch_timeout: 1_500}}}
+        ] do
+      test "update_backend/2 with #{scenario}", %{backend: backend} do
+        pool_pid = ConnectionManager.get_pool_pid(backend)
 
-      Process.sleep(200)
-      assert ConnectionManager.pool_active?(backend)
+        assert {:ok, updated} = Backends.update_backend(backend, unquote(Macro.escape(attrs)))
 
-      Backends.ConsolidatedSup.stop_pipeline(updated)
+        Process.sleep(200)
+        assert ^pool_pid = ConnectionManager.get_pool_pid(backend)
+        assert Process.alive?(pool_pid)
+
+        Backends.ConsolidatedSup.stop_pipeline(updated)
+      end
     end
 
     test "delete_backend/1 terminates read connection managers", %{
@@ -428,6 +498,19 @@ defmodule Logflare.BackendsTest do
 
     test "returns nil for nil input" do
       assert Backends.typecast_config_string_map_to_atom_map(nil) == nil
+    end
+  end
+
+  describe "read_backend_from_primary/1" do
+    test "a saved backend" do
+      %Backend{id: backend_id} = insert(:backend, type: :webhook, config: %{url: "https://x.io"})
+
+      assert {:ok, %Backend{id: ^backend_id, config: %{url: "https://x.io"}}} =
+               Backends.read_backend_from_primary(backend_id)
+    end
+
+    test "a missing backend" do
+      assert {:ok, nil} = Backends.read_backend_from_primary(-1)
     end
   end
 
@@ -1984,6 +2067,35 @@ defmodule Logflare.BackendsTest do
       # for system default
       assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :dispatch],
                       %{count: ^log_count}, %{backend_type: :bigquery}}
+
+      # for direct dispatch, including the path used by backend-routing rules
+      assert {:ok, ^log_count} = Backends.ingest_logs(events, source, backend)
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :dispatch],
+                      %{count: ^log_count}, %{backend_type: :postgres}}
+    end
+
+    test "emits count telemetry for direct consolidated backend ingestion", %{source: source} do
+      user = Repo.get(User, source.user_id)
+
+      backend =
+        :backend
+        |> insert(user: user, type: :clickhouse)
+        |> Map.merge(%{consolidated_ingest?: true, config: %{max_event_age_hours: 0}})
+
+      queue_key = {:consolidated, backend.id}
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      TestUtils.attach_forwarder([:logflare, :backends, :ingest, :dispatch])
+
+      log_count = 3
+      events = for _n <- 1..log_count, do: build(:log_event, source: source)
+
+      assert {:ok, ^log_count} = Backends.ingest_logs(events, source, backend)
+      assert {:ok, queued_events} = IngestEventQueue.fetch_events(queue_key, log_count + 1)
+      assert Enum.sort(Enum.map(queued_events, & &1.id)) == Enum.sort(Enum.map(events, & &1.id))
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :dispatch],
+                      %{count: ^log_count}, %{backend_type: :clickhouse}}
     end
   end
 
@@ -3041,12 +3153,12 @@ defmodule Logflare.BackendsTest do
       :sys.get_state(partition_pid).pending_count
     end
 
-    test "in :both mode, does not dispatch to the spool producer when source.enable_spooling is false, even if allow_spooling is true",
+    test "in :both mode, does not dispatch to the spool producer when source.enable_spooling is false, for client ingestion",
          %{source: source} do
       Application.put_env(:logflare, :spool, mode: :both)
 
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
 
       assert pending_entry_count() == 0
     end
@@ -3075,7 +3187,7 @@ defmodule Logflare.BackendsTest do
       start_supervised!(SpoolDurableBufferSup)
 
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
 
       assert_receive :put_called, 1000
       assert pending_entry_count() == 0
@@ -3104,7 +3216,7 @@ defmodule Logflare.BackendsTest do
       start_supervised!(SpoolDurableBufferSup)
 
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
 
       assert_receive :put_called, 1000
     end
@@ -3117,7 +3229,7 @@ defmodule Logflare.BackendsTest do
       future_timestamp = now_us + 2 * 3_600 * 1_000_000
       params = [%{"message" => "too future", "timestamp" => future_timestamp}]
 
-      assert {:ok, 0} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 0} = Backends.ingest_client_logs(params, source)
 
       assert pending_entry_count() == 0
     end
@@ -3135,7 +3247,7 @@ defmodule Logflare.BackendsTest do
 
       source = %{source | enable_spooling: true}
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
 
       assert pending_entry_count() == 0
     end
@@ -3153,7 +3265,7 @@ defmodule Logflare.BackendsTest do
 
       source = %{source | enable_spooling: true}
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
 
       assert pending_entry_count() == 0
     end
@@ -3171,7 +3283,7 @@ defmodule Logflare.BackendsTest do
 
       source = %{source | enable_spooling: true}
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
 
       assert pending_entry_count() == 0
     end
@@ -3203,7 +3315,7 @@ defmodule Logflare.BackendsTest do
 
       source = %{source | enable_spooling: true}
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
 
       assert_receive :put_called, 1000
     end
@@ -3238,7 +3350,7 @@ defmodule Logflare.BackendsTest do
       on_exit(fn -> Health.report_recovery!(:upload) end)
 
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
 
       assert_receive :put_called, 1000
     end
@@ -3256,7 +3368,7 @@ defmodule Logflare.BackendsTest do
       source = %{source | enable_spooling: true}
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
 
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
     end
 
     test "in :producer mode, fails the request when no spool partition is registered, instead of falling back to a dispatch path with no backend adaptors to receive it",
@@ -3268,7 +3380,7 @@ defmodule Logflare.BackendsTest do
       source = %{source | enable_spooling: true}
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
 
-      assert {:error, :spool_unavailable} = Backends.ingest_logs(params, source, nil, true)
+      assert {:error, :spool_unavailable} = Backends.ingest_client_logs(params, source)
     end
 
     test "in :both mode, falls back to normal dispatch and logs an error when the spool commit itself fails (e.g. GCS unavailable)",
@@ -3301,7 +3413,7 @@ defmodule Logflare.BackendsTest do
 
       log =
         capture_log(fn ->
-          assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+          assert {:ok, 1} = Backends.ingest_client_logs(params, source)
         end)
 
       assert log =~ "spool dispatch failed"
@@ -3332,24 +3444,24 @@ defmodule Logflare.BackendsTest do
 
       log =
         capture_log(fn ->
-          assert {:error, :spool_unavailable} = Backends.ingest_logs(params, source, nil, true)
+          assert {:error, :spool_unavailable} = Backends.ingest_client_logs(params, source)
         end)
 
       assert log =~ "spool dispatch failed"
     end
 
-    test "does not dispatch to the spool producer when the global mode is off, even if source.enable_spooling and allow_spooling are true",
+    test "does not dispatch to the spool producer for client ingestion when the global mode is off, even if source.enable_spooling is true",
          %{source: source} do
       Application.put_env(:logflare, :spool, mode: :disable)
 
       source = %{source | enable_spooling: true}
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
 
       assert pending_entry_count() == 0
     end
 
-    test "in :both mode, dispatches to the spool producer only when the global mode, source.enable_spooling, and allow_spooling are all true",
+    test "in :both mode, dispatches to the spool producer only when the global mode, source.enable_spooling, permit client spooling",
          %{source: source} do
       # :mem buffer, restarted with its own observable stub — proving the
       # segment reached storage doesn't depend on WAL rotation timing, and
@@ -3376,7 +3488,7 @@ defmodule Logflare.BackendsTest do
 
       source = %{source | enable_spooling: true}
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
 
       # Proves the segment actually reached the spool buffer and got
       # committed to storage before ingest_logs/4 returned (:mem mode
@@ -3396,10 +3508,10 @@ defmodule Logflare.BackendsTest do
       # ingest_logs/4 blocks on DurableBuffer.append/3, which only replies
       # once the segment has been written and fsynced to the local WAL — so
       # this succeeding at all proves that happened.
-      assert {:ok, 1} = Backends.ingest_logs(params, source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
     end
 
-    test "does not dispatch to the spool producer when allow_spooling is omitted, even if the global mode and source.enable_spooling are true",
+    test "does not dispatch to the spool producer on internal routing, even if the global mode and source.enable_spooling are true",
          %{source: source} do
       Application.put_env(:logflare, :spool, mode: :producer)
 
@@ -3410,7 +3522,7 @@ defmodule Logflare.BackendsTest do
       assert pending_entry_count() == 0
     end
 
-    test "in :both mode, does not dispatch to the spool producer when the event already has a via_rule_id, even if allow_spooling is true",
+    test "in :both mode, does not dispatch to the spool producer when the event already has a via_rule_id, for client ingestion",
          %{source: source} do
       Application.put_env(:logflare, :spool, mode: :both)
 
@@ -3418,7 +3530,7 @@ defmodule Logflare.BackendsTest do
       le = build(:log_event, source: source)
       le = %{le | via_rule_id: 123}
 
-      assert {:ok, 1} = Backends.ingest_logs([le], source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs([le], source)
 
       assert pending_entry_count() == 0
     end
@@ -3448,7 +3560,7 @@ defmodule Logflare.BackendsTest do
       le = build(:log_event, source: source)
       le = %{le | via_rule_id: 123}
 
-      assert {:ok, 1} = Backends.ingest_logs([le], source, nil, true)
+      assert {:ok, 1} = Backends.ingest_client_logs([le], source)
 
       assert_receive :put_called, 1000
     end
@@ -3540,5 +3652,100 @@ defmodule Logflare.BackendsTest do
         password: "pass"
       }
     }
+  end
+
+  describe "add_alert_query/3 and remove_alert_query/3" do
+    setup do
+      user = insert(:user)
+      [user: user, backend: insert(:backend, user: user, type: :incidentio)]
+    end
+
+    test "change one dependent alert and keep the others", %{user: user, backend: backend} do
+      kept = insert(:alert, user: user, backends: [backend])
+      alert = insert(:alert, user: user)
+
+      assert :ok = Backends.add_alert_query(backend, alert)
+      assert :ok = Backends.add_alert_query(backend, alert)
+      assert dependent_alert_ids(backend) == Enum.sort([kept.id, alert.id])
+
+      assert :ok = Backends.remove_alert_query(backend, alert)
+      assert dependent_alert_ids(backend) == [kept.id]
+    end
+
+    test "return an error when the backend no longer exists", %{user: user, backend: backend} do
+      alert = insert(:alert, user: user)
+      Repo.delete!(backend)
+
+      for result <- [
+            Backends.add_alert_query(backend, alert),
+            Backends.remove_alert_query(backend, alert)
+          ] do
+        assert {:error, %Ecto.Changeset{errors: [base: {"Backend no longer exists", []}]}} =
+                 result
+      end
+    end
+
+    test "add returns an error when the alert no longer exists", %{user: user, backend: backend} do
+      alert = insert(:alert, user: user)
+      Repo.delete!(alert)
+
+      assert {:error, %Ecto.Changeset{errors: [base: {"Alert no longer exists", []}]}} =
+               Backends.add_alert_query(backend, alert)
+
+      assert dependent_alert_ids(backend) == []
+    end
+
+    test "remove returns an error for an alert that is not a dependent", %{
+      user: user,
+      backend: backend
+    } do
+      kept = insert(:alert, user: user, backends: [backend])
+      managed = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      assert {:error, %Ecto.Changeset{errors: [base: {"Alert not found on this backend", []}]}} =
+               Backends.remove_alert_query(backend, managed, guard_managed: true)
+
+      assert dependent_alert_ids(backend) == [kept.id]
+    end
+
+    test "guard_managed checks the locked alert; without it the change works", %{
+      user: user,
+      backend: backend
+    } do
+      alert = insert(:alert, user: user, backends: [backend])
+      other = insert(:alert, user: user)
+
+      for managed <- [alert, other] do
+        Repo.update!(
+          Ecto.Changeset.change(managed,
+            managed_by: "logflare-iac",
+            managed_by_url: "https://github.com/acme/infra"
+          )
+        )
+      end
+
+      lock = %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"}
+
+      assert {:error, {:managed, ^lock}} =
+               Backends.remove_alert_query(backend, alert, guard_managed: true)
+
+      assert {:error, {:managed, ^lock}} =
+               Backends.add_alert_query(backend, other, guard_managed: true)
+
+      assert dependent_alert_ids(backend) == [alert.id]
+
+      assert :ok = Backends.add_alert_query(backend, other)
+      assert :ok = Backends.remove_alert_query(backend, alert)
+      assert dependent_alert_ids(backend) == [other.id]
+    end
+  end
+
+  defp dependent_alert_ids(backend) do
+    backend.id
+    |> Backends.get_backend()
+    |> Backends.preload_alerts()
+    |> Map.get(:alert_queries)
+    |> Enum.map(& &1.id)
+    |> Enum.sort()
   end
 end
