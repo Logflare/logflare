@@ -175,6 +175,7 @@ defmodule Logflare.Mapper.OtelDefaults do
           "$.resource.name",
           "$.metadata.context.application",
           "$.metadata.context.service",
+          "$.metadata.service_name",
           "$.SYSLOG_IDENTIFIER",
           "$._SYSTEMD_UNIT"
         ]
@@ -287,6 +288,7 @@ defmodule Logflare.Mapper.OtelDefaults do
           "$.resource.name",
           "$.metadata.context.application",
           "$.metadata.context.service",
+          "$.metadata.service_name",
           "$.SYSLOG_IDENTIFIER",
           "$._SYSTEMD_UNIT"
         ]
@@ -503,6 +505,7 @@ defmodule Logflare.Mapper.OtelDefaults do
           "$.resource.name",
           "$.metadata.context.application",
           "$.metadata.context.service",
+          "$.metadata.service_name",
           "$.SYSLOG_IDENTIFIER",
           "$._SYSTEMD_UNIT"
         ]
@@ -618,6 +621,7 @@ defmodule Logflare.Mapper.OtelDefaults do
        [
          "$.metadata.cluster",
          "$.metadata.context.cluster",
+         "$.metadata.kubernetes_cluster_name",
          "$.cluster",
          "$.resource.cluster"
        ]},
@@ -626,7 +630,8 @@ defmodule Logflare.Mapper.OtelDefaults do
          "$.metadata.environment",
          "$.metadata.context.environment",
          "$.environment",
-         "$.resource.environment"
+         "$.resource.environment",
+         "$.metadata.env"
        ]},
       {"host", ["$.metadata.host", "$.metadata.context.host", "$.host", "$.resource.host"]},
       {"instance_id", ["$.metadata.instance_id"]},
@@ -658,7 +663,13 @@ defmodule Logflare.Mapper.OtelDefaults do
          "$.resource.region",
          "$.resource._project_region"
        ]},
-      {"service_name", ["$.resource.service.name", "$.resource._service_name", "$.service_name"]},
+      {"service_name",
+       [
+         "$.resource.service.name",
+         "$.resource._service_name",
+         "$.service_name",
+         "$.metadata.service_name"
+       ]},
       {"vector_file", ["$.metadata.vector_file"]},
       {"vector_host", ["$.metadata.vector_host"]}
     ]

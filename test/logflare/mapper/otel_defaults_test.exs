@@ -567,6 +567,87 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
       end
     end
 
+    test "resolves service_name nested under metadata", %{
+      log: log,
+      metric: metric,
+      trace: trace
+    } do
+      payload = %{"metadata" => %{"service_name" => "auth"}}
+
+      for compiled <- [log, metric, trace] do
+        result = Mapper.map(payload, compiled)
+
+        assert result["service_name"] == "auth"
+        assert result["resource_attributes"]["service_name"] == "auth"
+      end
+    end
+
+    test "prefers a top-level service_name over metadata.service_name", %{
+      log: log,
+      metric: metric,
+      trace: trace
+    } do
+      payload = %{"service_name" => "top-level", "metadata" => %{"service_name" => "nested"}}
+
+      for compiled <- [log, metric, trace] do
+        result = Mapper.map(payload, compiled)
+
+        assert result["service_name"] == "top-level"
+        assert result["resource_attributes"]["service_name"] == "top-level"
+      end
+    end
+
+    test "cluster and environment resolve from Kubernetes metadata keys", %{
+      log: log,
+      metric: metric,
+      trace: trace
+    } do
+      payload = %{
+        "metadata" => %{"kubernetes_cluster_name" => "auth-amer-use1", "env" => "staging"}
+      }
+
+      for compiled <- [log, metric, trace] do
+        res_attrs = Mapper.map(payload, compiled)["resource_attributes"]
+
+        assert res_attrs["cluster"] == "auth-amer-use1"
+        assert res_attrs["environment"] == "staging"
+      end
+    end
+
+    test "kubernetes_cluster_name sits between metadata cluster keys and top-level keys", %{
+      log: log,
+      metric: metric,
+      trace: trace
+    } do
+      k8s = %{
+        "cluster" => "clus-top",
+        "metadata" => %{"kubernetes_cluster_name" => "auth-amer-use1"},
+        "resource" => %{"cluster" => "clus-res"}
+      }
+
+      context = put_in(k8s, ["metadata", "context"], %{"cluster" => "clus-ctx"})
+
+      for compiled <- [log, metric, trace] do
+        assert Mapper.map(k8s, compiled)["resource_attributes"]["cluster"] == "auth-amer-use1"
+        assert Mapper.map(context, compiled)["resource_attributes"]["cluster"] == "clus-ctx"
+      end
+    end
+
+    test "environment prefers existing keys over metadata.env", %{
+      log: log,
+      metric: metric,
+      trace: trace
+    } do
+      payload = %{
+        "metadata" => %{"env" => "staging"},
+        "resource" => %{"environment" => "prod"}
+      }
+
+      for compiled <- [log, metric, trace] do
+        assert Mapper.map(payload, compiled)["resource_attributes"]["environment"] == "prod"
+      end
+    end
+
     test "environment resolves from a resource-scoped key", %{
       log: log,
       metric: metric,
@@ -697,6 +778,26 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
 
         assert Mapper.map(%{"_SYSTEMD_UNIT" => "pgbouncer.service"}, compiled)["service_name"] ==
                  "pgbouncer.service"
+      end
+    end
+
+    test "metadata.service_name wins over journald identifiers but not metadata.context", %{
+      log: log,
+      metric: metric,
+      trace: trace
+    } do
+      journald = %{
+        "SYSLOG_IDENTIFIER" => "postgres",
+        "_SYSTEMD_UNIT" => "pgbouncer.service",
+        "metadata" => %{"service_name" => "auth"}
+      }
+
+      context =
+        put_in(journald, ["metadata", "context"], %{"service" => "ctx-service"})
+
+      for compiled <- [log, metric, trace] do
+        assert Mapper.map(journald, compiled)["service_name"] == "auth"
+        assert Mapper.map(context, compiled)["service_name"] == "ctx-service"
       end
     end
   end
