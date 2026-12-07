@@ -48,6 +48,63 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
     assert Rules.get_rule(rule.id)
   end
 
+  describe "team member access" do
+    setup %{conn: conn} do
+      team = insert(:team)
+      team_source = insert(:source, user: team.user, name: "team-source")
+      member = insert(:team_user, team: team)
+
+      invited_team = insert(:team)
+      insert(:team_user, team: invited_team, email: team.user.email)
+      invited_source = insert(:source, user: invited_team.user)
+
+      conn = login_user(conn, team.user, member)
+
+      [
+        conn: conn,
+        team: team,
+        member: member,
+        team_source: team_source,
+        invited_source: invited_source
+      ]
+    end
+
+    test "can open a team source's rules page", %{
+      conn: conn,
+      team: team,
+      team_source: team_source
+    } do
+      {:ok, _view, html} = live(conn, ~p"/sources/#{team_source.id}/rules?t=#{team.id}")
+
+      assert html =~ "team-source"
+    end
+
+    test "lists the source's own team as sinks for a source from another team the member belongs to",
+         %{conn: conn, team: team, member: member, team_source: team_source} do
+      member_team = insert(:team)
+      insert(:team_user, team: member_team, email: member.email)
+      member_team_source = insert(:source, user: member_team.user)
+      member_team_sink = insert(:source, user: member_team.user)
+
+      {:ok, view, _html} = live(conn, ~p"/sources/#{member_team_source.id}/rules?t=#{team.id}")
+
+      assert has_element?(view, "option[value='#{member_team_sink.token}']")
+      refute has_element?(view, "option[value='#{team_source.token}']")
+    end
+
+    test "cannot mount the rules page for a source only the team owner can access", %{
+      conn: conn,
+      team: team,
+      team_source: team_source,
+      invited_source: invited_source
+    } do
+      conn = get(conn, ~p"/sources/#{team_source.id}/rules?t=#{team.id}")
+      conn = %{conn | request_path: ~p"/sources/#{invited_source.id}/rules"}
+
+      assert {%{status: 404}, _call} = catch_exit(live(conn))
+    end
+  end
+
   describe "Authenticated User" do
     setup %{conn: conn} do
       user = insert(:user)
@@ -109,7 +166,8 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
 
     test "displays errors when creating rules with invalid data", %{
       conn: conn,
-      source: source
+      source: source,
+      sink_source: sink_source
     } do
       {:ok, view, _html} = live(conn, ~p"/sources/#{source}/rules")
 
@@ -120,7 +178,8 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
       assert view
              |> form("form", %{
                "rule" => %{
-                 "lql_string" => ""
+                 "lql_string" => "",
+                 "sink" => sink_source.token
                }
              })
              |> render_submit()
@@ -130,6 +189,51 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
       assert view
              |> element("li.list-group-item")
              |> render() =~ "<li class=\"list-group-item\"><div>No rules yet...</div></li>"
+    end
+
+    test "refuses a sink in another account", %{conn: conn, source: source} do
+      foreign = insert(:source, user: insert(:user))
+
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source}/rules")
+
+      assert render_hook(view, "fsubmit", %{
+               "rule" => %{"lql_string" => "level:error", "sink" => to_string(foreign.token)}
+             }) =~ "Choose another source of this account as the sink."
+
+      assert Rules.list_rules(source) == []
+    end
+
+    test "refuses the source itself and an invalid sink", %{conn: conn, source: source} do
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source}/rules")
+
+      for sink <- [to_string(source.token), "not-a-uuid", ""] do
+        assert render_hook(view, "fsubmit", %{
+                 "rule" => %{"lql_string" => "level:error", "sink" => sink}
+               }) =~ "Choose another source of this account as the sink."
+      end
+
+      assert Rules.list_rules(source) == []
+    end
+
+    test "refuses a backend_id", %{
+      conn: conn,
+      user: user,
+      source: source,
+      sink_source: sink_source
+    } do
+      backend = insert(:backend, user: user)
+
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source}/rules")
+
+      assert render_hook(view, "fsubmit", %{
+               "rule" => %{
+                 "lql_string" => "level:error",
+                 "sink" => to_string(sink_source.token),
+                 "backend_id" => to_string(backend.id)
+               }
+             }) =~ "A source rule cannot route to a backend."
+
+      assert Rules.list_rules(source) == []
     end
 
     test "can delete multiple rules", %{conn: conn, source: source, sink_source: sink_source} do
@@ -155,6 +259,57 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
 
       refute Rules.get_rule(rule1.id)
       refute Rules.get_rule(rule2.id)
+    end
+  end
+
+  describe "managed by IaC" do
+    test "shows the notice, hides the form and refuses rule changes", %{conn: conn} do
+      user = insert(:user)
+      source = insert(:source, user: user, managed_by: "logflare-iac")
+      sink = insert(:source, user: user)
+      rule = insert(:rule, source: source, sink: sink.token, lql_string: "testing")
+
+      {:ok, view, html} = conn |> login_user(user) |> live(~p"/sources/#{source.id}/rules")
+
+      assert html =~ "Managed by logflare-iac. Change it in code, not here."
+      refute has_element?(view, "form[phx-submit='fsubmit']")
+      refute has_element?(view, "a[phx-click='delete_rule']")
+
+      assert render_hook(view, "delete_rule", %{"rule_id" => to_string(rule.id)}) =~
+               "Managed by logflare-iac"
+
+      assert render_hook(view, "fsubmit", %{
+               "rule" => %{"lql_string" => "testing", "sink" => to_string(sink.token)}
+             }) =~ "Managed by logflare-iac"
+
+      assert Rules.get_rule(rule.id)
+      assert [_rule] = Rules.list_rules(source)
+    end
+
+    test "a source_id in the params cannot put the rule on another source", %{conn: conn} do
+      user = insert(:user)
+      source = insert(:source, user: user)
+      managed = insert(:source, user: user, managed_by: "logflare-iac")
+      sink = insert(:source, user: user)
+
+      insert(:source_schema,
+        source: source,
+        bigquery_schema: TestUtils.build_bq_schema(%{"level" => "string"})
+      )
+
+      {:ok, view, _html} = conn |> login_user(user) |> live(~p"/sources/#{source.id}/rules")
+
+      render_hook(view, "fsubmit", %{
+        "rule" => %{
+          "lql_string" => "level:error",
+          "sink" => to_string(sink.token),
+          "source_id" => to_string(managed.id)
+        }
+      })
+
+      assert [%{source_id: source_id}] = Rules.list_rules(source)
+      assert source_id == source.id
+      assert Rules.list_rules(managed) == []
     end
   end
 end

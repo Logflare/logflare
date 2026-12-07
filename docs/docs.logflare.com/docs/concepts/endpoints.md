@@ -193,6 +193,12 @@ ClickHouse scheduling classes do not partition successful result caches. Operato
 
 Queries that do not reference another endpoint or alert skip loading those full query catalogs. Queries with table references use a compact name index cached for up to two minutes; its initial fill can still require a database read. Matching named queries retain the existing expansion behavior, including precedence over same-named sources.
 
+If Logflare cannot recover from a result cache being replaced during a query,
+the endpoint query API returns HTTP `503 Service Unavailable` with
+`"code": "CACHE_REPLACED"` and `Retry-After: 5`. Wait five seconds before retrying.
+This applies to all cached endpoint queries, not just ClickHouse quarantine
+requests, and replaces the previous generic HTTP 200 error for this condition.
+
 ### Proactive Requerying
 
 Logflare endpoints can be proactively requeried to ensure that the cache does not become stale throughout the cache lifetime.
@@ -216,6 +222,8 @@ static_key=static_value,param_key=@param_name,header_only_key
 1. **Query parameters** - `@param_name` references take values from URL parameters
 2. **Request headers** - `LF-ENDPOINT-LABELS: key=value,key2=value2`
 3. **Static values** - Fixed values in the configuration
+
+For each `key=value` pair, the first `=` separates the key from the value. Additional `=` characters are part of the value. Commas still separate pairs.
 
 ### Example
 
@@ -283,6 +291,10 @@ select my_field, counts from `my-endpoint`
 The underlying base endpoint reference will get expanded at runtime to a subquery. Any endpoint parameters referenced using `@` will be extended to the parent endpoint as well.
 
 In this case, the `@value` parameter will be required by the final endpoint as well.
+
+## Managed by Infrastructure as Code
+
+An infrastructure as code (IaC) tool can manage an endpoint. The web UI then locks the endpoint. See [Managed Resources](./managed-resources.md).
 
 ## Security
 

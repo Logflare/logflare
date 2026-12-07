@@ -43,14 +43,14 @@ defmodule LogflareWeb.Api.QueryController do
         description: "Deprecated ClickHouse SQL parameter. Prefer sql with backend_id.",
         type: :string,
         required: false,
-        example: "select now() as 'test'"
+        example: "select now() as test"
       ],
       pg_sql: [
         in: :query,
         description: "Deprecated PostgreSQL SQL parameter. Prefer sql with backend_id.",
         type: :string,
         required: false,
-        example: "select current_date() as 'test'"
+        example: "select current_date as test"
       ],
       backend_id: [
         in: :query,
@@ -103,14 +103,14 @@ defmodule LogflareWeb.Api.QueryController do
         description: "Deprecated ClickHouse SQL parameter. Prefer sql with backend_id.",
         type: :string,
         required: false,
-        example: "select now() as 'test'"
+        example: "select now() as test"
       ],
       pg_sql: [
         in: :query,
         description: "Deprecated PostgreSQL SQL parameter. Prefer sql with backend_id.",
         type: :string,
         required: false,
-        example: "select current_date() as 'test'"
+        example: "select current_date as test"
       ],
       backend_id: [
         in: :query,

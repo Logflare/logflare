@@ -1,6 +1,10 @@
 defmodule LogflareWeb.Api.EndpointControllerTest do
   use LogflareWeb.ConnCase
   alias Logflare.Endpoints
+  alias LogflareWeb.OpenApiSchemas.EndpointApiParams
+  alias LogflareWeb.OpenApiSchemas.EndpointApiSchema
+  alias LogflareWeb.OpenApiSchemas.ManagedBy
+  alias LogflareWeb.OpenApiSchemas.ManagedByUrl
 
   setup do
     insert(:plan)
@@ -402,6 +406,163 @@ defmodule LogflareWeb.Api.EndpointControllerTest do
       |> add_access_token(invalid_user, ~w(private))
       |> delete(~p"/api/endpoints/#{endpoint.token}", %{name: TestUtils.random_string()})
       |> json_response(404)
+    end
+  end
+
+  describe "managed_by" do
+    test "is documented on the params and response schemas" do
+      for schema <- [EndpointApiParams, EndpointApiSchema] do
+        assert schema.schema().properties.managed_by == ManagedBy
+        assert schema.schema().properties.managed_by_url == ManagedByUrl
+      end
+    end
+
+    test "create sets it and read returns it", %{conn: conn, user: user} do
+      response =
+        conn
+        |> add_access_token(user, ~w(private))
+        |> post(~p"/api/endpoints", %{
+          name: TestUtils.random_string(),
+          query: "select a from logs",
+          managed_by: "logflare-iac"
+        })
+        |> json_response(201)
+
+      assert response["managed_by"] == "logflare-iac"
+
+      assert %{"managed_by" => "logflare-iac"} =
+               conn
+               |> add_access_token(user, ~w(private))
+               |> get(~p"/api/endpoints/#{response["token"]}")
+               |> json_response(200)
+    end
+
+    test "update of a managed endpoint succeeds and null clears it", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user, managed_by: "logflare-iac")
+      name = TestUtils.random_string()
+
+      assert %{"name" => ^name, "managed_by" => "logflare-iac"} =
+               conn
+               |> add_access_token(user, ~w(private))
+               |> put(~p"/api/endpoints/#{endpoint.token}", %{name: name})
+               |> json_response(200)
+
+      assert %{"managed_by" => nil} =
+               conn
+               |> add_access_token(user, ~w(private))
+               |> put(~p"/api/endpoints/#{endpoint.token}", %{managed_by: nil})
+               |> json_response(200)
+
+      assert Endpoints.get_endpoint_query(endpoint.id).managed_by == nil
+    end
+
+    test "rejects an invalid value", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> add_access_token(user, ~w(private))
+               |> put(~p"/api/endpoints/#{endpoint.token}", %{
+                 managed_by: String.duplicate("a", 65)
+               })
+               |> json_response(422)
+    end
+
+    test "managed_by_url is set on create, read, updated and cleared with null", %{
+      conn: conn,
+      user: user
+    } do
+      response =
+        conn
+        |> add_access_token(user, ~w(private))
+        |> post(~p"/api/endpoints", %{
+          name: TestUtils.random_string(),
+          query: "select a from logs",
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        })
+        |> json_response(201)
+
+      assert response["managed_by_url"] == "https://github.com/acme/infra"
+
+      assert %{"managed_by_url" => "https://github.com/acme/infra"} =
+               conn
+               |> add_access_token(user, ~w(private))
+               |> get(~p"/api/endpoints/#{response["token"]}")
+               |> json_response(200)
+
+      assert %{"managed_by_url" => "https://github.com/acme/other"} =
+               conn
+               |> add_access_token(user, ~w(private))
+               |> put(~p"/api/endpoints/#{response["token"]}", %{
+                 managed_by_url: "https://github.com/acme/other"
+               })
+               |> json_response(200)
+
+      assert %{"managed_by" => "logflare-iac", "managed_by_url" => nil} =
+               conn
+               |> add_access_token(user, ~w(private))
+               |> put(~p"/api/endpoints/#{response["token"]}", %{managed_by_url: nil})
+               |> json_response(200)
+    end
+
+    test "an empty string returns 422 and keeps the stored values", %{conn: conn, user: user} do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      for field <- [:managed_by, :managed_by_url] do
+        assert %{"errors" => %{} = errors} =
+                 conn
+                 |> add_access_token(user, ~w(private))
+                 |> put(~p"/api/endpoints/#{endpoint.token}", %{field => ""})
+                 |> json_response(422)
+
+        assert Map.has_key?(errors, Atom.to_string(field))
+      end
+
+      assert %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"} =
+               Endpoints.get_endpoint_query(endpoint.id)
+    end
+
+    test "managed_by_url without managed_by returns 422", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> add_access_token(user, ~w(private))
+               |> put(~p"/api/endpoints/#{endpoint.token}", %{
+                 managed_by_url: "https://github.com/acme/infra"
+               })
+               |> json_response(422)
+
+      assert Endpoints.get_endpoint_query(endpoint.id).managed_by_url == nil
+    end
+
+    test "rejects a managed_by_url that is not http or https", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+
+      assert %{"errors" => %{"managed_by_url" => [_ | _]}} =
+               conn
+               |> add_access_token(user, ~w(private))
+               |> put(~p"/api/endpoints/#{endpoint.token}", %{
+                 managed_by_url: "javascript:alert(1)"
+               })
+               |> json_response(422)
+    end
+
+    test "delete of a managed endpoint succeeds", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user, managed_by: "logflare-iac")
+
+      conn
+      |> add_access_token(user, ~w(private))
+      |> delete(~p"/api/endpoints/#{endpoint.token}")
+      |> text_response(204)
+
+      refute Endpoints.get_endpoint_query(endpoint.id)
     end
   end
 end

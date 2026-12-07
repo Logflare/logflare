@@ -967,7 +967,7 @@ defmodule Logflare.Sql do
     end
   end
 
-  defp has_wildcard_in_select({"Table", %{"table_name" => name}}, _acc)
+  defp has_wildcard_in_select({"Table", %{"table_name" => %{"value" => name}}}, _acc)
        when is_binary(name) do
     {:error, "restricted wildcard (*) in a result column"}
   end

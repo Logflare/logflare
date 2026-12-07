@@ -10,6 +10,7 @@ defmodule LogflareWeb.SourceController do
   alias Logflare.Logs.RejectedLogEvents
   alias Logflare.Logs.SearchUtils
   alias Logflare.Lql
+  alias Logflare.ManagedBy
   alias Logflare.Sources.Source
   alias Logflare.Sources.Source.BigQuery.SchemaBuilder
   alias Logflare.Sources.Source.SlackHookServer
@@ -19,8 +20,14 @@ defmodule LogflareWeb.SourceController do
   alias Logflare.SourceSchemas
   alias LogflareWeb.AuthController
   alias Logflare.Backends
+  alias LogflareWeb.ManagedByHelpers
 
   @lql_dialect :routing
+
+  plug :drop_managed_by_param when action in [:create, :update]
+
+  plug :refuse_managed_source
+       when action in [:update, :delete, :del_source_and_redirect, :delete_slack_hook]
 
   def new(conn, _params) do
     changeset =
@@ -443,6 +450,19 @@ defmodule LogflareWeb.SourceController do
   end
 
   def del_source_and_redirect(%{assigns: %{source: source}} = conn, _params) do
+    case ManagedBy.managed_dependents_of_source(source) do
+      {[], 0} ->
+        delete_source_and_redirect(conn, source)
+
+      {[_ | _], _total} = dependents ->
+        conn
+        |> put_flash(:error, ManagedByHelpers.dependents_notice(dependents, "source"))
+        |> redirect(to: Routes.source_path(conn, :edit, source.id))
+    end
+  end
+
+  @spec delete_source_and_redirect(Plug.Conn.t(), Source.t()) :: Plug.Conn.t()
+  defp delete_source_and_redirect(conn, source) do
     Supervisor.delete_source(source.token)
 
     case Sources.delete_source(source) do
@@ -458,6 +478,14 @@ defmodule LogflareWeb.SourceController do
     end
   end
 
+  def unlock(%{assigns: %{source: source}} = conn, _params) do
+    case ManagedBy.unlock(source) do
+      {:ok, _source} -> put_flash(conn, :info, "Source unlocked. You can edit it here now.")
+      {:error, _changeset} -> put_flash(conn, :error, "Could not unlock the source.")
+    end
+    |> redirect(to: Routes.source_path(conn, :edit, source.id))
+  end
+
   def clear_logs(%{assigns: %{source: source}} = conn, _params) do
     {:ok, _table} = Supervisor.reset_source(source.token)
     {:ok, true} = RejectedLogEvents.delete_by_source(source)
@@ -465,6 +493,28 @@ defmodule LogflareWeb.SourceController do
     conn
     |> put_flash(:info, "Logs cleared!")
     |> redirect(to: Routes.source_path(conn, :show, source.id))
+  end
+
+  @spec drop_managed_by_param(Plug.Conn.t(), term()) :: Plug.Conn.t()
+  defp drop_managed_by_param(%{params: %{"source" => source_params} = params} = conn, _opts)
+       when is_map(source_params) do
+    %{conn | params: %{params | "source" => ManagedByHelpers.drop_params(source_params)}}
+  end
+
+  defp drop_managed_by_param(conn, _opts), do: conn
+
+  @spec refuse_managed_source(Plug.Conn.t(), term()) :: Plug.Conn.t()
+  defp refuse_managed_source(%{assigns: %{source: source}} = conn, _opts) do
+    case ManagedBy.check_unmanaged(source) do
+      :ok ->
+        conn
+
+      {:error, {:managed, lock}} ->
+        conn
+        |> ManagedByHelpers.put_managed_flash(lock)
+        |> redirect(to: Routes.source_path(conn, :edit, source.id))
+        |> halt()
+    end
   end
 
   defp generate_explore_link(
