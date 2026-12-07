@@ -57,9 +57,9 @@ defmodule Logflare.Mapper.OtelDefaults do
 
   @type output_format() :: :ch_row_binary | :ndjson | :map
 
-  @log_config_id "00000000-0000-0000-0001-000000000005"
-  @metric_config_id "00000000-0000-0000-0002-000000000005"
-  @trace_config_id "00000000-0000-0000-0003-000000000007"
+  @log_config_id "00000000-0000-0000-0001-000000000006"
+  @metric_config_id "00000000-0000-0000-0002-000000000006"
+  @trace_config_id "00000000-0000-0000-0003-000000000008"
 
   @attributes_exclude_keys ["id", "event_message", "source", "timestamp"]
 
@@ -102,8 +102,10 @@ defmodule Logflare.Mapper.OtelDefaults do
           "$.project_ref",
           "$.project_id",
           "$.metadata.project",
+          "$.metadata.project_ref",
           "$.metadata.tenant",
-          "$.metadata.tenantId"
+          "$.metadata.tenantId",
+          "$.metadata.tenant_id"
         ]
       ),
       Field.string("trace_id",
@@ -215,8 +217,10 @@ defmodule Logflare.Mapper.OtelDefaults do
           "$.project_ref",
           "$.project_id",
           "$.metadata.project",
+          "$.metadata.project_ref",
           "$.metadata.tenant",
-          "$.metadata.tenantId"
+          "$.metadata.tenantId",
+          "$.metadata.tenant_id"
         ]
       ),
       Field.string("metric_name",
@@ -440,8 +444,10 @@ defmodule Logflare.Mapper.OtelDefaults do
           "$.project_ref",
           "$.project_id",
           "$.metadata.project",
+          "$.metadata.project_ref",
           "$.metadata.tenant",
-          "$.metadata.tenantId"
+          "$.metadata.tenantId",
+          "$.metadata.tenant_id"
         ]
       ),
       Field.string("trace_id",
@@ -628,8 +634,10 @@ defmodule Logflare.Mapper.OtelDefaults do
          "$.project_ref",
          "$.project_id",
          "$.metadata.project",
+         "$.metadata.project_ref",
          "$.metadata.tenant",
-         "$.metadata.tenantId"
+         "$.metadata.tenantId",
+         "$.metadata.tenant_id"
        ]},
       {"region",
        [

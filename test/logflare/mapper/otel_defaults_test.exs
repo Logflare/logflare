@@ -756,6 +756,40 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
         assert result["resource_attributes"]["project"] == "tenant-1"
       end
     end
+
+    test "project resolves from metadata.project_ref and metadata.tenant_id in every type", %{
+      log: log,
+      metric: metric,
+      trace: trace
+    } do
+      for compiled <- [log, metric, trace],
+          {key, value} <- [{"project_ref", "ref-1"}, {"tenant_id", "tenant-2"}] do
+        result = Mapper.map(%{"metadata" => %{key => value}}, compiled)
+
+        assert result["project"] == value
+        assert result["resource_attributes"]["project"] == value
+      end
+    end
+
+    test "project prefers top-level and metadata.project over the metadata fallbacks", %{
+      log: log,
+      metric: metric,
+      trace: trace
+    } do
+      metadata = %{"project_ref" => "ref-1", "tenant_id" => "tenant-2"}
+
+      for compiled <- [log, metric, trace] do
+        top_level = Mapper.map(%{"project" => "top", "metadata" => metadata}, compiled)
+        assert top_level["project"] == "top"
+        assert top_level["resource_attributes"]["project"] == "top"
+
+        nested =
+          Mapper.map(%{"metadata" => Map.put(metadata, "project", "nested")}, compiled)
+
+        assert nested["project"] == "nested"
+        assert nested["resource_attributes"]["project"] == "nested"
+      end
+    end
   end
 
   describe "metrics mapping" do
