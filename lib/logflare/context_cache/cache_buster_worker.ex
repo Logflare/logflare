@@ -52,7 +52,7 @@ defmodule Logflare.ContextCache.CacheBusterWorker do
     refresh_default_ingest_caches(default_ingest_user_ids)
 
     for record <- context_pkeys do
-      maybe_do_cross_cluster_syncing(record)
+      maybe_sync(record)
     end
 
     {:noreply, state}
@@ -79,20 +79,18 @@ defmodule Logflare.ContextCache.CacheBusterWorker do
     for {Backends, backend_id} when is_integer(backend_id) <- context_pkeys, do: backend_id
   end
 
-  defp maybe_do_cross_cluster_syncing({Backends, backend_id})
-       when is_integer(backend_id) do
-    # sync backend across cluster for v2 sources
+  defp maybe_sync({Backends, backend_id}) when is_integer(backend_id) do
     Utils.Tasks.start_child(fn ->
-      Backends.sync_backend_across_cluster(backend_id)
+      Backends.sync_backend_local(backend_id)
     end)
   end
 
-  defp maybe_do_cross_cluster_syncing({Rules, rule_id}) when is_integer(rule_id) do
+  defp maybe_sync({Rules, rule_id}) when is_integer(rule_id) do
     # sync rule
     Utils.Tasks.start_child(fn ->
       Rules.sync_rule(rule_id)
     end)
   end
 
-  defp maybe_do_cross_cluster_syncing(_), do: :noop
+  defp maybe_sync(_), do: :noop
 end

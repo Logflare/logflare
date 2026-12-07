@@ -919,29 +919,37 @@ defmodule Logflare.Backends do
   end
 
   @doc """
-  Syncs backend across all cluster nodes for v2 pipeline sources explicitly linked to it.
+  Syncs a backend on this node for v2 pipeline sources explicitly linked to it.
 
-  This ensures that when a backend's configuration changes, the running `SourceSup`
-  instances of its explicitly linked sources are updated immediately without waiting for
-  the periodic `SourceSupWorker` check. Account default ingest dispatch does not use links
-  and is not affected.
+  Starts backend children on running `SourceSup` instances and clears the linked sources'
+  cached backend lists. Account default ingest dispatch is independent of source links.
+
+  Like the previous multicast, this discards source supervisor call exits. The start request
+  can contain backend credentials.
   """
-  @spec sync_backend_across_cluster(integer()) :: :ok
-  def sync_backend_across_cluster(backend_id) when is_integer(backend_id) do
+  @spec sync_backend_local(integer()) :: :ok
+  def sync_backend_local(backend_id) when is_integer(backend_id) do
     with %Backend{} = backend <- get_backend(backend_id) do
       sources = Sources.list_sources(backend_id: backend_id)
 
       if sources != [] do
-        Cluster.Utils.rpc_multicast(__MODULE__, :sync_backends_local, [backend, sources])
+        sync_backends_local(backend, sources)
       end
     end
 
     :ok
+  catch
+    :exit,
+    {_reason,
+     {GenServer, :call,
+      [{:via, Registry, {SourceRegistry, {_, SourceSup}}}, {:start_child, _spec}, _timeout]}} ->
+      :ok
   end
 
   @doc """
-  Syncs a backend for local node for v2 pipeline sources.
-  expects the backend and sources to be loaded from the database.
+  Syncs a loaded backend and its linked sources on this node.
+
+  Older nodes can still call this function by RPC during a rolling upgrade.
   """
   @spec sync_backends_local(Backend.t(), [Source.t()]) :: :ok
   def sync_backends_local(%Backend{} = backend, sources) do
