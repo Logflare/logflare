@@ -487,6 +487,74 @@ defmodule Logflare.BackendsTest do
     end
   end
 
+  describe "apply_backend_change_local/2" do
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      source = insert(:source, user: user)
+      backend = insert_webhook_backend(user, source)
+      :ok = Backends.start_source_sup(source)
+      on_exit(fn -> Backends.stop_source_sup(source) end)
+
+      [user: user, source: source, backend: backend]
+    end
+
+    test "update_backend/2 with other nodes in the cluster", %{backend: backend, source: source} do
+      test_pid = self()
+      source_id = source.id
+
+      stub(ClusterUtils, :rpc_multicast, fn mod, fun, args ->
+        send(test_pid, {:multicast, {mod, fun, args}})
+        :ok
+      end)
+
+      assert {:ok, _updated} =
+               Backends.update_backend(backend, %{config: %{url: "http://other.com"}})
+
+      assert_received {:multicast,
+                       {Backends, :apply_backend_change_local,
+                        [
+                          %Backend{
+                            config: %{url: "http://other.com"},
+                            sources: [%Source{id: ^source_id}]
+                          },
+                          %{config_changed?: true}
+                        ]}}
+    end
+
+    test "backend saved with a new config", %{backend: backend, source: source} do
+      source_sup = source_sup_pid(source)
+
+      saved =
+        backend
+        |> save_backend_config!(%{url: "http://other.com"})
+        |> Backends.preload_sources()
+
+      assert :ok =
+               Backends.apply_backend_change_local(saved, %{
+                 pipelines: :keep,
+                 config_changed?: true
+               })
+
+      refute source_sup_pid(source) == source_sup
+      assert {_pid, %Backend{config: %{url: "http://other.com"}}} = webhook_child(source)
+    end
+
+    test "linked source without a running source sup", %{user: user, backend: backend} do
+      idle_source = insert(:source, user: user)
+      {:ok, _source} = Backends.update_source_backends(idle_source, [backend])
+      saved = Backends.preload_sources(backend)
+
+      assert :ok =
+               Backends.apply_backend_change_local(saved, %{
+                 pipelines: :keep,
+                 config_changed?: false
+               })
+
+      assert [] = Registry.lookup(SourceRegistry, {idle_source.id, SourceSup})
+    end
+  end
+
   describe "typecast_config_string_map_to_atom_map/1" do
     test "sets consolidated_ingest? virtual field based on adaptor callback" do
       backend = insert(:backend, type: :webhook, config: %{url: "https://example.com"})
@@ -3638,6 +3706,36 @@ defmodule Logflare.BackendsTest do
         | start: {Function, :identity, [{:error, :boom}]}
       }
     end)
+  end
+
+  defp insert_webhook_backend(user, source) do
+    insert(:backend,
+      user: user,
+      sources: [source],
+      type: :webhook,
+      config: %{url: "http://test.com"}
+    )
+  end
+
+  defp source_sup_pid(source) do
+    TestUtils.retry_assert(fn ->
+      assert [{pid, _}] = Registry.lookup(SourceRegistry, {source.id, SourceSup})
+      pid
+    end)
+  end
+
+  defp webhook_child(source) do
+    source_sup = source_sup_pid(source)
+
+    [{child_id, pid}] =
+      for {{Backends.Adaptor.WebhookAdaptor, _, _} = child_id, pid, _type, _mods} <-
+            Supervisor.which_children(source_sup),
+          do: {child_id, pid}
+
+    {:ok, %{start: {_mod, _fun, [{_source, backend}]}}} =
+      :supervisor.get_childspec(source_sup, child_id)
+
+    {pid, backend}
   end
 
   defp clickhouse_backend_attrs do

@@ -121,7 +121,8 @@ defmodule Logflare.Backends.Adaptor do
     do: supports_default_ingest?(backend) and consolidated_ingest?(backend)
 
   @doc """
-  Notifies a backend's adaptor that the backend's configuration has changed.
+  Notifies a backend's adaptor on the local node that the backend's configuration has
+  changed.
 
   No-op for adaptors that do not implement the optional callback.
   """
@@ -375,7 +376,7 @@ defmodule Logflare.Backends.Adaptor do
   @callback consolidated_ingest?() :: boolean()
 
   @doc """
-  Optional callback invoked after a backend's configuration has changed.
+  Optional callback invoked on every node after a backend's configuration has changed.
 
   Allows an adaptor to react to the new configuration, e.g. restarting
   connection pools that captured the previous config when they started.

@@ -51,6 +51,7 @@ defmodule Logflare.Backends do
   @max_pipeline_swap_delay_ms 5_000
 
   @type one_or_list_or_nil :: Backend.t() | [Backend.t()] | nil
+  @type change :: %{pipelines: :restart | :replace | :keep, config_changed?: boolean()}
 
   @doc """
   Retrieves the hardcoded max pending buffer length of an individual queue
@@ -638,11 +639,14 @@ defmodule Logflare.Backends do
           default_ingest_flag_changed(updated)
         end
 
-        Enum.each(updated.sources, &restart_source_sup(&1))
-        apply_consolidated_pipeline_change(backend, updated, default_ingest_modified?)
-        notify_backend_config_change(updated, config_modified?)
+        updated = typecast_config_string_map_to_atom_map(updated)
 
-        {:ok, typecast_config_string_map_to_atom_map(updated)}
+        apply_backend_change(updated, %{
+          pipelines: consolidated_pipeline_change(backend, updated, default_ingest_modified?),
+          config_changed?: config_modified?
+        })
+
+        {:ok, updated}
 
       error ->
         error
@@ -696,11 +700,12 @@ defmodule Logflare.Backends do
 
   defp maybe_put_backend_alerts(changeset, _attrs, false), do: changeset
 
-  @spec notify_backend_config_change(Backend.t(), boolean()) :: term()
-  defp notify_backend_config_change(_backend, false), do: :ok
-
-  defp notify_backend_config_change(backend, true),
-    do: Adaptor.on_backend_config_changed(backend)
+  @spec apply_backend_change(Backend.t(), change()) :: :ok
+  defp apply_backend_change(backend, change) do
+    Repo.after_commit(fn ->
+      Cluster.Utils.rpc_multicast(__MODULE__, :apply_backend_change_local, [backend, change])
+    end)
+  end
 
   @spec validate_query_policy_backend(Backend.t()) :: :ok | {:error, :not_clickhouse_backend}
   defp validate_query_policy_backend(%Backend{type: :clickhouse}), do: :ok
@@ -916,6 +921,22 @@ defmodule Logflare.Backends do
   def test_connection(%Backend{} = backend) do
     adaptor = Adaptor.get_adaptor(backend)
     adaptor.test_connection(backend)
+  end
+
+  @doc """
+  Applies a saved backend change to its processes on the local node.
+
+  Restarts the `SourceSup` of each linked source running here, and restarts or replaces the
+  consolidated pipelines as `change` says. A replacement first waits a random delay of up
+  to 5 s, which blocks the caller. Notifies the adaptor when the configuration changed.
+  Expects `backend` with its sources loaded.
+  """
+  @spec apply_backend_change_local(Backend.t(), change()) :: :ok
+  def apply_backend_change_local(%Backend{} = backend, change) do
+    Enum.each(backend.sources, &restart_source_sup/1)
+    apply_pipeline_change(backend, change.pipelines)
+    if change.config_changed?, do: Adaptor.on_backend_config_changed(backend)
+    :ok
   end
 
   @doc """
@@ -1654,30 +1675,30 @@ defmodule Logflare.Backends do
     :ok
   end
 
-  @spec apply_consolidated_pipeline_change(Backend.t(), Backend.t(), boolean()) :: :ok
-  defp apply_consolidated_pipeline_change(backend, updated, default_ingest_modified?) do
-    updated = typecast_config_string_map_to_atom_map(updated)
+  @spec consolidated_pipeline_change(Backend.t(), Backend.t(), boolean()) ::
+          :restart | :replace | :keep
+  defp consolidated_pipeline_change(backend, updated, default_ingest_modified?) do
     pipeline_keys = Adaptor.pipeline_config_keys(updated)
     runtime_keys = Adaptor.runtime_config_keys(updated)
-
-    changes =
-      backend
-      |> typecast_config_string_map_to_atom_map()
-      |> changed_config_keys(updated)
-
-    pipeline_changes = Enum.filter(changes, &(&1 in pipeline_keys))
+    changes = changed_config_keys(backend, updated)
     other_changes = Enum.reject(changes, &(&1 in pipeline_keys or &1 in runtime_keys))
 
-    if default_ingest_modified? or other_changes != [] or changes == [] do
-      maybe_restart_consolidated_pipeline(updated)
+    cond do
+      default_ingest_modified? or other_changes != [] or changes == [] -> :restart
+      Enum.any?(changes, &(&1 in pipeline_keys)) -> :replace
+      true -> :keep
     end
+  end
 
-    if pipeline_changes != [] do
-      Cluster.Utils.rpc_multicast(__MODULE__, :replace_pipelines_after_delay, [updated.id])
-    end
+  @spec apply_pipeline_change(Backend.t(), :restart | :replace | :keep) :: :ok
+  defp apply_pipeline_change(backend, :restart), do: maybe_restart_consolidated_pipeline(backend)
 
+  defp apply_pipeline_change(backend, :replace) do
+    _ = replace_pipelines_after_delay(backend.id)
     :ok
   end
+
+  defp apply_pipeline_change(_backend, :keep), do: :ok
 
   @doc false
   @spec replace_pipelines_after_delay(pos_integer()) :: :ok | {:error, term()}
