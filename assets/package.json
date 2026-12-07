@@ -10,7 +10,6 @@
     "@base-ui/react": "1.8.0",
     "@fortawesome/fontawesome-free": "^5.8.2",
     "bootstrap": "^4.6.0",
-    "bootstrap-select": "^1.13.12",
     "clipboard": "^2.0.4",
     "date-fns": "4.4.0",
     "jquery": "^3.7.1",
