@@ -23,9 +23,4 @@
   .parent {
     flex-direction: column;
   }
-  #saved-searches {
-    float: none;
-    width: 100%;
-    margin-bottom: 2em;
-  }
 }

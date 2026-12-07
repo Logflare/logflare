@@ -1,22 +1,5 @@
-#log-event #metadata-nav a {
-  text-decoration: none;
-  outline: unset;
-}
-
-#log-event #metadata-nav a:hover {
-  text-decoration: underline;
-}
-
-#log-event #metadata-nav a#metadata-viewer-link {
-  padding-left: 0px;
-}
-
 #logflare-modal #metadata-nav a#metadata-viewer-link {
   padding-left: 0px;
-}
-
-#log-event #metadata-nav {
-  margin-bottom: 1rem;
 }
 
 #log-event-metadata #metadata-viewer-tabs {
