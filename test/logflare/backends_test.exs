@@ -86,7 +86,7 @@ defmodule Logflare.BackendsTest do
   describe "Adaptor lifecycle notifications" do
     test "are no-ops for adaptors without the callbacks" do
       assert :ok == Adaptor.on_backend_config_changed(%Backend{type: :webhook})
-      assert :ok == Adaptor.on_backend_deleted(%Backend{type: :webhook})
+      assert :ok == Adaptor.on_backend_deleted(1, :webhook)
     end
   end
 
@@ -209,13 +209,29 @@ defmodule Logflare.BackendsTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
     end
 
+    test "delete_backend/1 with other nodes in the cluster", %{user: user} do
+      backend = insert(:backend, user: user, type: :webhook, config: %{url: "http://test.com"})
+      backend_id = backend.id
+      test_pid = self()
+
+      stub(ClusterUtils, :rpc_multicast, fn mod, fun, args ->
+        send(test_pid, {:multicast, {mod, fun, args}})
+        :ok
+      end)
+
+      assert {:ok, _deleted} = Backends.delete_backend(backend)
+
+      assert_received {:multicast,
+                       {Backends, :apply_backend_deletion_local, [^backend_id, :webhook]}}
+    end
+
     test "delete_user_backends/1 runs every backend's hooks when one raises", %{user: user} do
       [first, second] = insert_pair(:backend, user: user)
       test_pid = self()
 
       stub(Adaptor, :on_backend_deleted, fn
-        %{id: id} when id == first.id -> raise "boom"
-        %{id: id} -> send(test_pid, {:deleted, id})
+        id, _type when id == first.id -> raise "boom"
+        id, _type -> send(test_pid, {:deleted, id})
       end)
 
       assert {2, _} = Backends.delete_user_backends(user)

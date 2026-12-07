@@ -928,8 +928,23 @@ defmodule Logflare.Backends do
     QueryContext.invalidate_backend(deleted)
     if deleted.default_ingest?, do: default_ingest_flag_changed(deleted)
 
-    maybe_stop_consolidated_pipeline(deleted)
-    Adaptor.on_backend_deleted(deleted)
+    Repo.after_commit(fn ->
+      args = [deleted.id, deleted.type]
+      Cluster.Utils.rpc_multicast(__MODULE__, :apply_backend_deletion_local, args)
+    end)
+  end
+
+  @doc """
+  Stops a deleted backend's processes on the local node.
+  """
+  @spec apply_backend_deletion_local(pos_integer(), atom()) :: :ok
+  def apply_backend_deletion_local(backend_id, type)
+      when is_pos_integer(backend_id) and is_atom(type) do
+    with :ok <- ConsolidatedSup.stop_pipeline(backend_id) do
+      Logger.info("Stopped consolidated pipeline", backend_id: backend_id)
+    end
+
+    Adaptor.on_backend_deleted(backend_id, type)
   end
 
   @doc """
@@ -1756,19 +1771,6 @@ defmodule Logflare.Backends do
     if Adaptor.consolidated_ingest?(backend) do
       ConsolidatedSup.stop_pipeline(backend)
       maybe_start_consolidated_pipeline(backend)
-    end
-
-    :ok
-  end
-
-  @doc """
-  Stops a consolidated pipeline for a backend if it supports consolidated ingestion.
-  """
-  @spec maybe_stop_consolidated_pipeline(Backend.t()) :: :ok
-  def maybe_stop_consolidated_pipeline(%Backend{} = backend) do
-    with true <- Adaptor.consolidated_ingest?(backend),
-         :ok <- ConsolidatedSup.stop_pipeline(backend) do
-      Logger.info("Stopped consolidated pipeline", backend_id: backend.id)
     end
 
     :ok

@@ -122,8 +122,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   @impl Logflare.Backends.Adaptor
-  def on_backend_deleted(%Backend{id: backend_id}) do
-    QueryConnectionSup.terminate_backend(backend_id)
+  def on_backend_deleted(backend_id) do
+    QueryConnectionSup.terminate_backend_local(backend_id)
   end
 
   @impl Logflare.Backends.Adaptor

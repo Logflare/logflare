@@ -189,16 +189,16 @@ defmodule Logflare.Backends.Adaptor do
   end
 
   @doc """
-  Notifies a backend's adaptor that the backend has been deleted.
+  Notifies the adaptor of a deleted backend's `type` on the local node.
 
   No-op for adaptors that do not implement the optional callback.
   """
-  @spec on_backend_deleted(Backend.t()) :: :ok
-  def on_backend_deleted(%Backend{} = backend) do
-    adaptor = get_adaptor(backend)
+  @spec on_backend_deleted(pos_integer(), atom()) :: :ok
+  def on_backend_deleted(backend_id, type) do
+    adaptor = Backend.adaptor_mapping()[type]
 
     if exports?(adaptor, :on_backend_deleted, 1) do
-      adaptor.on_backend_deleted(backend)
+      adaptor.on_backend_deleted(backend_id)
     end
 
     :ok
@@ -384,11 +384,10 @@ defmodule Logflare.Backends.Adaptor do
   @callback on_backend_config_changed(Backend.t()) :: :ok
 
   @doc """
-  Optional callback invoked after a backend has been deleted.
-
-  Allows an adaptor to clean up any backend-related processes it manages.
+  Optional callback invoked on every node after a backend of the adaptor's type has been
+  deleted, to stop what the adaptor runs for it there.
   """
-  @callback on_backend_deleted(Backend.t()) :: :ok
+  @callback on_backend_deleted(backend_id :: pos_integer()) :: :ok
 
   @doc """
   Optional callback listing config keys that only affect the ingest pipelines, so a change to
