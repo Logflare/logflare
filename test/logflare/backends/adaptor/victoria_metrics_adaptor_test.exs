@@ -68,15 +68,20 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
                errors_on(changeset)
     end
 
-    test "rejects non-string header values" do
-      for value <- [42, nil] do
+    test "rejects invalid header names and non-string values" do
+      for {headers, message} <- [
+            {%{"" => "1"}, "names must be valid HTTP field names"},
+            {%{"x retry" => "1"}, "names must be valid HTTP field names"},
+            {%{"x-retry" => 42}, "values must be strings"},
+            {%{"x-retry" => nil}, "values must be strings"}
+          ] do
         changeset =
           Adaptor.cast_and_validate_config(@subject, %{
             url: @vm_remote_write_url,
-            headers: %{"x-retry" => value}
+            headers: headers
           })
 
-        assert %{headers: ["values must be strings"]} = errors_on(changeset)
+        assert %{headers: [^message]} = errors_on(changeset)
       end
     end
 
@@ -454,7 +459,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         metric_event(source,
           metric_type: "sum",
           is_monotonic: false,
-          aggregation_temporality: "delta",
+          aggregation_temporality: "cumulative",
+          aggregationTemporality: "delta",
           value: 3
         ),
         metric_event(source,

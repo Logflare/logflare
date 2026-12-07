@@ -128,14 +128,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   @impl Logflare.Backends.Adaptor
   @spec validate_config(Ecto.Changeset.t()) :: Ecto.Changeset.t()
   def validate_config(changeset) do
-    changeset = WebhookAdaptor.validate_http_url(changeset)
-    headers = Ecto.Changeset.get_field(changeset, :headers) || %{}
-
-    if Enum.all?(Map.values(headers), &is_binary/1) do
-      changeset
-    else
-      Ecto.Changeset.add_error(changeset, :headers, "values must be strings")
-    end
+    changeset
+    |> WebhookAdaptor.validate_http_url()
+    |> WebhookAdaptor.validate_headers()
   end
 
   @impl Logflare.Backends.Adaptor
@@ -213,16 +208,16 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   defp series_kind(_body), do: {:drop, :unsupported_type}
 
-  # Events without a temporality did not come from OTLP and are taken as cumulative.
-  defp cumulative_kind(%{"aggregation_temporality" => temporality}, _kind)
-       when temporality not in [nil, "cumulative"],
-       do: {:drop, :non_cumulative}
-
-  defp cumulative_kind(%{"aggregationTemporality" => temporality}, _kind)
-       when temporality not in [nil, "cumulative"],
-       do: {:drop, :non_cumulative}
-
-  defp cumulative_kind(_body, kind), do: {:ok, kind}
+  # OTLP events use snake_case, while native JSON events can use camelCase.
+  # Missing temporality defaults to cumulative for native JSON events.
+  defp cumulative_kind(body, kind) do
+    if Map.get(body, "aggregation_temporality") not in [nil, "cumulative"] or
+         Map.get(body, "aggregationTemporality") not in [nil, "cumulative"] do
+      {:drop, :non_cumulative}
+    else
+      {:ok, kind}
+    end
+  end
 
   defp metric_name(name) when is_binary(name) and name != "", do: {:ok, sanitize_name(name, true)}
   defp metric_name(_name), do: {:drop, :invalid}

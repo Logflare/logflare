@@ -47,6 +47,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   @redacted_value Headers.redacted_value()
 
   @formats ["json", "ndjson"]
+  @header_name ~r/\A[A-Za-z0-9!#$%&'*+.^_`|~-]+\z/
 
   @impl Logflare.Backends.Adaptor
   def start_link({source, backend} = args) do
@@ -167,7 +168,25 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     |> Ecto.Changeset.validate_format(:url, ~r/https?\:\/\/.+/)
     |> Ecto.Changeset.validate_inclusion(:http, ["http1", "http2"])
     |> Ecto.Changeset.validate_inclusion(:format, @formats)
+    |> validate_headers()
     |> validate_no_ssrf()
+  end
+
+  @doc "Validates HTTP field names and string values in the headers map."
+  @spec validate_headers(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  def validate_headers(changeset) do
+    headers = Ecto.Changeset.get_field(changeset, :headers) || %{}
+
+    cond do
+      not Enum.all?(Map.keys(headers), &(is_binary(&1) and Regex.match?(@header_name, &1))) ->
+        Ecto.Changeset.add_error(changeset, :headers, "names must be valid HTTP field names")
+
+      not Enum.all?(Map.values(headers), &is_binary/1) ->
+        Ecto.Changeset.add_error(changeset, :headers, "values must be strings")
+
+      true ->
+        changeset
+    end
   end
 
   @doc """
