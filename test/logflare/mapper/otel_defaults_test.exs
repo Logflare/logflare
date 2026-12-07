@@ -835,6 +835,28 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
         assert nested["resource_attributes"]["project"] == "nested"
       end
     end
+
+    test "project resolves the metadata fallbacks in order", %{
+      log: log,
+      metric: metric,
+      trace: trace
+    } do
+      ordered = [
+        {"project_ref", "ref-1"},
+        {"tenant", "tenant-1"},
+        {"tenantId", "tenant-2"},
+        {"tenant_id", "tenant-3"}
+      ]
+
+      for compiled <- [log, metric, trace],
+          {{_key, expected}, index} <- Enum.with_index(ordered) do
+        metadata = ordered |> Enum.drop(index) |> Map.new()
+        result = Mapper.map(%{"metadata" => metadata}, compiled)
+
+        assert result["project"] == expected
+        assert result["resource_attributes"]["project"] == expected
+      end
+    end
   end
 
   describe "metrics mapping" do
