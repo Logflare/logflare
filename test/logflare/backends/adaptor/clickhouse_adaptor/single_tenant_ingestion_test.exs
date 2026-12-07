@@ -26,9 +26,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.SingleTenantIngestionTest 
     source: source,
     backend: backend
   } do
-    {:ok, provisioner_pid} = Provisioner.start_link(backend)
-    provisioner_ref = Process.monitor(provisioner_pid)
-    assert_receive {:DOWN, ^provisioner_ref, :process, ^provisioner_pid, :normal}, 5_000
+    provisioner_pid = start_supervised!({Provisioner, backend.id})
+    assert %{backend_id: 0, provisioned_hash: hash} = :sys.get_state(provisioner_pid)
+    assert is_integer(hash)
+    assert Process.alive?(provisioner_pid)
 
     message = "synthetic pipeline #{System.unique_integer([:positive])}"
     assert {:ok, 1} = Logflare.Backends.ingest_logs([%{"message" => message}], source)
