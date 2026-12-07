@@ -22,6 +22,7 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Backends.SourceRegistry
   alias Logflare.Backends.SourceSup
   alias Logflare.Backends.SourceSupWorker
+  alias Logflare.ContextCache
   alias Logflare.LogEvent
   alias Logflare.LogEvent.PipelineError
   alias Logflare.Lql
@@ -533,7 +534,8 @@ defmodule Logflare.BackendsTest do
       assert :ok =
                Backends.apply_backend_change_local(saved, %{
                  pipelines: :keep,
-                 config_changed?: true
+                 config_changed?: true,
+                 cache: []
                })
 
       refute source_sup_pid(source) == source_sup
@@ -548,10 +550,39 @@ defmodule Logflare.BackendsTest do
       assert :ok =
                Backends.apply_backend_change_local(saved, %{
                  pipelines: :keep,
-                 config_changed?: false
+                 config_changed?: false,
+                 cache: []
                })
 
       assert [] = Registry.lookup(SourceRegistry, {idle_source.id, SourceSup})
+    end
+
+    test "update_backend/2 while the read replica lags", %{backend: backend, source: source} do
+      source_id = source.id
+      stale_backends = Backends.list_backends(source_id: source_id)
+
+      stub_lagging_replica(:list_backends, fn
+        [[source_id: ^source_id]] -> {:ok, stale_backends}
+        _args -> :error
+      end)
+
+      assert {:ok, _updated} =
+               Backends.update_backend(backend, %{config: %{url: "http://other.com"}})
+
+      assert {_pid, %Backend{config: %{url: "http://other.com"}}} = webhook_child(source)
+    end
+
+    test "update_backend/2 switching the type to a consolidated one", %{
+      backend: backend,
+      source: source
+    } do
+      %{config: config} = clickhouse_backend_attrs()
+
+      assert {:ok, _updated} =
+               Backends.update_backend(backend, %{type: :clickhouse, config: config})
+
+      assert [] = backend_child_ids(Backends.via_source(source, SourceSup))
+      Backends.ConsolidatedSup.stop_pipeline(backend.id)
     end
   end
 
@@ -3736,6 +3767,27 @@ defmodule Logflare.BackendsTest do
       :supervisor.get_childspec(source_sup, child_id)
 
     {pid, backend}
+  end
+
+  defp backend_child_ids(source_sup) do
+    for {{_mod, _source_id, backend_id}, _pid, _type, _mods} <-
+          Supervisor.which_children(source_sup),
+        is_integer(backend_id),
+        do: backend_id
+  end
+
+  defp stub_lagging_replica(fun, stale_result) do
+    stub(ContextCache, :apply_fun, &apply_fun_lagging(fun, stale_result, &1, &2, &3))
+  end
+
+  defp apply_fun_lagging(fun, stale_result, context, cache_fun, args) do
+    with Backends <- context,
+         {^fun, _arity} <- cache_fun,
+         {:ok, stale} <- stale_result.(args) do
+      ContextCache.cache_name(Backends).fetch({fun, args}, fn -> stale end)
+    else
+      _fresh -> Mimic.call_original(ContextCache, :apply_fun, [context, cache_fun, args])
+    end
   end
 
   defp clickhouse_backend_attrs do

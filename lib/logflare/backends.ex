@@ -51,7 +51,11 @@ defmodule Logflare.Backends do
   @max_pipeline_swap_delay_ms 5_000
 
   @type one_or_list_or_nil :: Backend.t() | [Backend.t()] | nil
-  @type change :: %{pipelines: :restart | :replace | :keep, config_changed?: boolean()}
+  @type change :: %{
+          pipelines: :restart | :replace | :keep,
+          config_changed?: boolean(),
+          cache: [{term(), term()}]
+        }
 
   @doc """
   Retrieves the hardcoded max pending buffer length of an individual queue
@@ -643,7 +647,8 @@ defmodule Logflare.Backends do
 
         apply_backend_change(updated, %{
           pipelines: consolidated_pipeline_change(backend, updated, default_ingest_modified?),
-          config_changed?: config_modified?
+          config_changed?: config_modified?,
+          cache: []
         })
 
         {:ok, updated}
@@ -703,8 +708,19 @@ defmodule Logflare.Backends do
   @spec apply_backend_change(Backend.t(), change()) :: :ok
   defp apply_backend_change(backend, change) do
     Repo.after_commit(fn ->
+      change = %{change | cache: saved_cache_entries(backend)}
       Cluster.Utils.rpc_multicast(__MODULE__, :apply_backend_change_local, [backend, change])
     end)
+  end
+
+  @spec saved_cache_entries(Backend.t()) :: [{term(), term()}]
+  defp saved_cache_entries(%Backend{id: id, sources: sources}) do
+    source_entries =
+      for %Source{id: source_id} <- sources,
+          filters <- [[source_id: source_id], [rules_source_id: source_id]],
+          do: {{:list_backends, [filters]}, list_backends(filters)}
+
+    [{{:get_backend, [id]}, get_backend(id)} | source_entries]
   end
 
   @spec validate_query_policy_backend(Backend.t()) :: :ok | {:error, :not_clickhouse_backend}
@@ -929,10 +945,12 @@ defmodule Logflare.Backends do
   Restarts the `SourceSup` of each linked source running here, and restarts or replaces the
   consolidated pipelines as `change` says. A replacement first waits a random delay of up
   to 5 s, which blocks the caller. Notifies the adaptor when the configuration changed.
-  Expects `backend` with its sources loaded.
+  Expects `backend` with its sources loaded. The saved rows in `change` are cached first, so
+  restarted processes don't read them from a lagging read replica.
   """
   @spec apply_backend_change_local(Backend.t(), change()) :: :ok
   def apply_backend_change_local(%Backend{} = backend, change) do
+    Enum.each(change.cache, fn {key, value} -> __MODULE__.Cache.put(key, value) end)
     Enum.each(backend.sources, &restart_source_sup/1)
     apply_pipeline_change(backend, change.pipelines)
     if change.config_changed?, do: Adaptor.on_backend_config_changed(backend)
