@@ -1,53 +1,9 @@
-@media screen and (min-width: 1024px) {
-  .fordesktopmap {
-    display: none !important;
-  }
-  .contactcon .gidepr form .leftside {
-    position: relative;
-    top: 15px;
-    margin: auto;
-    max-width: auto;
-    right: auto;
-    text-align: center;
-    margin-top: 50px;
-  }
-  .contactcon .mapdown .maxboxd .leftside {
-    position: relative;
-    top: 15px;
-    margin: auto;
-    right: auto;
-    text-align: center;
-    top: 275px;
-  }
-  .contactcon .mapdown .imgbox {
-    min-height: 416px;
-  }
-  .contactcon .mapdown .imgbox img {
-    height: 416px;
-  }
-  .contactcon .mapdown .boxofcont {
-    top: -105px;
-  }
-  .contactcon .mapdown {
-    margin-top: 200px;
-  }
-  .contactcon .mapdown .imgbox img {
-    margin: auto;
-    display: block;
-    max-width: 100%;
-  }
-}
 @media screen and (max-width: 768px) {
   .contactcon .gidepr h1 {
     height: 87px;
     color: #FFFFFF;
     font-size: 32px;
     margin-top: 130px;
-  }
-  .contactcon .mapdown .imgbox {
-    width: calc(100% + 30px);
-    margin-left: -15px;
-    border-radius: 0;
   }
   .contactcon .gidepr h2 {
     font-size: 21px;
@@ -536,14 +492,6 @@
 @media screen and (max-width: 640px) {
   .forphone .firstline p {
     font-size: 12px;
-  }
-}
-@media screen and (max-width: 640px) {
-  .contactcon .mapdown .maxboxd .leftside {
-    top: 235px;
-  }
-  .contactcon .mapdown .imgbox img {
-    height: auto;
   }
 }
 @media screen and (max-width: 640px) {
