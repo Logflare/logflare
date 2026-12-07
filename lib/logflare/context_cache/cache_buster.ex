@@ -77,7 +77,11 @@ defmodule Logflare.ContextCache.CacheBuster do
       records ->
         :telemetry.execute([:logflare, :cache_buster, :to_bust], %{count: length(records)})
 
-        CacheBusterWorker.cast_to_bust(records, backend_owner_ids(changes))
+        CacheBusterWorker.cast_to_bust(
+          records,
+          backend_owner_ids(changes),
+          rule_tree_backend_ids(changes)
+        )
     end)
 
     {:noreply, state}
@@ -160,6 +164,33 @@ defmodule Logflare.ContextCache.CacheBuster do
        do: String.to_integer(user_id)
 
   defp backend_owner_id(_change), do: nil
+
+  @spec rule_tree_backend_ids([struct()]) :: [pos_integer()]
+  defp rule_tree_backend_ids(changes) do
+    for change <- changes,
+        backend_id = rule_tree_backend_id(change),
+        is_integer(backend_id),
+        uniq: true,
+        do: backend_id
+  end
+
+  @spec rule_tree_backend_id(struct()) :: pos_integer() | nil
+  defp rule_tree_backend_id(%UpdatedRecord{
+         relation: {_schema, "backends"},
+         record: %{"enabled" => enabled},
+         old_record: %{"enabled" => enabled}
+       })
+       when enabled in ["t", "f"],
+       do: nil
+
+  defp rule_tree_backend_id(%UpdatedRecord{
+         relation: {_schema, "backends"},
+         record: %{"id" => id}
+       })
+       when is_binary(id),
+       do: String.to_integer(id)
+
+  defp rule_tree_backend_id(_change), do: nil
 
   defp handle_record(%UpdatedRecord{
          relation: {_schema, "sources"},

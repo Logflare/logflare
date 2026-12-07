@@ -72,7 +72,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
   test "backend WAL events invalidate rows and owner membership", %{user: user} do
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
 
     other = insert(:user)
     assert [] = QueryContext.list_backends(user.id)
@@ -115,7 +115,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
   test "backend WAL updates without old ownership leave unrelated owners warm", %{user: user} do
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
 
     other = insert(:user)
     backend = insert(:backend, user: user)
@@ -296,7 +296,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
   test "backend ownership WAL changes invalidate both owners and the type snapshot", %{user: user} do
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
 
     other = insert(:user)
     backend = insert(:backend, user: user)
@@ -557,7 +557,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
          user: user
        } do
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
 
     backend =
       insert(:backend,
@@ -590,7 +590,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     user: user
   } do
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-    stub(Rules, :sync_rules_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
 
     backend =
       insert(:backend,
@@ -830,30 +830,23 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     assert Rules.Cache.rules_tree_by_source_id(second_source.id) == []
     raw_rules = Rules.Cache.list_by_source_id(source.id)
     unrelated_tree = Rules.Cache.rules_tree_by_source_id(unrelated_source.id)
-    expected = MapSet.new([source.id, second_source.id])
-    test_pid = self()
+    reject(&ClusterUtils.rpc_multicast/3)
 
-    expect(Backends, :sync_backend_across_cluster, 2, fn ^backend_id -> :ok end)
-
-    expect(ClusterUtils, :rpc_multicast, 2, fn Rules, :sync_rules_local, [source_ids] ->
-      assert MapSet.new(source_ids) == expected
-      assert length(source_ids) == 2
-      Rules.sync_rules_local(source_ids)
-      send(test_pid, {:rules_synced, backend_id})
-    end)
-
-    change = %UpdatedRecord{
-      relation: {"public", "backends"},
-      record: %{"id" => Integer.to_string(backend_id)}
-    }
-
-    for enabled <- [true, false] do
+    for {enabled, wal_enabled, old_record} <- [
+          {true, "t", %{"enabled" => "f"}},
+          {false, "f", %{}}
+        ] do
       Backends.get_backend(backend_id)
       |> Ecto.Changeset.change(enabled: enabled)
       |> Repo.update!()
 
-      send(CacheBuster, %Transaction{changes: [change]})
-      assert_receive {:rules_synced, ^backend_id}, 500
+      change = %UpdatedRecord{
+        relation: {"public", "backends"},
+        record: %{"id" => Integer.to_string(backend_id), "enabled" => wal_enabled},
+        old_record: old_record
+      }
+
+      bust_backend_and_wait(change, backend_id)
 
       for {drain_source, rule} <- [{source, first_rule}, {second_source, second_rule}] do
         event = build(:log_event, source: drain_source, message: "testing")
@@ -867,6 +860,46 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
       assert {:cached, ^raw_rules} = Cachex.get!(Rules.Cache, {:list_by_source_id, [source.id]})
     end
+  end
+
+  test "backend WAL updates with unchanged enabled preserve cached rule trees", %{
+    source: source,
+    user: user
+  } do
+    backend = insert(:backend, user: user, enabled: true)
+    backend_id = backend.id
+    insert(:rule, source: source, backend: backend)
+    tree = Rules.Cache.rules_tree_by_source_id(source.id)
+    assert QueryContext.get_backend(backend_id).name == backend.name
+    Repo.update!(Ecto.Changeset.change(backend, name: "Updated"))
+
+    reject(&Rules.bust_trees_for_backend/1)
+
+    record = %{"id" => Integer.to_string(backend_id), "enabled" => "t"}
+    change = %UpdatedRecord{relation: {"public", "backends"}, record: record, old_record: record}
+
+    bust_backend_and_wait(change, backend_id)
+
+    assert {:cached, ^tree} = Cachex.get!(Rules.Cache, {:rules_tree_by_source_id, [source.id]})
+    assert QueryContext.get_backend(backend_id).name == "Updated"
+  end
+
+  @spec bust_backend_and_wait(%UpdatedRecord{}, pos_integer()) :: :ok
+  defp bust_backend_and_wait(change, backend_id) do
+    test_pid = self()
+
+    expect(Backends, :sync_backend_across_cluster, fn ^backend_id ->
+      send(test_pid, {:backend_sync_task, self()})
+      assert_receive :continue_sync, 1_000
+      :ok
+    end)
+
+    send(CacheBuster, %Transaction{changes: [change]})
+    assert_receive {:backend_sync_task, task}, 1_000
+    monitor = Process.monitor(task)
+    send(task, :continue_sync)
+    assert_receive {:DOWN, ^monitor, :process, ^task, :normal}, 1_000
+    :ok
   end
 
   defp source_record(source) do
