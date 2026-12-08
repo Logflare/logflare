@@ -403,7 +403,7 @@ defmodule LogflareWeb.OpenApiSchemas do
   defmodule WebhookConfigSchema do
     @properties %{
       url: %Schema{type: :string},
-      headers: %Schema{type: :object},
+      headers: %Schema{type: :object, additionalProperties: %Schema{type: :string}},
       http: %Schema{type: :string, nullable: true},
       gzip: %Schema{type: :boolean}
     }
@@ -630,9 +630,7 @@ defmodule LogflareWeb.OpenApiSchemas do
   defmodule VictoriaMetricsConfigSchema do
     @properties %{
       url: %Schema{type: :string},
-      headers: %Schema{type: :object},
-      username: %Schema{type: :string, nullable: true},
-      password: %Schema{type: :string, nullable: true},
+      headers: %Schema{type: :object, additionalProperties: %Schema{type: :string}},
       labels: %Schema{type: :object, nullable: true}
     }
 

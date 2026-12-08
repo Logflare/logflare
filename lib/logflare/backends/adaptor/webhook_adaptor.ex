@@ -47,6 +47,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   @redacted_value Headers.redacted_value()
 
   @formats ["json", "ndjson"]
+  @header_name ~r/\A[A-Za-z0-9!#$%&'*+.^_`|~-]+\z/
 
   @impl Logflare.Backends.Adaptor
   def start_link({source, backend} = args) do
@@ -167,8 +168,72 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     |> Ecto.Changeset.validate_format(:url, ~r/https?\:\/\/.+/)
     |> Ecto.Changeset.validate_inclusion(:http, ["http1", "http2"])
     |> Ecto.Changeset.validate_inclusion(:format, @formats)
+    |> validate_headers()
     |> validate_no_ssrf()
   end
+
+  @doc "Validates HTTP field names and string values in the headers map."
+  @spec validate_headers(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  def validate_headers(changeset) do
+    headers = Ecto.Changeset.get_field(changeset, :headers) || %{}
+
+    cond do
+      not Enum.all?(Map.keys(headers), &(is_binary(&1) and Regex.match?(@header_name, &1))) ->
+        Ecto.Changeset.add_error(changeset, :headers, "names must be valid HTTP field names")
+
+      not Enum.all?(Map.values(headers), &is_binary/1) ->
+        Ecto.Changeset.add_error(changeset, :headers, "values must be strings")
+
+      true ->
+        changeset
+    end
+  end
+
+  @doc """
+  Validates an HTTP or HTTPS endpoint URL and rejects embedded credentials (userinfo).
+  """
+  @spec validate_http_url(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  def validate_http_url(changeset) do
+    changeset = Ecto.Changeset.validate_required(changeset, [:url])
+
+    if Keyword.has_key?(changeset.errors, :url) do
+      changeset
+    else
+      url = Ecto.Changeset.get_field(changeset, :url)
+      validate_http_url(changeset, url)
+    end
+  end
+
+  defp validate_http_url(changeset, url) do
+    case parse_http_url(url) do
+      {:ok, %URI{userinfo: nil}} ->
+        validate_no_ssrf(changeset)
+
+      {:ok, %URI{}} ->
+        # Finch ignores URL userinfo when building the request.
+        Ecto.Changeset.add_error(
+          changeset,
+          :url,
+          "remove credentials from the URL and use the Authorization header"
+        )
+
+      :error ->
+        Ecto.Changeset.add_error(changeset, :url, "must be a valid HTTP or HTTPS URL with a host")
+    end
+  end
+
+  defp parse_http_url(url) when is_binary(url) do
+    case URI.new(url) do
+      {:ok, %URI{scheme: scheme, host: host, port: port} = uri}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" and port in 1..65_535 ->
+        {:ok, uri}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp parse_http_url(_), do: :error
 
   @doc """
   Adds a `:url` error when the configured host is private, reserved or unresolvable.
@@ -225,10 +290,23 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   end
 
   @doc """
+  Builds HTTP/1 configuration for a Webhook pipeline with a custom batch formatter.
+  """
+  def http1_batch_config(url, headers, format_batch, opts \\ []) do
+    %{
+      url: url,
+      headers: headers,
+      format_batch: format_batch,
+      gzip: Keyword.get(opts, :gzip, false),
+      http: "http1"
+    }
+  end
+
+  @doc """
   Builds the request body for a batch of log events.
 
   Uses the config's `:format_batch` function when one is set, and otherwise falls
-  back to the list of event bodies.
+  back to the list of event bodies. A formatter can return `:skip` to discard a batch quietly.
   """
   @spec format_payload(map(), [LogEvent.t()]) :: term()
   def format_payload(config, events) do
@@ -493,32 +571,33 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
       events = for %{data: le} <- messages, do: le
       payload = WebhookAdaptor.format_payload(config, events)
 
-      if empty_payload?(payload) do
-        Logger.warning(
-          "Skipped webhook batch: all #{length(messages)} log events were dropped",
-          source_id: context.source_id,
-          backend_id: context.backend_id
-        )
-      else
-        case process_data(payload, config, backend_metadata, context) do
-          {:error, {Tesla.Middleware.JSON, :encode, _reason}} ->
-            Logger.warning(
-              "Dropped #{length(messages)} log events from webhook batch: JSON encoding failed",
-              source_id: context.source_id,
-              backend_id: context.backend_id
-            )
+      case payload do
+        :skip ->
+          :ok
 
-          _ ->
-            :ok
-        end
+        empty when empty in ["", []] ->
+          Logger.warning(
+            "Skipped webhook batch: all #{length(messages)} log events were dropped",
+            source_id: context.source_id,
+            backend_id: context.backend_id
+          )
+
+        payload ->
+          case process_data(payload, config, backend_metadata, context) do
+            {:error, {Tesla.Middleware.JSON, :encode, _reason}} ->
+              Logger.warning(
+                "Dropped #{length(messages)} log events from webhook batch: JSON encoding failed",
+                source_id: context.source_id,
+                backend_id: context.backend_id
+              )
+
+            _ ->
+              :ok
+          end
       end
 
       messages
     end
-
-    @spec empty_payload?(term()) :: boolean()
-    defp empty_payload?(payload) when payload in ["", []], do: true
-    defp empty_payload?(_payload), do: false
 
     defp process_data(payload, config, backend_metadata, context) do
       backend_meta =
