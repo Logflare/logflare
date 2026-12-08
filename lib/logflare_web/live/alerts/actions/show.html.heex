@@ -2,9 +2,10 @@
   <:path>
     ~/<.subheader_path_link live_patch to={~p"/alerts"} team={@team}>alerts</.subheader_path_link>/{@alert.name}
   </:path>
-  <.subheader_link team={@team} live_patch to={~p"/alerts/#{@alert.id}/edit"} text="edit" fa_icon="edit" />
+  <.subheader_link :if={!ManagedBy.managed?(@alert)} team={@team} live_patch to={~p"/alerts/#{@alert.id}/edit"} text="edit" fa_icon="edit" />
 </.subheader>
 <section class="mx-auto container pt-3 tw-flex tw-flex-col tw-gap-4">
+  <.managed_notice resource={@alert} unlock_event="unlock" />
   <div class="tw-flex tw-items-center tw-gap-2">
     <h2>
       {@alert.name}
@@ -50,7 +51,7 @@
 
     <h3>Backends</h3>
 
-    <div class="tw-flex tw-gap-3 tw-items-center">
+    <div :if={!ManagedBy.managed?(@alert)} class="tw-flex tw-gap-3 tw-items-center">
       <button phx-click="toggle-add-backend" class="btn btn-outline-primary btn-sm">
         <%= if @show_add_backend_form do %>
           Cancel
@@ -59,7 +60,7 @@
         <% end %>
       </button>
     </div>
-    <%= if @show_add_backend_form do %>
+    <%= if @show_add_backend_form and !ManagedBy.managed?(@alert) do %>
       <div class="tw-flex tw-gap-3 tw-items-center tw-mt-3 tw-w-full">
         <span><strong>Add Backend:</strong></span>
         <.form :let={f} id="backend" for={%{}} as={:backend} action="#" phx-submit="add-backend" class="tw-flex tw-gap-2 tw-items-end tw-w-full">
@@ -76,12 +77,16 @@
           <%= if @alert.slack_hook_url do %>
             <div class="tw-flex tw-gap-3 tw-align-items-center">
               <span>Connected</span>
-              <button phx-click="remove-slack" class="btn btn-outline-danger btn-xs tw-text-xs p-1 ml-5">
+              <button :if={!ManagedBy.managed?(@alert)} phx-click="remove-slack" class="btn btn-outline-danger btn-xs tw-text-xs p-1 ml-5">
                 Remove Slack
               </button>
             </div>
           <% else %>
-            <a href={"https://slack.com/oauth/v2/authorize?client_id=#{Application.get_env(:ueberauth, Ueberauth.Strategy.SlackV2.OAuth)[:client_id]}&scope=incoming-webhook&install_redirect=update-to-granular-scopes&redirect_uri=#{url(~p"/auth/slack/callback")}&state=#{LogflareWeb.Auth.SlackOauthState.sign(assigns[:team_user] || @user, %{"action" => "save_hook_url", "alert_query_id" => @alert.id})}"}>
+            <span :if={ManagedBy.managed?(@alert)}>Not connected</span>
+            <a
+              :if={!ManagedBy.managed?(@alert)}
+              href={"https://slack.com/oauth/v2/authorize?client_id=#{Application.get_env(:ueberauth, Ueberauth.Strategy.SlackV2.OAuth)[:client_id]}&scope=incoming-webhook&install_redirect=update-to-granular-scopes&redirect_uri=#{url(~p"/auth/slack/callback")}&state=#{LogflareWeb.Auth.SlackOauthState.sign(assigns[:team_user] || @user, %{"action" => "save_hook_url", "alert_query_id" => @alert.id})}"}
+            >
               <img alt="Add to Slack" height="30" width="100" class="ml-4" src="https://platform.slack-edge.com/img/add_to_slack.png" srcset="https://platform.slack-edge.com/img/add_to_slack.png 1x, https://platform.slack-edge.com/img/add_to_slack@2x.png 2x;" />
             </a>
           <% end %>
@@ -97,7 +102,7 @@
           <.team_link team={@team} patch={~p"/backends/#{backend.id}"} class="tw-no-underline ml-2">
             <span><strong>{backend.name}</strong></span>
           </.team_link>
-          <button phx-click="remove-backend" phx-value-backend_id={backend.id} class="btn btn-outline-danger btn-xs tw-text-xs p-1 ml-5">
+          <button :if={!ManagedBy.managed?(@alert)} phx-click="remove-backend" phx-value-backend_id={backend.id} class="btn btn-outline-danger btn-xs tw-text-xs p-1 ml-5">
             Remove backend
           </button>
         </div>

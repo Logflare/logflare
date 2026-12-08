@@ -28,7 +28,7 @@ defmodule LogflareWeb.DashboardLive.DashboardSourceComponents do
       </div>
       <div>
         <div class="float-right">
-          <ModalLiveHelpers.modal_link component={SavedSearchesModalComponent} modal_id={:"saved-searches-#{@source.id}"} title="Saved Searches" class="dashboard-links tw-mr-2" phx-value-source-id={@source.id}>
+          <ModalLiveHelpers.modal_link component={SavedSearchesModalComponent} modal_id="saved_searches_link" title="Saved Searches" class="dashboard-links tw-mr-2" phx-value-source-id={@source.id}>
             <i class="fas fa-bookmark"></i>
           </ModalLiveHelpers.modal_link>
           <.team_link href={~p"/sources/#{@source}/edit"} team={@team} class="dashboard-links">

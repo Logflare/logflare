@@ -68,14 +68,16 @@ defmodule Logflare.RulesTest do
     assert Rules.get_rule(rule.id).sink == sink.token
   end
 
-  test "create_rule/1 with an unknown sink token string creates no atom" do
+  test "create_rule/1 with an unknown sink token string returns an error and creates no atom" do
     user = insert(:user)
     source = insert(:source, user: user)
     sink = Ecto.UUID.generate()
 
-    assert_raise Ecto.ConstraintError, ~r/rules_sink_fkey/, fn ->
-      Rules.create_rule(%{source_id: source.id, lql_string: "a:testing", sink: sink})
-    end
+    assert {:error, %Ecto.Changeset{errors: errors}} =
+             Rules.create_rule(%{source_id: source.id, lql_string: "a:testing", sink: sink})
+
+    assert {"does not exist", [constraint: :foreign, constraint_name: "rules_sink_fkey"]} =
+             errors[:sink]
 
     assert_raise ArgumentError, fn -> String.to_existing_atom(sink) end
   end
@@ -92,6 +94,20 @@ defmodule Logflare.RulesTest do
              })
 
     assert Keyword.has_key?(errors, :sink)
+  end
+
+  test "create_rule/1 with an unknown backend returns an error" do
+    source = insert(:source, user: insert(:user))
+
+    assert {:error, %Ecto.Changeset{errors: errors}} =
+             Rules.create_rule(%{
+               source_id: source.id,
+               backend_id: -1,
+               lql_string: "a:testing"
+             })
+
+    assert {"does not exist", [constraint: :foreign, constraint_name: "rules_backend_id_fkey"]} =
+             errors[:backend_id]
   end
 
   test "create_rule/1 with backend" do
@@ -147,6 +163,22 @@ defmodule Logflare.RulesTest do
       assert rule.token != nil
       assert is_list(rule.lql_filters)
       assert [_ | _rest] = rule.lql_filters
+    end
+
+    test "ignores a source_id in the params" do
+      user = insert(:user)
+      source = insert(:source, user: user)
+      other = insert(:source, user: user)
+
+      insert(:source_schema,
+        source: source,
+        bigquery_schema: TestUtils.build_bq_schema(%{"level" => "string"})
+      )
+
+      params = %{"lql_string" => "level:error", "source_id" => other.id}
+
+      assert {:ok, %Rule{} = rule} = Rules.create_rule(params, source)
+      assert rule.source_id == source.id
     end
 
     test "creates a rule with backend_id when provided" do

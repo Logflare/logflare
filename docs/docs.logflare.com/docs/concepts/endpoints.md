@@ -292,6 +292,10 @@ The underlying base endpoint reference will get expanded at runtime to a subquer
 
 In this case, the `@value` parameter will be required by the final endpoint as well.
 
+## Managed by Infrastructure as Code
+
+An infrastructure as code (IaC) tool can manage an endpoint. The web UI then locks the endpoint. See [Managed Resources](./managed-resources.md).
+
 ## Security
 
 Endpoints are unsecure by default. However, you can generate [access tokens](/concepts/access-tokens) to secure the API endpoints.

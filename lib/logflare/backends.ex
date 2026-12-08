@@ -7,6 +7,7 @@ defmodule Logflare.Backends do
   require Logger
 
   alias Ecto.Changeset
+  alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BackendRegistry
@@ -25,6 +26,7 @@ defmodule Logflare.Backends do
   alias Logflare.EnrichmentRules
   alias Logflare.IngressGate
   alias Logflare.LogEvent
+  alias Logflare.ManagedBy
   alias Logflare.PubSubRates
   alias Logflare.QueryContext
   alias Logflare.Repo
@@ -371,17 +373,108 @@ defmodule Logflare.Backends do
   @spec update_backend(Backend.t(), map()) :: {:ok, Backend.t()} | {:error, Changeset.t()}
   def update_backend(%Backend{} = backend, attrs) do
     case update_backend_config(backend, attrs) do
-      {:error, :not_found} ->
-        changeset =
-          backend
-          |> Changeset.change()
-          |> Changeset.add_error(:base, "Backend no longer exists")
-
-        {:error, changeset}
-
-      result ->
-        result
+      {:error, :not_found} -> {:error, gone_changeset(backend, "Backend no longer exists")}
+      result -> result
     end
+  end
+
+  @doc """
+  Adds one alert as a dependent of a backend. Changes only that row of
+  `alert_queries_backends`, so a dependent alert that another writer added after the caller
+  loaded the backend stays. Does nothing when the alert is already a dependent.
+
+  Locks the alert row first, then the backend row, in the same order as an API alert update.
+  With `guard_managed: true` the web UI refuses an alert that is managed on the locked row.
+  Returns a changeset error if the backend or the alert no longer exists.
+  """
+  @spec add_alert_query(Backend.t(), AlertQuery.t(), keyword()) ::
+          :ok | {:error, Changeset.t() | {:managed, ManagedBy.lock()}}
+  def add_alert_query(%Backend{} = backend, %AlertQuery{id: alert_query_id}, opts \\ []),
+    do: change_dependent_alert(:add, backend, alert_query_id, opts)
+
+  @doc """
+  Removes one dependent alert from a backend. Changes only that row of
+  `alert_queries_backends`, so the other dependent alerts of the backend stay.
+
+  The alert must be a dependent of the backend. Otherwise the function returns an error and
+  does not check the lock state of the alert. Locks the alert row first, then the backend
+  row. With `guard_managed: true` the web UI refuses an alert that is managed on the locked
+  row. Returns a changeset error if the backend or the alert no longer exists.
+  """
+  @spec remove_alert_query(Backend.t(), AlertQuery.t(), keyword()) ::
+          :ok | {:error, Changeset.t() | {:managed, ManagedBy.lock()}}
+  def remove_alert_query(%Backend{} = backend, %AlertQuery{id: alert_query_id}, opts \\ []),
+    do: change_dependent_alert(:remove, backend, alert_query_id, opts)
+
+  @spec change_dependent_alert(:add | :remove, Backend.t(), pos_integer(), keyword()) ::
+          :ok | {:error, Changeset.t() | {:managed, ManagedBy.lock()}}
+  defp change_dependent_alert(action, backend, alert_query_id, opts) do
+    dependent_query =
+      from(ab in "alert_queries_backends",
+        where: ab.backend_id == ^backend.id and ab.alert_query_id == ^alert_query_id
+      )
+
+    Repo.transact(fn ->
+      with {:ok, alert} <- lock_alert_query(alert_query_id),
+           {:ok, _locked} <- lock_backend(backend.id),
+           :ok <- check_dependent(action, dependent_query),
+           :ok <- ManagedBy.guard_loaded(alert, opts) do
+        write_dependent(action, backend.id, alert_query_id, dependent_query)
+        {:ok, :changed}
+      end
+    end)
+    |> case do
+      {:ok, :changed} -> :ok
+      {:error, {:managed, _lock}} = error -> error
+      {:error, reason} -> {:error, gone_changeset(backend, gone_message(reason))}
+    end
+  end
+
+  @spec check_dependent(:add | :remove, Ecto.Query.t()) :: :ok | {:error, :not_dependent}
+  defp check_dependent(:add, _dependent_query), do: :ok
+
+  defp check_dependent(:remove, dependent_query) do
+    if Repo.exists?(dependent_query), do: :ok, else: {:error, :not_dependent}
+  end
+
+  @spec write_dependent(:add | :remove, pos_integer(), pos_integer(), Ecto.Query.t()) ::
+          {non_neg_integer(), nil}
+  defp write_dependent(:add, backend_id, alert_query_id, _dependent_query) do
+    Repo.insert_all(
+      "alert_queries_backends",
+      [%{alert_query_id: alert_query_id, backend_id: backend_id}],
+      on_conflict: :nothing,
+      conflict_target: [:alert_query_id, :backend_id]
+    )
+  end
+
+  defp write_dependent(:remove, _backend_id, _alert_query_id, dependent_query),
+    do: Repo.delete_all(dependent_query)
+
+  @spec gone_message(:not_found | :alert_not_found | :not_dependent) :: String.t()
+  defp gone_message(:not_found), do: "Backend no longer exists"
+  defp gone_message(:alert_not_found), do: "Alert no longer exists"
+  defp gone_message(:not_dependent), do: "Alert not found on this backend"
+
+  @spec lock_alert_query(pos_integer()) :: {:ok, map()} | {:error, :alert_not_found}
+  defp lock_alert_query(alert_query_id) do
+    from(a in AlertQuery,
+      where: a.id == ^alert_query_id,
+      lock: "FOR UPDATE",
+      select: %{managed_by: a.managed_by, managed_by_url: a.managed_by_url}
+    )
+    |> Repo.one()
+    |> case do
+      nil -> {:error, :alert_not_found}
+      alert -> {:ok, alert}
+    end
+  end
+
+  @spec gone_changeset(Backend.t(), String.t()) :: Changeset.t()
+  defp gone_changeset(backend, message) do
+    backend
+    |> Changeset.change()
+    |> Changeset.add_error(:base, message)
   end
 
   @doc """
@@ -754,7 +847,7 @@ defmodule Logflare.Backends do
   @doc """
   Deletes a Backend
   """
-  @spec delete_backend(Backend.t()) :: {:ok, Backend.t()}
+  @spec delete_backend(Backend.t()) :: {:ok, Backend.t()} | {:error, Ecto.Changeset.t()}
   def delete_backend(%Backend{} = backend) do
     result =
       backend
