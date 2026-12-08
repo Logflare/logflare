@@ -855,6 +855,7 @@ defmodule LogflareWeb.BackendsLiveTest do
     end
 
     test "can create victoria_metrics backend", %{conn: conn, user: user} do
+      url = "https://example.com/api/v1/write"
       {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/new")
 
       assert view
@@ -868,9 +869,9 @@ defmodule LogflareWeb.BackendsLiveTest do
             name: "my vm",
             type: "victoria_metrics",
             config: %{
-              url: "https://example.com/api/v1/write",
-              username: "user",
-              password: "pass"
+              url: url,
+              header1_key: "Authorization",
+              header1_value: "Bearer token"
             }
           }
         })
@@ -878,10 +879,25 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       assert html =~ "Successfully created backend"
       assert html =~ "my vm"
+      assert html =~ url
+      refute html =~ "Bearer token"
 
       [backend] = Backends.list_backends_by_user_access(user, type: :victoria_metrics)
-      assert backend.config.url == "https://example.com/api/v1/write"
-      assert backend.config.username == "user"
+      assert backend.config.url == url
+      assert backend.config.headers == %{"authorization" => "Bearer token"}
+
+      # The backend's JSON encoder applies API redaction. Decode to assert on its fields.
+      assert %{
+               "config" => %{
+                 "url" => ^url,
+                 "headers" => %{"authorization" => "REDACTED"}
+               }
+             } = backend |> Jason.encode!() |> Jason.decode!()
+
+      {:ok, _edit, edit_html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+      assert edit_html =~ url
+      assert edit_html =~ "REDACTED"
+      refute edit_html =~ "Bearer token"
     end
 
     test "can create a clickhouse backend with a read cluster URL", %{conn: conn, user: user} do

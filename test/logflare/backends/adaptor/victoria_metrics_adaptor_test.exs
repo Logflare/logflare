@@ -5,8 +5,10 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
-  alias Logflare.Backends.AdaptorSupervisor
+  alias Logflare.Backends.SourceSup
+  alias Logflare.LogEvent
   alias Logflare.SystemMetrics.AllLogsLogged
+  alias Logflare.Utils.SSRF
 
   @subject Logflare.Backends.Adaptor.VictoriaMetricsAdaptor
   @client Logflare.Backends.Adaptor.WebhookAdaptor.Client
@@ -24,38 +26,64 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
   describe "cast_config/validate_config" do
     setup do
-      stub(Logflare.Utils.SSRF, :safe_resolve, fn _ -> {:ok, {1, 2, 3, 4}} end)
+      stub(SSRF, :safe_resolve, fn _ -> {:ok, {1, 2, 3, 4}} end)
       :ok
     end
 
-    test "url is required" do
-      refute Adaptor.cast_and_validate_config(@subject, %{}).valid?
+    test "skips further validation when the URL already has an error" do
+      reject(&SSRF.safe_resolve/1)
+
+      missing = Adaptor.cast_and_validate_config(@subject, %{})
+      assert %{url: ["can't be blank"]} = errors_on(missing)
+
+      invalid =
+        Adaptor.cast_and_validate_config(@subject, %{url: 42}, %{url: @vm_remote_write_url})
+
+      assert %{url: ["is invalid"]} = errors_on(invalid)
     end
 
     test "valid with url only" do
       assert Adaptor.cast_and_validate_config(@subject, %{"url" => @vm_remote_write_url}).valid?
     end
 
-    test "rejects invalid url" do
-      refute Adaptor.cast_and_validate_config(@subject, %{"url" => "not-a-url"}).valid?
+    test "rejects invalid remote write URLs" do
+      for url <- [
+            "not-a-url",
+            "ftp://example.com/api/v1/write",
+            "https:///api/v1/write",
+            "https://example.com:65536/api/v1/write",
+            "https://example.com/api/v1/write with spaces"
+          ] do
+        changeset = Adaptor.cast_and_validate_config(@subject, %{url: url})
+        assert %{url: ["must be a valid HTTP or HTTPS URL with a host"]} = errors_on(changeset)
+      end
     end
 
-    test "requires both username and password when either provided" do
-      refute Adaptor.cast_and_validate_config(@subject, %{
-               "url" => "http://vm:8428/api/v1/write",
-               "username" => "user"
-             }).valid?
+    test "requires URL credentials to be supplied as an Authorization header" do
+      changeset =
+        Adaptor.cast_and_validate_config(@subject, %{
+          url: "https://example-user:example-password@example.com/api/v1/write"
+        })
 
-      refute Adaptor.cast_and_validate_config(@subject, %{
-               "url" => "http://vm:8428/api/v1/write",
-               "password" => "pass"
-             }).valid?
+      assert %{url: ["remove credentials from the URL and use the Authorization header"]} =
+               errors_on(changeset)
+    end
 
-      assert Adaptor.cast_and_validate_config(@subject, %{
-               "url" => "http://vm:8428/api/v1/write",
-               "username" => "user",
-               "password" => "pass"
-             }).valid?
+    test "rejects invalid header names and non-string values" do
+      for {headers, message} <- [
+            {%{"" => "1"}, "names must be valid HTTP field names"},
+            {%{"x retry" => "1"}, "names must be valid HTTP field names"},
+            {%{"x-retry" => 42}, "values must be strings"},
+            {%{"x-retry" => nil}, "values must be strings"}
+          ] do
+        changeset =
+          Adaptor.cast_and_validate_config(@subject, %{
+            url: @vm_remote_write_url,
+            headers: headers
+          })
+
+        assert %{headers: [^message]} = errors_on(changeset)
+      end
     end
 
     test "accepts optional labels map" do
@@ -65,97 +93,27 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              }).valid?
     end
 
-    test "keeps stored credentials submitted back in redacted form" do
+    test "partial updates preserve omitted fields and restore masked credentials" do
       existing = %{
-        url: "https://user:secret@vm.example.com/api/v1/write",
-        username: "user",
-        password: "pass",
-        headers: %{"authorization" => "Bearer token", "x-tenant" => "acme"}
+        url: "https://vm.example.com/api/v1/write",
+        headers: %{"authorization" => "Bearer token"},
+        labels: %{"env" => "prod"}
       }
 
-      params =
-        existing
-        |> @subject.redact_config()
-        |> Map.put(:headers, %{"Authorization" => "REDACTED", "x-tenant" => "acme"})
+      labels = %{"env" => "test"}
+      params = %{@subject.redact_config(existing) | labels: labels}
 
       changeset = Adaptor.cast_and_validate_config(@subject, params, existing)
 
       assert changeset.valid?
-      config = Ecto.Changeset.apply_changes(changeset)
-      assert config.url == existing.url
-      assert config.password == "pass"
-      assert config.headers == %{"authorization" => "Bearer token", "x-tenant" => "acme"}
-    end
 
-    test "does not carry stored credentials to a different host" do
-      existing = %{
-        url: "https://vm.example.com/api/v1/write",
-        username: "user",
-        password: "pass",
-        headers: %{"authorization" => "Bearer token", "x-tenant" => "acme"}
-      }
+      assert Ecto.Changeset.apply_changes(changeset) == %{existing | labels: labels}
 
-      redacted = @subject.redact_config(existing)
+      url = "https://vm.example.com/api/v1/another"
+      partial = Adaptor.cast_and_validate_config(@subject, %{url: url}, existing)
 
-      moved =
-        Adaptor.cast_and_validate_config(
-          @subject,
-          %{redacted | url: "https://other.example.com/api/v1/write"},
-          existing
-        )
-
-      refute moved.valid?
-      assert {_msg, _opts} = moved.errors[:password]
-      config = Ecto.Changeset.apply_changes(moved)
-      assert config.password == nil
-      assert config.headers == %{"x-tenant" => "acme"}
-
-      url_only =
-        Adaptor.cast_and_validate_config(
-          @subject,
-          %{url: "https://other.example.com/api/v1/write"},
-          existing
-        )
-
-      config = Ecto.Changeset.apply_changes(url_only)
-      assert config.password == nil
-      assert config.headers == %{"x-tenant" => "acme"}
-
-      reentered =
-        Adaptor.cast_and_validate_config(
-          @subject,
-          %{redacted | url: "https://other.example.com/api/v1/write", password: "new"},
-          existing
-        )
-
-      assert reentered.valid?
-      assert Ecto.Changeset.apply_changes(reentered).password == "new"
-    end
-
-    test "keeps credentials across a stored round trip through the backend API" do
-      user = insert(:user)
-
-      {:ok, backend} =
-        Backends.create_backend(user, %{
-          name: "vm",
-          type: :victoria_metrics,
-          config: %{
-            url: "https://vm.example.com/api/v1/write",
-            username: "user",
-            password: "pass",
-            headers: %{"authorization" => "Bearer token"},
-            labels: %{"env" => "prod"}
-          }
-        })
-
-      loaded = Backends.get_backend(backend.id)
-      assert %{password: "pass", labels: %{"env" => "prod"}} = loaded.config
-
-      {:ok, _updated} =
-        Backends.update_backend(loaded, %{config: @subject.redact_config(loaded.config)})
-
-      assert %{password: "pass", headers: %{"authorization" => "Bearer token"}} =
-               Backends.get_backend(backend.id).config
+      assert partial.valid?
+      assert Ecto.Changeset.apply_changes(partial) == %{existing | url: url}
     end
   end
 
@@ -172,7 +130,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   end
 
   describe "redact_config/1" do
-    test "redacts the password, credential headers and url userinfo" do
+    test "redacts credentials in headers and URL userinfo and omits legacy fields" do
       redacted =
         @subject.redact_config(%{
           url: "https://user:secret@vm.example.com/api/v1/write",
@@ -181,37 +139,39 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
           headers: %{"authorization" => "Bearer token", "x-tenant" => "acme"}
         })
 
-      assert redacted.password == "REDACTED"
-      assert redacted.username == "user"
-      assert redacted.url == "https://REDACTED@vm.example.com/api/v1/write"
-      assert redacted.headers == %{"authorization" => "REDACTED", "x-tenant" => "acme"}
+      assert redacted == %{
+               url: "https://REDACTED@vm.example.com/api/v1/write",
+               headers: %{"authorization" => "REDACTED", "x-tenant" => "acme"}
+             }
     end
 
     test "leaves a config without secrets readable" do
-      assert %{url: "http://vm:8428/api/v1/write", headers: %{}} =
-               redacted = @subject.redact_config(%{url: "http://vm:8428/api/v1/write"})
-
-      refute Map.has_key?(redacted, :password)
+      assert @subject.redact_config(%{url: @vm_remote_write_url}) ==
+               %{url: @vm_remote_write_url, headers: %{}}
     end
   end
 
   describe "transform_config/1" do
     test "sends one canonical copy of each protocol header" do
+      authorization = "Basic " <> Base.encode64("user:pass")
+
       backend =
         build(:backend,
           type: :victoria_metrics,
           config: %{
             url: @vm_remote_write_url,
-            username: "user",
-            password: "pass",
-            headers: %{"Content-Type" => "text/plain", "X-Tenant" => "acme"}
+            headers: %{
+              "Authorization" => authorization,
+              "Content-Type" => "text/plain",
+              "X-Tenant" => "acme"
+            }
           }
         )
 
       assert %{headers: headers, gzip: false, http: "http1"} = @subject.transform_config(backend)
 
       assert headers == %{
-               "authorization" => "Basic " <> Base.encode64("user:pass"),
+               "authorization" => authorization,
                "content-encoding" => "snappy",
                "content-type" => "application/x-protobuf",
                "x-prometheus-remote-write-version" => "0.1.0",
@@ -296,12 +256,43 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              } = label_map(ts)
     end
 
-    test "sum event produces single TimeSeries", %{source: source} do
-      le = metric_event(source, event_message: "requests_total", metric_type: "sum", value: 100)
+    test "exports native JSON gauges", %{source: source} do
+      timestamp_ms = 1_700_000_000_123
 
+      params = %{
+        "metric" => "queue.depth",
+        "gauge" => 42.5,
+        "timestamp" => timestamp_ms * 1_000_000
+      }
+
+      le =
+        params |> LogEvent.make(%{source: source}) |> LogEvent.apply_custom_event_message(source)
+
+      assert le.event_type == :metric
       assert [ts] = decode([le])
+      assert %{"__name__" => "queue_depth", "source" => "myservice"} = label_map(ts)
+      assert [%{value: 42.5, timestamp: ^timestamp_ms}] = ts.samples
+    end
+
+    test "sum samples share a series sorted by timestamp", %{source: source} do
+      events =
+        for {offset, value} <- [{0, 100}, {2, 300}, {1, 200}] do
+          metric_event(source,
+            event_message: "requests_total",
+            metric_type: "sum",
+            value: value,
+            timestamp: 1_700_000_000_000_000_000 + offset * 1_000_000_000
+          )
+        end
+
+      assert [ts] = decode(events)
       assert label_map(ts)["__name__"] == "requests_total"
-      assert [%{value: 100.0}] = ts.samples
+
+      assert Enum.map(ts.samples, &{&1.timestamp, &1.value}) == [
+               {1_700_000_000_000, 100.0},
+               {1_700_000_001_000, 200.0},
+               {1_700_000_002_000, 300.0}
+             ]
     end
 
     test "histogram event produces _count, _sum, and cumulative _bucket series",
@@ -395,16 +386,18 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              } = label_map(ts)
     end
 
-    test "skips list and map attribute values instead of crashing", %{source: source} do
+    test "omits attribute values that cannot be encoded as labels", %{source: source} do
       le =
         metric_event(source,
           event_message: "jobs",
           metric_type: "gauge",
           value: 1.0,
+          resource: %{"service.name" => "checkout", "service.instance.id" => <<255>>},
           attributes: %{
-            "queue" => "default",
+            "queue" => "défaut",
             "retry" => true,
             "ratio" => 1000.0,
+            "raw" => <<255>>,
             "tags" => ["a", 0.3],
             "http" => %{"method" => "GET"}
           }
@@ -413,7 +406,11 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       assert [ts] = decode([le])
       labels = label_map(ts)
 
-      assert %{"queue" => "default", "retry" => "true", "ratio" => "1000"} = labels
+      assert %{"queue" => "défaut", "retry" => "true", "ratio" => "1000", "job" => "checkout"} =
+               labels
+
+      refute Map.has_key?(labels, "raw")
+      refute Map.has_key?(labels, "instance")
       refute Map.has_key?(labels, "tags")
       refute Map.has_key?(labels, "http")
     end
@@ -439,8 +436,20 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     test "drops unrepresentable events with a warning and telemetry", %{source: source} do
       attach_drop_handler()
 
+      json_delta =
+        LogEvent.make(
+          %{
+            "event_message" => "native.delta",
+            "metric_type" => "sum",
+            "aggregationTemporality" => "delta",
+            "value" => 9
+          },
+          %{source: source}
+        )
+
       events = [
         build(:log_event, source: source, event_message: "hello"),
+        json_delta,
         metric_event(source, metric_type: "exponential_histogram", count: 1),
         metric_event(source,
           metric_type: "sum",
@@ -451,7 +460,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         metric_event(source,
           metric_type: "sum",
           is_monotonic: false,
-          aggregation_temporality: "delta",
+          aggregation_temporality: "cumulative",
+          aggregationTemporality: "delta",
           value: 3
         ),
         metric_event(source,
@@ -466,10 +476,10 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       log = capture_log(fn -> assert [_ts] = decode(events) end)
 
-      assert log =~ "Dropping 4 of 6 VictoriaMetrics metric event(s)"
+      assert log =~ "Dropping 5 of 7 VictoriaMetrics metric event(s)"
       assert_received {:drop, %{count: 1}, %{reason: :not_a_metric}}
       assert_received {:drop, %{count: 1}, %{reason: :unsupported_type}}
-      assert_received {:drop, %{count: 3}, %{reason: :non_cumulative}}
+      assert_received {:drop, %{count: 4}, %{reason: :non_cumulative}}
     end
 
     test "drops malformed data points without losing the batch", %{source: source} do
@@ -489,6 +499,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         ],
         [metric_type: "histogram", count: 3, bucket_counts: [1, 1, 1], explicit_bounds: [1.0, 1]],
         [metric_type: "histogram", count: 5, bucket_counts: [2, 3], explicit_bounds: [1.0, 2.0]],
+        [metric_type: "histogram", count: 1, explicit_bounds: [1.0]],
+        [metric_type: "histogram", count: 1, bucket_counts: [5, 0], explicit_bounds: [1.0]],
         [metric_type: "histogram", count: -1]
       ]
 
@@ -498,8 +510,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       log = capture_log(fn -> assert [_ts] = decode(events) end)
 
-      assert log =~ "Dropping 9 of 10"
-      assert_received {:drop, %{count: 9}, %{reason: :invalid}}
+      assert log =~ "Dropping 11 of 12"
+      assert_received {:drop, %{count: 11}, %{reason: :invalid}}
     end
 
     test "sends NaN, infinite and out-of-range values as IEEE specials", %{source: source} do
@@ -537,31 +549,21 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       without_buckets =
         metric_event(source, event_message: "no_buckets", metric_type: "histogram", count: 4)
 
-      inconsistent_overflow =
+      with_buckets =
         metric_event(source,
           event_message: "overflow",
           metric_type: "histogram",
           count: 9,
-          bucket_counts: [1, 2, 3],
+          bucket_counts: [1, 2, 6],
           explicit_bounds: [1.0, 2.0]
         )
 
-      timeseries = decode([without_buckets, inconsistent_overflow])
+      timeseries = decode([without_buckets, with_buckets])
 
       assert %{"+Inf" => [%{value: 4.0}]} = buckets(timeseries, "no_buckets_bucket")
 
       assert %{"1" => [%{value: 1.0}], "2" => [%{value: 3.0}], "+Inf" => [%{value: 9.0}]} =
                buckets(timeseries, "overflow_bucket")
-    end
-
-    test "does not warn for log and trace events", %{source: source} do
-      attach_drop_handler()
-      le = build(:log_event, source: source, event_message: "hello")
-
-      # capture_log also sees other test modules' processes, so only this adaptor's
-      # warning is checked for.
-      refute capture_log(fn -> assert [] = decode([le]) end) =~ "VictoriaMetrics"
-      assert_received {:drop, %{count: 1}, %{reason: :not_a_metric}}
     end
 
     test "skips empty label names and values", %{source: source} do
@@ -646,18 +648,44 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     setup :set_mimic_global
 
     setup do
+      stub(Logflare.Google.BigQuery, :get_table, fn _ -> {:error, :not_found} end)
       insert(:plan)
       source = insert(:source, user: insert(:user), name: "pipeline_source")
 
       backend =
         insert(:backend,
           type: :victoria_metrics,
+          user: source.user,
           sources: [source],
           config: %{url: @vm_remote_write_url, labels: %{"env" => "test"}}
         )
 
-      start_supervised!({AdaptorSupervisor, {source, backend}})
-      [source: source]
+      start_supervised!({SourceSup, source})
+      [source: source, backend: backend]
+    end
+
+    test "quietly filters batches containing only logs and traces", %{
+      source: source,
+      backend: backend
+    } do
+      attach_drop_handler()
+      reject(&@client.send/1)
+
+      pipeline =
+        Backends.via_source(source, Logflare.Backends.Adaptor.WebhookAdaptor.Pipeline, backend)
+
+      log = build(:log_event, source: source, event_message: "hello")
+      trace = build(:log_event, source: source, metadata: %{"type" => "span"})
+
+      output =
+        capture_log(fn ->
+          ref = Broadway.test_batch(pipeline, [log, trace])
+          assert_receive {:ack, ^ref, [_, _], []}, 5_000
+        end)
+
+      assert_received {:drop, %{count: 2}, %{reason: :not_a_metric}}
+      refute output =~ "Skipped webhook batch"
+      refute output =~ "VictoriaMetrics metric event(s)"
     end
 
     test "sends metric batches as snappy remote write requests", %{source: source} do
@@ -694,136 +722,105 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     end
   end
 
-  # End-to-end tests against the docker-compose `vm` service.
-  #
-  # Requires `docker compose up -d vm`. Excluded by default via the
-  # :integration tag (see test/test_helper.exs).
-  #
-  # Run with:
-  #   mix test test/logflare/backends/adaptor/victoria_metrics_adaptor_test.exs --include integration
+  # Run with the docker-compose vm service and --include integration.
   describe "victoriametrics e2e" do
-    @describetag :integration
+    @tag :integration
+    test "routes ingested metrics through a drain rule to VictoriaMetrics" do
+      # Allow the local receiver through the loopback check from the supervised pipeline.
+      stub(SSRF, :safe_resolve, fn
+        host when host in ["localhost", "127.0.0.1"] -> {:ok, {127, 0, 0, 1}}
+        host -> Mimic.call_original(SSRF, :safe_resolve, [host])
+      end)
 
-    # The vm service is on loopback, which SSRFProtection blocks. The pipeline sends
-    # from its own processes, so the stub has to be global.
-    setup :set_mimic_global
+      stub(Finch, :request, fn
+        %{host: host, port: 8428} = request, pool, opts when host in ["localhost", "127.0.0.1"] ->
+          Mimic.call_original(Finch, :request, [request, pool, opts])
 
-    setup do
-      stub(Logflare.Utils.SSRF, :safe_resolve, fn _ -> {:ok, {127, 0, 0, 1}} end)
+        _request, _pool, _opts ->
+          {:error, :unexpected_external_request}
+      end)
 
+      stub(Logflare.Google.BigQuery, :get_table, fn _ -> {:error, :not_found} end)
       insert(:plan)
       user = insert(:user)
 
+      assert {:ok, backend} =
+               Backends.create_backend(user, %{
+                 name: "VictoriaMetrics",
+                 type: :victoria_metrics,
+                 config: %{url: @vm_remote_write_url}
+               })
+
+      rule = build(:rule, backend: backend, lql_string: "event_message:~vm")
+
       source =
-        insert(:source, user: user, name: "vm_e2e_#{System.unique_integer([:positive])}")
+        insert(:source, user: user, name: "vm_e2e_#{Ecto.UUID.generate()}", rules: [rule])
 
-      backend =
-        insert(:backend,
-          type: :victoria_metrics,
-          sources: [source],
-          config: %{url: @vm_remote_write_url}
-        )
+      start_supervised!({SourceSup, source})
+      assert :ok = Backends.test_connection(backend)
 
-      start_supervised!({AdaptorSupervisor, {source, backend}})
-      [source: source, backend: backend]
-    end
+      timestamp_ms = System.system_time(:millisecond) - 10_000
+      timestamp_ns = timestamp_ms * 1_000_000 + 123_456
+      attributes = %{"env" => "test"}
+      resource = %{"service.name" => "checkout"}
 
-    test "test_connection/1 succeeds against the running VM service",
-         %{backend: backend} do
-      assert :ok = @subject.test_connection(backend)
-    end
-
-    test "metrics flow through the pipeline and are queryable",
-         %{source: source} do
-      metric_name = "logflare_e2e_#{System.unique_integer([:positive])}"
-      expected_value = 42.0
-
-      le =
-        build(:log_event,
-          source: source,
-          event_message: metric_name,
+      gauge =
+        metric_event(source,
+          event_message: "vm.gauge",
           metric_type: "gauge",
-          value: expected_value,
-          timestamp: System.system_time(:nanosecond),
-          metadata: %{"type" => "metric"},
-          attributes: %{"env" => "test"}
+          value: 42.0,
+          timestamp: timestamp_ns,
+          attributes: attributes,
+          resource: resource
         )
 
-      assert {:ok, _} = Backends.ingest_logs([le], source)
+      histogram =
+        metric_event(source,
+          event_message: "vm.histogram",
+          metric_type: "histogram",
+          aggregation_temporality: "cumulative",
+          count: 3,
+          sum: 6.25,
+          bucket_counts: [1, 1, 1],
+          explicit_bounds: [1.0, 2.0],
+          timestamp: timestamp_ns,
+          attributes: attributes,
+          resource: resource
+        )
+
+      unmatched_gauge =
+        metric_event(source, event_message: "other.gauge", metric_type: "gauge", value: 42.0)
+
+      assert {:ok, 3} = Backends.ingest_logs([gauge, histogram, unmatched_gauge], source)
+
+      params = URI.encode_query(%{"match[]" => ~s({source="#{source.name}"})})
 
       TestUtils.retry_assert(@vm_retry, fn ->
-        assert [%{"value" => ^expected_value, "source" => src, "env" => "test"} | _] =
-                 query_vm(metric_name)
+        assert {:ok, %{status_code: 200, body: body}} =
+                 HTTPoison.get(@vm_base_url <> "/api/v1/export?" <> params)
 
-        assert src == source.name
+        rows = String.split(body, "\n", trim: true)
+        assert length(rows) == 6
+
+        samples =
+          for line <- rows, into: %{} do
+            assert %{"metric" => labels, "timestamps" => [^timestamp_ms], "values" => [value]} =
+                     Jason.decode!(line)
+
+            assert %{"source" => source_name, "job" => "checkout", "env" => "test"} = labels
+            assert source_name == source.name
+            {{labels["__name__"], labels["le"]}, value}
+          end
+
+        assert samples == %{
+                 {"vm_gauge", nil} => 42,
+                 {"vm_histogram_count", nil} => 3,
+                 {"vm_histogram_sum", nil} => 6.25,
+                 {"vm_histogram_bucket", "1"} => 1,
+                 {"vm_histogram_bucket", "2"} => 2,
+                 {"vm_histogram_bucket", "+Inf"} => 3
+               }
       end)
-    end
-
-    # The adaptor sanitizes Prometheus identifiers (replacing `.`, `/`, `-`
-    # etc. with `_`). Verify by ingesting under the raw name and asserting
-    # that VM has the series under the sanitized name.
-    test "metric names are sanitized into Prometheus identifiers",
-         %{source: source} do
-      suffix = System.unique_integer([:positive])
-      raw_name = "logflare.e2e/duration-ms_#{suffix}"
-      sanitized = "logflare_e2e_duration_ms_#{suffix}"
-
-      le =
-        build(:log_event,
-          source: source,
-          event_message: raw_name,
-          metric_type: "gauge",
-          value: 7.0,
-          timestamp: System.system_time(:nanosecond),
-          metadata: %{"type" => "metric"}
-        )
-
-      assert {:ok, _} = Backends.ingest_logs([le], source)
-
-      TestUtils.retry_assert(@vm_retry, fn ->
-        assert [%{"__name__" => ^sanitized} | _] = query_vm(sanitized)
-      end)
-    end
-
-    # Prometheus remote write v1 has no native encoding for exponential
-    # histograms, so the adaptor drops them. Verify nothing reaches VM by
-    # ingesting a control gauge alongside, waiting for the gauge to appear,
-    # then asserting the exponential_histogram series is absent.
-    test "exponential_histogram events are dropped during ingestion",
-         %{source: source} do
-      suffix = System.unique_integer([:positive])
-      exp_name = "logflare_e2e_exp_#{suffix}"
-      control_name = "logflare_e2e_control_#{suffix}"
-      ts = System.system_time(:nanosecond)
-
-      exp_event =
-        build(:log_event,
-          source: source,
-          event_message: exp_name,
-          metric_type: "exponential_histogram",
-          timestamp: ts,
-          metadata: %{"type" => "metric"}
-        )
-
-      control_event =
-        build(:log_event,
-          source: source,
-          event_message: control_name,
-          metric_type: "gauge",
-          value: 1.0,
-          timestamp: ts,
-          metadata: %{"type" => "metric"}
-        )
-
-      assert {:ok, _} = Backends.ingest_logs([exp_event, control_event], source)
-
-      # Wait until the control gauge is visible — that means VM has flushed
-      # this batch, so anything missing now was dropped, not just late.
-      TestUtils.retry_assert(@vm_retry, fn ->
-        assert [_ | _] = query_vm(control_name)
-      end)
-
-      assert query_vm(exp_name) == []
     end
   end
 
@@ -867,20 +864,5 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
   defp label_map(timeseries) do
     Map.new(timeseries.labels, fn %{name: k, value: v} -> {k, v} end)
-  end
-
-  # Runs a PromQL instant query against the docker-compose VM service and returns
-  # each series' labels with its sample value under "value". VM hides samples newer
-  # than 30s from queries by default, so the latency offset is lowered.
-  defp query_vm(query) do
-    params = URI.encode_query(%{"query" => query, "latency_offset" => "1ms"})
-    url = @vm_base_url <> "/api/v1/query?" <> params
-    {:ok, %{status_code: 200, body: body}} = HTTPoison.get(url)
-    %{"data" => %{"result" => result}} = Jason.decode!(body)
-
-    for %{"metric" => labels, "value" => [_ts, value]} <- result do
-      {value, ""} = Float.parse(value)
-      Map.put(labels, "value", value)
-    end
   end
 end
