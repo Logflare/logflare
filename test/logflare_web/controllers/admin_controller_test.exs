@@ -135,6 +135,7 @@ defmodule LogflareWeb.AdminControllerTest do
 
       assert html = html_response(conn, 200)
       assert html =~ user.email
+      refute html =~ admin.email
     end
 
     test "become functionality lets an admin turn into a google user", %{conn: conn, admin: admin} do
