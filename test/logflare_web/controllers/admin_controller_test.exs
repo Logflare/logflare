@@ -112,6 +112,31 @@ defmodule LogflareWeb.AdminControllerTest do
       assert html_response(conn, 200) =~ "~/admin"
     end
 
+    test "lists accounts for admin", %{conn: conn, admin: admin, user: user} do
+      conn =
+        conn
+        |> login_user(admin)
+        |> get(~p"/admin/accounts")
+
+      assert html = html_response(conn, 200)
+      assert html =~ admin.email
+      assert html =~ user.email
+    end
+
+    test "lists accounts matching an email search for admin", %{
+      conn: conn,
+      admin: admin,
+      user: user
+    } do
+      conn =
+        conn
+        |> login_user(admin)
+        |> get(~p"/admin/accounts", %{"email" => user.email})
+
+      assert html = html_response(conn, 200)
+      assert html =~ user.email
+    end
+
     test "become functionality lets an admin turn into a google user", %{conn: conn, admin: admin} do
       # Avoid real Google IAM updates during impersonation.
       stub(BigQueryAdaptor, :update_iam_policy, fn _user -> :ok end)
