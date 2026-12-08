@@ -34,6 +34,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   @behaviour Logflare.Backends.Adaptor
 
+  import Logflare.Utils.Guards, only: [is_non_empty_binary: 1]
+
   require Logger
 
   alias Logflare.Backends.Adaptor.HttpBased.Headers
@@ -189,7 +191,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   defp labeled_samples(%{event_type: :metric, body: body} = event, context) do
     with {:ok, kind} <- series_kind(body),
-         {:ok, name} <- metric_name(body["event_message"] || body["metric"]),
+         {:ok, name} <- metric_name(original_metric_name(body)),
          {:ok, point} <- data_point(kind, body) do
       labels = series_labels(body, Map.get(context.source_names, event.source_id), context)
       {:ok, samples(point, name, labels, micro_to_ms(body["timestamp"]))}
@@ -219,7 +221,11 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     end
   end
 
-  defp metric_name(name) when is_binary(name) and name != "", do: {:ok, sanitize_name(name, true)}
+  defp original_metric_name(%{"metric" => name}) when is_non_empty_binary(name), do: name
+  defp original_metric_name(%{"metric_name" => name}) when is_non_empty_binary(name), do: name
+  defp original_metric_name(body), do: body["event_message"]
+
+  defp metric_name(name) when is_non_empty_binary(name), do: {:ok, sanitize_name(name, true)}
   defp metric_name(_name), do: {:drop, :invalid}
 
   defp data_point(:gauge, body), do: value_point(Map.get(body, "value", body["gauge"]))

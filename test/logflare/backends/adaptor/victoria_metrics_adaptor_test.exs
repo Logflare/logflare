@@ -9,6 +9,18 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   alias Logflare.LogEvent
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.Utils.SSRF
+  alias Logflare.Logs.OtelMetric
+  alias Opentelemetry.Proto.Common.V1.{AnyValue, InstrumentationScope, KeyValue}
+
+  alias Opentelemetry.Proto.Metrics.V1.{
+    Gauge,
+    Metric,
+    NumberDataPoint,
+    ResourceMetrics,
+    ScopeMetrics
+  }
+
+  alias Opentelemetry.Proto.Resource.V1.Resource
 
   @subject Logflare.Backends.Adaptor.VictoriaMetricsAdaptor
   @client Logflare.Backends.Adaptor.WebhookAdaptor.Client
@@ -256,11 +268,12 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              } = label_map(ts)
     end
 
-    test "exports native JSON gauges", %{source: source} do
+    test "exports native JSON gauges under the explicit metric name", %{source: source} do
       timestamp_ms = 1_700_000_000_123
 
       params = %{
         "metric" => "queue.depth",
+        "message" => "Current queue depth",
         "gauge" => 42.5,
         "timestamp" => timestamp_ms * 1_000_000
       }
@@ -269,8 +282,50 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         params |> LogEvent.make(%{source: source}) |> LogEvent.apply_custom_event_message(source)
 
       assert le.event_type == :metric
+      assert le.body["event_message"] == "Current queue depth"
       assert [ts] = decode([le])
       assert %{"__name__" => "queue_depth", "source" => "myservice"} = label_map(ts)
+      assert [%{value: 42.5, timestamp: ^timestamp_ms}] = ts.samples
+    end
+
+    test "exports OTLP gauges under the original name after a custom event message",
+         %{source: source} do
+      source = %{source | custom_event_message_keys: "unit"}
+      timestamp_ms = 1_700_000_000_123
+
+      point = %NumberDataPoint{
+        value: {:as_double, 42.5},
+        time_unix_nano: timestamp_ms * 1_000_000,
+        attributes: [%KeyValue{key: "http.route", value: %AnyValue{value: {:string_value, "/"}}}]
+      }
+
+      metric = %Metric{
+        name: "http.server.duration",
+        unit: "ms",
+        data: {:gauge, %Gauge{data_points: [point]}}
+      }
+
+      resource_metrics = %ResourceMetrics{
+        resource: %Resource{},
+        scope_metrics: [%ScopeMetrics{scope: %InstrumentationScope{}, metrics: [metric]}]
+      }
+
+      assert [params] = OtelMetric.handle_batch([resource_metrics], source)
+      assert params["event_message"] == metric.name
+
+      le =
+        params |> LogEvent.make(%{source: source}) |> LogEvent.apply_custom_event_message(source)
+
+      assert le.event_type == :metric
+      assert le.body["event_message"] == Jason.encode!("ms")
+      assert [ts] = decode([le])
+
+      assert label_map(ts) == %{
+               "__name__" => "http_server_duration",
+               "_http_route" => "/",
+               "source" => "myservice"
+             }
+
       assert [%{value: 42.5, timestamp: ^timestamp_ms}] = ts.samples
     end
 
