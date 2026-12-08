@@ -4,7 +4,13 @@ import "phoenix_html"
 import { Socket } from "phoenix";
 import "../css/tailwind.css";
 
-import "bootstrap";
+import "bootstrap/js/dist/alert";
+import "bootstrap/js/dist/collapse";
+import "bootstrap/js/dist/dropdown";
+import "bootstrap/js/dist/modal";
+import "bootstrap/js/dist/popover";
+import "bootstrap/js/dist/tab";
+import "bootstrap/js/dist/tooltip";
 import ClipboardJS from "clipboard";
 import * as Dashboard from "./dashboard";
 import * as Logs from "./logs";
