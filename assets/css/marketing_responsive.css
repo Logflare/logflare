@@ -44,102 +44,6 @@
     font-size: 26px;
     margin-top: 40px;
   }
-  .contentguidepage .cont .bigimg .purplebox {
-    padding: 15px;
-    width: calc(100% + 30px);
-    margin-left: -15px;
-    border-radius: 0;
-  }
-  .contentguidepage .forfixed {
-    display: none;
-  }
-  .contentguidepage .cont .minimg .imgf {
-    padding: 0;
-    margin-left: auto;
-    margin-right: auto;
-    margin-bottom: 43px;
-  }
-  .contentguidepage .cont .ifreamvideo iframe {
-    height: 290px;
-  }
-  .contentguidepage .cont .minimg .purplebox {
-    width: calc(100% + 30px);
-    margin-left: -15px;
-    border-radius: 0;
-  }
-  .heroguidepage {
-    min-height: 349px;
-  }
-  .contentguidepage .cont h1 {
-    font-size: 26px;
-    font-weight: bold;
-    line-height: 39px;
-  }
-  .contentguidepage {
-    padding-top: 112px;
-  }
-  .contentguidepage .cont h2 {
-    padding: 0;
-    font-size: 21px;
-    font-weight: bold;
-    line-height: 26px;
-  }
-  .contentguidepage .cont h4 {
-    padding: 0;
-  }
-  .contentguidepage .cont pre {
-    margin: 0 0 30px;
-  }
-  .contentguidepage .cont .btn {
-    margin: 0 0 30px;
-  }
-  .contentguidepage .cont ul {
-    padding: 0 0 30px 30px;
-  }
-  .heroguidepage h1 {
-    margin-top: 130px;
-    font-size: 32px;
-    font-weight: bold;
-    line-height: 39px;
-    text-align: center;
-  }
-  .contentguidepage .cont h1 {
-    padding: 0;
-  }
-  .contentguidepage .cont p {
-    padding: 0;
-  }
-  .heroguides .gidepr h1 {
-    font-size: 32px;
-    font-weight: bold;
-    line-height: 39px;
-    text-align: center;
-    margin-top: 130px;
-  }
-  .getstartguide .bigbox p {
-    padding: 0;
-  }
-  .getstartguide .bigbox .btnopen {
-    z-index: 1;
-    position: relative;
-    right: auto;
-    bottom: auto;
-    padding: 0;
-    max-width: 164px;
-    width: 100%;
-    margin-top: 35px;
-  }
-  .getstartguide .miniboxguid h2 {
-    font-size: 21px;
-    font-weight: bold;
-    line-height: 26px;
-    padding-top: 30px;
-  }
-  .getstartguide .miniboxguid p {
-    font-size: 16px;
-    line-height: 26px;
-    margin-top: 10px;
-  }
   .navbar-expand-lg {
     min-height: auto;
   }
@@ -492,10 +396,5 @@
 @media screen and (max-width: 640px) {
   .forphone .firstline p {
     font-size: 12px;
-  }
-}
-@media screen and (max-width: 640px) {
-  .contentguidepage .cont .ifreamvideo iframe {
-    height: 190px;
   }
 }
