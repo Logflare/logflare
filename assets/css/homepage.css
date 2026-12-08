@@ -284,40 +284,6 @@ body {
     max-height: 200vh;
     border: 0 !important;
   }
-  .side-collapse-container {
-    width: 100%;
-    position: relative;
-    right: 0;
-    -webkit-transition: left 0.4s;
-    transition: left 0.4s;
-  }
-  .side-collapse-container.out {
-    left: 200px;
-  }
-  .side-collapse {
-    top: -60px;
-    border: none;
-    border-radius: 0;
-    -webkit-box-shadow: none;
-    box-shadow: none;
-    bottom: 0;
-    right: 0;
-    width: 100%;
-    position: relative;
-    overflow: hidden;
-    background: transaprent;
-    border: 0;
-    height: auto;
-  }
-  .side-collapse.in {
-    width: 100%;
-    -webkit-transition: margin 0.4s;
-    transition: margin 0.4s;
-    margin-right: -100%;
-    height: 0;
-    opacity: 0;
-    visibility: hidden;
-  }
 }
 .navbar-toggle {
   border: none;
@@ -332,38 +298,6 @@ body {
   width: 22px;
   -webkit-transition: all 0.2s;
   transition: all 0.2s;
-}
-
-.navbar-toggle .top-bar {
-  -webkit-transform: rotate(45deg);
-  transform: rotate(45deg);
-  -webkit-transform-origin: 10% 10%;
-  transform-origin: 10% 10%;
-}
-
-.navbar-toggle .middle-bar {
-  opacity: 0;
-}
-
-.navbar-toggle .bottom-bar {
-  -webkit-transform: rotate(-45deg);
-  transform: rotate(-45deg);
-  -webkit-transform-origin: 10% 90%;
-  transform-origin: 10% 90%;
-}
-
-.navbar-toggle.collapsed .top-bar {
-  -webkit-transform: rotate(0);
-  transform: rotate(0);
-}
-
-.navbar-toggle.collapsed .middle-bar {
-  opacity: 1;
-}
-
-.navbar-toggle.collapsed .bottom-bar {
-  -webkit-transform: rotate(0);
-  transform: rotate(0);
 }
 
 .catch {
@@ -536,26 +470,6 @@ body {
   margin-bottom: 10px;
 }
 
-.ctav2 h1 {
-  padding: 0;
-  margin: 0 0 15px;
-  color: #fff;
-  font-weight: 600;
-  line-height: 39px;
-  font-size: 26px;
-  margin-top: 70px;
-}
-
-.ctav2 p {
-  padding: 0;
-  margin: 5px 0 0;
-  color: #969696;
-  font-weight: 400;
-  line-height: 26px;
-  font-size: 14px;
-  list-style-type: none;
-}
-
 .footer {
   background: #161616;
   position: relative;
@@ -715,141 +629,12 @@ body {
   .catch p {
     margin-top: 30px;
   }
-  .ctav2 h1,
-  .ctav2 p {
-    text-align: left;
-  }
   .hero h2 {
     margin-bottom: 40px;
   }
 }
-.forphone {
-  margin-bottom: 20px;
-  margin-top: 20px;
-  display: none;
-}
-
-.forphone .firstline p {
-  display: inline;
-  padding: 0;
-  margin: 0;
-  color: #969696;
-  font-weight: 600;
-  line-height: 26px;
-  font-size: 13px;
-}
-
-.forphone .firstline p img {
-  display: inline;
-  margin-right: 5px;
-}
-
-.forphone .firstline .demo {
-  color: #fff;
-}
-
-.forphone .firstline p:first-child {
-  float: left;
-}
-
-.forphone .firstline p:last-child {
-  float: right;
-}
-
-.forphone .nav-tabs {
-  border: 0;
-}
-
-.forphone .nav-tabs > li {
-  width: 50%;
-  text-align: center;
-  padding: 0;
-  margin: 0;
-  color: #969696;
-  font-weight: 600;
-  line-height: 26px;
-  font-size: 13px;
-}
-
-.forphone .nav-tabs > li > a {
-  width: 100%;
-  text-align: center;
-  padding: 0;
-  margin: 0;
-  color: #969696;
-  font-weight: 600;
-  line-height: 26px;
-  font-size: 13px;
-  display: block;
-  padding-top: 10px;
-  padding-bottom: 10px;
-}
-
-.forphone .nav-tabs > li > a {
-  color: #969696;
-}
-
-.forphone .nav-tabs {
-  border-bottom: 2px solid #969696;
-  border-top: 1px solid #969696;
-}
-
-.forphone .nav-tabs > li.active > a,
-.forphone .nav-tabs > li.active > a:focus,
-.forphone .nav-tabs > li.active > a:hover {
-  background: transparent;
-  border: 0;
-  border-bottom: 2px solid #cf407b;
-  color: #fff;
-  padding-bottom: 12px;
-  margin-bottom: -2px;
-}
-
-.forphone .nav-tabs > li > .active,
-.forphone .nav-tabs > li > .active:focus,
-.forphone .nav-tabs > li > .active:hover {
-  background: transparent;
-  border: 0;
-  border-bottom: 2px solid #cf407b;
-  color: #fff;
-  padding-bottom: 12px;
-  margin-bottom: -2px;
-}
-
-.forphone .imgcollect {
-  margin: auto;
-}
-
-.forphone .carousel img {
-  margin: auto;
-  display: block;
-}
-
-.forphone .carousel-indicators {
-  bottom: -35px;
-  background: #181818;
-  width: 100%;
-  left: 0;
-  right: 0;
-  margin: auto;
-  padding-top: 9px;
-  padding-bottom: 9px;
-}
-
-.forphone .carousel-indicators li {
-  border: 1px solid #515151;
-}
-
-.forphone .carousel-indicators .active {
-  background-color: #515151;
-}
 
 @media screen and (max-width: 768px) {
-  .forphone {
-    display: block;
-    background: rgba(22, 22, 22, 0.5);
-    margin-top: 40px;
-  }
   .container-fluid, .container-sm, .container-md, .container-lg, .container-xl {
     padding-left: 0;
     padding-right: 0;
