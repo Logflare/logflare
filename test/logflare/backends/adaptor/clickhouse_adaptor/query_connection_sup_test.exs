@@ -183,6 +183,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
       assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
     end
 
+    test "backend cached on this node", %{backend: backend} do
+      cache_backend(%{backend | name: "cached"})
+
+      assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
+
+      assert %Backend{name: "cached"} = Backends.Cache.get_backend(backend.id)
+    end
+
     test "backend saved with a new read pool size", %{backend: backend} do
       {:ok, _manager_pid} =
         QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
@@ -228,6 +236,16 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
   end
 
   describe "refresh_backend/1" do
+    test "backend cached on this node", %{backend: %Backend{name: name} = backend} do
+      cache_backend(%{backend | name: "stale"})
+
+      assert :ok == QueryConnectionSup.refresh_backend(backend)
+
+      TestUtils.retry_assert(fn ->
+        assert %Backend{name: ^name} = Backends.Cache.get_backend(backend.id)
+      end)
+    end
+
     test "backend saved with a new read pool size", %{backend: backend} do
       {:ok, _manager_pid} =
         QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
@@ -445,5 +463,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
       [status: :waiting, monitors: monitors] -> {:process, manager_pid} in monitors
       _running_or_exited -> false
     end
+  end
+
+  defp cache_backend(%Backend{id: backend_id} = backend) do
+    key = {:get_backend, [backend_id]}
+    Backends.Cache.fetch(key, fn -> backend end)
+    Backends.Cache.update(key, backend)
   end
 end
