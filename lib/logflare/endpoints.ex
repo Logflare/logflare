@@ -10,6 +10,7 @@ defmodule Logflare.Endpoints do
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.Backend
   alias Logflare.Backends.QueryError
@@ -24,6 +25,7 @@ defmodule Logflare.Endpoints do
   alias Logflare.Lql
   alias Logflare.Lql.Rules
   alias Logflare.Lql.Rules.FromRule
+  alias Logflare.ManagedBy
   alias Logflare.OauthAccessTokens.OauthAccessToken
   alias Logflare.QueryContext
   alias Logflare.Repo
@@ -41,6 +43,7 @@ defmodule Logflare.Endpoints do
 
   @typep language :: :bq_sql | :ch_sql | :pg_sql | :lql
   @typep origin :: User.t() | TeamUser.t() | OauthAccessToken.t()
+  @typep route_snapshot :: {integer() | nil, language(), String.t() | nil, String.t() | nil}
   @typep run_query_return ::
            {:ok, %{required(:rows) => [term()], optional(atom()) => any()}}
            | {:error,
@@ -48,7 +51,18 @@ defmodule Logflare.Endpoints do
               | QueryError.t()
               | FilesystemCachePolicy.error()
               | :sandboxing_disabled
+              | {:stale_route, route_snapshot()}
               | Cache.policy_error()}
+
+  @typep query_route :: %{
+           backend: Backend.t() | nil,
+           effective_label: String.t() | nil,
+           rule_index: pos_integer() | nil
+         }
+  @typep query_route_result :: {:ok, query_route()} | {:error, term()}
+
+  @typep cache_error :: %{required(String.t()) => term()}
+  @typep cached_query_return :: run_query_return() | {:error, cache_error()}
 
   defguardp is_integer_or_string(value) when is_integer(value) or is_non_empty_binary(value)
 
@@ -187,6 +201,14 @@ defmodule Logflare.Endpoints do
   @spec get_by(Keyword.t()) :: EndpointQuery.t() | nil
   def get_by(kw), do: Repo.get_by(EndpointQuery, kw)
 
+  @doc false
+  @spec snapshot_backend_type(EndpointQuery.t() | {:error, :database_unavailable} | nil) ::
+          EndpointQuery.t() | {:error, :database_unavailable} | nil
+  def snapshot_backend_type(%EndpointQuery{backend_id: id} = query) when is_integer(id),
+    do: %{query | backend_type_snapshot: QueryContext.backend_type_snapshot(id)}
+
+  def snapshot_backend_type(query), do: query
+
   @spec create_query(User.t(), map(), origin()) :: {:ok, EndpointQuery.t()} | {:error, any()}
   def create_query(%User{} = user, params, origin) when is_map(params) do
     changeset =
@@ -323,29 +345,37 @@ defmodule Logflare.Endpoints do
     |> EndpointQuery.update_by_user_changeset(attrs)
   end
 
-  @spec update_query(User.t() | TeamUser.t(), EndpointQuery.t(), map(), origin()) ::
+  @doc """
+  Updates an endpoint under a row lock and records a version.
+
+  Pass `guard_managed: true` from the web UI. The update then checks `managed_by` on the
+  locked row and returns `{:error, {:managed, lock}}` when an IaC tool manages the endpoint.
+  The management API does not pass it, so it can always write.
+  """
+  @spec update_query(User.t() | TeamUser.t(), EndpointQuery.t(), map(), origin(), keyword()) ::
           {:ok, EndpointQuery.t()}
-          | {:error, Ecto.Changeset.t() | {:saved, EndpointQuery.t(), :cache_invalidation_failed}}
-  def update_query(user_or_team_user, %EndpointQuery{} = query, params, origin)
+          | {:error,
+             Ecto.Changeset.t()
+             | {:saved, EndpointQuery.t(), :cache_invalidation_failed}
+             | {:managed, ManagedBy.lock()}}
+  def update_query(user_or_team_user, %EndpointQuery{} = query, params, origin, opts \\ [])
       when is_map(params) do
     Repo.transact(fn ->
-      with {:ok, query} <- authorize_update(user_or_team_user, query, params) do
-        query = lock_endpoint_query(query)
-        version_number = next_endpoint_version_number(query.id)
-        changeset = EndpointQuery.update_by_user_changeset(query, params)
-        opts = paper_trail_opts(changeset, origin, version_number)
-
-        PaperTrail.update(changeset, opts)
+      with {:ok, query} <- authorize_update(user_or_team_user, query, params),
+           query = lock_endpoint_query(query),
+           :ok <- ManagedBy.guard_loaded(query, opts),
+           changeset = EndpointQuery.update_by_user_changeset(query, params),
+           version_opts =
+             paper_trail_opts(changeset, origin, next_endpoint_version_number(query.id)),
+           {:ok, %{model: updated_query}} <- PaperTrail.update(changeset, version_opts) do
+        {:ok, {updated_query, changeset.changes}}
       end
     end)
     |> case do
-      {:ok, %{model: updated_query}} ->
-        changeset =
-          query |> Repo.preload(:user) |> EndpointQuery.update_by_user_changeset(params)
-
+      {:ok, {updated_query, changes}} ->
         ContextCache.bust_keys([{__MODULE__, updated_query.id}])
 
-        case maybe_kill_endpoint_caches(updated_query, changeset.changes) do
+        case maybe_kill_endpoint_caches(updated_query, changes) do
           :ok -> {:ok, updated_query}
           {:error, reason} -> {:error, {:saved, updated_query, reason}}
         end
@@ -355,14 +385,28 @@ defmodule Logflare.Endpoints do
     end
   end
 
-  @spec restore_query_version(User.t() | TeamUser.t(), EndpointQuery.t(), integer(), origin()) ::
+  @doc """
+  Restores an older version of an endpoint through `update_query/5`. Takes the same
+  `guard_managed` option.
+  """
+  @spec restore_query_version(
+          User.t() | TeamUser.t(),
+          EndpointQuery.t(),
+          integer(),
+          origin(),
+          keyword()
+        ) ::
           {:ok, EndpointQuery.t(), integer()}
-          | {:error, Ecto.Changeset.t() | {:saved, EndpointQuery.t(), :cache_invalidation_failed}}
+          | {:error,
+             Ecto.Changeset.t()
+             | {:saved, EndpointQuery.t(), :cache_invalidation_failed}
+             | {:managed, ManagedBy.lock()}}
   def restore_query_version(
         user_or_team_user,
         %EndpointQuery{id: endpoint_id} = query,
         version_number,
-        origin
+        origin,
+        opts \\ []
       )
       when is_integer(version_number) do
     with {:version, %Version{id: version_id, meta: meta}} <-
@@ -372,7 +416,7 @@ defmodule Logflare.Endpoints do
          {:snapshot, snapshot} when is_map(snapshot) and map_size(snapshot) > 0 <-
            {:snapshot, endpoint_snapshot(meta)},
          attrs = EndpointQuery.version_snapshot_attrs(snapshot),
-         {:ok, endpoint} <- update_query(user_or_team_user, query, attrs, origin) do
+         {:ok, endpoint} <- update_query(user_or_team_user, query, attrs, origin, opts) do
       {:ok, endpoint, version_number}
     else
       {:error, _reason} = error ->
@@ -570,7 +614,8 @@ defmodule Logflare.Endpoints do
         :enforced_clickhouse_settings,
         :filesystem_cache_policy,
         :enable_auth,
-        :labels
+        :labels,
+        :backend_id
       ],
       &is_map_key(changes, &1)
     )
@@ -628,9 +673,8 @@ defmodule Logflare.Endpoints do
        when is_map(meta) do
     snapshot = Map.get(meta, "endpoint_snapshot", %{})
 
-    %EndpointQuery{}
-    |> Ecto.Changeset.cast(snapshot, EndpointQuery.version_snapshot_fields())
-    |> Ecto.Changeset.apply_changes()
+    snapshot
+    |> EndpointQuery.from_version_snapshot()
     |> Map.merge(%{
       id: endpoint.id,
       user_id: endpoint.user_id,
@@ -638,20 +682,29 @@ defmodule Logflare.Endpoints do
       enforced_clickhouse_settings: endpoint.enforced_clickhouse_settings,
       version_number: version_number
     })
+    |> snapshot_backend_type()
     |> map_query_sources()
   end
 
-  @spec delete_query(EndpointQuery.t(), origin()) :: {:ok, EndpointQuery.t()} | {:error, any()}
-  def delete_query(%EndpointQuery{} = query, origin) do
+  @doc """
+  Deletes an endpoint under a row lock and records a version.
+
+  Takes the same `guard_managed` option as `update_query/5`. With `guard_managed: true` the
+  delete checks `managed_by` on the locked row and returns `{:error, {:managed, lock}}` when
+  an IaC tool manages the endpoint. The management API does not pass it.
+  """
+  @spec delete_query(EndpointQuery.t(), origin(), keyword()) ::
+          {:ok, EndpointQuery.t()} | {:error, {:managed, ManagedBy.lock()} | any()}
+  def delete_query(%EndpointQuery{} = query, origin, opts \\ []) do
     Repo.transact(fn ->
       endpoint = lock_endpoint_query(query)
-      version_number = next_endpoint_version_number(endpoint.id)
-      changeset = Ecto.Changeset.change(endpoint)
-      opts = paper_trail_opts(changeset, origin, version_number)
 
-      case PaperTrail.delete(endpoint, opts) do
-        {:ok, %{model: deleted_endpoint}} -> {:ok, deleted_endpoint}
-        {:error, reason} -> {:error, reason}
+      with :ok <- ManagedBy.guard_loaded(endpoint, opts),
+           changeset = Ecto.Changeset.change(endpoint),
+           version_opts =
+             paper_trail_opts(changeset, origin, next_endpoint_version_number(endpoint.id)),
+           {:ok, %{model: deleted_endpoint}} <- PaperTrail.delete(endpoint, version_opts) do
+        {:ok, deleted_endpoint}
       end
     end)
   end
@@ -738,14 +791,14 @@ defmodule Logflare.Endpoints do
   def parse_labels(allowlist_str, header_str, params) do
     header_values =
       for item <- String.split(header_str || "", ","), into: %{} do
-        case String.split(item, "=") do
+        case String.split(item, "=", parts: 2) do
           [key, value] -> {key, value}
           [key] -> {key, nil}
         end
       end
 
     for split <- String.split(allowlist_str || "", ","), split != "", into: %{} do
-      case String.split(split, "=") do
+      case String.split(split, "=", parts: 2) do
         [key, "@" <> param_key] ->
           {key, Map.get(params, param_key) || Map.get(header_values, key)}
 
@@ -759,16 +812,83 @@ defmodule Logflare.Endpoints do
   end
 
   @doc """
-  Runs a an endpoint query
+  Returns missing labels and conflicting fixed values for a rule scoped to a known endpoint.
+  """
+  @spec read_routing_label_warnings(Backend.t(), map()) ::
+          %{missing: [String.t()], conflicts: [{String.t(), String.t(), String.t()}]}
+  def read_routing_label_warnings(%Backend{user_id: user_id}, %{"match" => conditions}) do
+    with [_ | _] = keys <- ReadClusterOverrides.endpoint_labels(conditions),
+         %EndpointQuery{name: name, labels: labels} <- read_routing_endpoint(user_id, conditions),
+         true <- Map.get(conditions, "endpoint_name", name) == name do
+      defaults = parse_labels(labels, "", %{})
+
+      conflicts =
+        for key <- Enum.sort(keys),
+            expected = conditions[key],
+            fixed = defaults[key],
+            is_binary(fixed) and fixed != expected,
+            do: {key, fixed, expected}
+
+      %{missing: Enum.sort(keys -- Map.keys(defaults)), conflicts: conflicts}
+    else
+      _ -> %{missing: [], conflicts: []}
+    end
+  end
+
+  @spec read_routing_endpoint(pos_integer(), map()) :: EndpointQuery.t() | nil
+  defp read_routing_endpoint(user_id, %{"endpoint_id" => id} = conditions) do
+    with true <- ReadClusterOverrides.valid_endpoint_id?(id),
+         %EndpointQuery{} = endpoint <- get_by(id: id, user_id: user_id) do
+      read_routing_endpoint_version(endpoint, conditions["endpoint_version"])
+    else
+      _ -> nil
+    end
+  end
+
+  defp read_routing_endpoint(_user_id, %{"endpoint_version" => _version}), do: nil
+
+  defp read_routing_endpoint(user_id, %{"endpoint_name" => name}) do
+    query =
+      from(endpoint in EndpointQuery,
+        where: endpoint.user_id == ^user_id and endpoint.name == ^name,
+        limit: 2
+      )
+
+    case Repo.all(query) do
+      [endpoint] -> endpoint
+      _ -> nil
+    end
+  end
+
+  defp read_routing_endpoint(_user_id, _conditions), do: nil
+
+  @spec read_routing_endpoint_version(EndpointQuery.t(), String.t() | nil) ::
+          EndpointQuery.t() | nil
+  defp read_routing_endpoint_version(endpoint, nil), do: endpoint
+
+  defp read_routing_endpoint_version(%EndpointQuery{id: id}, version) do
+    with {number, ""} when number > 0 <- Integer.parse(version),
+         true <- Integer.to_string(number) == version,
+         %Version{meta: %{"endpoint_snapshot" => snapshot}} <-
+           get_endpoint_query_version(id, number) do
+      EndpointQuery.from_version_snapshot(snapshot)
+    else
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Runs an endpoint query.
   """
   @spec run_query(EndpointQuery.t(), params :: map(), opts :: Keyword.t()) :: run_query_return()
   def run_query(
-        %EndpointQuery{language: query_language} = endpoint_query,
+        %EndpointQuery{} = endpoint_query,
         params \\ %{},
         opts \\ []
       )
       when is_map(params) and is_list(opts) do
-    endpoint_query = put_endpoint_version_label(endpoint_query)
+    %{language: query_language} = endpoint_query = put_endpoint_version_label(endpoint_query)
+    opts = Keyword.put_new(opts, :allow_clickhouse_sql_settings, true)
 
     %EndpointQuery{query: query_string, user_id: user_id, sandboxable: sandboxable} =
       endpoint_query
@@ -795,7 +915,10 @@ defmodule Logflare.Endpoints do
              else: expanded_query
            ),
          {:ok, transformed_query} <-
-           Sql.transform(query_language, transform_input, user_id, consistency: :cached) do
+           Sql.transform(query_language, transform_input, user_id,
+             consistency: :cached,
+             allow_clickhouse_sql_settings: Keyword.fetch!(opts, :allow_clickhouse_sql_settings)
+           ) do
       :telemetry.span(
         [:logflare, :endpoints, :run_query, :exec_query_on_backend],
         %{endpoint_id: endpoint_query.id, language: query_language},
@@ -858,7 +981,7 @@ defmodule Logflare.Endpoints do
   end
 
   @doc """
-  Runs a query string
+  Runs an ad hoc query string. The endpoint editor can opt into endpoint-only SQL settings.
 
   ### Example
     iex> run_query_string(%User{...}, {:bq_sql, "select current_time() where @value > 4"}, params: %{"value" => "123"})
@@ -871,6 +994,7 @@ defmodule Logflare.Endpoints do
 
     query = %EndpointQuery{
       id: Keyword.get(opts, :endpoint_id),
+      name: Keyword.get(opts, :endpoint_name),
       query: query_string,
       language: language,
       max_limit: Keyword.get(opts, :max_limit, %EndpointQuery{}.max_limit),
@@ -883,62 +1007,168 @@ defmodule Logflare.Endpoints do
       backend_id: Keyword.get(opts, :backend_id)
     }
 
-    run_query(query, params, opts)
+    run_query(query, params, Keyword.put_new(opts, :allow_clickhouse_sql_settings, false))
   end
 
   @doc """
   Runs a cached query.
   """
-  @spec run_cached_query(query :: EndpointQuery.t(), params :: map()) :: run_query_return()
+  @spec run_cached_query(EndpointQuery.t(), map(), keyword()) :: cached_query_return()
   def run_cached_query(%EndpointQuery{} = query, params \\ %{}, opts \\ [])
       when is_map(params) and is_list(opts) do
+    run_cached_query(query, params, opts, 3)
+  end
+
+  @doc false
+  @spec run_cached_query(EndpointQuery.t(), map(), keyword(), non_neg_integer()) ::
+          cached_query_return()
+  def run_cached_query(_query, _params, _opts, 0), do: cache_replaced_error()
+
+  def run_cached_query(%EndpointQuery{} = query, params, opts, attempts) do
     with :ok <- validate_query_override(query, params),
-         true <- query.cache_duration_seconds > 0 do
-      query_results_cache(query, params, opts, 3, node())
+         true <- is_pos_integer(query.cache_duration_seconds),
+         {:ok, route} <- route_for_cache_lookup(query, opts) do
+      query_results_cache(query, params, opts, route, attempts)
     else
-      false ->
-        run_query(query, params, opts)
+      false -> run_query(query, params, opts)
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @spec route_for_cache_lookup(EndpointQuery.t(), keyword()) :: query_route_result()
+  defp route_for_cache_lookup(%EndpointQuery{language: language, backend_id: nil}, opts)
+       when language != :ch_sql,
+       do: {:ok, unmatched_route(nil, opts)}
+
+  defp route_for_cache_lookup(%EndpointQuery{backend_id: id} = query, opts) when is_integer(id) do
+    type =
+      QueryContext.cached_backend_type(id, query.backend_type_snapshot) ||
+        QueryContext.get_backend_type(id)
+
+    case type do
+      :clickhouse -> query_route(query, opts)
+      nil -> {:error, "Backend not found"}
+      {:error, _reason} = error -> error
+      _type -> {:ok, unmatched_route(nil, opts)}
+    end
+  end
+
+  defp route_for_cache_lookup(query, opts), do: query_route(query, opts)
+
+  @spec query_route(EndpointQuery.t(), keyword()) :: query_route_result()
+  defp query_route(query, opts) do
+    case get_backend_for_query(query) do
+      {:ok, %Backend{type: :clickhouse, config: config} = backend} ->
+        case ReadClusterOverrides.match(config, query, opts[:read_cluster]) do
+          {label, index} -> {:ok, %{backend: backend, effective_label: label, rule_index: index}}
+          nil -> {:ok, unmatched_route(backend, opts)}
+        end
+
+      {:ok, backend} ->
+        {:ok, unmatched_route(backend, opts)}
 
       {:error, _reason} = error ->
         error
     end
   end
 
-  @spec query_results_cache(EndpointQuery.t(), map(), keyword(), non_neg_integer(), node()) ::
-          run_query_return()
-  defp query_results_cache(_query, _params, _opts, 0, _resolver_node) do
+  @spec unmatched_route(Backend.t() | nil, keyword()) :: query_route()
+  defp unmatched_route(backend, opts),
+    do: %{backend: backend, effective_label: opts[:read_cluster], rule_index: nil}
+
+  @spec result_cache_route(query_route(), EndpointQuery.t(), keyword()) :: ResultsCache.route()
+  defp result_cache_route(
+         %{backend: %Backend{id: id}, effective_label: label, rule_index: index},
+         query,
+         opts
+       )
+       when not is_nil(index),
+       do: {:routed, {id, label, Keyword.get(opts, :redact_pii, query.redact_pii)}}
+
+  defp result_cache_route(
+         %{backend: %Backend{type: :clickhouse, id: id}, effective_label: "quarantine"},
+         query,
+         opts
+       ),
+       do: {:quarantine, id, Keyword.get(opts, :redact_pii, query.redact_pii)}
+
+  defp result_cache_route(_route, _query, _opts), do: :legacy
+
+  @spec cache_replaced_error() :: {:error, cache_error()}
+  defp cache_replaced_error do
     {:error,
      %{
        "code" => 503,
        "errors" => [],
        "status" => "CACHE_REPLACED",
-       "message" => "Query cache repeatedly replaced during execution. Retry the request."
+       "message" => "Query cache was replaced during execution. Retry the request."
      }}
   end
 
-  defp query_results_cache(query, params, opts, attempts, resolver_node) do
-    cache =
-      if resolver_node == node() do
-        Resolver.resolve(query, params, opts)
-      else
-        :erpc.call(resolver_node, Resolver, :resolve, [query, params, opts], 5_000)
-      end
+  @spec query_results_cache(
+          EndpointQuery.t(),
+          map(),
+          keyword(),
+          query_route(),
+          pos_integer()
+        ) ::
+          cached_query_return()
+  defp query_results_cache(query, params, opts, route, attempts) do
+    effective_class = route.effective_label
 
-    case cache do
+    case Resolver.resolve(query, params, opts, result_cache_route(route, query, opts)) do
       {:error, :cache_replaced} ->
-        query_results_cache(query, params, opts, 0, resolver_node)
+        cache_replaced_error()
 
       pid when is_pid(pid) ->
+        snapshot = cache_route_snapshot(query)
+
         case ResultsCache.query(pid) do
+          {:error, {:stale_route, ^snapshot}} ->
+            retry_cached_query(pid, query, params, opts, attempts - 1)
+
+          {:error, {:stale_route, _other_snapshot}} ->
+            cache_replaced_error()
+
           {:error, :stale_cache} ->
-            query_results_cache(query, params, opts, attempts - 1, node(pid))
+            retry_cached_query(pid, query, params, opts, attempts - 1)
+
+          {:error,
+           %QueryError{
+             kind: :invalid_query,
+             backend: ClickHouseAdaptor,
+             raw_error: {:missing_clickhouse_sql_baseline, executed_class}
+           }}
+          when effective_class != executed_class and attempts > 1 ->
+            retry_cached_query(pid, query, params, opts, attempts - 1)
 
           response ->
             response
         end
     end
+  end
+
+  @spec retry_cached_query(pid(), EndpointQuery.t(), map(), keyword(), non_neg_integer()) ::
+          cached_query_return()
+  defp retry_cached_query(_pid, _query, _params, _opts, 0), do: cache_replaced_error()
+
+  defp retry_cached_query(pid, query, params, opts, attempts) when node(pid) == node(),
+    do: run_cached_query(query, params, opts, attempts)
+
+  defp retry_cached_query(pid, query, params, opts, attempts) do
+    :erpc.call(
+      node(pid),
+      __MODULE__,
+      :run_cached_query,
+      [query, params, opts, attempts],
+      70_000 * attempts
+    )
   catch
-    :error, {:erpc, _reason} -> query_results_cache(query, params, opts, 0, resolver_node)
+    :error, {:exception, :undef, [{__MODULE__, :run_cached_query, [_q, _p, _o, _a], _} | _]} ->
+      run_cached_query(query, params, opts, attempts)
+
+    :error, {:erpc, _reason} ->
+      cache_replaced_error()
   end
 
   @spec validate_query_override(EndpointQuery.t(), map()) ::
@@ -1008,7 +1238,10 @@ defmodule Logflare.Endpoints do
              do: {expanded_query, consumer_query},
              else: expanded_query
            ),
-         {:ok, transformed_query} <- Sql.transform(query_language, transform_input, user_id),
+         {:ok, transformed_query} <-
+           Sql.transform(query_language, transform_input, user_id,
+             allow_clickhouse_sql_settings: true
+           ),
          {:ok, transformed_query} <-
            preview_query_policy(endpoint_query, transformed_query, params, opts) do
       {:ok, transformed_query}
@@ -1090,15 +1323,32 @@ defmodule Logflare.Endpoints do
 
   @spec preview_query_policy(EndpointQuery.t(), String.t(), map(), keyword()) ::
           {:ok, String.t()} | {:error, term()}
-  defp preview_query_policy(%EndpointQuery{language: :ch_sql} = endpoint, query, params, opts) do
-    with {:ok, backend} <- get_backend_for_query(endpoint),
-         {:ok, settings} <- endpoint_clickhouse_settings(endpoint, params) do
-      ClickHouseAdaptor.prepare_query(backend, query,
-        query_type: :endpoint,
-        read_cluster: Keyword.get(opts, :read_cluster),
-        filesystem_cache_settings: settings,
-        enforced_clickhouse_settings: endpoint.enforced_clickhouse_settings
-      )
+  defp preview_query_policy(
+         %EndpointQuery{language: language, backend_id: id} = endpoint,
+         query,
+         params,
+         opts
+       )
+       when language == :ch_sql or is_integer(id) do
+    case query_route(endpoint, opts) do
+      {:ok, %{backend: %Backend{type: :clickhouse} = backend, effective_label: label}} ->
+        with {:ok, settings} <- endpoint_clickhouse_settings(endpoint, params) do
+          policy_opts = [
+            query_type: :endpoint,
+            allow_clickhouse_sql_settings: true,
+            read_cluster: label,
+            filesystem_cache_settings: settings,
+            enforced_clickhouse_settings: endpoint.enforced_clickhouse_settings
+          ]
+
+          ClickHouseAdaptor.prepare_query(backend, query, policy_opts)
+        end
+
+      {:ok, _route} ->
+        {:ok, query}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
@@ -1192,7 +1442,10 @@ defmodule Logflare.Endpoints do
        )
        when sql_language in @valid_sql_languages and is_binary(transformed_query) and
               is_list(declared_params) and is_map(input_params) and is_list(opts) do
-    with {:ok, %Backend{} = backend} <- get_backend_for_query(endpoint_query),
+    {cache_execution_route, opts} = Keyword.pop(opts, :cache_execution_route)
+
+    with {:ok, %{backend: backend} = route} <- query_route(endpoint_query, opts),
+         :ok <- allow_cache_execution(cache_execution_route, route, endpoint_query, opts),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
          {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params) do
       # let the adaptor transform the query if needed
@@ -1222,6 +1475,9 @@ defmodule Logflare.Endpoints do
         |> Keyword.put(:enforced_clickhouse_settings, endpoint_query.enforced_clickhouse_settings)
         |> Keyword.put(:filesystem_cache_settings, settings)
         |> Keyword.put(:validated_clickhouse_sql, endpoint_query.language == :ch_sql)
+        |> put_read_cluster_override(route)
+
+      emit_read_cluster_override(route, opts[:read_cluster])
 
       case adaptor.execute_query(backend, query_args, query_opts) do
         {:ok, %QueryResult{rows: rows} = result} ->
@@ -1232,6 +1488,59 @@ defmodule Logflare.Endpoints do
           {:error, redact_query_error(error, redact_pii)}
       end
     end
+  end
+
+  @spec allow_cache_execution(
+          ResultsCache.execution_route() | nil,
+          query_route(),
+          EndpointQuery.t(),
+          keyword()
+        ) :: :ok | {:error, {:stale_route, route_snapshot()}}
+  defp allow_cache_execution(nil, _route, _query, _opts), do: :ok
+
+  defp allow_cache_execution({expected_route, label_definition}, route, query, opts) do
+    if expected_route == result_cache_route(route, query, opts) and
+         cache_labels_current?(route, query, label_definition),
+       do: :ok,
+       else: {:error, {:stale_route, cache_route_snapshot(query)}}
+  end
+
+  @spec cache_labels_current?(query_route(), EndpointQuery.t(), String.t() | nil) :: boolean()
+  defp cache_labels_current?(
+         %{backend: %Backend{type: :clickhouse}},
+         query,
+         label_definition
+       ),
+       do: label_definition == query.labels
+
+  defp cache_labels_current?(_route, _query, _label_definition), do: true
+
+  @spec cache_route_snapshot(EndpointQuery.t()) :: route_snapshot()
+  defp cache_route_snapshot(%EndpointQuery{} = query),
+    do: {query.backend_id, query.language, query.name, query.labels}
+
+  @spec put_read_cluster_override(keyword(), query_route()) :: keyword()
+  defp put_read_cluster_override(opts, %{rule_index: nil}), do: opts
+
+  defp put_read_cluster_override(opts, %{effective_label: label}),
+    do: Keyword.put(opts, :read_cluster, label)
+
+  @spec emit_read_cluster_override(query_route(), String.t() | nil) :: :ok
+  defp emit_read_cluster_override(%{rule_index: nil}, _requested), do: :ok
+
+  defp emit_read_cluster_override(
+         %{backend: %Backend{id: id}, effective_label: label, rule_index: index},
+         requested
+       ) do
+    metadata = %{
+      backend_id: id,
+      requested_label: requested,
+      final_label: label,
+      rule_index: index
+    }
+
+    Logger.debug("ClickHouse endpoint read cluster override applied", Map.to_list(metadata))
+    :telemetry.execute([:logflare, :clickhouse, :read_cluster_override], %{count: 1}, metadata)
   end
 
   @spec redact_query_error(term(), boolean()) :: term()

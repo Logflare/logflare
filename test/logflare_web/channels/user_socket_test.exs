@@ -57,6 +57,95 @@ defmodule LogflareWeb.UserSocketTest do
       assert {:error, %{reason: "Not authorized!"}} =
                subscribe_and_join(socket, SourceChannel, "source:#{victim_source.token}")
     end
+
+    test "a signed public token is refused for a token that is not a UUID" do
+      source =
+        insert(:source, user: insert(:user), public_token: Logflare.TestUtils.random_string())
+
+      socket = connect_public_socket(source)
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:not-a-uuid")
+    end
+
+    test "a signed public token is refused for its own source token in uppercase" do
+      source =
+        insert(:source,
+          user: insert(:user),
+          token: "c0ffee00-abcd-4ef0-9abc-def012345678",
+          public_token: Logflare.TestUtils.random_string()
+        )
+
+      socket = connect_public_socket(source)
+      token = source.token |> to_string() |> String.upcase()
+      refute token == to_string(source.token)
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{token}")
+    end
+
+    test "a signed empty public token cannot subscribe to a source with an empty public token" do
+      source = insert(:source, user: insert(:user), public_token: "")
+      socket = connect_public_socket(source)
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{source.token}")
+    end
+  end
+
+  describe "SourceChannel user token authorization" do
+    setup context do
+      user = insert(:user)
+      source = insert(:source, Keyword.merge([user: user], Map.get(context, :source_attrs, [])))
+
+      {:ok, socket} =
+        Phoenix.ChannelTest.connect(UserSocket, %{
+          "token" => Auth.gen_user_socket_token(user.id),
+          "public_token" => "undefined"
+        })
+
+      [socket: socket, source: source]
+    end
+
+    test "a user can join their own source channel", %{socket: socket, source: source} do
+      assert {:ok, _, socket} =
+               subscribe_and_join(socket, SourceChannel, "source:#{source.token}")
+
+      leave(socket)
+    end
+
+    test "a user cannot join another user's source channel", %{socket: socket} do
+      other_source = insert(:source, user: insert(:user))
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{other_source.token}")
+    end
+
+    test "an unknown source token is refused without creating an atom", %{socket: socket} do
+      token = Ecto.UUID.generate()
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{token}")
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+    end
+
+    @tag source_attrs: [token: "c0ffee00-abcd-4ef0-9abc-def012345678"]
+    test "a user's own source token in uppercase is refused", %{socket: socket, source: source} do
+      token = source.token |> to_string() |> String.upcase()
+      refute token == to_string(source.token)
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{token}")
+    end
+
+    test "a token that is not a UUID is refused", %{socket: socket} do
+      token = "not-a-uuid-#{System.unique_integer([:positive])}"
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{token}")
+    end
   end
 
   describe "user token salt namespacing" do
@@ -106,5 +195,15 @@ defmodule LogflareWeb.UserSocketTest do
                "token" => "undefined",
                "public_token" => "undefined"
              })
+  end
+
+  defp connect_public_socket(source) do
+    {:ok, socket} =
+      Phoenix.ChannelTest.connect(UserSocket, %{
+        "token" => "undefined",
+        "public_token" => Auth.gen_public_source_token(source.public_token)
+      })
+
+    socket
   end
 end

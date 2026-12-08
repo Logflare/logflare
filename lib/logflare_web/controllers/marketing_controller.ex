@@ -2,8 +2,8 @@ defmodule LogflareWeb.MarketingController do
   use LogflareWeb, :controller
 
   alias Logflare.SystemMetrics.AllLogsLogged
-  alias Number.Delimit
   alias Logflare.SingleTenant
+  alias Logflare.Utils.NumberFormat
 
   @system_counter :total_logs_logged
   @announcement %{
@@ -19,7 +19,7 @@ defmodule LogflareWeb.MarketingController do
 
   def index(conn, _params) do
     {:ok, log_count} = AllLogsLogged.log_count(@system_counter)
-    render(conn, "index.html", log_count: Delimit.number_to_delimited(log_count))
+    render(conn, "index.html", log_count: NumberFormat.delimit(log_count))
   end
 
   def contact(conn, _params) do

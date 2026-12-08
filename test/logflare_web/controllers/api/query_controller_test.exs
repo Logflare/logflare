@@ -41,7 +41,7 @@ defmodule LogflareWeb.Api.QueryControllerTest do
       conn =
         conn
         |> add_access_token(user, ~w(private))
-        |> get(~p"/api/query/parse?#{[ch_sql: ~s|select now() as 'my_time'|]}")
+        |> get(~p"/api/query/parse?#{[ch_sql: ~s|select now() as my_time|]}")
 
       assert %{"result" => %{"parameters" => []}} = json_response(conn, 200)
     end
@@ -55,11 +55,36 @@ defmodule LogflareWeb.Api.QueryControllerTest do
       conn =
         conn
         |> add_access_token(user, ~w(private))
+        |> get(~p"/api/query/parse?#{[sql: ~s|select now() as my_time|, backend_id: backend.id]}")
+
+      assert %{"result" => %{"parameters" => []}} = json_response(conn, 200)
+    end
+
+    test "rejects a single-quoted alias for a ClickHouse backend", %{conn: conn, user: user} do
+      backend = insert(:backend, user: user, type: :clickhouse)
+
+      conn =
+        conn
+        |> add_access_token(user, ~w(private))
         |> get(
           ~p"/api/query/parse?#{[sql: ~s|select now() as 'my_time'|, backend_id: backend.id]}"
         )
 
-      assert %{"result" => %{"parameters" => []}} = json_response(conn, 200)
+      assert %{"error" => err} = json_response(conn, 400)
+      assert err =~ "sql parser error"
+    end
+
+    test "rejects a single-quoted alias for a deprecated ch_sql query param", %{
+      conn: conn,
+      user: user
+    } do
+      conn =
+        conn
+        |> add_access_token(user, ~w(private))
+        |> get(~p"/api/query/parse?#{[ch_sql: ~s|select now() as 'my_time'|]}")
+
+      assert %{"error" => err} = json_response(conn, 400)
+      assert err =~ "sql parser error"
     end
 
     test "invalid sql query returns a JSON 400 error", %{conn: conn, user: user} do
@@ -247,6 +272,44 @@ defmodule LogflareWeb.Api.QueryControllerTest do
         |> json_response(200)
 
       assert %{"result" => [%{"my_time" => 0}]} = response
+    end
+
+    test "ad hoc ClickHouse execution and parsing reject endpoint-only settings", %{
+      conn: conn,
+      user: user
+    } do
+      {_source, backend} =
+        DataCase.setup_clickhouse_test(
+          user: user,
+          config: %{query_class_settings: %{"default" => %{"priority" => 5}}}
+        )
+
+      start_supervised!({ClickHouseAdaptor, backend})
+
+      params = [
+        backend_id: backend.id,
+        sql: "SELECT toInt64(getSetting('priority')) AS priority SETTINGS priority = 10"
+      ]
+
+      for route <- [~p"/api/query?#{params}", ~p"/api/query/parse?#{params}"] do
+        response =
+          conn
+          |> add_access_token(user, ~w(private))
+          |> get(route)
+          |> json_response(400)
+
+        assert %{"error" => "Restricted setting priority"} = response
+      end
+
+      params = Keyword.update!(params, :sql, &String.replace(&1, " SETTINGS priority = 10", ""))
+
+      response =
+        conn
+        |> add_access_token(user, ~w(private))
+        |> get(~p"/api/query?#{params}")
+        |> json_response(200)
+
+      assert %{"result" => [%{"priority" => 5}]} = response
     end
 
     test "?ch_sql= without backend_id uses ClickHouse backend", %{

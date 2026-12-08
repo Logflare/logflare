@@ -16,10 +16,19 @@ defmodule Logflare.Endpoints.ResolverRaceTest do
   end
 
   test "a taken registration is ignored without returning a potentially stale PID", context do
-    args = {context.endpoint, %{}, []}
+    args = {context.endpoint, %{}, [], :legacy}
     pid = start_supervised!({ResultsCache, args})
     assert ResultsCache.init(args) == :ignore
     assert GenServer.whereis(ResultsCache.name(context.endpoint, %{})) == pid
+  end
+
+  test "the legacy resolver argument selects the direct quarantine key", context do
+    route = {:quarantine, 1, false}
+    pid = Resolver.resolve(context.endpoint, %{}, result_cache_route: route)
+
+    assert pid == GenServer.whereis(ResultsCache.name(context.endpoint, %{}, route))
+    assert pid == Resolver.resolve(context.endpoint, %{}, [], route)
+    refute GenServer.whereis(ResultsCache.name(context.endpoint, %{}))
   end
 
   test "a lost start retries and returns the replacement PID", context do

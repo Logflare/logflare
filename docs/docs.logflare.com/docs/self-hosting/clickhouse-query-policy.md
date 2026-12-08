@@ -4,13 +4,21 @@ title: ClickHouse query-class policy
 
 # ClickHouse query-class policy
 
-Operators can configure scheduling and resource limits independently of ClickHouse read-cluster routing. The backend configuration key is `query_class_settings`. It is disabled by default; an empty map removes the class policy without removing endpoint-owned limits.
+Backend owners and team members can configure scheduling and resource limits independently of ClickHouse read-cluster routing. The backend configuration key is `query_class_settings`. An empty map means there are no saved class settings; built-in quarantine limits and endpoint-owned limits still apply.
 
-## Operator configuration
+## Backend editor
 
-Use the internal operator function with a persisted admin user. The admin flag is provisioned out of band and rechecked on every save. Customer backend changesets, the backend API, and customer forms cannot introduce, change, or clear this configuration. Public backend JSON omits it. An operator must clear this policy before changing backend type. Ordinary saves merge under a row lock so stale customer snapshots cannot erase newer operator policy. No new customer-supplied ClickHouse settings are enabled.
+Open an existing ClickHouse backend's edit page and use **Query-class settings** below the connection form. Backend owners and team members with backend access can save or clear these settings. Each save rechecks the persisted actor and current backend ownership; a revoked membership cannot save through an already-open editor. Platform admins retain internal cross-account configuration access.
 
-Endpoint-owned policy also requires a persisted admin `User`. Use the administrator's own account context, not a team-member context: matching email addresses or an admin team owner grant no operator privileges. Team profile edits can change display/contact preferences, not authentication identity.
+Set a positive **Default policy** priority, then expand individual classes to configure overrides. Priority 1 is highest; larger numbers are lower priority. The form supports priority, maximum threads, memory usage in bytes, execution time in seconds (including fractions), and rows/bytes scanned. Only execution time can be fractional; whole-number fields also accept equivalent forms such as `4.0` and `1e2`. Blank numeric class fields inherit defaults. A class cannot relax a stricter default resource limit. The editor indicates when an existing filesystem-cache override is present and preserves it on ordinary edits. Use **Reset class to defaults**, then save, to remove all overrides for that class. Numeric limits automatically set the corresponding overflow modes. Clearing a numeric limit keeps any existing overflow mode, whether it was set explicitly or added automatically. Remove or retarget any read routing rule that depends on a saved class policy before removing that policy. Reset an individual class or clear saved query-class settings to remove those modes from the saved policy.
+
+Use **Save query-class settings** to update only this policy, without saving connection changes or restarting ingestion. **Clear saved query-class settings** removes the saved settings but leaves the built-in quarantine policy, endpoint limits, and ClickHouse profile constraints in place. If someone changed the policy while the editor was open, reload and reapply your changes before saving or clearing the settings. If the editor reconnects, unsaved changes are discarded so they cannot overwrite a newer policy. Updates propagate eventually across instances, so this editor is not an immediate emergency-throttling control.
+
+This permission change applies only to backend query-class settings. Endpoint-owned policy still requires a persisted admin `User`. Use the administrator's own account context, not a team-member context: matching email addresses or an admin team owner grant no operator privileges. Team profile edits can change display/contact preferences, not authentication identity. Separately, [lower-only settings in endpoint SQL](#lower-only-settings-in-endpoint-sql) can tighten inherited limits or lower scheduling urgency without changing the administrator-enforced policy.
+
+## Internal configuration
+
+`configure_query_class_settings/3` accepts an owner, team-member actor, or persisted platform admin. The backend API and ordinary backend changesets still cannot introduce, change, or clear this configuration; use the dedicated editor or internal function. Public backend JSON continues to omit it. Clear the policy before changing backend type. Ordinary saves merge under a row lock so stale connection-form snapshots cannot erase newer query-class settings. The ClickHouse settings allowlist is unchanged.
 
 ```elixir
 admin = Logflare.Users.get(admin_id)
@@ -34,9 +42,11 @@ settings = %{
 
 These values are an example, not production configuration. Choose them after checking the deployed query-user profile and load-testing in staging.
 
-A nonempty configuration must include a `default` with a positive integer `priority`. A class can inherit its priority from this default. Missing, unknown, or unconfigured labels receive the default policy. Only the classes listed above are accepted at save time.
+A nonempty configuration must include a `default` with a positive integer `priority`. A class can inherit its priority from this default. Missing, unknown, or unconfigured labels receive the default policy. Only the classes listed above and `quarantine` are accepted at save time.
 
-The class is selected from the original `LF-ENDPOINT-CLICKHOUSE-READ-CLUSTER-LABEL` request header, even when routing resolves to another cluster or retries on the default cluster. Known query-class labels do not generate unconfigured-routing warnings; unknown routing labels still do.
+The reserved `quarantine` class always applies priority 20 or lower urgency, at most 2 threads, a 10-second `max_execution_time` setting, and a 1 GiB `max_bytes_to_read` setting. ClickHouse checks these limits during processing, not continuously; they are not exact wall-clock or I/O cutoffs. These settings apply even without a saved class policy, and saved policy can tighten the limits. Without a dedicated `quarantine` cluster, queries use the backend's default read cluster. Before upgrading, check whether any existing read cluster is already labeled `quarantine`: requests selecting that label will begin receiving these limits, even without a saved policy. Endpoint routing rules can replace an incoming `quarantine` label; the built-in limits apply only when the effective class is `quarantine`. ClickHouse endpoint requests that explicitly select `quarantine` and match no routing rule use separate result caches by backend and PII redaction mode, so fills, results, and errors are not shared across backends, redaction modes, or other classes.
+
+The class is selected from the original `LF-ENDPOINT-CLICKHOUSE-READ-CLUSTER-LABEL` request header unless a backend routing rule selects another label. This class stays in effect even when routing resolves to another cluster or retries on the default cluster. Known query-class labels do not generate unconfigured-routing warnings; unknown routing labels still do.
 
 The header is a scheduling hint, not an authorization boundary. Selecting a label does not grant access to another tenant's data.
 
@@ -49,21 +59,51 @@ The header is a scheduling hint, not an authorization boundary. Selecting a labe
 | `max_memory_usage` | Positive integer bytes |
 | `max_bytes_to_read` | Positive integer bytes |
 | `max_rows_to_read` | Positive integer rows |
-| `max_execution_time` | Positive integer or fractional seconds |
+| `max_execution_time` | Positive integer or fractional seconds; backend policy requires at least one microsecond and must fit in a signed 64-bit microsecond duration |
 | `read_overflow_mode` | Only `throw`; inserted automatically with byte or row limits |
 | `timeout_overflow_mode` | Only `throw`; inserted automatically with an execution-time limit |
 
 Zero (unlimited or no priority), negative values, wrong types, unknown keys, and overflow modes returning partial results are rejected. String values are serialized only from the fixed enum allowlist. Output-format, join semantics, sandbox permissions, and external table/URL settings are not allowed.
 
-ClickHouse profile defaults supply settings not specified by Logflare. Logflare combines class default, selected class, and endpoint-owned settings. Resource limits use the smallest configured value across all three policies; non-limit settings such as priority use the later policy. Hard profile ceilings must be ClickHouse constraints, not merely default values. The server still enforces those constraints after merging.
+ClickHouse profile defaults supply settings not specified by Logflare. Logflare combines class default, selected class, and endpoint-owned settings. Resource limits use the smallest configured value across all three policies; non-limit settings such as priority use the later policy. Hard profile ceilings must be ClickHouse constraints, not merely default values. The server still enforces those constraints after merging. Legacy backend timeouts outside the supported range are ignored when resolving policy so they cannot override a valid timeout. The editor flags these saved values next to the affected field; replace or clear the value and save to remove the warning.
 
-Endpoint-owned policy is passed separately from consumer SQL. Consumer SQL cannot override enforced keys, including in nested SETTINGS clauses. The adaptor injects the combined policy once. Supported `EXPLAIN SELECT` wrappers are preserved. Previews show only endpoint-owned settings, not operator class policy. The actual request class and backend policy obtained through the metadata cache are applied at execution time, subject to the consistency limitations below.
+Administrator-enforced endpoint policy is passed separately from consumer SQL. Endpoint SQL can request only the lower-only settings described below; all other conflicts with enforced keys remain rejected, including in nested SETTINGS clauses. The adaptor injects the combined policy once. Supported `EXPLAIN SELECT` wrappers are preserved. The actual request class and backend policy obtained through the metadata cache are applied at execution time, subject to the consistency limitations below.
 
 Recognized maintenance statements on the raw adaptor path, such as `SYSTEM FLUSH LOGS`, `EXISTS TABLE`, and DDL, pass through without class settings. They retain the connection's existing ClickHouse permissions; this does not grant additional privileges. Endpoint SQL remains SELECT-only, and endpoint and Ecto-generated read paths retain policy enforcement.
 
 Historical endpoint versions retain current endpoint-owned limits. Cached snapshot reloads also overlay current endpoint policy. Saving endpoint-owned limits invalidates caches for all endpoint versions and stops their active refresh tasks. Already-running foreground queries finish for their existing callers; new callers use replacement caches with current settings.
 
-Successful result caches remain class-agnostic: changing the class does not create a different result-cache key or run a query on a cache hit. Misses and background refreshes enforce policy at execution time. A refresh retains the class from the request that originally created the cache and uses backend policy obtained through the metadata cache, subject to the consistency limitations below. Backend class-policy changes invalidate backend metadata across the cluster, but do not evict reusable successful results, restart ingesters, or tear down active read connections.
+Ordinary endpoint requests share successful results across query classes. Unmatched ClickHouse requests that explicitly select `quarantine` use separate caches by backend and PII redaction mode. Requests that match a routing rule share a cache for their effective target and redaction mode. A cache hit does not execute the query. Cached ClickHouse requests still need backend metadata to check for routing rules, even when no rule matches or none are configured. If Logflare cannot load that metadata, it returns an error instead of serving a cached result under an unverified route. Fills and background refreshes enforce the current policy for the effective class, subject to the metadata consistency limitations below. Backend class-policy changes invalidate backend metadata across the cluster, but do not evict reusable successful results, restart ingesters, or tear down active read connections.
+
+If a cached query cannot safely continue after its endpoint or cache changes, the endpoint API returns HTTP `503` with code `CACHE_REPLACED`. Retry the request to load current endpoint metadata.
+
+## Lower-only settings in endpoint SQL
+
+Endpoint queries, including test runs in the endpoint editor, can request tighter limits directly in the outer `SETTINGS` clause without permission to change administrator-enforced policy:
+
+```sql
+SELECT count() AS events
+FROM my_source
+SETTINGS max_execution_time = 2.5, max_threads = 2, priority = 10
+```
+
+Ad hoc queries, including `/api/query` and `/api/query/parse`, do not support these requests.
+
+The supported keys are `max_execution_time`, `max_memory_usage`, `max_rows_to_read`, `max_bytes_to_read`, `max_threads`, and `priority`. Requests must be positive numeric literals; only execution time accepts fractions. The execution time must be at least one microsecond and fit in ClickHouse's signed 64-bit microsecond range. Zero, negative values, strings, parameter placeholders, expressions, and case-insensitive duplicate request keys are rejected. Existing allowlisted optimizer settings can remain in the same clause.
+
+At execution time, Logflare first resolves the backend default, effective query class, and administrator-enforced endpoint policy. SQL requests are applied last:
+
+- Resource limits use `min(inherited, requested)`.
+- Priority uses `max(inherited, requested)`: a larger positive number means lower urgency. Requesting priority 1 cannot elevate inherited priority 10.
+- A requested key without an explicit inherited Logflare policy value fails the query. An absent value does not prove that ClickHouse's profile default is unlimited. Configure the baseline through backend class policy or administrator-enforced endpoint policy first.
+
+Requests above resource ceilings, or requesting higher urgency, are clamped rather than granting additional resources. Class/default priority precedence and administrator policy remain unchanged. Baselines are resolved for each execution, not frozen when SQL is saved. The effective class policy remains in force when routing falls back to another physical cluster; use that cluster's ClickHouse profile constraints for hard ceilings.
+
+Only outer-query requests are supported, including on `EXPLAIN SELECT`. Requests in CTEs or subqueries are rejected. Referencing an endpoint that contains these settings as a subquery is also rejected. Before adding a request to a shared endpoint, check whether other endpoints use it as a subquery. An endpoint cannot be saved with sandboxing enabled and lower-only requests in its base SQL. Sandboxed consumer SQL also cannot make these requests. Remove the lower-only requests to keep sandboxing enabled. Ordinary sandboxed queries and optimizer settings are unaffected.
+
+These requests are part of saved SQL and its versions. Restoring an older SQL version restores its requested values, while current administrator-enforced policy still applies. Result-cache hits do not execute SQL. If a cold-cache execution rejects a lower-only request because its class lacks a baseline, callers waiting under a different class can retry through the same cache with a bounded retry budget. A successful retry fills the shared result cache. Background refreshes use the class that created the current cache. Debug logs record requested/effective SQL settings; `system.query_log.Settings` can verify actual server settings when query-setting logging is enabled. Copying the SQL directly to ClickHouse does not apply Logflare's lower-only merge.
+
+Deploy support to every Logflare instance before enabling these SQL requests. They do not add public policy fields, require a migration, or need a separate editor control.
 
 ## Policy update consistency
 

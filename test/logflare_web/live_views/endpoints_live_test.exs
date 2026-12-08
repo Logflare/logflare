@@ -7,6 +7,8 @@ defmodule LogflareWeb.EndpointsLiveTest do
   import Logflare.DataCase, only: [setup_clickhouse_test: 1]
 
   alias Logflare.Backends.Adaptor.QueryResult
+  alias Logflare.Endpoints
+  alias Logflare.Repo
 
   setup %{conn: conn} do
     insert(:plan)
@@ -92,6 +94,151 @@ defmodule LogflareWeb.EndpointsLiveTest do
     end
   end
 
+  describe "team member access" do
+    setup %{conn: conn} do
+      owner = insert(:user, endpoints_beta: true)
+      team = insert(:team, user: owner)
+      member = insert(:team_user, team: team)
+
+      member_team = insert(:team, user: insert(:user, endpoints_beta: true))
+      insert(:team_user, team: member_team, email: member.email)
+
+      member_conn = login_user(conn, owner, member)
+      {:ok, view, _html} = live(member_conn, ~p"/endpoints/new?t=#{team.id}")
+
+      [view: view, owner: owner, member_team: member_team]
+    end
+
+    test "can save a team endpoint on a team backend", %{view: view, owner: owner} do
+      team_backend = insert(:postgres_backend, user: owner)
+
+      save_endpoint(view, team_backend)
+
+      assert [%{backend_id: backend_id}] = Endpoints.list_endpoints_by(user_id: owner.id)
+      assert backend_id == team_backend.id
+    end
+
+    test "can save a team endpoint on a backend from another team the member belongs to", %{
+      view: view,
+      owner: owner,
+      member_team: member_team
+    } do
+      member_team_backend = insert(:postgres_backend, user: member_team.user)
+
+      save_endpoint(view, member_team_backend)
+
+      assert [%{backend_id: backend_id}] = Endpoints.list_endpoints_by(user_id: owner.id)
+      assert backend_id == member_team_backend.id
+    end
+
+    test "cannot save a team endpoint on a backend only the team owner can access", %{
+      view: view,
+      owner: owner
+    } do
+      invited_backend = insert(:postgres_backend, user: invited_team(owner).user)
+
+      assert save_endpoint(view, invited_backend) =~ "Backend not found"
+      assert Endpoints.list_endpoints_by(user_id: owner.id) == []
+    end
+
+    test "cannot preview a query on a backend only the team owner can access", %{
+      view: view,
+      owner: owner
+    } do
+      invited_backend =
+        insert(:postgres_backend,
+          user: invited_team(owner).user,
+          config: postgres_backend_config()
+        )
+
+      assert preview_query(view, invited_backend) =~ "Backend not found"
+    end
+
+    test "can preview a query on a backend from another team the member belongs to", %{
+      view: view,
+      member_team: member_team
+    } do
+      member_team_backend =
+        insert(:postgres_backend, user: member_team.user, config: postgres_backend_config())
+
+      backend_id = member_team_backend.id
+
+      Mimic.expect(Endpoints, :run_query_string, fn _user, _query, opts ->
+        assert opts[:backend_id] == backend_id
+        {:ok, %{rows: [%{"testing" => "preview-ok"}]}}
+      end)
+
+      assert preview_query(view, member_team_backend) =~ "preview-ok"
+    end
+
+    test "an owner viewing a team they were invited to can save on its backends", %{
+      conn: conn,
+      owner: owner
+    } do
+      invited_team = invited_team(owner)
+      invited_backend = insert(:postgres_backend, user: invited_team.user)
+
+      {:ok, view, _html} =
+        conn
+        |> login_user(owner)
+        |> live(~p"/endpoints/new?t=#{invited_team.id}")
+
+      save_endpoint(view, invited_backend)
+
+      assert [%{backend_id: backend_id}] =
+               Endpoints.list_endpoints_by(user_id: invited_team.user.id)
+
+      assert backend_id == invited_backend.id
+    end
+
+    test "an owner on their home team can save on a backend from a team they were invited to",
+         %{conn: conn, owner: owner} do
+      invited_backend = insert(:postgres_backend, user: invited_team(owner).user)
+
+      {:ok, view, _html} =
+        conn
+        |> login_user(owner)
+        |> live_with_redirect(~p"/endpoints/new")
+
+      save_endpoint(view, invited_backend)
+
+      assert [%{backend_id: backend_id}] = Endpoints.list_endpoints_by(user_id: owner.id)
+      assert backend_id == invited_backend.id
+    end
+
+    defp invited_team(owner) do
+      invited_team = insert(:team, user: insert(:user, endpoints_beta: true))
+      insert(:team_user, team: invited_team, email: owner.email)
+      invited_team
+    end
+
+    defp preview_query(view, backend) do
+      view
+      |> element("form#endpoint")
+      |> render_change(%{
+        endpoint: %{
+          backend_id: backend.id,
+          name: "preview endpoint",
+          query: "SELECT 1 as testing"
+        }
+      })
+
+      view
+      |> element("form[phx-submit='run-query']")
+      |> render_submit(%{run: %{query: "SELECT 1 as testing", params: %{}}})
+    end
+
+    defp save_endpoint(view, backend) do
+      render_hook(view, "save-endpoint", %{
+        "endpoint" => %{
+          "backend_id" => to_string(backend.id),
+          "name" => "team endpoint #{System.unique_integer([:positive])}",
+          "query" => "select 1"
+        }
+      })
+    end
+  end
+
   describe "enforced ClickHouse settings" do
     for sandbox? <- [false, true] do
       @tag sandbox?: sandbox?
@@ -122,6 +269,8 @@ defmodule LogflareWeb.EndpointsLiveTest do
                      settings
                    )
 
+          request_timeout? = not sandbox? and settings != %{}
+
           expect(ClickHouseAdaptor, :execute_query, fn backend, {sql, _, _, query}, opts ->
             assert query.enforced_clickhouse_settings == current.enforced_clickhouse_settings
             assert {:ok, sql} = ClickHouseAdaptor.prepare_query(backend, sql, opts)
@@ -129,7 +278,8 @@ defmodule LogflareWeb.EndpointsLiveTest do
             if settings == %{} do
               refute sql =~ "max_execution_time"
             else
-              assert sql =~ "max_execution_time = #{settings["max_execution_time"]}"
+              timeout = if request_timeout?, do: 2, else: settings["max_execution_time"]
+              assert sql =~ "max_execution_time = #{timeout}"
             end
 
             assert sql =~ if(sandbox?, do: "SELECT n FROM data", else: "SELECT 2 AS n")
@@ -138,9 +288,16 @@ defmodule LogflareWeb.EndpointsLiveTest do
           end)
 
           payload =
-            if sandbox?,
-              do: %{params: %{}, sandbox_query: "SELECT n FROM data", query_mode: "sql"},
-              else: %{params: %{}, query: "SELECT 2 AS n"}
+            cond do
+              sandbox? ->
+                %{params: %{}, sandbox_query: "SELECT n FROM data", query_mode: "sql"}
+
+              request_timeout? ->
+                %{params: %{}, query: "SELECT 2 AS n SETTINGS max_execution_time = 2"}
+
+              true ->
+                %{params: %{}, query: "SELECT 2 AS n"}
+            end
 
           view |> element("#endpoint-test-form") |> render_submit(%{run: payload})
 
@@ -372,6 +529,21 @@ defmodule LogflareWeb.EndpointsLiveTest do
       assert_patched(view, "/endpoints/#{endpoint.id}/edit?t=#{team.id}")
     end
 
+    test "shows a negative refresh interval as disabled while caching stays enabled", %{
+      conn: conn,
+      endpoint: endpoint
+    } do
+      endpoint
+      |> Ecto.Changeset.change(cache_duration_seconds: 60, proactive_requerying_seconds: -1)
+      |> Repo.update!()
+
+      {:ok, _view, html} = live_with_redirect(conn, "/endpoints/#{endpoint.id}")
+      text = html |> Floki.parse_document!() |> Floki.text()
+
+      assert text =~ ~r/Caching:\s*60 seconds/
+      assert text =~ ~r/Cache warming:\s*disabled/
+    end
+
     test "includes enabled endpoint headers in UUID and name curl examples", %{
       conn: conn,
       user: user
@@ -475,11 +647,45 @@ defmodule LogflareWeb.EndpointsLiveTest do
 
       # link back to list, removed from endpoints list
       {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints?t=#{team.id}")
-      refute has_element?(view, endpoint.name)
+      refute has_element?(view, "*", endpoint.name)
 
       {:ok, view, _html} = live_with_redirect(conn, "/endpoints/#{endpoint.id}")
       assert has_element?(view, "*", "Endpoint Not Found")
     end
+  end
+
+  test "editing an endpoint preserves unset cache settings unless values are entered", %{
+    conn: conn,
+    user: user
+  } do
+    endpoint =
+      build(:endpoint, user: user)
+      |> Ecto.Changeset.change(cache_duration_seconds: nil, proactive_requerying_seconds: nil)
+      |> Repo.insert!()
+
+    edit_path = "/endpoints/#{endpoint.id}/edit"
+    {:ok, view, _html} = live_with_redirect(conn, edit_path)
+
+    view
+    |> form("#endpoint", endpoint: %{name: "Renamed endpoint"})
+    |> render_submit()
+
+    updated = Endpoints.get_endpoint_query(endpoint.id)
+    assert updated.name == "Renamed endpoint"
+    assert is_nil(updated.cache_duration_seconds)
+    assert is_nil(updated.proactive_requerying_seconds)
+
+    {:ok, view, _html} = live_with_redirect(conn, edit_path)
+
+    view
+    |> form("#endpoint",
+      endpoint: %{cache_duration_seconds: "60", proactive_requerying_seconds: "0"}
+    )
+    |> render_submit()
+
+    updated = Endpoints.get_endpoint_query(endpoint.id)
+    assert updated.cache_duration_seconds == 60
+    assert updated.proactive_requerying_seconds == 0
   end
 
   describe "endpoint versions" do
@@ -623,7 +829,8 @@ defmodule LogflareWeb.EndpointsLiveTest do
 
       assert view |> element(~s|input#run_query[value="#{valid_query}]"|)
 
-      assert has_element?(view, "input[name='run[params][id]'][value='']")
+      assert has_element?(view, "input[name='run[params][id]']")
+      refute has_element?(view, "input[name='run[params][id]'][value]")
 
       # saves the change
       assert view
@@ -1844,8 +2051,9 @@ defmodule LogflareWeb.EndpointsLiveTest do
 
   defp assert_query_displayed(view, query) do
     {:ok, formatted_query} = Logflare.Sql.format(query)
+    normalized_query = formatted_query |> String.replace(~r/\s+/, " ") |> String.trim()
 
-    assert has_element?(view, "code", formatted_query)
+    assert has_element?(view, "code", normalized_query)
   end
 
   @spec submit_sandbox_lql(Plug.Conn.t(), struct(), String.t()) :: String.t()
@@ -1865,6 +2073,238 @@ defmodule LogflareWeb.EndpointsLiveTest do
     })
 
     render(view)
+  end
+
+  describe "managed by IaC" do
+    @notice "Managed by logflare-iac. Change it in code, not here."
+
+    setup %{user: user} do
+      {:ok, endpoint: insert(:endpoint, user: user, managed_by: "logflare-iac")}
+    end
+
+    test "index shows who manages the endpoint", %{conn: conn} do
+      {:ok, _view, html} = live_with_redirect(conn, ~p"/endpoints")
+
+      assert html =~ "managed by logflare-iac"
+    end
+
+    test "show page has the notice, no edit link, and keeps the test form", %{
+      conn: conn,
+      endpoint: endpoint
+    } do
+      {:ok, view, html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}")
+
+      assert html =~ @notice
+      refute has_element?(view, "a", "edit")
+      assert has_element?(view, "form[phx-submit='run-query']")
+    end
+
+    test "edit page has the notice and no form or delete button", %{
+      conn: conn,
+      endpoint: endpoint
+    } do
+      {:ok, view, html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      assert html =~ @notice
+      refute has_element?(view, "form#endpoint")
+      refute has_element?(view, "button", "Delete")
+    end
+
+    test "mutating events are refused and change nothing", %{conn: conn, endpoint: endpoint} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      assert render_hook(view, "save-endpoint", %{"endpoint" => %{"name" => "changed"}}) =~
+               @notice
+
+      assert render_hook(view, "delete-endpoint", %{"endpoint_id" => to_string(endpoint.id)}) =~
+               @notice
+
+      reloaded = Endpoints.get_endpoint_query(endpoint.id)
+      assert reloaded.name == endpoint.name
+      assert reloaded.managed_by == "logflare-iac"
+    end
+
+    test "a page loaded before the lock cannot save", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      {:ok, _endpoint} =
+        Endpoints.update_query(user, endpoint, %{"managed_by" => "logflare-iac"}, user)
+
+      assert view
+             |> element("form#endpoint")
+             |> render_submit(%{endpoint: %{name: "changed"}}) =~ @notice
+
+      assert Endpoints.get_endpoint_query(endpoint.id).name == endpoint.name
+    end
+
+    test "unlock clears the fields, then the endpoint can be edited", %{conn: conn, user: user} do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      assert has_element?(view, "#managed-notice a[href='https://github.com/acme/infra']")
+
+      [confirm] =
+        view
+        |> element("#managed-unlock")
+        |> render()
+        |> Floki.parse_fragment!()
+        |> Floki.attribute("data-confirm")
+
+      assert confirm =~
+               "If logflare-iac still manages it, its next apply locks the resource again"
+
+      view |> element("#managed-unlock") |> render_click()
+
+      assert %{managed_by: nil, managed_by_url: nil} = Endpoints.get_endpoint_query(endpoint.id)
+      refute has_element?(view, "#managed-notice")
+
+      view
+      |> element("form#endpoint")
+      |> render_submit(%{endpoint: %{name: "renamed"}})
+
+      assert Endpoints.get_endpoint_query(endpoint.id).name == "renamed"
+    end
+
+    test "unlock reloads the endpoint, so a save keeps a query that IaC changed", %{
+      conn: conn,
+      user: user
+    } do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          query: "select 'old' as v",
+          managed_by: "logflare-iac"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      Repo.update!(Ecto.Changeset.change(endpoint, query: "select 'from-iac' as v"))
+
+      view |> element("#managed-unlock") |> render_click()
+
+      view
+      |> element("form#endpoint")
+      |> render_submit(%{endpoint: %{name: "renamed"}})
+
+      assert %{name: "renamed", query: "select 'from-iac' as v"} =
+               Endpoints.get_endpoint_query(endpoint.id)
+    end
+
+    test "an IaC apply after the pre-check is refused inside the delete transaction", %{
+      conn: conn,
+      user: user
+    } do
+      endpoint = insert(:endpoint, user: user)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}")
+
+      expect(Endpoints, :delete_query, fn query, origin, opts ->
+        Repo.update!(Ecto.Changeset.change(endpoint, managed_by: "logflare-iac"))
+        Mimic.call_original(Endpoints, :delete_query, [query, origin, opts])
+      end)
+
+      assert render_hook(view, "delete-endpoint", %{"endpoint_id" => to_string(endpoint.id)}) =~
+               @notice
+
+      assert Endpoints.get_endpoint_query(endpoint.id)
+    end
+
+    test "delete_query guard_managed checks the locked row; the API path stays unguarded", %{
+      user: user,
+      endpoint: endpoint
+    } do
+      assert {:error, {:managed, %{managed_by: "logflare-iac", managed_by_url: nil}}} =
+               Endpoints.delete_query(endpoint, user, guard_managed: true)
+
+      assert Endpoints.get_endpoint_query(endpoint.id)
+      assert {:ok, _deleted} = Endpoints.delete_query(endpoint, user)
+      refute Endpoints.get_endpoint_query(endpoint.id)
+    end
+
+    test "an unmanaged endpoint has no Unlock button", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}")
+
+      refute has_element?(view, "#managed-notice")
+      refute has_element?(view, "#managed-unlock")
+    end
+
+    test "an admin gets a settings-only link on a managed endpoint and can save limits", %{
+      conn: conn
+    } do
+      admin = insert(:user, admin: true, endpoints_beta: true)
+      backend = insert(:backend, user: admin, type: :clickhouse)
+
+      endpoint =
+        insert(:endpoint,
+          user: admin,
+          backend: backend,
+          language: :ch_sql,
+          managed_by: "logflare-iac"
+        )
+
+      {:ok, view, _html} =
+        conn |> login_user(admin) |> live_with_redirect(~p"/endpoints/#{endpoint.id}")
+
+      refute has_element?(view, "a", "edit")
+
+      view |> element("a", "enforced settings") |> render_click()
+      assert assert_patch(view) =~ "/endpoints/#{endpoint.id}/edit"
+
+      refute has_element?(view, "form#endpoint")
+
+      view
+      |> element("#enforced-settings-form")
+      |> render_submit(%{settings: %{max_rows_to_read: "100"}})
+
+      saved = Endpoints.get_endpoint_query(endpoint.id)
+      assert saved.enforced_clickhouse_settings["max_rows_to_read"] == 100
+      assert saved.managed_by == "logflare-iac"
+    end
+
+    test "a non-admin gets no settings link on a managed endpoint", %{conn: conn, user: user} do
+      backend = insert(:backend, user: user, type: :clickhouse)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          managed_by: "logflare-iac"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}")
+
+      refute has_element?(view, "a", "enforced settings")
+    end
+
+    test "the UI form cannot set managed_by", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      view
+      |> element("form#endpoint")
+      |> render_submit(%{
+        endpoint: %{
+          name: "renamed",
+          managed_by: "someone",
+          managed_by_url: "https://example.com"
+        }
+      })
+
+      reloaded = Endpoints.get_endpoint_query(endpoint.id)
+      assert reloaded.name == "renamed"
+      assert reloaded.managed_by == nil
+      assert reloaded.managed_by_url == nil
+    end
   end
 
   defp postgres_backend_config do

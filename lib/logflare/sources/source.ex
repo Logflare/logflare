@@ -7,6 +7,7 @@ defmodule Logflare.Sources.Source do
 
   alias Logflare.Billing
   alias Logflare.Google.BigQuery.GCPConfig
+  alias Logflare.ManagedBy
   alias Logflare.Users
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
 
@@ -44,7 +45,9 @@ defmodule Logflare.Sources.Source do
              :suggested_keys,
              :disable_tailing,
              :bq_storage_write_api,
-             :labels
+             :labels,
+             :managed_by,
+             :managed_by_url
            ]}
 
   defmodule Metrics do
@@ -120,6 +123,7 @@ defmodule Logflare.Sources.Source do
   end
 
   @system_source_types [:metrics, :logs]
+  @system_source_type_values [:metrics, :logs, :traces]
   @reserved_drop_field_heads ~w(id event_message timestamp)
 
   typed_schema "sources" do
@@ -159,8 +163,10 @@ defmodule Logflare.Sources.Source do
     field :transform_drop_fields_parsed, {:array, {:array, :string}}, virtual: true
     field :bigquery_clustering_fields, :string
     field :system_source, :boolean, default: false
-    field :system_source_type, Ecto.Enum, values: @system_source_types
+    field :system_source_type, Ecto.Enum, values: @system_source_type_values
     field :labels, :string
+    field :managed_by, :string
+    field :managed_by_url, :string
 
     field :default_ingest_backend_enabled?, :boolean,
       source: :default_ingest_backend_enabled,
@@ -198,7 +204,6 @@ defmodule Logflare.Sources.Source do
       :name,
       :description,
       :service_name,
-      :token,
       :public_token,
       :favorite,
       :bigquery_table_ttl,
@@ -238,7 +243,6 @@ defmodule Logflare.Sources.Source do
       :name,
       :description,
       :service_name,
-      :token,
       :public_token,
       :favorite,
       :bigquery_table_ttl,
@@ -264,6 +268,7 @@ defmodule Logflare.Sources.Source do
       :labels
     ])
     |> cast_embed(:notifications, with: &Notifications.changeset/2)
+    |> ManagedBy.cast_and_validate(attrs)
     |> default_validations(source)
   end
 

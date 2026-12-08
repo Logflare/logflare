@@ -10,8 +10,8 @@ defmodule Logflare.SourcesCacheTest do
     s02 = insert(:source, user_id: u1.id)
     r1 = build(:rule, sink: s01.token)
     r2 = build(:rule, sink: s02.token)
-    source = insert(:source, token: TestUtils.gen_uuid(), rules: [r1, r2], user_id: u1.id)
-    _s2 = insert(:source, token: TestUtils.gen_uuid(), user_id: u1.id)
+    source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [r1, r2], user_id: u1.id)
+    _s2 = insert(:source, token: TestUtils.gen_uuid_atom(), user_id: u1.id)
     {:ok, source: source}
   end
 
@@ -33,7 +33,7 @@ defmodule Logflare.SourcesCacheTest do
       source =
         insert(:source,
           user_id: user.id,
-          token: TestUtils.gen_uuid(),
+          token: TestUtils.gen_uuid_atom(),
           transform_copy_fields: "service:m.routing.service",
           transform_drop_fields: "service\nm.routing.region",
           transform_key_values: "project:enriched"
