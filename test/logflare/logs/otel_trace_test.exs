@@ -57,9 +57,35 @@ defmodule Logflare.Logs.OtelTraceTest do
       le_event = Enum.find(batch, fn params -> params["metadata"]["type"] == "event" end)
 
       assert le_event["event_message"] == event.name
-      assert le_event["parent_span_id"] == Base.encode16(span.span_id)
+      assert le_event["parent_span_id"] == Base.encode16(span.span_id, case: :lower)
 
       assert le_event["timestamp"] == event.time_unix_nano
+    end
+
+    test "span event rows join back to their span on lowercase hex IDs", %{
+      resource_spans: resource_spans,
+      source: source
+    } do
+      span_id = <<0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89>>
+
+      trace_id =
+        <<0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45,
+          0x67, 0x89>>
+
+      event = %Event{name: "exception", time_unix_nano: 1_761_200_000_000_000_001}
+
+      batch =
+        resource_spans
+        |> update_span(&%{&1 | span_id: span_id, trace_id: trace_id, events: [event]})
+        |> OtelTrace.handle_batch(source)
+
+      le_span = find_type(batch, "span")
+      le_event = find_type(batch, "event")
+
+      assert le_event["parent_span_id"] == "abcdef0123456789"
+      assert le_event["parent_span_id"] == le_span["span_id"]
+      assert le_event["trace_id"] == "fedcba9876543210abcdef0123456789"
+      assert le_event["trace_id"] == le_span["trace_id"]
     end
 
     test "maps each OTEL span kind to its canonical low-cardinality value", %{source: source} do

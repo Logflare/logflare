@@ -84,7 +84,7 @@ defmodule Logflare.Logs.OtelTrace do
       "metadata" => metadata,
       "resource" => resource,
       "scope" => scope,
-      "parent_span_id" => Base.encode16(span_id),
+      "parent_span_id" => Base.encode16(span_id, case: :lower),
       "trace_id" => Base.encode16(trace_id, case: :lower),
       "attributes" => Otel.handle_attributes(event.attributes),
       "timestamp" => event.time_unix_nano,
