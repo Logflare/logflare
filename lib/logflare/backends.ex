@@ -7,6 +7,7 @@ defmodule Logflare.Backends do
   require Logger
 
   alias Ecto.Changeset
+  alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BackendRegistry
@@ -22,8 +23,10 @@ defmodule Logflare.Backends do
   alias Logflare.Backends.Spool.Health, as: SpoolHealth
   alias Logflare.ContextCache
   alias Logflare.Cluster
+  alias Logflare.EnrichmentRules
   alias Logflare.IngressGate
   alias Logflare.LogEvent
+  alias Logflare.ManagedBy
   alias Logflare.PubSubRates
   alias Logflare.QueryContext
   alias Logflare.Repo
@@ -370,17 +373,108 @@ defmodule Logflare.Backends do
   @spec update_backend(Backend.t(), map()) :: {:ok, Backend.t()} | {:error, Changeset.t()}
   def update_backend(%Backend{} = backend, attrs) do
     case update_backend_config(backend, attrs) do
-      {:error, :not_found} ->
-        changeset =
-          backend
-          |> Changeset.change()
-          |> Changeset.add_error(:base, "Backend no longer exists")
-
-        {:error, changeset}
-
-      result ->
-        result
+      {:error, :not_found} -> {:error, gone_changeset(backend, "Backend no longer exists")}
+      result -> result
     end
+  end
+
+  @doc """
+  Adds one alert as a dependent of a backend. Changes only that row of
+  `alert_queries_backends`, so a dependent alert that another writer added after the caller
+  loaded the backend stays. Does nothing when the alert is already a dependent.
+
+  Locks the alert row first, then the backend row, in the same order as an API alert update.
+  With `guard_managed: true` the web UI refuses an alert that is managed on the locked row.
+  Returns a changeset error if the backend or the alert no longer exists.
+  """
+  @spec add_alert_query(Backend.t(), AlertQuery.t(), keyword()) ::
+          :ok | {:error, Changeset.t() | {:managed, ManagedBy.lock()}}
+  def add_alert_query(%Backend{} = backend, %AlertQuery{id: alert_query_id}, opts \\ []),
+    do: change_dependent_alert(:add, backend, alert_query_id, opts)
+
+  @doc """
+  Removes one dependent alert from a backend. Changes only that row of
+  `alert_queries_backends`, so the other dependent alerts of the backend stay.
+
+  The alert must be a dependent of the backend. Otherwise the function returns an error and
+  does not check the lock state of the alert. Locks the alert row first, then the backend
+  row. With `guard_managed: true` the web UI refuses an alert that is managed on the locked
+  row. Returns a changeset error if the backend or the alert no longer exists.
+  """
+  @spec remove_alert_query(Backend.t(), AlertQuery.t(), keyword()) ::
+          :ok | {:error, Changeset.t() | {:managed, ManagedBy.lock()}}
+  def remove_alert_query(%Backend{} = backend, %AlertQuery{id: alert_query_id}, opts \\ []),
+    do: change_dependent_alert(:remove, backend, alert_query_id, opts)
+
+  @spec change_dependent_alert(:add | :remove, Backend.t(), pos_integer(), keyword()) ::
+          :ok | {:error, Changeset.t() | {:managed, ManagedBy.lock()}}
+  defp change_dependent_alert(action, backend, alert_query_id, opts) do
+    dependent_query =
+      from(ab in "alert_queries_backends",
+        where: ab.backend_id == ^backend.id and ab.alert_query_id == ^alert_query_id
+      )
+
+    Repo.transact(fn ->
+      with {:ok, alert} <- lock_alert_query(alert_query_id),
+           {:ok, _locked} <- lock_backend(backend.id),
+           :ok <- check_dependent(action, dependent_query),
+           :ok <- ManagedBy.guard_loaded(alert, opts) do
+        write_dependent(action, backend.id, alert_query_id, dependent_query)
+        {:ok, :changed}
+      end
+    end)
+    |> case do
+      {:ok, :changed} -> :ok
+      {:error, {:managed, _lock}} = error -> error
+      {:error, reason} -> {:error, gone_changeset(backend, gone_message(reason))}
+    end
+  end
+
+  @spec check_dependent(:add | :remove, Ecto.Query.t()) :: :ok | {:error, :not_dependent}
+  defp check_dependent(:add, _dependent_query), do: :ok
+
+  defp check_dependent(:remove, dependent_query) do
+    if Repo.exists?(dependent_query), do: :ok, else: {:error, :not_dependent}
+  end
+
+  @spec write_dependent(:add | :remove, pos_integer(), pos_integer(), Ecto.Query.t()) ::
+          {non_neg_integer(), nil}
+  defp write_dependent(:add, backend_id, alert_query_id, _dependent_query) do
+    Repo.insert_all(
+      "alert_queries_backends",
+      [%{alert_query_id: alert_query_id, backend_id: backend_id}],
+      on_conflict: :nothing,
+      conflict_target: [:alert_query_id, :backend_id]
+    )
+  end
+
+  defp write_dependent(:remove, _backend_id, _alert_query_id, dependent_query),
+    do: Repo.delete_all(dependent_query)
+
+  @spec gone_message(:not_found | :alert_not_found | :not_dependent) :: String.t()
+  defp gone_message(:not_found), do: "Backend no longer exists"
+  defp gone_message(:alert_not_found), do: "Alert no longer exists"
+  defp gone_message(:not_dependent), do: "Alert not found on this backend"
+
+  @spec lock_alert_query(pos_integer()) :: {:ok, map()} | {:error, :alert_not_found}
+  defp lock_alert_query(alert_query_id) do
+    from(a in AlertQuery,
+      where: a.id == ^alert_query_id,
+      lock: "FOR UPDATE",
+      select: %{managed_by: a.managed_by, managed_by_url: a.managed_by_url}
+    )
+    |> Repo.one()
+    |> case do
+      nil -> {:error, :alert_not_found}
+      alert -> {:ok, alert}
+    end
+  end
+
+  @spec gone_changeset(Backend.t(), String.t()) :: Changeset.t()
+  defp gone_changeset(backend, message) do
+    backend
+    |> Changeset.change()
+    |> Changeset.add_error(:base, message)
   end
 
   @doc """
@@ -395,31 +489,108 @@ defmodule Logflare.Backends do
   @spec configure_query_class_settings(User.t() | TeamUser.t(), Backend.t(), map(), keyword()) ::
           {:ok, Backend.t()} | {:error, term()}
   def configure_query_class_settings(actor, %Backend{} = backend, settings, opts \\ []) do
+    configure_backend_read_policy(actor, backend.id, :query_class_settings, settings, opts)
+  end
+
+  @doc "Reports whether this instance accepts writes to ClickHouse read routing rules."
+  @spec read_routing_writes_enabled?() :: boolean()
+  def read_routing_writes_enabled? do
+    Application.get_env(:logflare, :clickhouse_read_routing_writes_enabled, false)
+  end
+
+  @doc """
+  Reads the current ClickHouse backend from the primary for read routing rule validation.
+  """
+  @spec get_backend_for_read_routing(User.t() | TeamUser.t(), integer()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  def get_backend_for_read_routing(actor, backend_id) do
+    Repo.with_primary(fn ->
+      with %Backend{} = current <- get_backend(backend_id),
+           :ok <- authorize_query_policy_actor(persisted_policy_actor(actor), current),
+           :ok <- validate_query_policy_backend(current) do
+        {:ok, current}
+      else
+        nil -> {:error, :not_found}
+        {:error, _reason} = error -> error
+      end
+    end)
+  rescue
+    DBConnection.ConnectionError -> {:error, :database_unavailable}
+  end
+
+  @doc """
+  Saves ordered ClickHouse read routing rules without restarting ingest or read pools.
+  Returns `{:error, :read_routing_writes_disabled}` when rollout has not enabled writes.
+  Pass `:expected_rules` to reject stale edits.
+  """
+  @spec configure_read_cluster_overrides(User.t() | TeamUser.t(), Backend.t(), [map()]) ::
+          {:ok, Backend.t()} | {:error, term()}
+  @spec configure_read_cluster_overrides(User.t() | TeamUser.t(), Backend.t(), [map()], keyword()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  def configure_read_cluster_overrides(actor, %Backend{} = backend, rules, opts \\ []) do
+    if read_routing_writes_enabled?() do
+      configure_backend_read_policy(actor, backend.id, :read_cluster_overrides, rules, opts)
+    else
+      {:error, :read_routing_writes_disabled}
+    end
+  end
+
+  @doc "Validates a routing draft against the supplied backend without persisting it."
+  @spec validate_read_cluster_overrides(Backend.t(), [map()]) :: :ok | {:error, Changeset.t()}
+  def validate_read_cluster_overrides(%Backend{} = current, rules) do
+    case read_policy_changeset(current, :read_cluster_overrides, rules) do
+      %{valid?: true} -> :ok
+      changeset -> {:error, changeset}
+    end
+  end
+
+  @spec configure_backend_read_policy(
+          User.t() | TeamUser.t(),
+          integer(),
+          :query_class_settings | :read_cluster_overrides,
+          map() | [map()],
+          keyword()
+        ) :: {:ok, Backend.t()} | {:error, term()}
+  defp configure_backend_read_policy(actor, backend_id, key, value, opts) do
     Repo.with_primary(fn ->
       result =
-        Repo.transact(fn -> persist_query_class_settings(actor, backend.id, settings, opts) end)
+        Repo.transact(fn -> persist_read_policy(actor, backend_id, key, value, opts) end)
 
       with {:ok, updated} <- result do
-        QueryContext.invalidate_backend(updated)
         invalidate_query_policy(updated)
         {:ok, typecast_config_string_map_to_atom_map(updated)}
       end
     end)
+  rescue
+    DBConnection.ConnectionError -> {:error, :database_unavailable}
   end
 
-  @spec persist_query_class_settings(User.t() | TeamUser.t(), integer(), map(), keyword()) ::
-          {:ok, Backend.t()}
-          | {:error,
-             Changeset.t() | :not_found | :not_clickhouse_backend | :forbidden | :stale_policy}
-  defp persist_query_class_settings(actor, backend_id, settings, opts) do
+  @spec persist_read_policy(
+          User.t() | TeamUser.t(),
+          integer(),
+          :query_class_settings | :read_cluster_overrides,
+          map() | [map()],
+          keyword()
+        ) :: {:ok, Backend.t()} | {:error, term()}
+  defp persist_read_policy(actor, backend_id, key, value, opts) do
+    {expected_key, empty, stale_error} =
+      case key do
+        :query_class_settings -> {:expected_policy, %{}, :stale_policy}
+        :read_cluster_overrides -> {:expected_rules, [], :stale_rules}
+      end
+
     with {:ok, current} <- lock_backend(backend_id),
          :ok <- authorize_query_policy_actor(persisted_policy_actor(actor), current),
          :ok <- validate_query_policy_backend(current),
-         :ok <- check_expected_query_policy(current, opts) do
-      persist_backend_config(current, %{config: %{query_class_settings: settings}},
-        allow_query_class_settings: true
-      )
+         :ok <-
+           check_expected_policy(opts, expected_key, current.config[key] || empty, stale_error) do
+      current |> read_policy_changeset(key, value) |> Repo.update()
     end
+  end
+
+  @spec read_policy_changeset(Backend.t(), atom(), map() | [map()]) :: Changeset.t()
+  defp read_policy_changeset(current, key, value) do
+    Backend.changeset(current, %{config: %{key => value}}, allow_read_policy: key)
   end
 
   @spec persisted_policy_actor(User.t() | TeamUser.t()) :: User.t() | TeamUser.t() | nil
@@ -450,14 +621,17 @@ defmodule Logflare.Backends do
     result =
       Repo.transact(fn ->
         with {:ok, current} <- lock_backend(backend.id),
-             {:ok, updated} <- persist_backend_config(current, attrs, []) do
+             {:ok, updated} <- persist_backend_config(current, attrs) do
           {:ok, {current, updated}}
         end
       end)
 
     case result do
       {:ok, {backend, updated}} ->
-        QueryContext.invalidate_backend(updated)
+        if backend.type == updated.type and backend.user_id == updated.user_id,
+          do: QueryContext.invalidate_backend_config(updated),
+          else: QueryContext.invalidate_backend(updated)
+
         updated = preload_sources(updated)
 
         if backend.default_ingest? != updated.default_ingest? do
@@ -477,7 +651,10 @@ defmodule Logflare.Backends do
 
   @spec invalidate_query_policy(Backend.t()) :: :ok
   defp invalidate_query_policy(%Backend{id: id, user_id: user_id}) do
-    keys = [{__MODULE__, id}, {QueryContext, [backend_id: id, owner_id: user_id]}]
+    keys = [
+      {__MODULE__, id},
+      {QueryContext, [backend_id: id, owner_id: user_id, keep_backend_type: true]}
+    ]
 
     Repo.after_commit(fn ->
       Logflare.ContextCache.bust_keys(keys)
@@ -485,12 +662,11 @@ defmodule Logflare.Backends do
     end)
   end
 
-  @spec check_expected_query_policy(Backend.t(), keyword()) :: :ok | {:error, :stale_policy}
-  defp check_expected_query_policy(backend, opts) do
-    current = backend.config[:query_class_settings] || %{}
-
-    case Keyword.fetch(opts, :expected_policy) do
-      {:ok, expected} when expected != current -> {:error, :stale_policy}
+  @spec check_expected_policy(keyword(), atom(), map() | list(), atom()) ::
+          :ok | {:error, atom()}
+  defp check_expected_policy(opts, expected_key, current, stale_error) do
+    case Keyword.fetch(opts, expected_key) do
+      {:ok, expected} when expected != current -> {:error, stale_error}
       _ -> :ok
     end
   end
@@ -503,14 +679,13 @@ defmodule Logflare.Backends do
     end
   end
 
-  @spec persist_backend_config(Backend.t(), map(), keyword()) ::
-          {:ok, Backend.t()} | {:error, Changeset.t()}
-  defp persist_backend_config(current, attrs, opts) do
+  @spec persist_backend_config(Backend.t(), map()) :: {:ok, Backend.t()} | {:error, Changeset.t()}
+  defp persist_backend_config(current, attrs) do
     alerts_modified? = Map.has_key?(attrs, :alert_queries)
     current = if alerts_modified?, do: Repo.preload(current, :alert_queries), else: current
 
     current
-    |> Backend.changeset(attrs, opts)
+    |> Backend.changeset(attrs)
     |> maybe_put_backend_alerts(attrs, alerts_modified?)
     |> Repo.update()
   end
@@ -635,6 +810,25 @@ defmodule Logflare.Backends do
   end
 
   @doc """
+  Retrieves a Backend by id from the primary database, so the result reflects every
+  committed change.
+
+  Returns an error instead of raising when the database can't be reached or the query
+  fails.
+  """
+  @spec read_backend_from_primary(integer()) ::
+          {:ok, Backend.t() | nil}
+          | {:error,
+             DBConnection.ConnectionError.t() | Postgrex.Error.t() | :database_unavailable}
+  def read_backend_from_primary(id) do
+    {:ok, Repo.with_primary(fn -> get_backend(id) end)}
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
+  catch
+    :exit, {_reason, {DBConnection.Holder, :checkout, _args}} -> {:error, :database_unavailable}
+  end
+
+  @doc """
   Retrieves a Backend by id.
   """
   @spec fetch_backend_by(keyword()) :: {:ok, Backend.t()} | {:error, :not_found}
@@ -653,7 +847,7 @@ defmodule Logflare.Backends do
   @doc """
   Deletes a Backend
   """
-  @spec delete_backend(Backend.t()) :: {:ok, Backend.t()}
+  @spec delete_backend(Backend.t()) :: {:ok, Backend.t()} | {:error, Ecto.Changeset.t()}
   def delete_backend(%Backend{} = backend) do
     result =
       backend
@@ -843,9 +1037,14 @@ defmodule Logflare.Backends do
   end
 
   defp dispatch_to_backend_path(source, backend, log_events) do
+    enrich_route_and_dispatch(source, backend, log_events)
+    :ok
+  end
+
+  defp enrich_route_and_dispatch(source, backend, log_events) do
+    log_events = EnrichmentRules.apply_rules(log_events, source)
     maybe_broadcast_and_route(source, log_events)
     dispatch_to_backends(source, backend, log_events)
-    :ok
   end
 
   @default_spool_append_timeout 15_000
@@ -941,8 +1140,7 @@ defmodule Logflare.Backends do
       %{}
     )
 
-    maybe_broadcast_and_route(source, log_events)
-    dispatch_to_backends(source, nil, log_events)
+    enrich_route_and_dispatch(source, nil, log_events)
     {:ok, count}
   end
 

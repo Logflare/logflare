@@ -132,6 +132,7 @@ defmodule Logflare.Mixfile do
       {:typed_struct, "~> 0.1", runtime: false},
       {:lqueue, "~> 1.1"},
       {:cachex, "~> 4.0"},
+      {:cuckoo_filter, "~> 1.0"},
       {:ex_machina, "~> 2.3", only: [:dev, :test]},
       {:iteraptor, "~> 1.15"},
       {:decorator, "~> 1.3"},
@@ -276,7 +277,7 @@ defmodule Logflare.Mixfile do
       {:opentelemetry_phoenix, "~> 2.0.0-rc.2"},
       {:opentelemetry_bandit, "~> 0.3"},
       {:otel_metric_exporter,
-       git: "https://github.com/supabase/elixir-otel-metric-exporter", ref: "2a6de91"},
+       git: "https://github.com/supabase/elixir-otel-metric-exporter", ref: "2190fb4"},
       {:live_monaco_editor, "~> 0.2"}
     ]
   end
