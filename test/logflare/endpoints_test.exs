@@ -384,7 +384,7 @@ defmodule Logflare.EndpointsTest do
       })
 
     assert {:error, %QueryError{} = error} =
-             Endpoints.run_query(endpoint, %{"sql" => "SELECT count() FROM src"})
+             Endpoints.run_query(endpoint, %{"sql" => "SELECT event_message FROM src"})
 
     assert inspect(error.raw_error) =~ "max_rows_to_read"
   end
