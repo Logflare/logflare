@@ -407,13 +407,18 @@ defmodule LogflareWeb.AlertsLive do
         _params,
         %{assigns: %{alert: %AlertQuery{} = alert}} = socket
       ) do
+    stored = Alerting.get_alert_query!(alert.id)
+
     socket =
-      case Alerting.update_alert_query(alert, %{enabled: !alert.enabled}) do
-        {:ok, updated} ->
-          socket
-          |> assign(:alert, %{alert | enabled: updated.enabled})
-          |> assign(:future_jobs, Alerting.list_future_jobs(alert.id))
-          |> put_flash(:info, if(updated.enabled, do: "Alert enabled", else: "Alert disabled"))
+      with :ok <- ManagedBy.check_unmanaged(stored),
+           {:ok, updated} <- Alerting.update_alert_query(stored, %{enabled: !stored.enabled}) do
+        socket
+        |> assign(:alert, %{alert | enabled: updated.enabled})
+        |> assign(:future_jobs, Alerting.list_future_jobs(alert.id))
+        |> put_flash(:info, if(updated.enabled, do: "Alert enabled", else: "Alert disabled"))
+      else
+        {:error, {:managed, lock}} ->
+          ManagedByHelpers.put_managed_flash(socket, lock)
 
         {:error, %Ecto.Changeset{} = changeset} ->
           put_flash(

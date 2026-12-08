@@ -1232,6 +1232,8 @@ defmodule LogflareWeb.AlertsLiveTest do
       refute has_element?(view, "button", "Remove Slack")
       refute has_element?(view, "button", "Add Backend")
       refute has_element?(view, "button", "Remove backend")
+      refute has_element?(view, "input[phx-click='toggle-enabled']")
+      assert has_element?(view, "#alert-enabled-state", "Enabled")
       assert has_element?(view, "button", "Run query")
       assert has_element?(view, "button", "Trigger now")
     end
@@ -1261,12 +1263,24 @@ defmodule LogflareWeb.AlertsLiveTest do
 
       assert render_hook(view, "remove-backend", %{"backend_id" => backend.id}) =~ @notice
       assert render_hook(view, "delete", %{"alert_id" => to_string(alert.id)}) =~ @notice
+      assert render_hook(view, "toggle-enabled", %{}) =~ @notice
 
       reloaded = alert.id |> Alerting.get_alert_query!() |> Alerting.preload_alert_query()
       assert reloaded.name == alert.name
       assert reloaded.slack_hook_url == alert.slack_hook_url
       assert Enum.map(reloaded.backends, & &1.id) == [backend.id]
       assert reloaded.managed_by == "logflare-iac"
+      assert reloaded.enabled
+    end
+
+    test "a page loaded before the lock cannot toggle enabled", %{conn: conn, user: user} do
+      alert = insert(:alert, user_id: user.id)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}")
+
+      {:ok, _alert} = Alerting.update_alert_query(alert, %{managed_by: "logflare-iac"})
+
+      assert view |> element("input[phx-click='toggle-enabled']") |> render_click() =~ @notice
+      assert Alerting.get_alert_query!(alert.id).enabled
     end
 
     test "a page loaded before the lock cannot save", %{conn: conn, user: user} do
