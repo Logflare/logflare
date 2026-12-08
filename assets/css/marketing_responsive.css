@@ -8,41 +8,14 @@
   .contactcon .gidepr h2 {
     font-size: 21px;
   }
-  .readmorecon .heropr .sign-up {
-    margin-bottom: 60px;
-  }
-  .terms .box {
-    padding: 0;
-  }
   .terms {
     background: #161616;
-  }
-  .terms .box {
-    background: #161616;
-    margin-bottom: 50px;
   }
   .terms h1 {
     font-size: 32px;
   }
   .terms p {
     margin-bottom: 25px;
-  }
-  .herocon .gidepr h1 {
-    font-size: 32px;
-  }
-  .herocon .gidepr img {
-    margin-top: 126px;
-  }
-  .herocon .gidepr .paragraph {
-    font-size: 18px;
-    margin-bottom: 60px;
-  }
-  .concontenet .maxwidth .box {
-    margin-bottom: 37px;
-  }
-  .readmorecon .heropr h1 {
-    font-size: 26px;
-    margin-top: 40px;
   }
   .navbar-expand-lg {
     min-height: auto;
@@ -113,109 +86,6 @@
     display: none;
   }
 }
-.forphone {
-  margin-bottom: 20px;
-  margin-top: 20px;
-  display: none;
-}
-.forphone .firstline p {
-  display: inline;
-  padding: 0;
-  margin: 0;
-  color: #969696;
-  font-weight: 600;
-  line-height: 26px;
-  font-size: 13px;
-}
-.forphone .firstline p img {
-  display: inline;
-  margin-right: 5px;
-}
-.forphone .firstline .demo {
-  color: #fff;
-}
-.forphone .firstline p:first-child {
-  float: left;
-}
-.forphone .firstline p:last-child {
-  float: right;
-}
-.forphone .nav-tabs {
-  border: 0;
-}
-.forphone .nav-tabs > li {
-  width: 50%;
-  text-align: center;
-  padding: 0;
-  margin: 0;
-  color: #969696;
-  font-weight: 600;
-  line-height: 26px;
-  font-size: 13px;
-}
-.forphone .nav-tabs > li > a {
-  width: 100%;
-  text-align: center;
-  padding: 0;
-  margin: 0;
-  color: #969696;
-  font-weight: 600;
-  line-height: 26px;
-  font-size: 13px;
-  display: block;
-  padding-top: 10px;
-  padding-bottom: 10px;
-}
-.forphone .nav-tabs > li > a {
-  color: #969696;
-}
-.forphone .nav-tabs {
-  border-bottom: 2px solid #969696;
-  border-top: 1px solid #969696;
-}
-.forphone .nav-tabs > li.active > a,
-.forphone .nav-tabs > li.active > a:focus,
-.forphone .nav-tabs > li.active > a:hover {
-  background: transparent;
-  border: 0;
-  border-bottom: 2px solid #CF407B;
-  color: #fff;
-  padding-bottom: 12px;
-  margin-bottom: -2px;
-}
-.forphone .nav-tabs > li > .active,
-.forphone .nav-tabs > li > .active:focus,
-.forphone .nav-tabs > li > .active:hover {
-  background: transparent;
-  border: 0;
-  border-bottom: 2px solid #CF407B;
-  color: #fff;
-  padding-bottom: 12px;
-  margin-bottom: -2px;
-}
-.forphone .imgcollect {
-  margin: auto;
-}
-.forphone .carousel img {
-  margin: auto;
-  display: block;
-}
-.forphone .carousel-indicators {
-  bottom: -35px;
-  background: #181818;
-  width: 100%;
-  left: 0;
-  right: 0;
-  margin: auto;
-  padding-top: 9px;
-  padding-bottom: 9px;
-}
-.forphone .carousel-indicators li {
-  border: 1px solid #515151;
-}
-.forphone .carousel-indicators .active {
-  background-color: #515151;
-}
 
 @media screen and (max-width: 768px) {
   .heropricing .heropr h1 {
@@ -253,11 +123,6 @@
     line-height: 26px;
     text-align: center;
   }
-  .forphone {
-    display: block;
-    background: rgba(22, 22, 22, 0.5);
-    margin-top: 40px;
-  }
   .container-fluid, .container-sm, .container-md, .container-lg, .container-xl {
     padding-left: 0;
     padding-right: 0;
@@ -290,9 +155,6 @@
   .scale p {
     padding-bottom: 30px;
   }
-  .scale .spanp {
-    margin-top: 0;
-  }
   .steps {
     padding-top: 10px;
     padding-bottom: 10px;
@@ -317,9 +179,6 @@
   .navbar-fixed-bottom .navbar-collapse,
   .navbar-fixed-top .navbar-collapse {
     max-height: 100%;
-  }
-  .navbar-expand-lg .menuforphone {
-    padding-left: 20px;
   }
   .container > .navbar-header {
     max-width: 100%;
@@ -354,9 +213,6 @@
   .scale p {
     margin-top: 0;
   }
-  .scale .spanp {
-    padding: 0;
-  }
   .scale {
     padding-bottom: 40px;
   }
@@ -364,14 +220,6 @@
     padding-top: 40px;
   }
   .footer {
-    padding-top: 40px;
-    margin: 0;
-    -webkit-background-size: cover;
-    -moz-background-size: cover;
-    -o-background-size: cover;
-    background-size: cover;
-  }
-  .footercon {
     padding-top: 40px;
     margin: 0;
     -webkit-background-size: cover;
@@ -387,14 +235,5 @@
   }
   .navbar-expand-lg .navbar-nav > li > .signin {
     margin-top: 1px;
-  }
-  .tablescalerow .col-md-6 {
-    padding-left: 13px;
-    padding-right: 13px;
-  }
-}
-@media screen and (max-width: 640px) {
-  .forphone .firstline p {
-    font-size: 12px;
   }
 }

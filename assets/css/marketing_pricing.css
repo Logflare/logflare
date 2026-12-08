@@ -94,30 +94,6 @@
   text-align: center;
   margin-bottom: 50px;
 }
-
-.footerguide {
-  background: #0f0f0f;
-}
-
-.footerguidepage {
-  background: #181818;
-}
-
-.footercon {
-  background: rgb(24, 24, 24);
-}
-
-@media screen and (min-width: 768px) {
-  .col-md-2-5 {
-    -ms-flex: 0 0 20%;
-    flex: 0 0 20%;
-    max-width: 20%;
-    position: relative;
-    width: 100%;
-    padding-right: 15px;
-    padding-left: 15px;
-  }
-}
 @media screen and (min-width: 1024px) {
   .navbar-expand-lg .navbar-nav > li > a {
     margin-left: 0;

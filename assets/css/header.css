@@ -1,22 +1,6 @@
-#homepage-header {
-  background-color: #1d1d1d;
-}
-
-#homepage-header-text {
-  padding-top: 5em;
-  padding-bottom: 5em;
-  padding-left: 5%;
-}
-
 .header-margin, .modal-body h1, .modal-body h2, .modal-body h3, .modal-body h4, .modal-body h5 {
   padding: 1em 0 0.25em;
   color: #fff;
-}
-
-.secondary-header {
-  padding-top: 5em;
-  padding-bottom: 5em;
-  background-color: #1d1d1d;
 }
 
 .navbar {
