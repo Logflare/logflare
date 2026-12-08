@@ -7,6 +7,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.Pipeline do
   use Broadway
 
   alias Broadway.Message
+  alias Logflare.Backends.AckTelemetry
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.BufferProducer
   alias Logflare.Utils
@@ -24,7 +25,9 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.Pipeline do
         module:
           {BufferProducer,
            [source_id: adaptor_state.source.id, backend_id: adaptor_state.backend.id]},
-        transformer: {__MODULE__, :transform, []},
+        transformer:
+          {__MODULE__, :transform,
+           [source_id: adaptor_state.source.id, backend_id: adaptor_state.backend.id]},
         concurrency: 1
       ],
       processors: [
@@ -53,14 +56,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.Pipeline do
     messages
   end
 
-  def transform(event, _opts) do
-    %Message{
-      data: event,
-      acknowledger: {__MODULE__, :ack_id, :ack_data}
-    }
-  end
-
-  def ack(_ack_ref, _successful, _failed) do
-    # TODO: re-queue failed
+  def transform(event, opts) do
+    AckTelemetry.message(event, opts[:source_id], opts[:backend_id])
   end
 end

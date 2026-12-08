@@ -108,6 +108,30 @@ defmodule Logflare.Backends.WebhookAdaptorTest do
       assert metadata == %{backend_type: :webhook}
     end
 
+    test "emits the acked count for the backend", %{source: source, backend: backend} do
+      this = self()
+      ref = make_ref()
+      TestUtils.attach_forwarder([:logflare, :backends, :ingest, :ack])
+
+      @subject.Client
+      |> expect(:send, fn _req ->
+        send(this, ref)
+        %Tesla.Env{}
+      end)
+
+      le = build(:log_event, source: source)
+
+      assert {:ok, _} = Backends.ingest_logs([le], source)
+      assert_receive ^ref, 2000
+
+      source_id = source.id
+      backend_id = backend.id
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :ack], %{count: 1},
+                      %{"source_id" => ^source_id, "backend_id" => ^backend_id}},
+                     2000
+    end
+
     test "logs the batch size when JSON encoding fails", %{source: source} do
       this = self()
       ref = make_ref()

@@ -145,6 +145,29 @@ defmodule Logflare.Backends.Adaptor.AxiomAdaptorTest do
       :ok
     end
 
+    test "emits the acked count for the backend", %{source: source, backend: backend} do
+      this = self()
+      ref = make_ref()
+      TestUtils.attach_forwarder([:logflare, :backends, :ingest, :ack])
+
+      mock_adapter(fn _env ->
+        send(this, ref)
+        {:ok, %Tesla.Env{status: 200, body: ""}}
+      end)
+
+      log_event = build(:log_event, source: source)
+
+      assert {:ok, _} = Backends.ingest_logs([log_event], source)
+      assert_receive ^ref, 5000
+
+      source_id = source.id
+      backend_id = backend.id
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :ack], %{count: 1},
+                      %{"source_id" => ^source_id, "backend_id" => ^backend_id}},
+                     5000
+    end
+
     test "sends logs via REST API", %{source: source} do
       this = self()
       ref = make_ref()

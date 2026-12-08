@@ -32,6 +32,12 @@ defmodule Logflare.Backends.UserMonitoring do
         keep: &keep_metric_function/1,
         description: "Count of events ingested by backend for a source"
       ),
+      sum("logflare.backends.ingest.acked_count",
+        event_name: [:logflare, :backends, :ingest, :ack],
+        measurement: :count,
+        keep: &keep_metric_function/1,
+        description: "Count of events acknowledged by backend for a source"
+      ),
       sum("logflare.backends.ingest.egress.request_bytes",
         keep: &keep_metric_function/1,
         description:

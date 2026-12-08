@@ -7,6 +7,7 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Pipeline do
   alias Logflare.Backends.Adaptor.HttpBased
   alias Broadway.Message
   alias Logflare.Backends
+  alias Logflare.Backends.AckTelemetry
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BufferProducer
   alias Logflare.Sources
@@ -32,7 +33,7 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Pipeline do
              source_id: source.id,
              interval: @producer_interval
            ]},
-        transformer: {__MODULE__, :transform, []},
+        transformer: {__MODULE__, :transform, [source_id: source.id, backend_id: backend.id]},
         concurrency: 1
       ],
       processors: [
@@ -90,14 +91,7 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Pipeline do
   end
 
   # Broadway transformer for custom producer
-  def transform(event, _opts) do
-    %Message{
-      data: event,
-      acknowledger: {__MODULE__, :ack_id, :ack_data}
-    }
-  end
-
-  def ack(_ack_ref, _successful, _failed) do
-    # TODO: re-queue failed
+  def transform(event, opts) do
+    AckTelemetry.message(event, opts[:source_id], opts[:backend_id])
   end
 end

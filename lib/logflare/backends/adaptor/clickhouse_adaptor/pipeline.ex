@@ -26,6 +26,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
 
   alias Broadway.Message
   alias Logflare.Backends
+  alias Logflare.Backends.AckTelemetry
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.CircuitBreaker
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.EncodedRow
@@ -311,6 +312,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
       Map.update(counts, pointer.spool_handle, 1, &(&1 + 1))
     end)
     |> Enum.each(fn {handle, count} -> SpoolAck.ack(handle, count) end)
+
+    successful
+    |> Enum.frequencies_by(fn %{acknowledger: {_, _, ack_data}} ->
+      Map.get(ack_data, :backend_id)
+    end)
+    |> Enum.each(fn {backend_id, count} -> AckTelemetry.execute(nil, backend_id, count) end)
 
     if failed != [] do
       failed

@@ -489,7 +489,18 @@ defmodule Logflare.Backends.UserMonitoringTest do
 
       rows = for row <- rows, do: row.json
 
-      assert Enum.all?(rows, &match?(%{"attributes" => [%{"my_label" => "different"}]}, &1))
+      labelled_rows =
+        Enum.filter(
+          rows,
+          &String.starts_with?(&1["event_message"], "logflare.backends.ingest.ingested_")
+        )
+
+      assert labelled_rows != []
+
+      assert Enum.all?(
+               labelled_rows,
+               &match?(%{"attributes" => [%{"my_label" => "different"}]}, &1)
+             )
 
       for row <- rows, attr <- row["attributes"] do
         assert attr["source_id"] in [other_source_id, other_metrics_source_id]
@@ -559,6 +570,48 @@ defmodule Logflare.Backends.UserMonitoringTest do
       assert attributes["backend_id"] == webhook_backend.id
       assert attributes["_backend_environment"] == "test"
       assert attributes["_backend_region"] == "us-west"
+    end
+
+    test "backends.ingest.acked_count includes backend metadata" do
+      pid = self()
+
+      GoogleApi.BigQuery.V2.Api.Tabledata
+      |> stub(:bigquery_tabledata_insert_all, fn _, _, _, _, opts ->
+        send(pid, {:insert_all, opts[:body].rows})
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      user = insert(:user, system_monitoring: true)
+      metrics_source = insert(:source, user: user, system_source_type: :metrics)
+
+      webhook_backend =
+        insert(:backend,
+          user: user,
+          type: :webhook,
+          config: %{url: "http://127.0.0.1:9999/webhook"},
+          metadata: %{"type" => "log-drain"}
+        )
+
+      source = insert(:source, user: user)
+
+      start_supervised!({SourceSup, metrics_source}, id: :metrics_source)
+      start_supervised!({SourceSup, source}, id: :source)
+
+      {:ok, _} = Backends.update_source_backends(source, [webhook_backend])
+      Backends.Cache.get_backend(webhook_backend.id)
+
+      assert {:ok, _} = Backends.ingest_logs([%{"message" => "test webhook ack"}], source)
+
+      acked_row = receive_metric_row("logflare.backends.ingest.acked_count", 15_000)
+
+      assert acked_row, "Expected acked_count metric to be present"
+
+      [attributes] = acked_row["attributes"]
+
+      assert attributes["source_id"] == source.id
+      assert attributes["user_id"] == user.id
+      assert attributes["backend_id"] == webhook_backend.id
+      assert attributes["_backend_type"] == "log-drain"
     end
   end
 
@@ -751,6 +804,28 @@ defmodule Logflare.Backends.UserMonitoringTest do
       assert is_map(event["attributes"])
       assert is_integer(event["start_time"])
       assert is_integer(event["timestamp"])
+    end
+  end
+
+  defp receive_metric_row(event_message, timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    do_receive_metric_row(event_message, deadline)
+  end
+
+  defp do_receive_metric_row(event_message, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:insert_all, rows} ->
+        rows
+        |> Enum.map(& &1.json)
+        |> Enum.find(&match?(%{"event_message" => ^event_message}, &1))
+        |> case do
+          nil -> do_receive_metric_row(event_message, deadline)
+          row -> row
+        end
+    after
+      remaining -> nil
     end
   end
 end

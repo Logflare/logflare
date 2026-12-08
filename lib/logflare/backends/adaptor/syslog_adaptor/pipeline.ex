@@ -2,10 +2,9 @@ defmodule Logflare.Backends.Adaptor.SyslogAdaptor.Pipeline do
   @moduledoc false
   use Broadway
 
-  @behaviour Broadway.Acknowledger
-
   alias Broadway.Message
   alias Logflare.Backends
+  alias Logflare.Backends.AckTelemetry
   alias Logflare.Backends.Adaptor.SyslogAdaptor.{Pool, Syslog}
 
   def start_link(opts) do
@@ -18,7 +17,7 @@ defmodule Logflare.Backends.Adaptor.SyslogAdaptor.Pipeline do
       name: name,
       producer: [
         module: {Backends.BufferProducer, backend_id: backend.id, source_id: source.id},
-        transformer: {__MODULE__, :transform, []}
+        transformer: {__MODULE__, :transform, [source_id: source.id, backend_id: backend.id]}
       ],
       processors: [
         default: [min_demand: 1]
@@ -68,12 +67,9 @@ defmodule Logflare.Backends.Adaptor.SyslogAdaptor.Pipeline do
     {:via, module, {registry, new_identifier}}
   end
 
-  @impl Broadway.Acknowledger
-  def ack(_ack_ref, _successful, _failed), do: :ok
-
   @doc false
-  def transform(event, _opts) do
-    %Message{data: event, acknowledger: {__MODULE__, _ref = nil, _meta = []}}
+  def transform(event, opts) do
+    AckTelemetry.message(event, opts[:source_id], opts[:backend_id])
   end
 
   defp lookup_backend_config(backend_id) do

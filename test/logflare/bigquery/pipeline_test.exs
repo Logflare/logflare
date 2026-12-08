@@ -48,6 +48,7 @@ defmodule Logflare.BigQuery.PipelineTest do
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.Sources.Source.BigQuery.SchemaMetrics
   alias Logflare.Sources.Source.RateSampler
+  alias Logflare.TestUtils
   alias Logflare.User
 
   @pipeline_name :test_pipeline
@@ -82,6 +83,24 @@ defmodule Logflare.BigQuery.PipelineTest do
 
       {:ok, [requeued], _tid} = IngestEventQueue.pop_pending_pointers(sid_bid_pid, 1)
       assert requeued.retries == 1
+    end
+
+    test "ack emits the acked count for successful events", %{source: source} do
+      TestUtils.attach_forwarder([:logflare, :backends, :ingest, :ack])
+      sid_bid_pid = {source.id, nil, self()}
+      IngestEventQueue.upsert_tid(sid_bid_pid)
+      IngestEventQueue.add_to_table(sid_bid_pid, [build(:log_event, source: source)])
+      {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(sid_bid_pid, 1)
+
+      message = Pipeline.transform(pointer, ref: {sid_bid_pid, %{max_retries: 1}})
+      {mod, ref, _data} = message.acknowledger
+
+      mod.ack(ref, [message], [])
+
+      source_id = source.id
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :ack], %{count: 1},
+                      %{"source_id" => ^source_id}}
     end
 
     test "ack acks the old pointer's spool handle when successfully requeuing a retriable event",
