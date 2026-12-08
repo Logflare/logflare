@@ -119,17 +119,6 @@
   }
 }
 @media screen and (min-width: 1024px) {
-  .getstartguide .bigbox p {
-    padding-right: 180px;
-  }
-  .getstartguide .miniboxguid h2 {
-    padding-top: 10px;
-    font-size: 17px;
-  }
-  .getstartguide .miniboxguid p {
-    padding-top: 20px;
-    font-size: 15px;
-  }
   .navbar-expand-lg .navbar-nav > li > a {
     margin-left: 0;
   }
