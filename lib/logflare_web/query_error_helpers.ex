@@ -14,6 +14,23 @@ defmodule LogflareWeb.QueryErrorHelpers do
     "Only singular query allowed",
     "Restricted function ",
     "Restricted setting ",
+    "Unsupported right operand for sandboxed ClickHouse IN",
+    "Unsupported ARRAY JOIN operand in sandboxed ClickHouse SQL",
+    "Unsupported IN expression in sandboxed ClickHouse SQL",
+    "Unsupported CTE in sandboxed ClickHouse SQL",
+    "Unsupported table modifier in sandboxed ClickHouse SQL",
+    "Unsupported DateTime64 timezone in sandboxed ClickHouse SQL",
+    "Unsupported identifier quote style in sandboxed ClickHouse SQL",
+    "Unsupported string literal syntax in sandboxed ClickHouse SQL",
+    "Only allowlisted functions are supported in sandboxed ClickHouse SQL",
+    "Recursive CTEs are not allowed in sandboxed ClickHouse SQL",
+    "Custom type modifiers are not supported in sandboxed ClickHouse SQL",
+    "Quoted identifiers in sandboxed ClickHouse SQL cannot contain",
+    "String literals in sandboxed ClickHouse SQL cannot contain",
+    "Table not found in CTE: only unqualified CTE references are allowed",
+    "arrayReduce requires a literal approved aggregate name and array arguments",
+    "JSONExtract requires a literal supported return type",
+    "Table functions and other non-CTE relations are not allowed in sandboxed ClickHouse SQL",
     "restricted wildcard (*) in a result column"
   ]
 
@@ -106,9 +123,19 @@ defmodule LogflareWeb.QueryErrorHelpers do
   end
 
   defp classified_sandbox_error_message(message) do
-    if String.starts_with?(message, @user_facing_sandbox_error_prefixes),
-      do: String.replace_invalid(message)
+    if String.starts_with?(message, @user_facing_sandbox_error_prefixes) or
+         templated_sandbox_error?(message),
+       do: String.replace_invalid(message)
   end
+
+  @spec templated_sandbox_error?(String.t()) :: boolean()
+  defp templated_sandbox_error?("CTE " <> rest),
+    do: String.ends_with?(rest, " shadows an existing CTE in sandboxed ClickHouse SQL")
+
+  defp templated_sandbox_error?("Unsupported " <> rest),
+    do: String.ends_with?(rest, " clause in sandboxed ClickHouse SQL")
+
+  defp templated_sandbox_error?(_message), do: false
 
   defp unknown_table_message(names) do
     case String.split(names, ", ") do

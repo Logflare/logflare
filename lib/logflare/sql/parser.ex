@@ -7,6 +7,8 @@ defmodule Logflare.Sql.Parser do
 
   import Logflare.Utils.Guards
 
+  alias Logflare.Sql.ClickHouseSandbox
+
   @valid_dialects ~w(bigquery clickhouse postgres)
 
   @max_query_bytes 1_048_576
@@ -76,5 +78,15 @@ defmodule Logflare.Sql.Parser do
     asts
     |> Jason.encode!()
     |> Native.to_string()
+  end
+
+  @doc false
+  @spec to_string(map() | [map()], keyword()) :: {:ok, String.t()} | {:error, String.t()}
+  def to_string(ast, opts) do
+    if Keyword.get(opts, :sandboxed_clickhouse_sql, false) do
+      with :ok <- ClickHouseSandbox.validate(ast), do: __MODULE__.to_string(ast)
+    else
+      __MODULE__.to_string(ast)
+    end
   end
 end

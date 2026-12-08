@@ -3,7 +3,7 @@ defmodule Logflare.Endpoints.ResultsCache do
   Handles the Endpoint query results caching logic.
   """
 
-  import Logflare.Utils.Guards, only: [is_pos_integer: 1]
+  import Logflare.Utils.Guards, only: [is_non_empty_binary: 1, is_pos_integer: 1]
 
   require Logger
 
@@ -364,20 +364,28 @@ defmodule Logflare.Endpoints.ResultsCache do
   def name(%EndpointQuery{} = query, params, route \\ :legacy) do
     {query_id, version_key} = endpoint_cache_key(query)
     scope = cache_scope(route, {query_id, version_key, params})
-    key = result_key(query_id, version_key, params, route)
+    key = result_key(query.language, {query_id, version_key}, params, route)
     {:via, :syn, {scope, key}}
   end
 
-  @spec result_key(integer(), tuple(), map(), route()) :: tuple()
-  defp result_key(query_id, version_key, params, :legacy),
-    do: {query_id, version_key, :erlang.phash2(params)}
+  @spec result_key(atom(), {integer(), tuple()}, map(), route()) :: tuple()
+  defp result_key(language, {query_id, version_key}, params, :legacy),
+    do: {query_id, version_key, cache_params_key(language, params, params["sql"], params["lql"])}
 
-  defp result_key(query_id, version_key, params, route),
+  defp result_key(_language, {query_id, version_key}, params, route),
     do: {query_id, version_key, params_digest(params), route}
 
   @spec params_digest(map()) :: binary()
   defp params_digest(params),
     do: :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
+
+  @spec cache_params_key(atom(), map(), term(), term()) ::
+          non_neg_integer() | {:clickhouse_sandbox_v4, binary()}
+  defp cache_params_key(:ch_sql, params, sql, lql)
+       when is_non_empty_binary(sql) or is_non_empty_binary(lql),
+       do: {:clickhouse_sandbox_v4, params_digest(params)}
+
+  defp cache_params_key(_language, params, _sql, _lql), do: :erlang.phash2(params)
 
   @spec cache_partition_key(EndpointQuery.t(), map(), route()) :: tuple()
   def cache_partition_key(%EndpointQuery{} = query, params, route) do

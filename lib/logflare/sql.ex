@@ -19,6 +19,7 @@ defmodule Logflare.Sql do
   alias Logflare.Sources.Catalog
   alias Logflare.Sources.Catalog.Cache, as: SourceCatalog
   alias Logflare.Sql.AstUtils
+  alias Logflare.Sql.ClickHouseConsumer
   alias Logflare.Sql.DialectTransformer
   alias Logflare.Sql.DialectTranslation
   alias Logflare.Sql.Parser
@@ -314,11 +315,12 @@ defmodule Logflare.Sql do
          :ok <- validate_query(statements, data),
          :ok <- ClickHouseSqlSettings.validate_sandboxed(statements, sandboxed_query_ast),
          :ok <- maybe_validate_sandboxed_query_ast({statements, sandboxed_query_ast}, data) do
-      data = %{data | sandboxed_query_ast: sandboxed_query_ast}
+      consumer_ast =
+        ClickHouseConsumer.parenthesize_current_timestamp(sandboxed_query_ast, sandboxed_query)
 
       statements
-      |> do_transform(data)
-      |> Parser.to_string()
+      |> do_transform(%{data | sandboxed_query_ast: consumer_ast})
+      |> Parser.to_string(sandboxed_clickhouse_sql: is_list(consumer_ast))
     end
   end
 
@@ -690,10 +692,10 @@ defmodule Logflare.Sql do
   defp maybe_check_restricted_settings(ast, "clickhouse", _data), do: has_restricted_settings(ast)
   defp maybe_check_restricted_settings(_ast, _dialect, _data), do: :ok
 
-  # applies only to the sandboed query
-  defp maybe_validate_sandboxed_query_ast({cte_ast, ast}, data) when is_list(ast) do
+  defp maybe_validate_sandboxed_query_ast({cte_ast, ast}, %{dialect: dialect} = data)
+       when is_list(ast) do
     with :ok <- validate_query(ast, data),
-         :ok <- has_restricted_sources(cte_ast, ast),
+         :ok <- validate_consumer_sources(dialect, cte_ast, ast),
          :ok <- validate_sandboxed_query_ast(ast, data) do
       :ok
     end
@@ -908,7 +910,11 @@ defmodule Logflare.Sql do
     end
   end
 
-  defp has_restricted_sources(cte_ast, ast) when is_list(ast) do
+  @spec validate_consumer_sources(String.t(), list(), list()) :: :ok | {:error, String.t()}
+  defp validate_consumer_sources("clickhouse", cte_ast, ast),
+    do: ClickHouseConsumer.validate(cte_ast, ast)
+
+  defp validate_consumer_sources(_dialect, cte_ast, ast) do
     aliases =
       for %{"Query" => %{"with" => %{"cte_tables" => tables}}} <- cte_ast,
           %{"alias" => %{"name" => %{"value" => table_alias}}} <- tables do
@@ -1117,6 +1123,9 @@ defmodule Logflare.Sql do
 
   @spec extract_replacement_query_from_ast(list(), map()) ::
           {:ok, map()} | {:error, list()}
+  defp extract_replacement_query_from_ast([%{"Query" => query}], %{dialect: "clickhouse"}),
+    do: {:ok, query}
+
   defp extract_replacement_query_from_ast(ast, data) do
     transformed_statements = do_transform(ast, %{data | sandboxed_query: nil})
 

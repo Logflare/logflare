@@ -60,6 +60,56 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     assert {:error, :database_unavailable} = Endpoints.run_cached_query(endpoint)
   end
 
+  test "warm BigQuery override caches keep serving when backend reloads fail" do
+    user = insert(:user)
+    insert(:source, user: user, name: "override_source")
+
+    backend =
+      insert(:backend,
+        type: :bigquery,
+        user: user,
+        config: %{project_id: "local", dataset_id: "local"}
+      )
+
+    query = "WITH src AS (SELECT a FROM override_source) SELECT a FROM src"
+    override = %{"sql" => "SELECT a FROM src WHERE a > 0"}
+
+    explicit =
+      insert(:endpoint,
+        user: user,
+        backend: backend,
+        sandboxable: true,
+        query: query,
+        cache_duration_seconds: 60,
+        proactive_requerying_seconds: 0
+      )
+
+    implicit =
+      insert(:endpoint,
+        user: user,
+        backend: nil,
+        sandboxable: true,
+        query: query,
+        cache_duration_seconds: 60,
+        proactive_requerying_seconds: 0
+      )
+
+    expect(BigQueryAdaptor, :execute_query, 2, fn _, _, _ ->
+      {:ok, QueryResult.new([%{"a" => 1}], %{total_bytes_processed: 0})}
+    end)
+
+    assert {:ok, %{rows: [%{"a" => 1}]}} = Endpoints.run_cached_query(explicit, override)
+    assert {:ok, %{rows: [%{"a" => 1}]}} = Endpoints.run_cached_query(implicit, override)
+
+    assert {:ok, _} = Backends.update_backend(backend, %{name: "Renamed BigQuery backend"})
+    stub(QueryContext, :get_backend, fn _id -> {:error, :database_unavailable} end)
+    stub(QueryContext, :list_backends, fn _id -> {:error, :database_unavailable} end)
+    explicit = Cache.get_by(token: explicit.token)
+
+    assert {:ok, %{rows: [%{"a" => 1}]}} = Endpoints.run_cached_query(explicit, override)
+    assert {:ok, %{rows: [%{"a" => 1}]}} = Endpoints.run_cached_query(implicit, override)
+  end
+
   test "quarantine does not reuse a warm ordinary result when the explicit backend is gone" do
     user = insert(:user)
     backend = insert(:backend, type: :clickhouse, user: user)

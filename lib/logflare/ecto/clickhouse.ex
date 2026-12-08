@@ -1084,7 +1084,7 @@ defmodule Logflare.Ecto.ClickHouse do
       # Match {$N:Type} pattern (case-insensitive for type)
       pattern = ~r/\{\$#{index}:[^}]+\}/i
       replacement = Params.inline_param(param_value) |> IO.iodata_to_binary()
-      String.replace(acc_sql, pattern, replacement, global: false)
+      String.replace(acc_sql, pattern, fn _placeholder -> replacement end, global: false)
     end)
   end
 end

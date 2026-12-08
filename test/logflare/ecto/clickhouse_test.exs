@@ -523,6 +523,14 @@ defmodule Logflare.Ecto.ClickHouseTest do
       refute String.contains?(sql, "{$")
     end
 
+    test "preserves backslash escaping when inlining string parameters" do
+      message = ~S(workspace\folder)
+      query = from(t in "logs", where: t.message == ^message, select: t)
+
+      assert {:ok, {sql, []}} = ClickHouse.to_sql(query, inline_params: true)
+      assert sql =~ ~S('workspace\\folder')
+    end
+
     test "inlines integer parameters when inline_params: true" do
       query = from(t in "logs", where: t.count == ^42, select: t)
 

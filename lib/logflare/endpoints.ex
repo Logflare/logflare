@@ -919,6 +919,13 @@ defmodule Logflare.Endpoints do
              consistency: :cached,
              allow_clickhouse_sql_settings: Keyword.fetch!(opts, :allow_clickhouse_sql_settings)
            ) do
+      opts =
+        Keyword.put(
+          opts,
+          :sandboxed_clickhouse_sql,
+          query_language == :ch_sql and is_tuple(transform_input)
+        )
+
       :telemetry.span(
         [:logflare, :endpoints, :run_query, :exec_query_on_backend],
         %{endpoint_id: endpoint_query.id, language: query_language},
@@ -1041,11 +1048,7 @@ defmodule Logflare.Endpoints do
        do: {:ok, unmatched_route(nil, opts)}
 
   defp route_for_cache_lookup(%EndpointQuery{backend_id: id} = query, opts) when is_integer(id) do
-    type =
-      QueryContext.cached_backend_type(id, query.backend_type_snapshot) ||
-        QueryContext.get_backend_type(id)
-
-    case type do
+    case lookup_backend_type(query) do
       :clickhouse -> query_route(query, opts)
       nil -> {:error, "Backend not found"}
       {:error, _reason} = error -> error
@@ -1172,16 +1175,49 @@ defmodule Logflare.Endpoints do
   end
 
   @spec validate_query_override(EndpointQuery.t(), map()) ::
-          :ok | {:error, :sandboxing_disabled}
-  defp validate_query_override(%EndpointQuery{sandboxable: false}, params) do
-    if is_non_empty_binary(params["sql"]) or is_non_empty_binary(params["lql"]) do
-      {:error, :sandboxing_disabled}
-    else
-      :ok
+          :ok | {:error, :sandboxing_disabled | :database_unavailable | String.t()}
+  defp validate_query_override(%EndpointQuery{} = query, params) do
+    if query_override?(params), do: validate_override_target(query), else: :ok
+  end
+
+  @spec query_override?(map()) :: boolean()
+  defp query_override?(params),
+    do: is_non_empty_binary(params["sql"]) or is_non_empty_binary(params["lql"])
+
+  @spec validate_override_target(EndpointQuery.t()) ::
+          :ok | {:error, :sandboxing_disabled | :database_unavailable | String.t()}
+  defp validate_override_target(%EndpointQuery{sandboxable: false}),
+    do: {:error, :sandboxing_disabled}
+
+  defp validate_override_target(%EndpointQuery{language: :ch_sql}), do: :ok
+  defp validate_override_target(%EndpointQuery{backend_id: nil}), do: :ok
+
+  defp validate_override_target(%EndpointQuery{} = query) do
+    case lookup_backend_type(query) do
+      :clickhouse -> {:error, :sandboxing_disabled}
+      nil -> {:error, "Backend not found"}
+      {:error, _reason} = error -> error
+      _type -> :ok
     end
   end
 
-  defp validate_query_override(%EndpointQuery{}, _params), do: :ok
+  @spec lookup_backend_type(EndpointQuery.t()) :: atom() | nil | {:error, term()}
+  defp lookup_backend_type(%EndpointQuery{backend_id: id} = query) when is_integer(id),
+    do:
+      QueryContext.cached_backend_type(id, query.backend_type_snapshot) ||
+        QueryContext.get_backend_type(id)
+
+  @spec validate_override_backend(EndpointQuery.t(), Backend.t(), boolean()) ::
+          :ok | {:error, :sandboxing_disabled}
+  defp validate_override_backend(
+         %EndpointQuery{language: language},
+         %Backend{type: :clickhouse},
+         true
+       )
+       when language != :ch_sql,
+       do: {:error, :sandboxing_disabled}
+
+  defp validate_override_backend(%EndpointQuery{}, %Backend{}, _override?), do: :ok
 
   @doc """
   Calculates and sets the `:metrics` key with `EndpointQuery.Metrics`, which contains info and stats relating to the endpoint
@@ -1210,7 +1246,11 @@ defmodule Logflare.Endpoints do
   """
   @spec get_transformed_query(EndpointQuery.t(), map(), Keyword.t()) ::
           {:ok, String.t()}
-          | {:error, String.t() | FilesystemCachePolicy.error() | Cache.policy_error()}
+          | {:error,
+             String.t()
+             | :sandboxing_disabled
+             | FilesystemCachePolicy.error()
+             | Cache.policy_error()}
   def get_transformed_query(%EndpointQuery{} = endpoint_query, params \\ %{}, opts \\ [])
       when is_map(params) and is_list(opts) do
     %EndpointQuery{
@@ -1224,6 +1264,7 @@ defmodule Logflare.Endpoints do
     lql_param = Map.get(params, "lql")
 
     with {:ok, endpoint_query} <- reload_enforced_settings(endpoint_query),
+         :ok <- validate_query_override(endpoint_query, params),
          {:ok, expanded_query} <- expand_query_subqueries(endpoint_query),
          {:ok, consumer_query} <-
            maybe_convert_lql_to_sql(
@@ -1241,6 +1282,12 @@ defmodule Logflare.Endpoints do
          {:ok, transformed_query} <-
            Sql.transform(query_language, transform_input, user_id,
              allow_clickhouse_sql_settings: true
+           ),
+         opts =
+           Keyword.put(
+             opts,
+             :sandboxed_clickhouse_sql,
+             query_language == :ch_sql and is_tuple(transform_input)
            ),
          {:ok, transformed_query} <-
            preview_query_policy(endpoint_query, transformed_query, params, opts) do
@@ -1336,6 +1383,7 @@ defmodule Logflare.Endpoints do
           policy_opts = [
             query_type: :endpoint,
             allow_clickhouse_sql_settings: true,
+            sandboxed_clickhouse_sql: Keyword.get(opts, :sandboxed_clickhouse_sql, false),
             read_cluster: label,
             filesystem_cache_settings: settings,
             enforced_clickhouse_settings: endpoint.enforced_clickhouse_settings
@@ -1446,6 +1494,7 @@ defmodule Logflare.Endpoints do
 
     with {:ok, %{backend: backend} = route} <- query_route(endpoint_query, opts),
          :ok <- allow_cache_execution(cache_execution_route, route, endpoint_query, opts),
+         :ok <- validate_override_backend(endpoint_query, backend, query_override?(input_params)),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
          {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params) do
       # let the adaptor transform the query if needed

@@ -219,6 +219,18 @@ defmodule Logflare.EndpointsTest do
                })
     end
 
+    test "consumer overrides cannot use a different dialect on a ClickHouse backend", %{
+      endpoint: endpoint
+    } do
+      reject(ClickHouseAdaptor, :execute_query, 3)
+      endpoint = %{endpoint | language: :bq_sql}
+      params = %{"sql" => "SELECT 42 AS value"}
+
+      assert {:error, :sandboxing_disabled} = Endpoints.run_query(endpoint, params)
+      assert {:error, :sandboxing_disabled} = Endpoints.run_cached_query(endpoint, params)
+      assert {:error, :sandboxing_disabled} = Endpoints.get_transformed_query(endpoint, params)
+    end
+
     test "rejects saving lower-only settings alongside sandboxing", %{
       owner: owner,
       endpoint: endpoint

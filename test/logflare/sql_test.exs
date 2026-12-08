@@ -573,6 +573,50 @@ defmodule Logflare.SqlTest do
       assert String.downcase(result) =~ "select a from src where a > 5"
     end
 
+    test "sandboxed ClickHouse joins keep exposed CTE names even when a source has the same name" do
+      user = insert(:user)
+      insert(:source, user: user, name: "src")
+
+      cte_query = "WITH src AS (SELECT 1 AS a), extra AS (SELECT 2 AS a) SELECT a FROM src"
+      consumer_query = ~S|SELECT "src".a FROM "src" CROSS JOIN extra WHERE "src".a IN (1, 2)|
+
+      assert {:ok, sql} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      assert String.downcase(sql) =~ String.downcase(consumer_query)
+    end
+
+    test "sandboxed ClickHouse queries parenthesize bare current_timestamp without changing columns" do
+      user = insert(:user)
+
+      cte_query =
+        ~S|WITH src AS (SELECT 1 AS "current_timestamp") SELECT "current_timestamp" FROM src|
+
+      consumer_query =
+        ~S|SELECT CURRENT_TIMESTAMP AS clock, "current_timestamp" AS stored_value FROM src|
+
+      assert {:ok, sql} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      assert sql =~ ~S|SELECT CURRENT_TIMESTAMP() AS clock, "current_timestamp" AS stored_value|
+    end
+
+    test "sandboxed ClickHouse queries preserve ARRAY JOIN and scoped IN forms" do
+      user = insert(:user)
+
+      cte_query = """
+      WITH src AS (SELECT map('one', 1, 'two', 2) AS attrs),
+           allowed_keys AS (SELECT 'two' AS k)
+      SELECT attrs FROM src
+      """
+
+      for {condition, expected_condition} <- [
+            {"k IN allowed_keys", "k IN (allowed_keys)"},
+            {"in(k, allowed_keys)", "in(k, allowed_keys)"}
+          ] do
+        consumer_query = "SELECT k FROM src ARRAY JOIN mapKeys(attrs) AS k WHERE #{condition}"
+
+        assert {:ok, sql} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+        assert sql =~ "ARRAY JOIN mapKeys(attrs) AS k WHERE #{expected_condition}"
+      end
+    end
+
     test "sandboxed queries with order by" do
       user = insert(:user)
       source = insert(:source, user: user, name: "my_ch_table")
@@ -788,6 +832,66 @@ defmodule Logflare.SqlTest do
 
       assert {:error, err} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
       assert String.downcase(err) =~ "table not found in cte"
+    end
+
+    test "sandboxed ClickHouse SQL rejects quote delimiters and backslashes in quoted identifiers" do
+      user = insert(:user)
+      cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"
+
+      for consumer_query <- [
+            ~S(SELECT a AS `display\label` FROM src),
+            ~S(SELECT a AS "display\label" FROM src),
+            ~S(SELECT a AS `display``label` FROM src),
+            ~S(SELECT a FROM src AS "table""label"),
+            ~S|SELECT a FROM (SELECT a, a AS `display\label` FROM src)|
+          ] do
+        assert {:error, "Quoted identifiers in sandboxed ClickHouse SQL" <> _} =
+                 Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed ClickHouse SQL rejects string values the formatter cannot preserve" do
+      user = insert(:user)
+      cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"
+
+      for consumer_query <- [
+            ~S(SELECT 'workspace\\folder' AS label FROM src),
+            ~S(SELECT 'O''''Reilly' AS label FROM src),
+            ~S(SELECT 'before\0after' AS label FROM src)
+          ] do
+        assert {:error, "String literals in sandboxed ClickHouse SQL" <> _} =
+                 Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      end
+
+      assert {:error, "Unsupported string literal syntax in sandboxed ClickHouse SQL"} =
+               Sql.transform(
+                 :ch_sql,
+                 {cte_query, "SELECT N'ordinary text' AS label FROM src"},
+                 user
+               )
+    end
+
+    test "ClickHouse quoting restrictions apply to the endpoint CTE only when sandboxing" do
+      user = insert(:user)
+      cte_query = "WITH 'src' AS (SELECT 1 AS label) SELECT label FROM src"
+
+      assert {:ok, _sql} = Sql.transform(:ch_sql, cte_query, user)
+
+      assert {:error, "Unsupported identifier quote style" <> _} =
+               Sql.transform(:ch_sql, {cte_query, "SELECT label FROM src"}, user)
+    end
+
+    test "sandboxed ClickHouse SQL still accepts ordinary quoted identifiers and string literals" do
+      user = insert(:user)
+      cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"
+
+      consumer_query =
+        ~S(SELECT a AS "display name", a AS `output label`, 'O''Reilly' AS label FROM src)
+
+      assert {:ok, sql} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      assert sql =~ ~S(AS "display name")
+      assert sql =~ ~S(AS `output label`)
+      assert sql =~ "'O''Reilly'"
     end
 
     test "sandboxed queries reject wildcards" do
