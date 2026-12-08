@@ -40,7 +40,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
   on every node in the cluster. Useful after scaling an upstream ClickHouse service.
 
   `refresh_backend/1` replaces, on every node, a backend's read pools whose connection
-  options differ from the saved backend, and drains the replaced ones.
+  options differ from the saved backend, drains the replaced ones, and evicts the backend
+  from each node's cache.
 
   `terminate_backend/1` terminates a backend's read `ConnectionManager` on every node,
   e.g. after a backend is deleted.
@@ -189,7 +190,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
 
   @doc """
   Replaces, on every node, the backend's read pools whose connection options differ
-  from the saved backend.
+  from the saved backend, and evicts the backend from each node's cache.
 
   Returns without waiting for the nodes to finish. See
   `ConnectionManager.refresh_pool/2`.
@@ -202,19 +203,17 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
       backend_id: backend_id
     )
 
+    Cluster.Utils.rpc_multicast(ContextCache, :bust_keys, [[{Backends, backend_id}]])
     Cluster.Utils.rpc_multicast(__MODULE__, :refresh_backend_local, [backend_id])
     :ok
   end
 
   @doc """
-  Busts the local backend cache and replaces each of the backend's read pools on the local
-  node whose connection options differ from the saved backend, as
-  `ConnectionManager.refresh_pool/2` does.
+  Replaces each of the backend's read pools on the local node whose connection options
+  differ from the saved backend, as `ConnectionManager.refresh_pool/2` does.
   """
   @spec refresh_backend_local(pos_integer()) :: :ok
   def refresh_backend_local(backend_id) when is_pos_integer(backend_id) do
-    ContextCache.bust_keys([{Backends, backend_id}])
-
     backend_id
     |> lookup_managers()
     |> Enum.each(&safe_refresh/1)
