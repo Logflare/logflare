@@ -161,31 +161,37 @@ defmodule LogflareWeb.SearchLive.EventContextComponentTest do
     end
 
     @tag :capture_log
-    @tag context_ranks: -100..50
-    test "preserves context on a page error and retries from the same cursor",
+    @tag context_ranks: -100..100
+    test "flashes page errors, preserves context and retries from the same cursor",
          %{view: view, source: source} = context do
       open_context(context)
-      assert has_element?(view, ".tw-hidden > #context-load-more-after[disabled]")
 
-      assert :ok =
-               with_unavailable_events_table(source, fn ->
-                 load_more(view, :before)
+      for {direction, before_ranks, after_ranks} <- [
+            {:before, -50..50, -100..50},
+            {:after, -100..50, -100..100}
+          ] do
+        assert :ok =
+                 with_unavailable_events_table(source, fn ->
+                   load_more(view, direction)
 
-                 assert has_element?(
-                          view,
-                          "#context_load_more_error[role=alert]",
-                          "Unable to load more events"
-                        )
+                   assert has_element?(
+                            view,
+                            ".message .alert-danger[role=alert]",
+                            "Unable to load more events. Try again."
+                          )
 
-                 refute has_element?(view, "#context_log_events #context_load_more_error")
-                 assert_context_events(view, -50..50)
-                 assert has_element?(view, "#context-load-more-before:not([disabled])")
-               end)
+                   refute has_element?(view, "#context_load_more_error")
+                   assert_context_events(view, before_ranks)
+                   assert has_element?(view, "#context-load-more-#{direction}:not([disabled])")
+                 end)
 
-      load_more(view, :before)
-      assert_context_events(view, -100..50)
-      refute has_element?(view, "#context_load_more_error")
-      assert has_element?(view, ".tw-hidden > #context-load-more-before[disabled]")
+        load_more(view, direction)
+        assert_context_events(view, after_ranks)
+        assert has_element?(view, ".tw-hidden > #context-load-more-#{direction}[disabled]")
+
+        view |> element(".message a[phx-click=close]") |> render_click()
+        refute has_element?(view, ".message .alert-danger[role=alert]")
+      end
     end
 
     @tag :capture_log

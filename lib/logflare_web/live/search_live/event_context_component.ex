@@ -40,7 +40,7 @@ defmodule LogflareWeb.SearchLive.EventContextComponent do
        |> assign(context_key: context_key, lql_rules: lql_rules, target_event_id: log_event_id)
        |> assign(is_truncated_before: false, is_truncated_after: false)
        |> assign(event_timestamp: event_timestamp, cursors: %{previous: nil, next: nil})
-       |> assign(loading_direction: :initial, load_error: nil)
+       |> assign(loading_direction: :initial)
        |> assign(:logs, AsyncResult.loading())
        |> start_async(:logs, fn ->
          search_logs(log_event_id, event_timestamp, source_id, lql_rules)
@@ -158,8 +158,9 @@ defmodule LogflareWeb.SearchLive.EventContextComponent do
   end
 
   def handle_async(:logs, {:exit, _reason}, %{assigns: %{logs: %{ok?: true}}} = socket) do
-    {:noreply,
-     assign(socket, loading_direction: nil, load_error: "Unable to load more events. Try again.")}
+    send(self(), {:set_flash, {:error, "Unable to load more events. Try again."}})
+
+    {:noreply, assign(socket, loading_direction: nil)}
   end
 
   def handle_async(:logs, {:exit, reason}, socket) do
@@ -198,7 +199,7 @@ defmodule LogflareWeb.SearchLive.EventContextComponent do
 
       {:noreply,
        socket
-       |> assign(loading_direction: direction, load_error: nil)
+       |> assign(loading_direction: direction)
        |> start_async(:logs, fn -> search_logs(id, timestamp, source.id, rules, request) end)}
     else
       {:noreply, socket}
@@ -219,7 +220,6 @@ defmodule LogflareWeb.SearchLive.EventContextComponent do
           {Lql.encode!(@lql_rules)}
         </div>
       </div>
-      <div :if={@load_error} id="context_load_more_error" role="alert" class="tw-text-center tw-py-2">{@load_error}</div>
       <div class="tw-h-[calc(100vh-200px)] tw-overflow-y-auto tw-pr-2 tw-pl-5 -tw-ml-5" id="context_log_events" phx-hook="ScrollIntoView" data-scroll-anchor-selector="#log-events > li" phx-value-scroll-target={@target_event_id}>
         <.async_result :let={result} assign={@logs}>
           <:loading>{live_react_component("Components.Loader", %{}, id: "shared-loader")}</:loading>
