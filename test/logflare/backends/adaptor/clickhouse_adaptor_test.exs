@@ -2632,6 +2632,25 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
              }
     end
 
+    test "binds `@param` after a heredoc and leaves heredoc text containing it unchanged", %{
+      backend: backend
+    } do
+      query = "SELECT $$it's$$ AS quoted, @email AS bound, $t$team@email$t$ AS heredoc"
+
+      assert {:ok, %QueryResult{rows: [row]}} =
+               ClickHouseAdaptor.execute_query(
+                 backend,
+                 {query, ["email"], %{"email" => "ops@example.org"}},
+                 []
+               )
+
+      assert row == %{
+               "quoted" => "it's",
+               "bound" => "ops@example.org",
+               "heredoc" => "team@email"
+             }
+    end
+
     test "binds every occurrence of a declared `@param`", %{
       backend: backend
     } do
