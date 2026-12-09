@@ -44,10 +44,10 @@ defmodule Logflare.Alerting.Issues do
 
   defp fetch_check_backend(%AlertQuery{check_backend_id: nil}), do: {:ok, nil}
 
-  defp fetch_check_backend(%AlertQuery{check_backend_id: id, user: user}) do
-    case Backends.get_backend_by_user_access(user, id) do
-      nil -> {:error, :check_backend_not_found}
-      backend -> {:ok, backend}
+  defp fetch_check_backend(%AlertQuery{check_backend_id: id, user_id: user_id}) do
+    case Backends.fetch_backend_by(id: id, user_id: user_id) do
+      {:ok, backend} -> {:ok, backend}
+      {:error, :not_found} -> {:error, :check_backend_not_found}
     end
   end
 
