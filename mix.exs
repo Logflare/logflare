@@ -178,6 +178,7 @@ defmodule Logflare.Mixfile do
 
       # Pagination
       {:scrivener_ecto, "~> 3.1"},
+      {:scrivener_list, "~> 2.1"},
       {:numerator, "~> 0.3"},
 
       # GCP
