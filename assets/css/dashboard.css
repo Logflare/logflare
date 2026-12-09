@@ -34,12 +34,6 @@
   color: yellow;
 }
 
-.dashboard-row-aligned-icon {
-  line-height: 1;
-  display: inline-block;
-  vertical-align: middle;
-}
-
 .my-badge {
   display: inline-block;
   min-width: 10px;
@@ -64,11 +58,6 @@
 
 .my-badge-warning {
   background-color: #f1ba58;
-  color: black;
-}
-
-.my-badge-error {
-  background-color: #dc3545;
   color: black;
 }
 
@@ -98,14 +87,6 @@
 .list-group-item:focus,
 .list-group-item:hover {
   z-index: auto;
-}
-
-#api-key-form {
-  width: 102px;
-  border: none;
-  background: #f8547d;
-  height: 1em;
-  color: white;
 }
 
 .word-break-all {
