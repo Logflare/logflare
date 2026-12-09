@@ -6,10 +6,11 @@ defmodule Logflare.Alerting.AlertQuery do
 
   alias Crontab.CronExpression.Parser, as: CronParser
   alias Crontab.Scheduler
+  alias Logflare.Backends
   alias Logflare.Endpoints.EndpointQuery
   alias Logflare.ManagedBy
 
-  @identifier ~r/^[A-Za-z_][A-Za-z0-9_]*$/
+  @identifier ~r/\A[A-Za-z_][A-Za-z0-9_]*\z/
 
   @derive {Jason.Encoder,
            only: [
@@ -79,7 +80,9 @@ defmodule Logflare.Alerting.AlertQuery do
     ])
     |> ManagedBy.cast_and_validate(attrs)
     |> validate_required([:name, :query, :cron, :language])
-    |> validate_format(:rule_key, ~r/^[A-Za-z0-9_.:-]+$/)
+    |> validate_format(:rule_key, ~r/\A[A-Za-z0-9_.:-]+\z/)
+    |> validate_rule_language()
+    |> validate_check_backend()
     |> validate_format(:title_column, @identifier)
     |> validate_format(:description_column, @identifier)
     |> validate_change(:group_by_keys, fn :group_by_keys, keys ->
@@ -103,5 +106,26 @@ defmodule Logflare.Alerting.AlertQuery do
     # we implement the same columns for now,
     # can consider migrating to separate table in future.
     |> EndpointQuery.update_source_mapping()
+  end
+
+  defp validate_rule_language(changeset) do
+    case {get_field(changeset, :rule_key), get_field(changeset, :language)} do
+      {rule_key, :lql} when is_binary(rule_key) ->
+        add_error(changeset, :language, "must be SQL for issue rules")
+
+      _ ->
+        changeset
+    end
+  end
+
+  defp validate_check_backend(changeset) do
+    user_id = get_field(changeset, :user_id)
+
+    validate_change(changeset, :check_backend_id, fn :check_backend_id, id ->
+      case Backends.fetch_backend_by(id: id, user_id: user_id) do
+        {:ok, _backend} -> []
+        {:error, :not_found} -> [check_backend_id: "not found"]
+      end
+    end)
   end
 end
