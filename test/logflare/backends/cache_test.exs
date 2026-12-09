@@ -210,7 +210,7 @@ defmodule Logflare.Backends.CacheTest do
   test "a backend WAL bust re-puts the cached account default lookup from the primary", %{
     user: user
   } do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Backends, :apply_saved_backend_local, fn _backend_id -> :ok end)
 
     backend =
       insert(:backend,
@@ -242,7 +242,7 @@ defmodule Logflare.Backends.CacheTest do
     user: user
   } do
     test_pid = self()
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Backends, :apply_saved_backend_local, fn _backend_id -> :ok end)
 
     stub(Backends, :refresh_default_ingest_backends_cache, fn user_id ->
       send(test_pid, {:refreshed, user_id})
@@ -268,7 +268,7 @@ defmodule Logflare.Backends.CacheTest do
 
   test "a backend WAL bust refreshes the owner lookup cached before the backend became a default",
        %{user: user} do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Backends, :apply_saved_backend_local, fn _backend_id -> :ok end)
 
     backend =
       insert(:backend,
@@ -282,7 +282,10 @@ defmodule Logflare.Backends.CacheTest do
     backend |> Ecto.Changeset.change(default_ingest?: true) |> Repo.update!()
 
     assert {:noreply, _} =
-             CacheBusterWorker.handle_cast({:to_bust, [{Backends, backend.id}], [user.id]}, %{})
+             CacheBusterWorker.handle_cast(
+               {:to_bust, [{Backends, backend.id}], [backend_owner_ids: [user.id]]},
+               %{}
+             )
 
     TestUtils.retry_assert(fn ->
       assert [%{id: id}] = Backends.Cache.list_default_ingest_backends(user.id)
@@ -298,7 +301,7 @@ defmodule Logflare.Backends.CacheTest do
     other_user = insert(:user)
     failing_id = user.id
     other_id = other_user.id
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Backends, :apply_saved_backend_local, fn _backend_id -> :ok end)
 
     stub(Backends, :refresh_default_ingest_backends_cache, fn
       ^failing_id -> exit(:timeout)
@@ -309,7 +312,8 @@ defmodule Logflare.Backends.CacheTest do
       capture_log([metadata: [:user_id]], fn ->
         assert {:noreply, _} =
                  CacheBusterWorker.handle_cast(
-                   {:to_bust, [{Backends, backend.id}], [failing_id, other_id]},
+                   {:to_bust, [{Backends, backend.id}],
+                    [backend_owner_ids: [failing_id, other_id]]},
                    %{}
                  )
 

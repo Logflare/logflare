@@ -28,6 +28,9 @@ defmodule Logflare.ContextCache.CacheBusterTest do
       start_supervised!(child_spec)
     end
 
+    stub(Backends, :apply_saved_backend_local, fn _backend_id -> :ok end)
+    stub(Backends, :apply_backend_deletion_local, fn _backend_id, _type -> :ok end)
+
     Cachex.clear!(Alerting.Cache)
     Cachex.clear!(Catalog.Cache)
     Cachex.clear!(Endpoints.Cache)
@@ -151,6 +154,54 @@ defmodule Logflare.ContextCache.CacheBusterTest do
              Repo.query!(
                "SELECT relreplident::text FROM pg_class WHERE oid = 'backends'::regclass"
              )
+  end
+
+  for change <- [NewRecord, UpdatedRecord] do
+    test "backend WAL #{inspect(change)} of a cached backend", %{user: user} do
+      test_pid = self()
+      %{id: backend_id} = backend = insert(:backend, user: user)
+      Backends.Cache.get_backend(backend_id)
+
+      stub(Backends, :apply_saved_backend_local, fn id ->
+        send(test_pid, {:applied, id, Backends.Cache.peek_backend(id)})
+        :ok
+      end)
+
+      bust_records(
+        struct(unquote(change),
+          relation: {"public", "backends"},
+          record: %{"id" => to_string(backend.id), "user_id" => to_string(user.id)},
+          old_record: %{}
+        )
+      )
+
+      assert_receive {:applied, ^backend_id, :error}
+    end
+  end
+
+  test "backend WAL delete of a ClickHouse backend", %{user: user} do
+    test_pid = self()
+    %{id: backend_id} = backend = insert(:backend, user: user, type: :clickhouse)
+    stub(Backends, :apply_saved_backend_local, &send(test_pid, {:applied, &1}))
+
+    stub(Backends, :apply_backend_deletion_local, fn id, type ->
+      send(test_pid, {:deleted, id, type})
+      :ok
+    end)
+
+    Repo.delete!(backend)
+
+    bust_records(%DeletedRecord{
+      relation: {"public", "backends"},
+      old_record: %{
+        "id" => to_string(backend_id),
+        "type" => "clickhouse",
+        "user_id" => to_string(user.id)
+      }
+    })
+
+    assert_receive {:deleted, ^backend_id, :clickhouse}
+    refute_received {:applied, _id}
   end
 
   test "key_values replication includes old user_id and key for targeted WAL deletes" do
@@ -544,8 +595,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
        %{
          user: user
        } do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-
     backend =
       insert(:backend,
         user: user,
@@ -576,8 +625,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   test "a non-default backend update does not refresh the owner's default ingest lookup", %{
     user: user
   } do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-
     backend =
       insert(:backend,
         user: user,
