@@ -373,6 +373,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
       |> request(opts)
     end
 
+    # Finch owns request framing for the final body.
     # Header names the client's own middleware will set for this request, so they
     # must be dropped from user-supplied headers to avoid duplicates (see
     # `Headers.drop_reserved/2`). `content-type` is only owned when the JSON
@@ -383,7 +384,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     defp reserved_header_names(opts) do
       content_type = if json_encodable?(opts[:body]), do: ["content-type"], else: []
       content_encoding = if opts[:gzip], do: ["content-encoding"], else: []
-      content_type ++ content_encoding
+      ~w(content-length transfer-encoding) ++ content_type ++ content_encoding
     end
 
     # Mirrors Tesla.Middleware.JSON's encodability check: only non-binary,
