@@ -158,6 +158,25 @@ defmodule Logflare.AlertingTest do
       assert alert.check_backend_id == backend.id
     end
 
+    test "create_alert_query/2 rejects rule fields that are not identifiers", %{user: user} do
+      attrs =
+        Map.merge(@valid_attrs, %{
+          rule_key: "a'b",
+          group_by_keys: ["project", "x; drop"],
+          title_column: "t-1",
+          description_column: "d\""
+        })
+
+      assert {:error, changeset} = Alerting.create_alert_query(user, attrs)
+
+      assert %{
+               rule_key: [_],
+               group_by_keys: [_],
+               title_column: [_],
+               description_column: [_]
+             } = errors_on(changeset)
+    end
+
     test "create_alert_query/2 provisions the alert issue sources", %{user: user} do
       assert {:ok, _} = Alerting.create_alert_query(user, @valid_attrs)
 

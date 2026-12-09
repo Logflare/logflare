@@ -9,6 +9,8 @@ defmodule Logflare.Alerting.AlertQuery do
   alias Logflare.Endpoints.EndpointQuery
   alias Logflare.ManagedBy
 
+  @identifier ~r/^[A-Za-z_][A-Za-z0-9_]*$/
+
   @derive {Jason.Encoder,
            only: [
              :id,
@@ -77,6 +79,14 @@ defmodule Logflare.Alerting.AlertQuery do
     ])
     |> ManagedBy.cast_and_validate(attrs)
     |> validate_required([:name, :query, :cron, :language])
+    |> validate_format(:rule_key, ~r/^[A-Za-z0-9_.:-]+$/)
+    |> validate_format(:title_column, @identifier)
+    |> validate_format(:description_column, @identifier)
+    |> validate_change(:group_by_keys, fn :group_by_keys, keys ->
+      if Enum.all?(keys, &Regex.match?(@identifier, &1)),
+        do: [],
+        else: [group_by_keys: "must be column names"]
+    end)
     |> validate_change(:cron, fn :cron, cron ->
       with {:ok, expr} <- CronParser.parse(cron),
            [first, second] <- Scheduler.get_next_run_dates(expr) |> Enum.take(2),
