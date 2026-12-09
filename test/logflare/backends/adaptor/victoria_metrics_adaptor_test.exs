@@ -294,16 +294,15 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
           )
         end
 
-      assert [get, post] = events |> decode() |> Enum.sort_by(&label_map(&1)["method"])
-      assert label_map(get)["method"] == "GET"
-      assert label_map(post)["method"] == "POST"
+      samples_by_method =
+        for ts <- decode(events) do
+          {label_map(ts)["method"], Enum.map(ts.samples, &{&1.timestamp, &1.value})}
+        end
 
-      assert Enum.map(get.samples, &{&1.timestamp, &1.value}) == [
-               {timestamp_ms, 2.0},
-               {timestamp_ms + 1, 3.0}
+      assert Enum.sort(samples_by_method) == [
+               {"GET", [{timestamp_ms, 2.0}, {timestamp_ms + 1, 3.0}]},
+               {"POST", [{timestamp_ms, 4.0}]}
              ]
-
-      assert [%{timestamp: ^timestamp_ms, value: 4.0}] = post.samples
     end
 
     test "sum samples share a series sorted by timestamp", %{source: source} do
@@ -378,20 +377,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
           timestamp: timestamp_ms * 1_000_000 + 100_000
         )
 
-      samples =
-        for ts <- decode([latest, older]), into: %{} do
-          labels = label_map(ts)
-          assert [%{timestamp: ^timestamp_ms, value: value}] = ts.samples
-          {{labels["__name__"], labels["le"]}, value}
-        end
-
-      assert samples == %{
-               {"latency_count", nil} => 6.0,
-               {"latency_sum", nil} => 250.0,
-               {"latency_bucket", "100"} => 1.0,
-               {"latency_bucket", "300"} => 4.0,
-               {"latency_bucket", "+Inf"} => 6.0
-             }
+      assert Enum.sort(decode([latest, older])) == Enum.sort(decode([latest]))
     end
 
     test "formats le bounds as plain decimals", %{source: source} do

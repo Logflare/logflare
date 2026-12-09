@@ -89,8 +89,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     report_drops(drops, length(log_events), Map.get(config, :backend_id))
 
     points
-    |> Enum.reduce(%{}, fn {{_kind, name, labels, ts_ms}, {_ts_us, point}}, series ->
-      Enum.reduce(samples(point, name, Map.to_list(labels), ts_ms), series, &add_sample/2)
+    |> Enum.reduce(%{}, fn {{family, name, labels, ts_ms}, {_ts_us, point}}, series ->
+      Enum.reduce(samples(family, point, name, Map.to_list(labels), ts_ms), series, &add_sample/2)
     end)
     |> Enum.map(fn {labels, samples} -> {labels, List.keysort(samples, 1)} end)
     |> encode_write_request()
@@ -193,11 +193,11 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   defp labeled_point(%{event_type: :metric, body: body} = event, context) do
     with {:ok, kind} <- series_kind(body),
          {:ok, name} <- metric_name(body["event_message"] || body["metric"]),
-         {:ok, point} <- data_point(kind, body) do
+         {:ok, family, point} <- data_point(kind, body) do
       labels = series_labels(body, Map.get(context.source_names, event.source_id), context)
       ts_us = timestamp_us(body["timestamp"])
       # Select whole histograms before expanding them into count, sum and bucket series.
-      key = {elem(point, 0), name, labels, div(ts_us, 1_000)}
+      key = {family, name, labels, div(ts_us, 1_000)}
       {:ok, key, {ts_us, point}}
     end
   end
@@ -248,7 +248,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
          true <- is_integer(count) and count >= 0,
          true <- counts == [] or count == bucket_total,
          {:ok, sum} <- optional_sample_value(body["sum"]) do
-      {:ok, {:histogram, count, sum, cumulative_buckets(counts, bounds)}}
+      {:ok, :histogram, {count, sum, cumulative_buckets(counts, bounds)}}
     else
       _ -> {:drop, :invalid}
     end
@@ -256,7 +256,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   defp value_point(value) do
     case sample_value(value) do
-      {:ok, value} -> {:ok, {:value, value}}
+      {:ok, value} -> {:ok, :value, value}
       :error -> {:drop, :invalid}
     end
   end
@@ -293,11 +293,11 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     buckets
   end
 
-  defp samples({:value, value}, name, labels, ts_ms) do
+  defp samples(:value, value, name, labels, ts_ms) do
     [{[{"__name__", name} | labels], {value, ts_ms}}]
   end
 
-  defp samples({:histogram, count, sum, buckets}, name, labels, ts_ms) do
+  defp samples(:histogram, {count, sum, buckets}, name, labels, ts_ms) do
     bucket_labels = [{"__name__", name <> "_bucket"} | labels]
     count_value = integer_value(count)
 
