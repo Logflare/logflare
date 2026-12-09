@@ -1,6 +1,8 @@
 defmodule Logflare.Alerting.IssuesTest do
   use Logflare.DataCase, async: false
 
+  import Logflare.ClickHouseMappedEvents, only: [build_mapped_log_event: 1]
+
   alias Logflare.Alerting
   alias Logflare.Alerting.Fingerprint
   alias Logflare.Alerting.Issues
@@ -221,6 +223,19 @@ defmodule Logflare.Alerting.IssuesTest do
       %{ch_user: user, ch_backend: backend, ch_alert: alert}
     end
 
+    defp ingest(backend, source, events) do
+      events =
+        for {project, message} <- events,
+            do:
+              build_mapped_log_event(
+                source: source,
+                message: message,
+                body: %{"project" => project}
+              )
+
+      :ok = ClickHouseAdaptor.insert_log_events(backend, events, :log)
+    end
+
     defp ch_events(backend) do
       table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
 
@@ -236,46 +251,82 @@ defmodule Logflare.Alerting.IssuesTest do
       rows
     end
 
-    test "run_alert/1 runs the check inside the transition", %{
+    test "run_alert/1 opens issues from signals ingested into a source", %{
+      ch_user: user,
       ch_backend: backend,
       ch_alert: alert
     } do
+      source = insert(:source, user: user, name: "postgres.logs")
+      table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
+
+      alert = %{
+        alert
+        | group_by_keys: ["project"],
+          query: """
+          SELECT project, count() AS errors,
+            concat('Too many connections: ', toString(errors)) AS title, 'Refused' AS body
+          FROM #{table}
+          WHERE source_uuid = '#{source.token}' AND event_message LIKE '%too many connections%'
+          GROUP BY project HAVING errors >= 2
+          """
+      }
+
+      ingest(backend, source, [{"p1", "too many connections"}, {"p1", "too many connections"}])
+      ingest(backend, source, [{"p1", "checkpoint complete"}, {"p2", "too many connections"}])
+
       assert {:ok, _} = Alerting.run_alert(alert)
 
-      fingerprint = Fingerprint.compute("db.conns", %{"project" => "p1", "function" => "f1"})
+      fingerprint = Fingerprint.compute("db.conns", %{"project" => "p1"})
 
       assert [
-               %{"source_name" => "system.alert_issue_updates", "event_message" => "opened"},
-               %{"source_name" => "system.alert_issue_updates", "event_message" => "opened"},
-               %{"source_name" => "system.alert_issues", "event_message" => "Too many"} = issue,
-               %{"source_name" => "system.alert_issues", "event_message" => "Too many"}
+               %{"source_name" => "system.alert_issue_updates", "log_attributes" => opened},
+               %{"source_name" => "system.alert_issues", "log_attributes" => issue}
              ] = ch_events(backend)
 
-      assert fingerprint in for(
-               %{"log_attributes" => a} <- ch_events(backend),
-               do: a["fingerprint"]
-             )
+      assert %{"fingerprint" => ^fingerprint, "change_type" => "opened", "status" => "open"} =
+               opened
 
       assert %{
+               "fingerprint" => ^fingerprint,
                "project" => "p1",
                "rule_key" => "db.conns",
-               "title" => "Too many",
-               "description" => "d",
+               "title" => "Too many connections: 2",
+               "description" => "Refused",
                "severity" => "critical",
                "category" => "database"
-             } = issue["log_attributes"]
+             } = issue
 
+      ingest(backend, source, [{"p2", "too many connections"}])
       assert {:ok, _} = Alerting.run_alert(alert)
-      assert length(ch_events(backend)) == 4
+      assert {:ok, _} = Alerting.run_alert(alert)
 
-      assert {:ok, _} = Alerting.run_alert(%{alert | query: check([{"p1", "f1", "Changed"}])})
-      events = ch_events(backend)
-      assert length(events) == 5
+      ingest(backend, source, [{"p1", "too many connections"}])
+      assert {:ok, _} = Alerting.run_alert(alert)
 
-      assert %{"log_attributes" => %{"first_seen" => first_seen}} =
-               Enum.find(events, &(&1["event_message"] == "Changed"))
+      assert [
+               {"system.alert_issue_updates", "p1", "opened"},
+               {"system.alert_issue_updates", "p2", "opened"},
+               {"system.alert_issues", "p1", "Too many connections: 2"},
+               {"system.alert_issues", "p1", "Too many connections: 3"},
+               {"system.alert_issues", "p2", "Too many connections: 2"}
+             ] =
+               for(
+                 %{"source_name" => name, "log_attributes" => a, "event_message" => message} <-
+                   ch_events(backend),
+                 do: {name, a["project"], message}
+               )
+               |> Enum.sort()
 
-      assert first_seen == issue["log_attributes"]["first_seen"]
+      assert [first_seen] =
+               for(
+                 %{"source_name" => "system.alert_issues", "log_attributes" => a} <-
+                   ch_events(backend),
+                 a["project"] == "p1",
+                 uniq: true,
+                 do: a["first_seen"]
+               )
+
+      assert first_seen == issue["first_seen"]
     end
 
     test "run_alert/1 writes the rows of a check on another backend", %{
