@@ -221,6 +221,54 @@ defmodule Logflare.SqlTest do
       assert length(String.split(sql, "#{user.id}_test.")) == 2
     end
 
+    test "sandboxed queries reject CTE names referenced outside their scope" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+
+      for {consumer_query, name} <- [
+            {"select a from (with my_table as (select a from src) select a from my_table) join my_table on true",
+             "my_table"},
+            {"select a from (with x as (select a from src) select a from x), x", "x"},
+            {"with y as (select a from src) select a from (select a from y) join (with z as (select a from y) select a from z) on true join z on true",
+             "z"}
+          ] do
+        assert {:error, "Table not found in CTE: (#{name})"} ==
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed queries accept consumer CTEs nested in subqueries" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+
+      for consumer_query <- [
+            "select a from (with x as (select a from src) select a from x)",
+            "with y as (select a from (with x as (select a from src) select a from x)) select a from y",
+            "select a from src where a in (with x as (select a from src) select a from x)"
+          ] do
+        assert {:ok, sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert length(String.split(sql, "#{user.id}_test.")) == 2
+      end
+    end
+
+    test "sandboxed queries reject table functions over CTEs and sources" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+
+      for consumer_query <- [
+            "select a from src join src(1) on true",
+            "select a from src join my_table(1) on true",
+            "select a from src, table(src)"
+          ] do
+        assert {:error,
+                "Table functions and other non-CTE relations are not allowed in sandboxed BigQuery SQL"} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
     test "sandboxed queries keep joins, subqueries and UNNEST over CTEs" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")

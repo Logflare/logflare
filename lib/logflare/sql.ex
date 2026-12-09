@@ -677,16 +677,23 @@ defmodule Logflare.Sql do
   defp sandboxed_ast(_, _), do: {:ok, nil}
 
   # applies to both ctes, sandboxed queries, and non-ctes
-  defp validate_query(ast, %{dialect: dialect} = data) when is_list(ast) do
+  defp validate_query(ast, data) when is_list(ast) do
+    with :ok <- validate_query_shape(ast, data), do: check_all_sources_allowed(ast, data)
+  end
+
+  defp validate_query_shape(ast, %{dialect: dialect} = data) do
     with :ok <- check_single_query_only(ast),
          :ok <- check_select_statement_only(ast, dialect),
          :ok <- maybe_check_restricted_functions(ast, dialect, data),
-         :ok <- maybe_check_restricted_settings(ast, dialect, data),
-         :ok <- has_wildcard_in_select(ast),
-         :ok <- check_all_sources_allowed(ast, data) do
-      :ok
+         :ok <- maybe_check_restricted_settings(ast, dialect, data) do
+      has_wildcard_in_select(ast)
     end
   end
+
+  defp validate_consumer_query(ast, %{dialect: "bigquery"} = data),
+    do: validate_query_shape(ast, data)
+
+  defp validate_consumer_query(ast, data), do: validate_query(ast, data)
 
   defp maybe_check_restricted_functions(ast, dialect, data)
        when dialect in ~w(bigquery clickhouse postgres),
@@ -704,7 +711,7 @@ defmodule Logflare.Sql do
 
   defp maybe_validate_sandboxed_query_ast({cte_ast, ast}, %{dialect: dialect} = data)
        when is_list(ast) do
-    with :ok <- validate_query(ast, data),
+    with :ok <- validate_consumer_query(ast, data),
          :ok <- validate_consumer_sources(dialect, cte_ast, ast),
          :ok <- validate_sandboxed_query_ast(ast, data) do
       :ok

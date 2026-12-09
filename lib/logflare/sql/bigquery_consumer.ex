@@ -1,7 +1,7 @@
 defmodule Logflare.Sql.BigQueryConsumer do
   @moduledoc """
   Authorizes the relations in BigQuery endpoint consumer SQL: every table reference must name an
-  endpoint CTE or a CTE the consumer defines, wherever it appears.
+  endpoint CTE or a consumer CTE that is in scope where the reference appears.
   """
 
   alias Logflare.Sql.AstUtils
@@ -11,26 +11,47 @@ defmodule Logflare.Sql.BigQueryConsumer do
 
   @spec validate([map()], [map()]) :: :ok | {:error, String.t()}
   def validate(cte_ast, consumer_ast) do
-    allowed = MapSet.union(cte_names(cte_ast), cte_names(consumer_ast))
-
-    case AstUtils.collect_from_ast(consumer_ast, &relation_error(&1, allowed)) do
+    case collect_errors(consumer_ast, endpoint_cte_names(cte_ast)) do
       [] -> :ok
       [error | _rest] -> {:error, error}
     end
   end
 
-  @spec cte_names([map()]) :: MapSet.t(String.t())
-  defp cte_names(ast) do
-    ast
-    |> AstUtils.collect_from_ast(fn
-      {"cte_tables", tables} when is_list(tables) ->
-        {:collect, for(%{"alias" => %{"name" => %{"value" => name}}} <- tables, do: name)}
-
-      _node ->
-        :skip
+  @spec endpoint_cte_names([map()]) :: MapSet.t(String.t())
+  defp endpoint_cte_names(cte_ast) do
+    cte_ast
+    |> Enum.map(fn
+      %{"Query" => %{"with" => with}} -> with_names(with)
+      _statement -> MapSet.new()
     end)
-    |> List.flatten()
-    |> MapSet.new()
+    |> Enum.reduce(MapSet.new(), &MapSet.union/2)
+  end
+
+  @spec with_names(map() | nil) :: MapSet.t(String.t())
+  defp with_names(%{"cte_tables" => tables}) when is_list(tables),
+    do: MapSet.new(for %{"alias" => %{"name" => %{"value" => name}}} <- tables, do: name)
+
+  defp with_names(_with), do: MapSet.new()
+
+  @spec collect_errors(term(), MapSet.t(String.t())) :: [String.t()]
+  defp collect_errors(%{"with" => with, "body" => _body} = query, visible),
+    do: collect_entry_errors(query, MapSet.union(visible, with_names(with)))
+
+  defp collect_errors(%{} = node, visible), do: collect_entry_errors(node, visible)
+
+  defp collect_errors(nodes, visible) when is_list(nodes),
+    do: Enum.flat_map(nodes, &collect_errors(&1, visible))
+
+  defp collect_errors(_leaf, _visible), do: []
+
+  @spec collect_entry_errors(map(), MapSet.t(String.t())) :: [String.t()]
+  defp collect_entry_errors(node, visible) do
+    Enum.flat_map(node, fn {_key, value} = entry ->
+      case relation_error(entry, visible) do
+        {:collect, error} -> [error]
+        :skip -> collect_errors(value, visible)
+      end
+    end)
   end
 
   @spec relation_error(term(), MapSet.t(String.t())) :: {:collect, String.t()} | :skip
