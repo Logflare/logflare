@@ -531,6 +531,25 @@ defmodule Logflare.Ecto.ClickHouseTest do
       assert sql =~ ~S('workspace\\folder')
     end
 
+    test "inlines each parameter at its own position when a value looks like a placeholder" do
+      query =
+        from(t in "logs",
+          where: t.message == ^"expected {$1:Int64}" and t.count == ^42,
+          select: t.message
+        )
+
+      assert {:ok, {sql, []}} = ClickHouse.to_sql(query, inline_params: true)
+      assert sql =~ ~S|l0."message" = 'expected {$1:Int64}'|
+      assert sql =~ ~S|l0."count" = 42|
+    end
+
+    test "leaves placeholder-shaped identifiers untouched when inlining" do
+      query = from(t in "logs", where: field(t, :"x{$0:String}") == ^"value", select: t.message)
+
+      assert {:ok, {sql, []}} = ClickHouse.to_sql(query, inline_params: true)
+      assert sql =~ ~S|l0."x{$0:String}" = 'value'|
+    end
+
     test "inlines integer parameters when inline_params: true" do
       query = from(t in "logs", where: t.count == ^42, select: t)
 
