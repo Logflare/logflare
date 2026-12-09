@@ -1452,6 +1452,16 @@ defmodule Logflare.SqlTest do
     refute logs =~ "Rewritten saved SQL"
   end
 
+  test "source_mapping/4 returns the input unchanged when only an unreferenced source was renamed" do
+    user = insert(:user)
+    source = insert(:source, user: user, name: "current_name")
+    mapping = %{"old_name" => Atom.to_string(source.token)}
+
+    for input <- ["select 1 as v", ~S|select a from other_table where match(a, '\\bx\\b')|] do
+      assert {:ok, ^input} = Sql.source_mapping(input, user.id, mapping, dialect: "clickhouse")
+    end
+  end
+
   test "expand_subqueries/3 returns sql parser errors" do
     alert = build(:alert, name: "my.alert", query: "select 'id' as id", language: :bq_sql)
 

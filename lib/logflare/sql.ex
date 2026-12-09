@@ -601,23 +601,18 @@ defmodule Logflare.Sql do
     with {:ok, ast} <- Parser.parse(dialect, query),
          referenced_mapping = Map.take(mapping, find_all_source_names(ast)),
          {:ok, sources} <- sources_for_mapping(user_id, referenced_mapping) do
-      case renamed_source?(mapping, sources) do
-        false ->
-          {:ok, query}
-
-        true ->
-          ast
-          |> replace_old_source_names(%{sources: sources, mapping: mapping})
-          |> to_string_logging_round_trip(dialect, user_id: user_id)
-      end
+      ast
+      |> replace_old_source_names(%{sources: sources, mapping: mapping})
+      |> print_renamed_sources(ast, query, dialect, user_id)
     end
   end
 
-  @spec renamed_source?(map(), [Logflare.Sources.Source.t()]) :: boolean()
-  defp renamed_source?(mapping, sources) do
-    names_by_token = Map.new(sources, &{to_string(&1.token), &1.name})
-    Enum.any?(mapping, fn {name, token} -> Map.get(names_by_token, token) != name end)
-  end
+  @spec print_renamed_sources([map()], [map()], String.t(), String.t(), pos_integer()) ::
+          {:ok, String.t()} | {:error, String.t()}
+  defp print_renamed_sources(ast, ast, query, _dialect, _user_id), do: {:ok, query}
+
+  defp print_renamed_sources(renamed_ast, _ast, _query, dialect, user_id),
+    do: to_string_logging_round_trip(renamed_ast, dialect, user_id: user_id)
 
   defp sources_for_mapping(user_id, mapping) do
     with sources when is_list(sources) <- SourceCatalog.list_by_user(user_id) do
