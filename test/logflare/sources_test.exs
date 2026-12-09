@@ -1108,6 +1108,47 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "label directives" do
+    test "get_labels_mapping/1 leaves out __LF_ directive labels" do
+      source =
+        build(:source,
+          labels:
+            "__LF_EXCLUDE_BACKENDS=excluded_by_user_config,__LF_MONITORING_EXCLUDE_BYTES=m.skip,lvl=m.level,project"
+        )
+
+      assert Sources.get_labels_mapping(source) == %{
+               "lvl" => ["metadata", "level"],
+               "project" => ["project"]
+             }
+    end
+
+    test "get_labels_mapping/1 returns an empty map without labels" do
+      assert Sources.get_labels_mapping(build(:source, labels: nil)) == %{}
+      assert Sources.get_labels_mapping(build(:source, labels: "")) == %{}
+    end
+
+    test "get_directive_path/2 returns the directive's field path" do
+      source = build(:source, labels: "__LF_EXCLUDE_BACKENDS=m.flags.excluded,lvl=m.level")
+
+      assert Sources.get_directive_path(source, "__LF_EXCLUDE_BACKENDS") ==
+               ["metadata", "flags", "excluded"]
+
+      assert Sources.get_directive_path(source, "__LF_MONITORING_EXCLUDE_BYTES") == nil
+
+      assert Sources.get_directive_path(build(:source, labels: nil), "__LF_EXCLUDE_BACKENDS") ==
+               nil
+    end
+
+    test "directive_set?/2 is true only for the boolean true" do
+      path = ["excluded_by_user_config"]
+
+      assert Sources.directive_set?(path, build(:log_event, excluded_by_user_config: true))
+      refute Sources.directive_set?(path, build(:log_event, excluded_by_user_config: "true"))
+      refute Sources.directive_set?(path, build(:log_event, message: "unflagged"))
+      refute Sources.directive_set?(nil, build(:log_event, excluded_by_user_config: true))
+    end
+  end
+
   describe "recent events touch" do
     setup do
       insert(:plan)

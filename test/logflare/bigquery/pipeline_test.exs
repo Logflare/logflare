@@ -617,6 +617,41 @@ defmodule Logflare.BigQuery.PipelineTest do
       assert metadata["flag"] == true
     end
 
+    test "handle_batch leaves every __LF_ directive label out of the ingest metadata", %{
+      source: source
+    } do
+      source =
+        insert(:source,
+          user_id: source.user_id,
+          labels: "__LF_EXCLUDE_BACKENDS=excluded_by_user_config,lvl=m.level"
+        )
+
+      context = bq_context(source)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 1, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      le =
+        build(:log_event,
+          source: source,
+          excluded_by_user_config: true,
+          metadata: %{"level" => "info"}
+        )
+        |> LogEvent.cache_sizes()
+
+      {messages, _tid} = setup_queue(source, [le])
+      attach_ingest_handler()
+
+      Pipeline.handle_batch(:bq, messages, batch_info, context)
+
+      bytes = LogEvent.accounted_byte_size(le)
+      assert_receive {:ingest, %{ingested_bytes: ^bytes, excluded_bytes: 0}, metadata}
+      assert metadata["lvl"] == "info"
+      refute Map.has_key?(metadata, "__LF_EXCLUDE_BACKENDS")
+    end
+
     test "le_to_bq_row/1 generates TableDataInsertAllRequestRows struct correctly", %{
       source: source
     } do
