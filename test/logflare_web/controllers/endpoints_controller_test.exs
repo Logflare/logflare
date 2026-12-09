@@ -143,6 +143,31 @@ defmodule LogflareWeb.EndpointsControllerTest do
              } = json_response(conn, 200)
     end
 
+    test "a saved endpoint in another language that resolves to BigQuery returns the reason", %{
+      conn: conn,
+      user: user
+    } do
+      reject(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, 3)
+
+      for language <- [:ch_sql, :pg_sql] do
+        endpoint =
+          insert(:endpoint,
+            user: user,
+            language: language,
+            enable_auth: false,
+            query: "select 1 as a"
+          )
+
+        response =
+          conn
+          |> recycle()
+          |> get(~p"/endpoints/query/#{endpoint.token}")
+          |> json_response(200)
+
+        assert %{"error" => "Only BigQuery SQL can run on a BigQuery backend"} = response
+      end
+    end
+
     test "a referenced endpoint's lower-only settings return an actionable error", %{
       conn: conn,
       user: user

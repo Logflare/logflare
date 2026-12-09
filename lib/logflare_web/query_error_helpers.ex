@@ -12,6 +12,7 @@ defmodule LogflareWeb.QueryErrorHelpers do
     "sql parser error: ",
     "Only SELECT queries allowed",
     "Only singular query allowed",
+    "Only BigQuery SQL can run on a BigQuery backend",
     "Restricted function ",
     "Restricted setting ",
     "Unsupported right operand for sandboxed ClickHouse IN",
