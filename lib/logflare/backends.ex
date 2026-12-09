@@ -1060,41 +1060,6 @@ defmodule Logflare.Backends do
   end
 
   @doc """
-  Syncs backend across all cluster nodes for v2 pipeline sources explicitly linked to it.
-
-  This ensures that when a backend's configuration changes, the running `SourceSup`
-  instances of its explicitly linked sources are updated immediately without waiting for
-  the periodic `SourceSupWorker` check. Account default ingest dispatch does not use links
-  and is not affected.
-  """
-  @spec sync_backend_across_cluster(integer()) :: :ok
-  def sync_backend_across_cluster(backend_id) when is_integer(backend_id) do
-    with %Backend{} = backend <- get_backend(backend_id) do
-      sources = Sources.list_sources(backend_id: backend_id)
-
-      if sources != [] do
-        Cluster.Utils.rpc_multicast(__MODULE__, :sync_backends_local, [backend, sources])
-      end
-    end
-
-    :ok
-  end
-
-  @doc """
-  Syncs a backend for local node for v2 pipeline sources.
-  expects the backend and sources to be loaded from the database.
-  """
-  @spec sync_backends_local(Backend.t(), [Source.t()]) :: :ok
-  def sync_backends_local(%Backend{} = backend, sources) do
-    for source <- sources do
-      SourceSup.start_backend_child(source, backend)
-      clear_list_backends_cache(source.id)
-    end
-
-    :ok
-  end
-
-  @doc """
   Adds log events to the source event buffer.
   The ingestion pipeline then pulls from the buffer and dispatches log events to the correct backends.
 

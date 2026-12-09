@@ -11,6 +11,7 @@ defmodule Logflare.ContextCache.CacheBuster do
   alias Logflare.Alerting
   alias Logflare.Auth
   alias Logflare.Backends
+  alias Logflare.Backends.Backend
   alias Logflare.Billing
   alias Logflare.ContextCache.CacheBusterWorker
   alias Logflare.Endpoints
@@ -77,7 +78,10 @@ defmodule Logflare.ContextCache.CacheBuster do
       records ->
         :telemetry.execute([:logflare, :cache_buster, :to_bust], %{count: length(records)})
 
-        CacheBusterWorker.cast_to_bust(records, backend_owner_ids(changes))
+        CacheBusterWorker.cast_to_bust(records,
+          backend_owner_ids: backend_owner_ids(changes),
+          deleted_backends: deleted_backends(changes)
+        )
     end)
 
     {:noreply, state}
@@ -160,6 +164,18 @@ defmodule Logflare.ContextCache.CacheBuster do
        do: String.to_integer(user_id)
 
   defp backend_owner_id(_change), do: nil
+
+  defp deleted_backends(changes) do
+    types = Map.new(Ecto.Enum.mappings(Backend, :type), fn {type, value} -> {value, type} end)
+
+    for %DeletedRecord{
+          relation: {_schema, "backends"},
+          old_record: %{"id" => id, "type" => value}
+        } <- changes,
+        is_binary(id),
+        {:ok, type} <- [Map.fetch(types, value)],
+        do: {String.to_integer(id), type}
+  end
 
   defp handle_record(%UpdatedRecord{
          relation: {_schema, "sources"},
@@ -356,10 +372,11 @@ defmodule Logflare.ContextCache.CacheBuster do
 
   defp handle_record(%NewRecord{
          relation: {_schema, "backends"},
-         record: %{"id" => _id}
-       }) do
+         record: %{"id" => id}
+       })
+       when is_binary(id) do
     # When new records are created they were previously cached as `nil` so we need to bust the :not_found keys
-    {Backends, :not_found}
+    [{Backends, :not_found}, {Backends, String.to_integer(id)}]
   end
 
   defp handle_record(%NewRecord{
