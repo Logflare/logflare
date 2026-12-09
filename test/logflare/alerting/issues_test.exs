@@ -1,11 +1,13 @@
 defmodule Logflare.Alerting.IssuesTest do
   use Logflare.DataCase, async: false
 
+  alias Logflare.Alerting
   alias Logflare.Alerting.Fingerprint
   alias Logflare.Alerting.Issues
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
+  alias Logflare.Endpoints
   alias Logflare.Sources
 
   setup do
@@ -169,5 +171,64 @@ defmodule Logflare.Alerting.IssuesTest do
   test "issue_store/1 returns the single-tenant Postgres backend", %{user: user, url: url} do
     single_tenant(url)
     assert %{type: :postgres} = Issues.issue_store(user)
+  end
+
+  describe "run_alert/1 with an issue rule" do
+    setup %{url: url} do
+      single_tenant = Application.get_env(:logflare, :single_tenant)
+      adapter = Application.get_env(:logflare, :postgres_backend_adapter)
+      Application.put_env(:logflare, :single_tenant, true)
+      Application.put_env(:logflare, :postgres_backend_adapter, url: url)
+
+      on_exit(fn ->
+        Application.put_env(:logflare, :single_tenant, single_tenant)
+        Application.put_env(:logflare, :postgres_backend_adapter, adapter)
+      end)
+    end
+
+    test "runs a check on the issue store inside the transition", %{alert: alert} do
+      alert = %{alert | language: :pg_sql, query: check([{"p1", "f1", "Too many"}])}
+
+      reject(Endpoints, :run_query_string, 3)
+
+      assert {:ok, %{"snapshots" => 1, "opened" => 1}} = Alerting.run_alert(alert)
+      assert {:ok, %{"snapshots" => 0, "opened" => 0}} = Alerting.run_alert(alert)
+    end
+
+    test "sends the rows of a check on another backend in one batch", %{user: user, alert: alert} do
+      other = insert(:backend, user: user, type: :bigquery)
+      alert = %{alert | language: :bq_sql, query: "select 1", check_backend_id: other.id}
+      other_id = other.id
+
+      expect(Endpoints, :run_query_string, fn _user, {:bq_sql, sql}, opts ->
+        assert sql =~ "FROM (select 1) c"
+        assert opts[:backend_id] == other_id
+
+        {:ok,
+         %{
+           rows: [
+             %{"fingerprint" => "fp", "project" => "p1", "title" => "t", "description" => "d"}
+           ]
+         }}
+      end)
+
+      assert {:ok, %{"snapshots" => 1, "opened" => 1}} = Alerting.run_alert(alert)
+    end
+
+    test "rejects a check backend of another user", %{alert: alert} do
+      other = insert(:backend, user: insert(:user), type: :bigquery)
+
+      reject(Endpoints, :run_query_string, 3)
+
+      assert {:error, :check_backend_not_found} =
+               Alerting.run_alert(%{alert | language: :bq_sql, check_backend_id: other.id})
+    end
+
+    test "a failed check writes nothing", %{alert: alert} do
+      assert {:error, _} = Alerting.run_alert(%{alert | language: :pg_sql, query: "SELECT nope"})
+
+      alert = %{alert | language: :pg_sql, query: check([{"p1", "f1", "Too many"}])}
+      assert {:ok, %{"opened" => 1}} = Alerting.run_alert(alert)
+    end
   end
 end

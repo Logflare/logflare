@@ -15,8 +15,94 @@ defmodule Logflare.Alerting.Issues do
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.Backend
+  alias Logflare.Endpoints
   alias Logflare.Sources
+  alias Logflare.Sql
   alias Logflare.User
+
+  @doc """
+  Runs the check of the alert and writes its issues to the issue store. A check on the issue
+  store runs inside the transition statement; a check on another backend sends its rows in one
+  batch. A failed check writes nothing.
+  """
+  @spec run(AlertQuery.t()) :: {:ok, map()} | {:error, term()}
+  def run(%AlertQuery{user: %User{} = user} = alert) do
+    with {:ok, store} <- fetch_issue_store(user),
+         {:ok, check_backend} <- fetch_check_backend(alert) do
+      :ok = Sources.create_alert_issue_sources(user.id)
+      :ok = create_tables(store, user.id)
+      check(store, check_backend, alert)
+    end
+  end
+
+  defp fetch_issue_store(user) do
+    case issue_store(user) do
+      nil -> {:error, :no_issue_store}
+      store -> {:ok, store}
+    end
+  end
+
+  defp fetch_check_backend(%AlertQuery{check_backend_id: nil}), do: {:ok, nil}
+
+  defp fetch_check_backend(%AlertQuery{check_backend_id: id, user: user}) do
+    case Backends.get_backend_by_user_access(user, id) do
+      nil -> {:error, :check_backend_not_found}
+      backend -> {:ok, backend}
+    end
+  end
+
+  defp create_tables(%Backend{type: :postgres} = store, user_id) do
+    for type <- [:alert_issues, :alert_issue_updates] do
+      source = Sources.get_by(user_id: user_id, system_source_type: type)
+      :ok = PostgresAdaptor.create_events_table({source, store})
+    end
+
+    :ok
+  end
+
+  defp create_tables(_store, _user_id), do: :ok
+
+  defp check(store, check_backend, %AlertQuery{language: language} = alert) do
+    if in_store?(store, check_backend, language) do
+      with {:ok, sql} <- Sql.transform(language, alert.query, alert.user) do
+        transition(store, alert, checked_sql(language, alert, sql))
+      end
+    else
+      query = {language, checked_sql(language, alert, alert.query)}
+      backend_id = check_backend && check_backend.id
+
+      with {:ok, %{rows: rows}} <-
+             Endpoints.run_query_string(alert.user, query, backend_id: backend_id) do
+        transition_rows(store, alert, rows)
+      end
+    end
+  end
+
+  defp in_store?(%Backend{id: id}, %Backend{id: id}, _language), do: true
+  defp in_store?(%Backend{type: :postgres}, nil, :pg_sql), do: true
+  defp in_store?(%Backend{type: :clickhouse}, nil, :ch_sql), do: true
+  defp in_store?(_store, _check_backend, _language), do: false
+
+  defp transition_rows(_store, _alert, []), do: {:ok, %{}}
+
+  defp transition_rows(%Backend{type: :postgres} = store, alert, rows) do
+    sql =
+      "SELECT * FROM jsonb_to_recordset($8::text::jsonb) " <>
+        "AS c(fingerprint text, project text, title text, description text)"
+
+    transition(store, alert, sql, [Jason.encode!(rows)])
+  end
+
+  defp transition_rows(%Backend{type: :clickhouse} = store, alert, rows) do
+    sql = """
+    SELECT tupleElement(r, 'fingerprint') AS fingerprint, tupleElement(r, 'project') AS project,
+      tupleElement(r, 'title') AS title, tupleElement(r, 'description') AS description
+    FROM (SELECT arrayJoin(JSONExtract({rows:String}, 'Array(Tuple(fingerprint String,
+      project Nullable(String), title Nullable(String), description Nullable(String)))')) AS r)
+    """
+
+    transition(store, alert, sql, %{"rows" => Jason.encode!(rows)})
+  end
 
   @doc """
   Returns the backend that holds the issues of the user: the default ingest ClickHouse or

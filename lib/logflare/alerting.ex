@@ -9,6 +9,7 @@ defmodule Logflare.Alerting do
   alias Crontab.Scheduler, as: CronScheduler
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Alerting.AlertWorker
+  alias Logflare.Alerting.Issues
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
@@ -301,6 +302,10 @@ defmodule Logflare.Alerting do
   end
 
   @spec run_alert(AlertQuery.t()) :: {:ok, map()} | {:error, :no_results} | {:error, any()}
+  def run_alert(%AlertQuery{rule_key: rule_key} = alert_query) when is_binary(rule_key) do
+    alert_query |> preload_alert_query() |> Issues.run()
+  end
+
   def run_alert(%AlertQuery{} = alert_query) do
     alert_query = alert_query |> preload_alert_query()
 
