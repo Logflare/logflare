@@ -8,6 +8,7 @@ defmodule Logflare.Sources.SourceRouterTest do
   alias Logflare.Lql.Rules.FilterRule
   alias Logflare.Rules
   alias Logflare.Rules.Rule
+  alias Logflare.Sources
   alias Logflare.Sources.SourceRouter
   alias Logflare.SystemMetrics.AllLogsLogged
 
@@ -891,6 +892,18 @@ defmodule Logflare.Sources.SourceRouterTest do
 
       backend_id = backend.id
       assert_received {:backend_ingest, ^backend_id, "testing"}
+    end
+  end
+
+  describe "already routed events" do
+    test "do not resolve the directive path", %{user: user} do
+      source = insert(:source, user: user, labels: "lvl=m.level")
+      le = %{build(:log_event, source: source, message: "testing") | via_rule_id: 1}
+
+      reject(&Sources.get_directive_path/2)
+
+      assert [^le] = SourceRouter.route_to_sinks_and_ingest([le], source)
+      assert ^le = SourceRouter.route_to_sinks_and_ingest(le, source)
     end
   end
 end

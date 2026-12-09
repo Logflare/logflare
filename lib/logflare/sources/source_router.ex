@@ -17,15 +17,30 @@ defmodule Logflare.Sources.SourceRouter do
   @spec route_to_sinks_and_ingest(LE.t() | [LE.t()], Source.t(), module()) :: LE.t() | [LE.t()]
   def route_to_sinks_and_ingest(events, source, router \\ @default_router)
 
-  def route_to_sinks_and_ingest(events, source, router) when is_list(events) do
-    exclude_path = Sources.get_directive_path(source, @exclude_backends_directive)
+  def route_to_sinks_and_ingest(events, source, router) when is_list(events),
+    do: route_list(Enum.any?(events, &routable?/1), events, source, router)
+
+  def route_to_sinks_and_ingest(%LE{via_rule_id: id} = le, _source, _router) when id != nil,
+    do: le
+
+  def route_to_sinks_and_ingest(%LE{} = le, source, router) do
+    route(le, source, router, exclude_path(source))
+  end
+
+  @spec routable?(LE.t()) :: boolean()
+  defp routable?(%LE{via_rule_id: nil}), do: true
+  defp routable?(%LE{}), do: false
+
+  @spec route_list(boolean(), [LE.t()], Source.t(), module()) :: [LE.t()]
+  defp route_list(false, events, _source, _router), do: events
+
+  defp route_list(true, events, source, router) do
+    exclude_path = exclude_path(source)
     Enum.map(events, &route(&1, source, router, exclude_path))
   end
 
-  def route_to_sinks_and_ingest(%LE{} = le, source, router) do
-    exclude_path = Sources.get_directive_path(source, @exclude_backends_directive)
-    route(le, source, router, exclude_path)
-  end
+  @spec exclude_path(Source.t()) :: [String.t()] | nil
+  defp exclude_path(source), do: Sources.get_directive_path(source, @exclude_backends_directive)
 
   @spec route(LE.t(), Source.t(), module(), [String.t()] | nil) :: LE.t()
   defp route(%LE{via_rule_id: id} = le, _source, _router, _exclude_path) when id != nil, do: le
