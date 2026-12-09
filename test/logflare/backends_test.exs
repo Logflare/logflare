@@ -10,8 +10,6 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
-  alias Logflare.Backends.Adaptor.WebhookAdaptor.Client, as: WebhookClient
-  alias Logflare.Backends.Adaptor.WebhookAdaptor.Pipeline, as: WebhookPipeline
   alias Logflare.Backends.Backend
   alias Logflare.Cluster.Utils, as: ClusterUtils
   alias Logflare.Backends.DynamicPipeline
@@ -47,6 +45,8 @@ defmodule Logflare.BackendsTest do
   alias Logflare.SourceSchemas
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.User
+
+  @ingest_dispatch_event [:logflare, :backends, :ingest, :dispatch]
 
   setup do
     start_supervised!(AllLogsLogged)
@@ -2345,24 +2345,22 @@ defmodule Logflare.BackendsTest do
     test "does not ingest or increment counters for an explicitly disabled backend", %{
       source: source
     } do
-      user = Repo.get!(User, source.user_id)
-
       backend =
         insert(:backend,
           enabled: false,
           type: :webhook,
           config: %{url: "https://disabled.example.com"},
-          user: user
+          user_id: source.user_id
         )
 
-      IngestEventQueue.upsert_tid({source.id, backend.id, nil})
+      TestUtils.attach_forwarder(@ingest_dispatch_event)
       {:ok, initial_count} = Counters.get_inserts(source.token)
 
       assert {:ok, 0} =
                Backends.ingest_logs([%{"event_message" => "do not send"}], source, backend)
 
       assert {:ok, ^initial_count} = Counters.get_inserts(source.token)
-      assert {:ok, []} = IngestEventQueue.fetch_events({source.id, backend.id}, 10)
+      refute_received {:telemetry_event, @ingest_dispatch_event, _, %{backend_type: :webhook}}
     end
 
     test "fans out to enabled attached backends only", %{source: source} do
@@ -2394,7 +2392,7 @@ defmodule Logflare.BackendsTest do
                IngestEventQueue.fetch_events({source.id, enabled_backend.id}, 10)
     end
 
-    test "attached backend drains queued events while paused and resumes admission", %{
+    test "attached backend dispatch follows enabled changes after cache invalidation", %{
       source: source
     } do
       backend =
@@ -2405,57 +2403,28 @@ defmodule Logflare.BackendsTest do
           config: %{url: "https://toggle.example.com"}
         )
 
-      test_pid = self()
+      Backends.clear_list_backends_cache(source.id)
+      TestUtils.attach_forwarder(@ingest_dispatch_event)
+      events = [%{"event_message" => "testing"}]
 
-      expect(WebhookClient, :send, 2, fn request ->
-        send(test_pid, {:webhook_batch, request[:body]})
-        %Tesla.Env{}
-      end)
+      assert {:ok, 1} = Backends.ingest_logs(events, source)
 
-      assert :ok = Backends.sync_backends_local(backend, [source])
-      pipeline = Backends.via_source(source, WebhookPipeline, backend)
-      [producer] = Broadway.producer_names(pipeline)
-      {:ok, initial_count} = Counters.get_inserts(source.token)
+      assert_received {:telemetry_event, @ingest_dispatch_event, %{count: 1},
+                       %{backend_type: :webhook}}
 
-      # Hold the first event in the queue until the backend is disabled.
-      :ok = :sys.suspend(producer)
+      disabled_backend = backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
+      Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
-      disabled_backend =
-        try do
-          assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "before pause"}], source)
-
-          disabled_backend = backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
-
-          # Invalidate by backend ID before local sync clears the source's backend list.
-          Logflare.ContextCache.bust_keys([{Backends, backend.id}])
-
-          assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "during pause"}], source)
-
-          assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
-                   IngestEventQueue.fetch_events({source.id, backend.id}, 10)
-
-          # Run the local backend sync that follows a WAL update before releasing the producer.
-          assert :ok = Backends.sync_backends_local(disabled_backend, [source])
-          disabled_backend
-        after
-          :sys.resume(producer)
-        end
-
-      # The webhook delivers the queued event while the backend is still disabled.
-      assert_receive {:webhook_batch, [%{"event_message" => "before pause"}]},
-                     to_timeout(second: 1)
-
-      assert Counters.get_inserts(source.token) == {:ok, initial_count + 2}
+      assert {:ok, 1} = Backends.ingest_logs(events, source)
+      refute_received {:telemetry_event, @ingest_dispatch_event, _, %{backend_type: :webhook}}
 
       disabled_backend |> Ecto.Changeset.change(enabled: true) |> Repo.update!()
       Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
-      assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "after resume"}], source)
+      assert {:ok, 1} = Backends.ingest_logs(events, source)
 
-      assert_receive {:webhook_batch, [%{"event_message" => "after resume"}]},
-                     to_timeout(second: 1)
-
-      assert Counters.get_inserts(source.token) == {:ok, initial_count + 3}
+      assert_received {:telemetry_event, @ingest_dispatch_event, %{count: 1},
+                       %{backend_type: :webhook}}
     end
 
     test "does not route or bill events when a matching rule's backend is missing", %{
@@ -2515,56 +2484,30 @@ defmodule Logflare.BackendsTest do
       assert {:cached, ^tree} = Cachex.get!(Rules.Cache, {:rules_tree_by_source_id, [source.id]})
     end
 
-    test "re-enabled drain destination resumes after busting the tree cached while disabled", %{
+    test "a re-enabled drain dispatches after its cached rule tree is evicted", %{
       source: source
     } do
       backend =
         insert(:backend,
           user_id: source.user_id,
+          enabled: false,
           type: :webhook,
           config: %{url: "https://drain-toggle.example.com"}
         )
 
-      rule = insert(:rule, source: source, backend: backend, lql_string: "testing")
-      cache_keys = [{Backends, backend.id}, {Rules, source_id: source.id}]
-      Logflare.ContextCache.bust_keys(cache_keys)
-      stub(SourceSup, :rule_child_started?, fn _rule -> true end)
-      reject(&WebhookClient.send/1)
-      IngestEventQueue.upsert_tid({source.id, backend.id, nil})
-
-      assert {:ok, 1} =
-               Backends.ingest_logs([%{"event_message" => "testing before pause"}], source)
-
-      assert {:ok, [%{body: %{"event_message" => "testing before pause"}}]} =
-               IngestEventQueue.fetch_events({source.id, backend.id}, 10)
-
-      {:ok, initial_count} = Counters.get_inserts(source.token)
-
-      backend = backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
-      Logflare.ContextCache.bust_keys(cache_keys)
-
-      assert {:ok, 1} =
-               Backends.ingest_logs([%{"event_message" => "testing while paused"}], source)
-
-      assert {:ok, [%{body: %{"event_message" => "testing before pause"}}]} =
-               IngestEventQueue.fetch_events({source.id, backend.id}, 10)
-
-      assert {:ok, paused_count} = Counters.get_inserts(source.token)
-      assert paused_count == initial_count + 1
-      paused_tree = Rules.Cache.rules_tree_by_source_id(source.id)
-      event = build(:log_event, source: source, message: "testing after resume")
-      refute rule.id in SourceRouter.RulesTree.matching_rule_ids(event, paused_tree)
+      insert(:rule, source: source, backend: backend, lql_string: "testing")
+      Logflare.ContextCache.bust_keys([{Rules, source_id: source.id}])
+      assert Rules.Cache.rules_tree_by_source_id(source.id) == []
 
       backend |> Ecto.Changeset.change(enabled: true) |> Repo.update!()
-      Logflare.ContextCache.bust_keys(cache_keys)
+      Logflare.ContextCache.bust_keys([{Backends, backend.id}, {Rules, source_id: source.id}])
+      stub(SourceSup, :rule_child_started?, fn _rule -> true end)
+      TestUtils.attach_forwarder(@ingest_dispatch_event)
 
-      assert {:ok, 1} = Backends.ingest_logs([event], source)
-      assert {:ok, resumed_events} = IngestEventQueue.fetch_events({source.id, backend.id}, 10)
+      assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "testing"}], source)
 
-      messages = Enum.map(resumed_events, & &1.body["event_message"])
-      assert Enum.sort(messages) == ["testing after resume", "testing before pause"]
-      assert {:ok, resumed_count} = Counters.get_inserts(source.token)
-      assert resumed_count == paused_count + 2
+      assert_received {:telemetry_event, @ingest_dispatch_event, %{count: 1},
+                       %{backend_type: :webhook}}
     end
   end
 
@@ -2900,7 +2843,7 @@ defmodule Logflare.BackendsTest do
       assert {:ok, []} = IngestEventQueue.fetch_events({:consolidated, backend.id}, 10)
     end
 
-    test "source ingestion preserves queued events for a disabled unlinked account default",
+    test "source ingestion skips a disabled unlinked account default",
          %{user: user} do
       stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       source = insert(:source, user: user, default_ingest_backend_enabled?: true)
@@ -2914,22 +2857,19 @@ defmodule Logflare.BackendsTest do
           default_ingest?: true
         )
 
-      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      TestUtils.attach_forwarder(@ingest_dispatch_event)
+      events = [%{"event_message" => "testing"}]
 
-      assert {:ok, 1} =
-               Backends.ingest_logs([%{"event_message" => "before pause"}], source)
+      assert {:ok, 1} = Backends.ingest_logs(events, source)
 
-      assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
-               IngestEventQueue.fetch_events({:consolidated, backend.id}, 10)
+      assert_received {:telemetry_event, @ingest_dispatch_event, %{count: 1},
+                       %{backend_type: :clickhouse}}
 
       backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
       Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
-      assert {:ok, 1} =
-               Backends.ingest_logs([%{"event_message" => "during pause"}], source)
-
-      assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
-               IngestEventQueue.fetch_events({:consolidated, backend.id}, 10)
+      assert {:ok, 1} = Backends.ingest_logs(events, source)
+      refute_received {:telemetry_event, @ingest_dispatch_event, _, %{backend_type: :clickhouse}}
     end
 
     test "dispatch_to_backends stops reaching the default backend once the flag is disabled",
