@@ -559,6 +559,20 @@ defmodule Logflare.SqlTest do
               "drop table a",
               "Only SELECT queries allowed"
             },
+            {"create schema other_dataset", "Only SELECT queries allowed"},
+            {"alter schema `p.other_dataset` set options(description='x')",
+             "Only SELECT queries allowed"},
+            {"drop function other_dataset.fn", "Only SELECT queries allowed"},
+            {"drop procedure other_dataset.p", "Only SELECT queries allowed"},
+            {"export data options(uri='gs://bucket/x-*.csv', format='CSV') as select a from my_table",
+             "Only SELECT queries allowed"},
+            {"begin select a from my_table; end", "Only SELECT queries allowed"},
+            {"declare x int64", "Only SELECT queries allowed"},
+            {"set @@dataset_id = 'other_dataset'", "Only SELECT queries allowed"},
+            {"begin transaction", "Only SELECT queries allowed"},
+            {"assert true", "Only SELECT queries allowed"},
+            {"raise using message = 'x'", "Only SELECT queries allowed"},
+            {"explain select a from my_table", "Only SELECT queries allowed"},
             {{"with src as (select a from my_table) select c from src", "update a set x=2"},
              "Only SELECT queries allowed"},
             {{"with src as (select a from my_table) select c from src", "drop table a"},
@@ -586,25 +600,16 @@ defmodule Logflare.SqlTest do
       end
     end
 
-    test "verify logging works for nil replacement_query scenarios" do
+    test "a consumer statement that is not a query is rejected with the query string in metadata" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")
 
       query = "with src as (select a from my_table) select c from src"
-      sandboxed_query = "SHOW TABLES"
 
-      logs =
-        capture_log(fn ->
-          result = Sql.transform(:bq_sql, {query, sandboxed_query}, user)
-          assert {:error, "Only SELECT queries allowed in sandboxed queries"} = result
+      assert {:error, "Only SELECT queries allowed"} =
+               Sql.transform(:bq_sql, {query, "SHOW TABLES"}, user)
 
-          # Check that the `:query_string` metadata is set
-          metadata = Logger.metadata()
-          assert Keyword.get(metadata, :query_string) == query
-        end)
-
-      assert logs =~
-               "Sandboxed query validation: would produce nil replacement query. Transform count:"
+      assert Keyword.get(Logger.metadata(), :query_string) == query
     end
   end
 

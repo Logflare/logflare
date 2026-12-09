@@ -834,7 +834,7 @@ defmodule Logflare.Sql do
 
   defp check_single_query_only(_ast), do: {:error, "Only singular query allowed"}
 
-  defp check_select_statement_only(ast, "postgres") do
+  defp check_select_statement_only(ast, dialect) when dialect in ["postgres", "bigquery"] do
     with [%{"Query" => _}] <- ast,
          [] <- AstUtils.collect_from_ast(ast, &do_find_dml_statement/1) do
       :ok
