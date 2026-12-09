@@ -321,6 +321,12 @@ defmodule LogflareWeb.QueryLiveTest do
 
       assert html =~ ~s(/dashboard?t=#{team.id})
       assert render(view) =~ "canonical_source"
+
+      expect(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{}])}
+      end)
+
+      assert submit_query_form(view, conn) =~ "Ran query successfully"
     end
 
     test "updates team param from uniquely matched source in query URL", %{
