@@ -773,6 +773,7 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
       result = Mapper.map(payload, compiled)
 
       assert result["metric_name"] == "http_requests_total"
+      assert result["attributes"]["metric_name"] == "http_requests_total"
       assert result["metric_description"] == "Total HTTP requests"
       assert result["metric_unit"] == "1"
       assert result["value"] == 42.5

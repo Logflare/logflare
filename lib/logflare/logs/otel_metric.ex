@@ -63,7 +63,7 @@ defmodule Logflare.Logs.OtelMetric do
 
       %{
         "event_message" => event_message,
-        "metric_name" => event_message,
+        "otel_metric_name" => event_message,
         "unit" => unit,
         "metadata" => metadata,
         "scope" => scope,
@@ -93,7 +93,7 @@ defmodule Logflare.Logs.OtelMetric do
 
       %{
         "event_message" => event_message,
-        "metric_name" => event_message,
+        "otel_metric_name" => event_message,
         "unit" => unit,
         "metadata" => metadata,
         "scope" => scope,
@@ -122,7 +122,7 @@ defmodule Logflare.Logs.OtelMetric do
     for data_point <- histogram.data_points do
       %{
         "event_message" => event_message,
-        "metric_name" => event_message,
+        "otel_metric_name" => event_message,
         "unit" => unit,
         "metadata" => metadata,
         "scope" => scope,
@@ -155,7 +155,7 @@ defmodule Logflare.Logs.OtelMetric do
     for data_point <- histogram.data_points do
       %{
         "event_message" => event_message,
-        "metric_name" => event_message,
+        "otel_metric_name" => event_message,
         "unit" => unit,
         "metadata" => metadata,
         "scope" => scope,

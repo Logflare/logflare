@@ -10,6 +10,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.Utils.SSRF
   alias Logflare.Logs.OtelMetric
+  alias Logflare.Mapper
+  alias Logflare.Mapper.OtelDefaults
   alias Opentelemetry.Proto.Common.V1.{AnyValue, InstrumentationScope, KeyValue}
 
   alias Opentelemetry.Proto.Metrics.V1.{
@@ -296,7 +298,10 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       point = %NumberDataPoint{
         value: {:as_double, 42.5},
         time_unix_nano: timestamp_ms * 1_000_000,
-        attributes: [%KeyValue{key: "http.route", value: %AnyValue{value: {:string_value, "/"}}}]
+        attributes: [
+          %KeyValue{key: "http.route", value: %AnyValue{value: {:string_value, "/"}}},
+          %KeyValue{key: "metric_name", value: %AnyValue{value: {:string_value, "custom"}}}
+        ]
       }
 
       metric = %Metric{
@@ -318,11 +323,19 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       assert le.event_type == :metric
       assert le.body["event_message"] == Jason.encode!("ms")
+
+      compiled = Mapper.compile!(OtelDefaults.for_type(:metric, :map))
+      mapped = Mapper.map(le.body, compiled)
+      assert mapped["metric_name"] == metric.name
+      assert mapped["attributes"]["metric_name"] == "custom"
+      refute Map.has_key?(mapped["attributes"], "otel_metric_name")
+
       assert [ts] = decode([le])
 
       assert label_map(ts) == %{
                "__name__" => "http_server_duration",
                "_http_route" => "/",
+               "metric_name" => "custom",
                "source" => "myservice"
              }
 
