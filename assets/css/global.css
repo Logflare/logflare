@@ -55,10 +55,6 @@ main.app {
   text-align: left;
 }
 
-.source-meta-data {
-  margin-left: 2em;
-}
-
 .blockquote {
   margin-top: 2em;
   margin-bottom: 0.5em;
@@ -108,24 +104,6 @@ main.app {
   width: 35%;
   margin: 0 1em 0 0;
   vertical-align: top;
-}
-
-.copyable-code {
-  font-family: SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-  background-color: #1d1d1d;
-  color: #e5e5e5;
-  display: block;
-  font-size: 87.5%;
-  width: 1200px;
-  height: 250px;
-  border: none;
-  padding-top: 1em;
-  padding-bottom: 1em;
-  margin-bottom: 1em;
-}
-
-.textarea-container {
-  overflow-y: scroll;
 }
 
 /*
@@ -225,10 +203,6 @@ a:focus, button.btn-link:focus {
   color: #d62f0a !important;
 }
 
-.text-bold {
-  font-weight: bold;
-}
-
 .hidden {
   display: none;
 }
@@ -274,10 +248,6 @@ mark.log-level-notice {
   color: #03c03c;
 }
 
-.example-log-code {
-  font-size: 10px;
-}
-
 .console-text {
   font-family: monospace;
   font-size: 1em;
@@ -298,9 +268,4 @@ mark.log-level-notice {
 .marketing {
   margin-top: 3em;
   margin-bottom: 3em;
-}
-
-.homepage-container {
-  margin-top: 1em;
-  max-width: 90%;
 }

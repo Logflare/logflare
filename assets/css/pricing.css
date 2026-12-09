@@ -27,12 +27,6 @@
   min-height: 6em;
 }
 
-.card-active-popular {
-  background: linear-gradient(0deg, #2A1057 0%, #9c59ff 100%);
-  color: white;
-  border: 0px;
-}
-
 .card-active-hover:hover {
   background: linear-gradient(0deg, #2A1057 0%, #9c59ff 100%);
   color: white;
