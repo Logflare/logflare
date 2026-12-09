@@ -10,6 +10,7 @@ defmodule Logflare.TeamMembersTest do
   alias Logflare.TeamMembers.TeamInvite
   alias Logflare.TeamUsers
   alias Logflare.TeamUsers.TeamUser
+  alias Logflare.Teams
 
   setup do
     insert(:plan)
@@ -312,6 +313,22 @@ defmodule Logflare.TeamMembersTest do
                )
 
       assert [%{status: :pending}] = TeamMembers.list_members(team)
+    end
+
+    test "a claim adds no member when its invite is gone once the claim holds the team lock", %{
+      team: team
+    } do
+      {:ok, :created, _} = TeamMembers.add_member(team, %{"email" => "a@example.com"})
+
+      stub(Teams, :lock_team, fn locked -> Mimic.call_original(Teams, :lock_team, [locked]) end)
+
+      expect(Teams, :lock_team, fn locked ->
+        :ok = TeamMembers.remove_member(team, "a@example.com")
+        Mimic.call_original(Teams, :lock_team, [locked])
+      end)
+
+      assert [] = TeamMembers.claim_invites(auth_params("a@example.com", true))
+      assert Repo.aggregate(TeamUser, :count) == 0
     end
 
     test "does not claim for a different email", %{team: team} do

@@ -118,7 +118,9 @@ defmodule Logflare.TeamMembers do
   end
 
   @doc """
-  Turns the unexpired pending invites for the signed-in email into active members.
+  Turns the unexpired pending invites for the signed-in email into active members. Each claim
+  takes the team row lock and deletes its invite first, so an invite that `remove_member/2`
+  removed in the meantime adds no member.
 
   Claims only when `auth_params` has `email_verified: true`, set by the sign-in callback when
   the provider verified the email. Returns the team users that it created or updated. It logs
@@ -151,11 +153,14 @@ defmodule Logflare.TeamMembers do
 
   @spec join_team(TeamInvite.t(), map()) :: [TeamUser.t()]
   defp join_team(%TeamInvite{team: team} = invite, auth_params) do
-    case TeamUsers.insert_or_update_team_user(team, auth_params) do
+    case claim_locked(invite, auth_params) do
       {:ok, team_user} ->
         BigQueryAdaptor.update_iam_policy()
         BigQueryAdaptor.patch_dataset_access(team.user)
         [team_user]
+
+      {:error, :invite_removed} ->
+        []
 
       {:error, reason} ->
         Logger.warning("team audit: pending team member claim failed",
@@ -168,6 +173,20 @@ defmodule Logflare.TeamMembers do
 
         []
     end
+  end
+
+  @spec claim_locked(TeamInvite.t(), map()) ::
+          {:ok, TeamUser.t()}
+          | {:error, :invite_removed | :limit_reached | :unverified_email | Changeset.t()}
+  defp claim_locked(%TeamInvite{id: invite_id, team: team}, auth_params) do
+    Repo.transact(fn ->
+      :ok = Teams.lock_team(team)
+
+      case Repo.delete_all(from(i in TeamInvite, where: i.id == ^invite_id)) do
+        {0, _} -> {:error, :invite_removed}
+        {_count, _} -> TeamUsers.insert_or_update_team_user(team, auth_params)
+      end
+    end)
   end
 
   @spec insert_invite(Team.t(), Changeset.t()) ::
@@ -213,6 +232,7 @@ defmodule Logflare.TeamMembers do
   defp delete_member(team, email) do
     {:ok, {invites, team_users}} =
       Repo.transact(fn ->
+        :ok = Teams.lock_team(team)
         {invites, _} = team |> invite_query(email) |> Repo.delete_all()
         {team_users, _} = team |> team_user_query(email) |> Repo.delete_all()
         {:ok, {invites, team_users}}
