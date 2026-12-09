@@ -189,6 +189,23 @@ defmodule Logflare.Backends.Adaptor do
   end
 
   @doc """
+  Returns whether the backend's ingest pipelines on the local node already run with the
+  settings `replace_pipelines/1` would apply from `backend`.
+
+  `true` for adaptors that do not implement the optional callback.
+  """
+  @spec pipelines_current?(Backend.t()) :: boolean()
+  def pipelines_current?(%Backend{} = backend) do
+    adaptor = get_adaptor(backend)
+
+    if exports?(adaptor, :pipelines_current?, 1) do
+      adaptor.pipelines_current?(backend)
+    else
+      true
+    end
+  end
+
+  @doc """
   Notifies the adaptor of a deleted backend's `type` on the local node.
 
   No-op for adaptors that do not implement the optional callback.
@@ -410,6 +427,13 @@ defmodule Logflare.Backends.Adaptor do
   @callback replace_pipelines(Backend.t()) :: :ok | {:error, term()}
 
   @doc """
+  Optional callback returning whether the backend's ingest pipelines on the local node
+  already run with the settings `c:replace_pipelines/1` would apply from `backend`, so
+  the replacement can be skipped. Returns `true` when no pipeline runs.
+  """
+  @callback pipelines_current?(Backend.t()) :: boolean()
+
+  @doc """
   Validates a given adaptor's configuration, using Ecto.Changeset functions. Accepts a chaangeset
   """
   @callback validate_config(changeset :: Ecto.Changeset.t()) :: Ecto.Changeset.t()
@@ -447,5 +471,6 @@ defmodule Logflare.Backends.Adaptor do
                       pipeline_config_keys: 0,
                       runtime_config_keys: 0,
                       replace_pipelines: 1,
+                      pipelines_current?: 1,
                       sanitize_config_for_display: 1
 end
