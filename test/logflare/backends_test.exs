@@ -972,6 +972,30 @@ defmodule Logflare.BackendsTest do
     end
   end
 
+  describe "list_saved_backend_ids_from_primary/2" do
+    setup do
+      now = NaiveDateTime.utc_now(:second)
+
+      ids =
+        for minutes_ago <- [10, 1, 0], into: %{} do
+          backend = insert(:backend, updated_at: NaiveDateTime.add(now, -minutes_ago, :minute))
+          {minutes_ago, backend.id}
+        end
+
+      [now: now, ids: ids]
+    end
+
+    for {limit, expected} <- [{10, [0, 1]}, {1, [0]}] do
+      test "backends saved within the last 5 minutes, limited to #{limit}", %{now: now, ids: ids} do
+        since = NaiveDateTime.add(now, -5, :minute)
+        expected = Enum.map(unquote(expected), &Map.fetch!(ids, &1))
+
+        assert {:ok, ^expected} =
+                 Backends.list_saved_backend_ids_from_primary(since, unquote(limit))
+      end
+    end
+  end
+
   describe "get_default_backend/1" do
     test "defaults dataset_id even when bigquery_project_id is set but bigquery_dataset_id is nil" do
       user = insert(:user, bigquery_project_id: "some-project", bigquery_dataset_id: nil)

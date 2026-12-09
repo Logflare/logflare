@@ -844,8 +844,36 @@ defmodule Logflare.Backends do
           {:ok, Backend.t() | nil}
           | {:error,
              DBConnection.ConnectionError.t() | Postgrex.Error.t() | :database_unavailable}
-  def read_backend_from_primary(id) do
-    {:ok, Repo.with_primary(fn -> get_backend(id) end)}
+  def read_backend_from_primary(id), do: read_from_primary(fn -> get_backend(id) end)
+
+  @doc """
+  Lists from the primary database the ids of up to `limit` backends saved at or after
+  `since`, most recently saved first.
+
+  Returns an error instead of raising when the database can't be reached or the query
+  fails.
+  """
+  @spec list_saved_backend_ids_from_primary(NaiveDateTime.t(), pos_integer()) ::
+          {:ok, [pos_integer()]}
+          | {:error,
+             DBConnection.ConnectionError.t() | Postgrex.Error.t() | :database_unavailable}
+  def list_saved_backend_ids_from_primary(%NaiveDateTime{} = since, limit)
+      when is_pos_integer(limit) do
+    since = NaiveDateTime.truncate(since, :second)
+
+    read_from_primary(fn ->
+      from(b in Backend,
+        where: b.updated_at >= ^since,
+        order_by: [desc: b.updated_at],
+        limit: ^limit,
+        select: b.id
+      )
+      |> Repo.all()
+    end)
+  end
+
+  defp read_from_primary(fun) do
+    {:ok, Repo.with_primary(fun)}
   rescue
     error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
   catch
