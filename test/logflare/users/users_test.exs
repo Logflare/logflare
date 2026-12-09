@@ -496,6 +496,74 @@ defmodule Logflare.UsersTest do
     end
   end
 
+  describe "insert_or_update_user/1 on a managed account" do
+    setup %{user: user} do
+      [user: Repo.update!(Ecto.Changeset.change(user, managed_by: "logflare-iac"))]
+    end
+
+    test "a provider_uid match keeps the managed name and email_preferred", %{user: user} do
+      token = Ecto.UUID.generate()
+
+      params = %{
+        name: "Provider Name",
+        email_preferred: "provider@example.com",
+        provider: user.provider,
+        email: user.email,
+        provider_uid: user.provider_uid,
+        token: token
+      }
+
+      assert {:ok_found_user, _user} = Users.insert_or_update_user(params)
+
+      stored = Repo.get!(User, user.id)
+      assert stored.name == user.name
+      assert stored.email_preferred == user.email_preferred
+      assert stored.token == token
+    end
+
+    test "an email match keeps the managed name and email_preferred", %{user: user} do
+      provider_uid = Ecto.UUID.generate()
+
+      params = %{
+        name: "Provider Name",
+        email_preferred: "provider@example.com",
+        provider: user.provider,
+        email: user.email,
+        provider_uid: provider_uid,
+        token: user.token
+      }
+
+      assert {:ok_found_user, _user} = Users.insert_or_update_user(params)
+
+      stored = Repo.get!(User, user.id)
+      assert stored.name == user.name
+      assert stored.email_preferred == user.email_preferred
+      assert stored.provider_uid == provider_uid
+    end
+  end
+
+  describe "change_owner/2" do
+    test "on a managed account keeps the managed name and email_preferred", %{user: user} do
+      user = Repo.update!(Ecto.Changeset.change(user, managed_by: "logflare-iac"))
+      team_user = insert(:team_user, team: insert(:team, user: user))
+
+      assert {:ok, _user} = Users.change_owner(team_user, user)
+
+      stored = Repo.get!(User, user.id)
+      assert stored.email == String.downcase(team_user.email)
+      assert stored.name == user.name
+      assert stored.email_preferred == user.email_preferred
+    end
+
+    test "on an unmanaged account takes the name of the new owner", %{user: user} do
+      team_user = insert(:team_user, team: insert(:team, user: user))
+
+      assert {:ok, _user} = Users.change_owner(team_user, user)
+
+      assert Repo.get!(User, user.id).name == team_user.name
+    end
+  end
+
   defp expect_post_insert_user_side_effects do
     expect(Mailer, :deliver, fn _email -> {:ok, %{}} end)
     expect(BigQueryAdaptor, :update_iam_policy, fn _user -> :ok end)

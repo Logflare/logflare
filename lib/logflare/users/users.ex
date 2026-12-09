@@ -500,7 +500,7 @@ defmodule Logflare.Users do
   end
 
   defp update_user_by_email(user, auth_params) do
-    updated_changeset = user_changeset(user, auth_params)
+    updated_changeset = user_changeset(user, drop_managed_settings(auth_params, user))
 
     case Repo.update(updated_changeset) |> invalidate_billing_plan_cache(user) do
       {:ok, user} ->
@@ -512,7 +512,7 @@ defmodule Logflare.Users do
   end
 
   defp update_user_by_provider_id(user, auth_params) do
-    updated_changeset = user_changeset(user, auth_params)
+    updated_changeset = user_changeset(user, drop_managed_settings(auth_params, user))
 
     case Repo.update(updated_changeset) |> invalidate_billing_plan_cache(user) do
       {:ok, user} ->
@@ -557,6 +557,12 @@ defmodule Logflare.Users do
         :provider_uid
       ])
 
-    update_user_all_fields(user, new_user)
+    update_user_all_fields(user, drop_managed_settings(new_user, user))
   end
+
+  @spec drop_managed_settings(map(), User.t()) :: map()
+  defp drop_managed_settings(params, %User{managed_by: managed_by}) when is_binary(managed_by),
+    do: Map.drop(params, User.account_settings_fields())
+
+  defp drop_managed_settings(params, _user), do: params
 end
