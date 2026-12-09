@@ -238,6 +238,30 @@ defmodule Logflare.SqlTest do
       end
     end
 
+    test "sandboxed queries only let a consumer CTE read CTEs declared before it" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+
+      for {consumer_query, name} <- [
+            {"with x as (select a from x) select a from x", "x"},
+            {"with x as (select a from y), y as (select a from src) select a from x", "y"},
+            {"select a from (with t as (select a from t) select a from t)", "t"}
+          ] do
+        assert {:error, "Table not found in CTE: (#{name})"} ==
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+
+      for consumer_query <- [
+            "with y as (select a from src), x as (select a from y) select a from x",
+            "with src as (select a from src where a > 0) select a from src",
+            "with recursive x as (select a from src union all select a from x) select a from x"
+          ] do
+        assert {:ok, sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert length(String.split(sql, "#{user.id}_test.")) == 2
+      end
+    end
+
     test "sandboxed queries accept consumer CTEs nested in subqueries" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")

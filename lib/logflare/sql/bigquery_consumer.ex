@@ -34,8 +34,17 @@ defmodule Logflare.Sql.BigQueryConsumer do
   defp with_names(_with), do: MapSet.new()
 
   @spec collect_errors(term(), MapSet.t(String.t())) :: [String.t()]
-  defp collect_errors(%{"with" => with, "body" => _body} = query, visible),
-    do: collect_entry_errors(query, MapSet.union(visible, with_names(with)))
+  defp collect_errors(
+         %{"with" => %{"recursive" => true} = with, "body" => _body} = query,
+         visible
+       ),
+       do: collect_entry_errors(query, MapSet.union(visible, with_names(with)))
+
+  defp collect_errors(%{"with" => %{"cte_tables" => ctes}, "body" => _body} = query, visible)
+       when is_list(ctes) do
+    {cte_errors, visible} = Enum.flat_map_reduce(ctes, visible, &collect_cte_errors/2)
+    cte_errors ++ collect_entry_errors(Map.delete(query, "with"), visible)
+  end
 
   defp collect_errors(%{} = node, visible), do: collect_entry_errors(node, visible)
 
@@ -43,6 +52,12 @@ defmodule Logflare.Sql.BigQueryConsumer do
     do: Enum.flat_map(nodes, &collect_errors(&1, visible))
 
   defp collect_errors(_leaf, _visible), do: []
+
+  @spec collect_cte_errors(map(), MapSet.t(String.t())) :: {[String.t()], MapSet.t(String.t())}
+  defp collect_cte_errors(%{"alias" => %{"name" => %{"value" => name}}} = cte, visible),
+    do: {collect_errors(cte, visible), MapSet.put(visible, name)}
+
+  defp collect_cte_errors(cte, visible), do: {collect_errors(cte, visible), visible}
 
   @spec collect_entry_errors(map(), MapSet.t(String.t())) :: [String.t()]
   defp collect_entry_errors(node, visible) do
