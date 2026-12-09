@@ -4,13 +4,13 @@ sidebar_position: 7
 
 # Managed Resources
 
-An infrastructure as code (IaC) tool, such as `logflare-iac`, can manage sources, endpoints, alerts and the account through the Management API. Mark these resources as managed. The web UI then locks them, so a change in the UI does not drift from the code.
+An infrastructure as code (IaC) tool can manage sources, endpoints, alerts and the account through the Management API. Mark these resources as managed. The web UI then locks them, so a change in the UI does not drift from the code.
 
 ## Mark a resource as managed
 
 Set these optional fields with a `POST` or `PUT` request to `/api/sources`, `/api/endpoints` or `/api/alerts`. The `GET` responses return them.
 
-- `managed_by`: the name of the tool, for example `logflare-iac`. At most 64 characters: letters, digits, `.`, `_` and `-`.
+- `managed_by`: the name of the tool, for example `my-iac-tool`. At most 64 characters: letters, digits, `.`, `_` and `-`.
 - `managed_by_url`: an absolute `http://` or `https://` URL, for example the repository that holds the resource definition. At most 2048 characters. It needs `managed_by`.
 
 Send `null` to clear a field. An empty string returns an error. A `managed_by_url` without `managed_by` returns an error.
@@ -19,7 +19,7 @@ Send `null` to clear a field. An empty string returns an error. A `managed_by_ur
 curl -X PUT 'https://api.logflare.app/api/alerts/YOUR-ALERT-TOKEN' \
   -H 'X-API-KEY: YOUR-ACCESS-TOKEN' \
   -H 'Content-Type: application/json' \
-  -d '{"managed_by": "logflare-iac", "managed_by_url": "https://github.com/acme/logflare-infra"}'
+  -d '{"managed_by": "my-iac-tool", "managed_by_url": "https://github.com/acme/logflare-infra"}'
 ```
 
 ## What the web UI does
@@ -41,18 +41,12 @@ If the IaC tool still manages the resource, its next apply locks the resource ag
 
 ## Manage an account
 
-The account has the same `managed_by` and `managed_by_url` fields, with the same rules. Set them with a `PUT` or `PATCH` request to `/api/account`. The `GET` response returns them.
-
-The request can also set these account settings: `name`, `email_preferred`, `email_me_product`, `system_monitoring` and the `bigquery_*` settings. To set the team name, send `"team": {"name": "..."}`. Any other field returns an error. A boolean setting cannot be `null`.
-
-The `GET` response shows `null` for a BigQuery setting that uses the Logflare default, the same as the account page. Send the `GET` values back unchanged, and nothing changes. A Free plan cannot change a `bigquery_*` setting.
+The account has the same `managed_by` and `managed_by_url` fields, with the same rules. Set them, and the account settings, with a `PUT` or `PATCH` request to `/api/account`. The [Management API reference](https://logflare.app/swaggerui) lists the fields.
 
 While the account is managed, the web UI:
 
 - cannot create sources, endpoints or alerts,
-- cannot change these account settings or the team name,
+- cannot change the account settings or the team name,
 - cannot delete the account.
-
-Existing resources keep their own lock. Team members, access tokens and billing stay editable.
 
 To unlock the account, the account owner clicks **Unlock** on the account page. Or set `managed_by` and `managed_by_url` to `null` through the API.
