@@ -4,7 +4,6 @@ import {
   scrollToPageBottom
 } from "./utils"
 import $ from "jquery"
-import _ from "lodash"
 import idle from "./vendor/idle"
 import { applyToAllLogTimestamps } from "./logs";
 import { timestampNsToAgo } from "./formatters";

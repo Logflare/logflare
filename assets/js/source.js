@@ -1,7 +1,9 @@
 import socket from "./socket"
 import $ from "jquery"
 import * as userConfig from "./user-config-storage"
-import _ from "lodash"
+import escape from "lodash/escape"
+import get from "lodash/get"
+import isEmpty from "lodash/isEmpty"
 import {
   userSelectedFormatter
 } from "./formatters"
@@ -11,7 +13,6 @@ import {
 import {
   applyToAllLogTimestamps
 } from "./logs"
-import { escape, get, isEmpty } from "lodash"
 
 export async function main({
   scrollTracker
@@ -107,7 +108,7 @@ export async function logTemplate(e) {
   const formattedDatetime = formatter(body.timestamp);
   const randomId = Math.random() * 10e16;
   const metadataId = `metadata-${body.timestamp}-${randomId}`;
-  const log_level = _.get(body, "level", _.get(body, ["metadata", "level"]));
+  const log_level = get(body, "level", get(body, ["metadata", "level"]));
 
   const logLevelTemplate = log_level
     ? `<mark class="log-level-${log_level}">${log_level}</mark>`
