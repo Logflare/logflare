@@ -2651,6 +2651,23 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
              }
     end
 
+    test "binds `@param` after each ClickHouse line comment form containing an apostrophe", %{
+      backend: backend
+    } do
+      for comment <- ["-- it's @email", "# it's @email", "// it's @email"] do
+        query = "SELECT 1 AS one #{comment}\n, @email AS bound, 'x' AS literal"
+
+        assert {:ok, %QueryResult{rows: [row]}} =
+                 ClickHouseAdaptor.execute_query(
+                   backend,
+                   {query, ["email"], %{"email" => "ops@example.org"}},
+                   []
+                 )
+
+        assert row == %{"one" => 1, "bound" => "ops@example.org", "literal" => "x"}
+      end
+    end
+
     test "binds every occurrence of a declared `@param`", %{
       backend: backend
     } do
