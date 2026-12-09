@@ -23,11 +23,13 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
   alias Logflare.Backends.Adaptor.PostgresAdaptor.SharedRepo
   alias Logflare.Backends.Backend
   alias Logflare.Backends.Ecto.SqlUtils
+  alias Logflare.Backends.Adaptor.PageToken
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
   alias Logflare.SingleTenant
   alias Logflare.Sources.Source
   alias Logflare.Sql
+  alias Logflare.Sql.Parser
 
   require Logger
 
@@ -112,11 +114,13 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
     execute_query(backend, {query_string, []}, opts)
   end
 
-  def execute_query(%Backend{} = backend, {query_string, params}, _opts)
-      when is_non_empty_binary(query_string) and is_list(params) do
-    with {:ok, result} <-
+  def execute_query(%Backend{} = backend, {query_string, params}, opts)
+      when is_non_empty_binary(query_string) and is_list(params) and is_list(opts) do
+    with {:ok, page} <- PageToken.offset_page(__MODULE__, backend.user_id, opts),
+         {paged_query, page} = page_query(query_string, page),
+         {:ok, result} <-
            SharedRepo.with_repo(backend, fn ->
-             SharedRepo.query(query_string, params)
+             SharedRepo.query(paged_query, params)
            end) do
       rows =
         for row <- result.rows do
@@ -126,8 +130,13 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
           |> nested_map_update()
         end
 
-      {:ok, QueryResult.new(rows, pg_meta(rows))}
+      {rows, next_page_token} = PageToken.split_offset_page(rows, page, backend.user_id)
+
+      {:ok, QueryResult.new(rows, Map.put(pg_meta(rows), :next_page_token, next_page_token))}
     else
+      {:error, %QueryError{} = error} ->
+        {:error, error}
+
       {:error, error} ->
         {:error, error |> to_query_error() |> log_query_error(backend)}
     end
@@ -362,6 +371,19 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
   defp should_transform_bigquery_to_postgres? do
     # Only transform BigQuery SQL -> PostgreSQL in SingleTenant Supabase mode with PostgreSQL backend enabled
     SingleTenant.supabase_mode?() and SingleTenant.postgres_backend?()
+  end
+
+  @spec page_query(String.t(), PageToken.offset_page()) :: {String.t(), PageToken.offset_page()}
+  defp page_query(query_string, nil), do: {query_string, nil}
+
+  defp page_query(query_string, {page_size, offset} = page) do
+    with {:ok, [%{"Query" => _query} = statement]} <- Parser.parse("postgres", query_string),
+         {:ok, inner_query} <- Parser.to_string(statement) do
+      {"SELECT * FROM (#{inner_query}) AS logflare_page LIMIT #{page_size + 1} OFFSET #{offset}",
+       page}
+    else
+      _not_pageable -> {query_string, nil}
+    end
   end
 
   @spec pg_meta(list()) :: map()
