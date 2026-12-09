@@ -2416,13 +2416,17 @@ defmodule Logflare.BackendsTest do
       pipeline = Backends.via_source(source, WebhookPipeline, backend)
       [producer] = Broadway.producer_names(pipeline)
       {:ok, initial_count} = Counters.get_inserts(source.token)
+
+      # Hold the first event in the queue until the backend is disabled.
       :ok = :sys.suspend(producer)
 
-      backend =
+      disabled_backend =
         try do
           assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "before pause"}], source)
 
-          backend = backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
+          disabled_backend = backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
+
+          # Invalidate by backend ID before local sync clears the source's backend list.
           Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
           assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "during pause"}], source)
@@ -2430,19 +2434,20 @@ defmodule Logflare.BackendsTest do
           assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
                    IngestEventQueue.fetch_events({source.id, backend.id}, 10)
 
-          assert :ok = Backends.sync_backends_local(backend, [source])
-          backend
+          # Run the local backend sync that follows a WAL update before releasing the producer.
+          assert :ok = Backends.sync_backends_local(disabled_backend, [source])
+          disabled_backend
         after
           :sys.resume(producer)
         end
 
+      # The webhook delivers the queued event while the backend is still disabled.
       assert_receive {:webhook_batch, [%{"event_message" => "before pause"}]},
                      to_timeout(second: 1)
 
-      assert {:ok, paused_count} = Counters.get_inserts(source.token)
-      assert paused_count == initial_count + 2
+      assert Counters.get_inserts(source.token) == {:ok, initial_count + 2}
 
-      backend |> Ecto.Changeset.change(enabled: true) |> Repo.update!()
+      disabled_backend |> Ecto.Changeset.change(enabled: true) |> Repo.update!()
       Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
       assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "after resume"}], source)
@@ -2450,8 +2455,7 @@ defmodule Logflare.BackendsTest do
       assert_receive {:webhook_batch, [%{"event_message" => "after resume"}]},
                      to_timeout(second: 1)
 
-      assert {:ok, resumed_count} = Counters.get_inserts(source.token)
-      assert resumed_count == initial_count + 3
+      assert Counters.get_inserts(source.token) == {:ok, initial_count + 3}
     end
 
     test "does not route or bill events when a matching rule's backend is missing", %{
@@ -2467,6 +2471,8 @@ defmodule Logflare.BackendsTest do
       insert(:rule, source: source, backend: backend, lql_string: "testing")
       Logflare.ContextCache.bust_keys([{Rules, source_id: source.id}])
       backend_id = backend.id
+
+      # The enabled check must reject nil because ingest_logs/3 treats it as source fan-out.
       expect(Backends.Cache, :get_backend, fn ^backend_id -> nil end)
       reject(&SourceSup.start_rule_child/1)
       reject(&Backends.ingest_logs/3)
