@@ -215,9 +215,39 @@ defmodule Logflare.Sql do
          eligible_queries = Enum.filter(queries, &(&1.language == language)),
          {:ok, subqueries} <-
            parse_referenced_subqueries(statements, eligible_queries, parser_dialect) do
-      statements
-      |> AstUtils.transform_recursive(subqueries, &replace_subquery_reference/2)
-      |> Parser.to_string()
+      expand_statements(statements, subqueries, parser_dialect, eligible_queries, input)
+    end
+  end
+
+  @spec expand_statements([map()], map(), String.t(), list(), String.t()) ::
+          {:ok, String.t()} | {:error, String.t()}
+  defp expand_statements(_statements, subqueries, _dialect, _queries, input)
+       when map_size(subqueries) == 0,
+       do: {:ok, input}
+
+  defp expand_statements(statements, subqueries, dialect, [query | _rest], _input) do
+    statements
+    |> AstUtils.transform_recursive(subqueries, &replace_subquery_reference/2)
+    |> to_string_logging_round_trip(dialect,
+      user_id: query.user_id,
+      expanded_queries: subqueries |> Map.keys() |> Enum.sort() |> Enum.join(",")
+    )
+  end
+
+  @spec to_string_logging_round_trip([map()], String.t(), keyword()) ::
+          {:ok, String.t()} | {:error, String.t()}
+  defp to_string_logging_round_trip(statements, dialect, metadata) do
+    case Parser.to_string_verified(statements, dialect) do
+      {:ok, sql} ->
+        {:ok, sql}
+
+      {:error, reason} ->
+        Logger.warning(
+          "Rewritten saved SQL changes when parsed again",
+          [dialect: dialect, error_string: reason] ++ metadata
+        )
+
+        Parser.to_string(statements)
     end
   end
 
@@ -576,7 +606,7 @@ defmodule Logflare.Sql do
         sources: sources,
         mapping: mapping
       })
-      |> Parser.to_string()
+      |> to_string_logging_round_trip(dialect, user_id: user_id)
     end
   end
 
@@ -654,7 +684,14 @@ defmodule Logflare.Sql do
     case Map.fetch(subqueries, subquery_reference_name(parts)) do
       {:ok, body} ->
         {"relation",
-         %{"Derived" => %{"alias" => table_alias, "lateral" => false, "subquery" => body}}}
+         %{
+           "Derived" => %{
+             "alias" => table_alias,
+             "lateral" => false,
+             "sample" => nil,
+             "subquery" => body
+           }
+         }}
 
       :error ->
         node

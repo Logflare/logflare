@@ -1340,6 +1340,60 @@ defmodule Logflare.SqlTest do
     assert String.downcase(result) =~ "from (select 'val' as val) as tester"
   end
 
+  test "expand_subqueries/3 logs and keeps its output when the expanded SQL changes when parsed again" do
+    saved = build(:endpoint, name: "saved", query: ~S|select 'a\\b' as a|, language: :ch_sql)
+
+    logs =
+      capture_log([level: :warning], fn ->
+        assert {:ok, ~S|SELECT a FROM (SELECT 'a\b' AS a)|} =
+                 Sql.expand_subqueries(:ch_sql, "select a from saved", [saved])
+      end)
+
+    assert logs =~ "Rewritten saved SQL changes when parsed again"
+  end
+
+  test "expand_subqueries/3 does not log when the expanded SQL parses back the same" do
+    logs =
+      capture_log([level: :warning], fn ->
+        for language <- [:ch_sql, :bq_sql, :pg_sql] do
+          saved =
+            build(:endpoint,
+              name: "saved",
+              query: "select 'ab' as a from t where b > 1",
+              language: language
+            )
+
+          assert {:ok, "SELECT a FROM (SELECT 'ab' AS a FROM t WHERE b > 1) AS s"} =
+                   Sql.expand_subqueries(language, "select a from saved as s", [saved])
+        end
+      end)
+
+    refute logs =~ "Rewritten saved SQL"
+  end
+
+  test "expand_subqueries/3 returns the input unchanged when it references no saved query" do
+    saved = build(:endpoint, name: "saved", query: "select 'ab' as a", language: :ch_sql)
+    input = ~S|select a from other where a = 'a\\b'|
+
+    assert {:ok, ^input} = Sql.expand_subqueries(:ch_sql, input, [saved])
+  end
+
+  test "source_mapping/4 logs and keeps its output when the remapped SQL changes when parsed again" do
+    user = insert(:user)
+    source = insert(:source, user: user, name: "new_name")
+    mapping = %{"old_name" => Atom.to_string(source.token)}
+
+    logs =
+      capture_log([level: :warning], fn ->
+        assert {:ok, ~S|SELECT a FROM new_name WHERE a = 'a\b'|} =
+                 Sql.source_mapping(~S|select a from old_name where a = 'a\\b'|, user.id, mapping,
+                   dialect: "clickhouse"
+                 )
+      end)
+
+    assert logs =~ "Rewritten saved SQL changes when parsed again"
+  end
+
   test "expand_subqueries/3 returns sql parser errors" do
     alert = build(:alert, name: "my.alert", query: "select 'id' as id", language: :bq_sql)
 
