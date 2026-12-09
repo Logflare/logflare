@@ -277,7 +277,7 @@ defmodule LogflareWeb.Api.AccountControllerTest do
       assert Repo.get!(User, user.id).name == user.name
     end
 
-    test "GET then PUT of the same body changes nothing and resets no source", %{
+    test "GET then PUT of the writable fields changes nothing and resets no source", %{
       conn: conn,
       user: user
     } do
@@ -307,6 +307,54 @@ defmodule LogflareWeb.Api.AccountControllerTest do
 
       assert response["bigquery_project_id"] == nil
       assert Repo.get!(User, user.id) == stored
+    end
+
+    test "PUT of the full GET body returns 422 for the read-only fields", %{
+      conn: conn,
+      user: user
+    } do
+      stored = Repo.get!(User, user.id)
+
+      body =
+        conn
+        |> add_access_token(user, "private")
+        |> get(~p"/api/account")
+        |> json_response(200)
+
+      errors =
+        conn
+        |> recycle()
+        |> add_access_token(user, "private")
+        |> put(~p"/api/account", body)
+        |> json_response(422)
+        |> Map.fetch!("errors")
+
+      assert errors["token"] == ["is not allowed"]
+      refute Map.has_key?(errors, "name")
+      assert Repo.get!(User, user.id) == stored
+    end
+
+    test "null for bigquery_processed_bytes_limit resets it to the default", %{
+      conn: conn,
+      user: user
+    } do
+      put_paid_plan(user)
+
+      Repo.update!(
+        Ecto.Changeset.change(user,
+          bigquery_project_id: "acme-byob",
+          bigquery_processed_bytes_limit: 5
+        )
+      )
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> put(~p"/api/account", %{bigquery_processed_bytes_limit: nil})
+        |> json_response(200)
+
+      assert response["bigquery_processed_bytes_limit"] == 10_000_000_000
+      assert Repo.get!(User, user.id).bigquery_processed_bytes_limit == 10_000_000_000
     end
 
     test "a PUT of the internal default project and dataset is no change", %{

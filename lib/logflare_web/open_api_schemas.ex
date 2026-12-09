@@ -773,7 +773,11 @@ defmodule LogflareWeb.OpenApiSchemas do
       bigquery_dataset_id: %Schema{type: :string, nullable: true},
       bigquery_reservation_search: %Schema{type: :string, nullable: true},
       bigquery_reservation_alerts: %Schema{type: :string, nullable: true},
-      bigquery_processed_bytes_limit: %Schema{type: :integer, nullable: true},
+      bigquery_processed_bytes_limit: %Schema{
+        type: :integer,
+        nullable: true,
+        description: "The most bytes a query can process. null resets it to the default."
+      },
       bigquery_enable_managed_service_accounts: %Schema{type: :boolean},
       bigquery_additional_projects: %Schema{type: :string, nullable: true},
       managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,

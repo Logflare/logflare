@@ -44,6 +44,17 @@ defmodule LogflareWeb.UserController do
 
   operation(:api_update,
     summary: "Update account",
+    description: """
+    Sets the account settings, the team name (`"team": {"name": "..."}`), `managed_by` and
+    `managed_by_url`. Send only these writable fields: any other field, such as a read-only
+    field of the `GET` response, returns a 422. The writable fields of a `GET` response, sent
+    back unchanged, change nothing.
+
+    `null` for a BigQuery setting means the Logflare default. `null` for
+    `bigquery_processed_bytes_limit` resets it to the default. A boolean setting cannot be
+    `null`. A Free plan cannot change a `bigquery_*` setting. `PATCH` returns 204, `PUT` returns
+    the account.
+    """,
     request_body: AccountParams.params(),
     responses: %{
       200 => One.response(UserSchema),
