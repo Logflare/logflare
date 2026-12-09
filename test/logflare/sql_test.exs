@@ -185,6 +185,60 @@ defmodule Logflare.SqlTest do
       end
     end
 
+    test "sandboxed queries reject sources referenced outside the first FROM relation" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      insert(:source, user: user, name: "other_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+
+      for consumer_query <- [
+            "select o.a from src s join my_table o on true",
+            "select o.a from src s left join other_table o on s.a = o.a",
+            "select o.a from src s cross join my_table o",
+            "select o.a from (src s join my_table o on true)",
+            "select o.a from (my_table o cross join src s)",
+            "select a from src where a in (select s.a from src s join my_table o on true)",
+            "with c as (select o.a from src s join my_table o on true) select a from c",
+            "select x from my_table pivot(count(a) as x for b in ('y'))",
+            "select o.a from unnest([1]) as x join my_table o on true"
+          ] do
+        assert {:error, "Table not found in CTE: (" <> _} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+
+      assert {:error, "Pipe syntax is not supported in sandboxed BigQuery SQL"} =
+               Sql.transform(:bq_sql, {cte_query, "from src s |> join my_table o on true"}, user)
+    end
+
+    test "sandboxed queries keep consumer CTEs named after sources as CTE references" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+      consumer_query = "with my_table as (select a from src) select t.a from my_table t"
+
+      assert {:ok, sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      assert sql =~ "SELECT t.a FROM my_table t"
+      assert length(String.split(sql, "#{user.id}_test.")) == 2
+    end
+
+    test "sandboxed queries keep joins, subqueries and UNNEST over CTEs" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a, b from my_table where a = @project) select a from src"
+
+      for consumer_query <- [
+            "select s.a from src s join src t on s.a = t.a",
+            "select s.a from src s left join (select a from src) t on s.a = t.a",
+            "with c as (select a from src) select c.a from c join src s on c.a = s.a",
+            "select a from src where a in (select a from src)",
+            "select x from src cross join unnest([1, 2]) as x",
+            "select a from src union all select b as a from src",
+            "select x from src pivot(count(a) as x for b in ('y'))"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
     test "sandboxed queries report the parser size limit when the combined query is too large" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")

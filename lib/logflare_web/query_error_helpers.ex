@@ -34,7 +34,9 @@ defmodule LogflareWeb.QueryErrorHelpers do
     "restricted wildcard (*) in a result column",
     "Unsupported query syntax in sandboxed SQL",
     "Quoted identifiers in sandboxed BigQuery SQL",
-    "Raw string literals in sandboxed BigQuery SQL"
+    "Raw string literals in sandboxed BigQuery SQL",
+    "Pipe syntax is not supported in sandboxed BigQuery SQL",
+    "Table functions and other non-CTE relations are not allowed in sandboxed BigQuery SQL"
   ]
 
   @doc """

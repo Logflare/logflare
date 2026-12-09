@@ -19,6 +19,7 @@ defmodule Logflare.Sql do
   alias Logflare.Sources.Catalog
   alias Logflare.Sources.Catalog.Cache, as: SourceCatalog
   alias Logflare.Sql.AstUtils
+  alias Logflare.Sql.BigQueryConsumer
   alias Logflare.Sql.BigQuerySandbox
   alias Logflare.Sql.ClickHouseConsumer
   alias Logflare.Sql.DialectTransformer
@@ -923,6 +924,9 @@ defmodule Logflare.Sql do
   defp validate_consumer_sources("clickhouse", cte_ast, ast),
     do: ClickHouseConsumer.validate(cte_ast, ast)
 
+  defp validate_consumer_sources("bigquery", cte_ast, ast),
+    do: BigQueryConsumer.validate(cte_ast, ast)
+
   defp validate_consumer_sources(_dialect, cte_ast, ast) do
     aliases =
       for %{"Query" => %{"with" => %{"cte_tables" => tables}}} <- cte_ast,
@@ -1132,8 +1136,9 @@ defmodule Logflare.Sql do
 
   @spec extract_replacement_query_from_ast(list(), map()) ::
           {:ok, map()} | {:error, list()}
-  defp extract_replacement_query_from_ast([%{"Query" => query}], %{dialect: "clickhouse"}),
-    do: {:ok, query}
+  defp extract_replacement_query_from_ast([%{"Query" => query}], %{dialect: dialect})
+       when dialect in ["clickhouse", "bigquery"],
+       do: {:ok, query}
 
   defp extract_replacement_query_from_ast(ast, data) do
     transformed_statements = do_transform(ast, %{data | sandboxed_query: nil})
