@@ -48,6 +48,9 @@ defmodule Logflare.Sql.ClickHouseSandbox do
 
   defp validate_entry({"SingleQuotedString", value}), do: validate_string(value)
 
+  defp validate_entry({"Dot", %{"key" => key, "quoted" => true}}) when is_binary(key),
+    do: validate(%{"quote_style" => "\"", "value" => key})
+
   defp validate_entry({kind, _value}) when kind in @unsupported_literals,
     do: {:error, "Unsupported string literal syntax in sandboxed ClickHouse SQL"}
 

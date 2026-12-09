@@ -38,6 +38,15 @@ defmodule Logflare.Sql.ClickHouseSandboxTest do
     end
   end
 
+  test "quoted JSON path keys use the quoted identifier policy" do
+    for sql <- [~S|SELECT a:"k c" FROM src|, ~S|SELECT a:b.c FROM src|] do
+      assert {:ok, _sql} = format(sql)
+    end
+
+    assert {:error, "Quoted identifiers in sandboxed ClickHouse SQL" <> _} =
+             format(~S|SELECT a:"k\\c" FROM src|)
+  end
+
   defp format(sql) do
     assert {:ok, ast} = Parser.parse("clickhouse", sql)
     assert {:ok, _sql} = Parser.to_string(ast)
