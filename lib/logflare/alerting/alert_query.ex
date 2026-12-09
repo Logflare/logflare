@@ -28,7 +28,7 @@ defmodule Logflare.Alerting.AlertQuery do
   typed_schema "alert_queries" do
     field :name, :string
     field :description, :string
-    field :language, Ecto.Enum, values: [:bq_sql, :pg_sql, :lql], default: :bq_sql
+    field :language, Ecto.Enum, values: [:bq_sql, :ch_sql, :pg_sql, :lql], default: :bq_sql
     field :query, :string
     field :cron, :string
     field :source_mapping, :map
@@ -38,8 +38,15 @@ defmodule Logflare.Alerting.AlertQuery do
     field :enabled, :boolean, default: true
     field :managed_by, :string
     field :managed_by_url, :string
+    field :rule_key, :string
+    field :group_by_keys, {:array, :string}, default: []
+    field :severity, Ecto.Enum, values: [:info, :warning, :critical]
+    field :category, :string
+    field :title_column, :string
+    field :description_column, :string
 
     belongs_to :user, Logflare.User
+    belongs_to :check_backend, Logflare.Backends.Backend
 
     many_to_many :backends, Logflare.Backends.Backend,
       join_through: "alert_queries_backends",
@@ -59,7 +66,14 @@ defmodule Logflare.Alerting.AlertQuery do
       :cron,
       :slack_hook_url,
       :webhook_notification_url,
-      :enabled
+      :enabled,
+      :rule_key,
+      :group_by_keys,
+      :severity,
+      :category,
+      :title_column,
+      :description_column,
+      :check_backend_id
     ])
     |> ManagedBy.cast_and_validate(attrs)
     |> validate_required([:name, :query, :cron, :language])

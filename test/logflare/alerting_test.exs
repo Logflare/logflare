@@ -128,6 +128,36 @@ defmodule Logflare.AlertingTest do
       assert Alerting.get_alert_query!(alert_query.id).id == alert_query.id
     end
 
+    test "create_alert_query/2 stores issue rule fields", %{user: user} do
+      backend = insert(:backend, user: user)
+
+      attrs =
+        Map.merge(@valid_attrs, %{
+          language: :ch_sql,
+          rule_key: "db.connections",
+          group_by_keys: ["project", "function"],
+          severity: :critical,
+          category: "database",
+          title_column: "title",
+          description_column: "body",
+          check_backend_id: backend.id
+        })
+
+      assert {:ok, alert} = Alerting.create_alert_query(user, attrs)
+
+      assert %AlertQuery{
+               language: :ch_sql,
+               rule_key: "db.connections",
+               group_by_keys: ["project", "function"],
+               severity: :critical,
+               category: "database",
+               title_column: "title",
+               description_column: "body"
+             } = alert
+
+      assert alert.check_backend_id == backend.id
+    end
+
     test "create_alert_query/2 provisions the alert issue sources", %{user: user} do
       assert {:ok, _} = Alerting.create_alert_query(user, @valid_attrs)
 
