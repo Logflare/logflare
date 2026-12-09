@@ -26,6 +26,10 @@ The supported integrations are:
 1. Slack (via the Logflare v2 app)
 2. Webhooks
 
+### Issue Sources
+
+Creating a Query Alert also creates the `system.alert_issues` and `system.alert_issue_updates` system sources, if they don't exist yet. They are opted in to the default ingest backend.
+
 ### Scheduling
 
 Query Alerts allows for cron-based scheduling, with a minimum interval of 5 minutes. It is advised to keep the queried time range to the bare minimum required so as to reduce query execution time, as queries that cover large time ranges may scan a lot of data and result in a slow query.

@@ -19,6 +19,7 @@ defmodule Logflare.Alerting do
   alias Logflare.Endpoints
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.Repo
+  alias Logflare.Sources
   alias Logflare.Teams
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
@@ -125,12 +126,16 @@ defmodule Logflare.Alerting do
   def create_alert_query(%User{} = user, attrs \\ %{}) do
     backends = Map.get(attrs, :backends) || Map.get(attrs, "backends")
 
-    user
-    |> Ecto.build_assoc(:alert_queries)
-    |> Repo.preload(:user)
-    |> AlertQuery.changeset(attrs)
-    |> put_backends(backends)
-    |> Repo.insert()
+    with {:ok, alert_query} <-
+           user
+           |> Ecto.build_assoc(:alert_queries)
+           |> Repo.preload(:user)
+           |> AlertQuery.changeset(attrs)
+           |> put_backends(backends)
+           |> Repo.insert() do
+      :ok = Sources.create_alert_issue_sources(user.id)
+      {:ok, alert_query}
+    end
   end
 
   @doc """
