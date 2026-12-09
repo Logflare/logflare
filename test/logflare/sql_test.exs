@@ -662,6 +662,23 @@ defmodule Logflare.SqlTest do
       end
     end
 
+    test "fully qualified names accept a domain-scoped user project" do
+      user = insert(:user, bigquery_project_id: "example.com:proj")
+
+      for table <- [
+            "`example.com:proj.ds.tbl`",
+            "`example.com:proj`.ds.tbl",
+            "`example.com:proj`.`ds`.`tbl`"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:bq_sql, "select a from #{table}", user)
+      end
+
+      for table <- ["`example.com:proj.ds`", "`xexample.com:proj.ds.tbl`", "`example.com.ds.tbl`"] do
+        assert {:error, "can't find source " <> _} =
+                 Sql.transform(:bq_sql, "select a from #{table}", user)
+      end
+    end
+
     # This test checks if a source name starting with a logflare project id will # get transformed correctly to the
     # source value this ensures  users cannot access other users' sources.
     test "source name replacement attack check - transform sources that have a fully-qualified name starting with global logflare project id" do

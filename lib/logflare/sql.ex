@@ -1345,11 +1345,15 @@ defmodule Logflare.Sql do
 
   defp project_fully_qualified_name?(table_name, project_id)
        when is_non_empty_binary(project_id) do
-    case String.split(table_name, ".") do
-      [^project_id | [_dataset, _table | _rest] = parts] -> "" not in parts
+    case String.split(table_name, project_id <> ".", parts: 2) do
+      ["", rest] -> rest |> String.split(".") |> dataset_and_table?()
       _parts -> false
     end
   end
+
+  @spec dataset_and_table?([String.t()]) :: boolean()
+  defp dataset_and_table?([_dataset, _table | _rest] = parts), do: "" not in parts
+  defp dataset_and_table?(_parts), do: false
 
   @spec source_mapping(sources :: [Logflare.Sources.Source.t()]) :: %{
           String.t() => Logflare.Sources.Source.t()
