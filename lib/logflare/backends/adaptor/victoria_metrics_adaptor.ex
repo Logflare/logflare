@@ -78,17 +78,20 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
       static_labels: flat_labels(Map.get(config, :labels))
     }
 
-    {series, drops} =
-      Enum.reduce(log_events, {%{}, %{}}, fn event, {series, drops} ->
-        case labeled_samples(event, context) do
-          {:ok, labeled} -> {Enum.reduce(labeled, series, &add_sample/2), drops}
-          {:drop, reason} -> {series, Map.update(drops, reason, 1, &(&1 + 1))}
+    {points, drops} =
+      Enum.reduce(log_events, {%{}, %{}}, fn event, {points, drops} ->
+        case labeled_point(event, context) do
+          {:ok, key, point} -> {Map.update(points, key, point, &latest_point(&1, point)), drops}
+          {:drop, reason} -> {points, Map.update(drops, reason, 1, &(&1 + 1))}
         end
       end)
 
     report_drops(drops, length(log_events), Map.get(config, :backend_id))
 
-    series
+    points
+    |> Enum.reduce(%{}, fn {{family, name, labels, ts_ms}, {_ts_us, point}}, series ->
+      Enum.reduce(samples(family, point, name, Map.to_list(labels), ts_ms), series, &add_sample/2)
+    end)
     |> Enum.map(fn {labels, samples} -> {labels, List.keysort(samples, 1)} end)
     |> encode_write_request()
   end
@@ -187,16 +190,25 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   defp source_name(_source_id), do: "unknown"
 
-  defp labeled_samples(%{event_type: :metric, body: body} = event, context) do
+  defp labeled_point(%{event_type: :metric, body: body} = event, context) do
     with {:ok, kind} <- series_kind(body),
          {:ok, name} <- metric_name(body["event_message"] || body["metric"]),
-         {:ok, point} <- data_point(kind, body) do
+         {:ok, family, point} <- data_point(kind, body) do
       labels = series_labels(body, Map.get(context.source_names, event.source_id), context)
-      {:ok, samples(point, name, labels, micro_to_ms(body["timestamp"]))}
+      ts_us = timestamp_us(body["timestamp"])
+      # Select whole histograms before expanding them into count, sum and bucket series.
+      key = {family, name, labels, div(ts_us, 1_000)}
+      {:ok, key, {ts_us, point}}
     end
   end
 
-  defp labeled_samples(_event, _context), do: {:drop, :not_a_metric}
+  defp labeled_point(_event, _context), do: {:drop, :not_a_metric}
+
+  defp latest_point({current_us, _}, {candidate_us, _} = candidate)
+       when candidate_us >= current_us,
+       do: candidate
+
+  defp latest_point(current, _candidate), do: current
 
   defp series_kind(%{"metric_type" => "gauge"}), do: {:ok, :gauge}
   defp series_kind(%{"metric_type" => "sum"} = body), do: cumulative_kind(body, :value)
@@ -236,7 +248,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
          true <- is_integer(count) and count >= 0,
          true <- counts == [] or count == bucket_total,
          {:ok, sum} <- optional_sample_value(body["sum"]) do
-      {:ok, {:histogram, count, sum, cumulative_buckets(counts, bounds)}}
+      {:ok, :histogram, {count, sum, cumulative_buckets(counts, bounds)}}
     else
       _ -> {:drop, :invalid}
     end
@@ -244,7 +256,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   defp value_point(value) do
     case sample_value(value) do
-      {:ok, value} -> {:ok, {:value, value}}
+      {:ok, value} -> {:ok, :value, value}
       :error -> {:drop, :invalid}
     end
   end
@@ -281,11 +293,11 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     buckets
   end
 
-  defp samples({:value, value}, name, labels, ts_ms) do
+  defp samples(:value, value, name, labels, ts_ms) do
     [{[{"__name__", name} | labels], {value, ts_ms}}]
   end
 
-  defp samples({:histogram, count, sum, buckets}, name, labels, ts_ms) do
+  defp samples(:histogram, {count, sum, buckets}, name, labels, ts_ms) do
     bucket_labels = [{"__name__", name <> "_bucket"} | labels]
     count_value = integer_value(count)
 
@@ -330,7 +342,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     |> Map.merge(context.static_labels)
     |> export_reserved()
     |> Map.merge(adaptor_labels)
-    |> Map.to_list()
   end
 
   # LogEvent.make/2 stores keys in BigQuery column form, so `service.name` arrives as
@@ -435,8 +446,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   end
 
   # LogEvent.make/2 normalizes body["timestamp"] to microseconds.
-  defp micro_to_ms(us) when is_integer(us), do: div(us, 1_000)
-  defp micro_to_ms(_), do: System.system_time(:millisecond)
+  defp timestamp_us(us) when is_integer(us), do: us
+  defp timestamp_us(_), do: System.system_time(:millisecond) * 1_000
 
   @spec report_drops(%{drop_reason() => pos_integer()}, non_neg_integer(), term()) :: :ok
   defp report_drops(drops, _total, _backend_id) when map_size(drops) == 0, do: :ok
