@@ -384,7 +384,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     {:ok, user} = Users.update_user_all_fields(user, %{partner_upgraded: true})
     assert Billing.Cache.get_plan_by_user(user) == enterprise
 
-    {:ok, user} = Users.update_user_allowed(user, %{"partner_upgraded" => false})
+    {:ok, user} = Users.update_user_all_fields(user, %{partner_upgraded: false})
     assert Billing.Cache.get_plan_by_user(user) == plan
 
     {:ok_found_user, user} =
