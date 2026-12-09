@@ -9,7 +9,7 @@ Run the specs against a release image (Procedure A, for changes to `Dockerfile*`
 `assets/build.mjs` or `mix phx.digest`) or the dev server (Procedure B, for templates,
 LiveViews, CSS or JS), then verify every capture (Procedure C).
 
-The harness is Elixir in `test/support/qa/`. Specs live in
+The harness is Elixir in `test/support/qa/`, shared with the `ingest-qa` skill. Specs live in
 `test/support/qa/ui/` and use `Logflare.QA.Browser`. A spec asserts the DOM state with
 `Browser.wait_for/2`, then captures a PNG plus a JSON file of one to three claims about the
 picture. The claims are not executed: you confirm or refute each one by looking at the PNG,

@@ -1,8 +1,9 @@
 defmodule Mix.Tasks.Qa.Server do
   @shortdoc "Runs the dev server in single-tenant Postgres mode for the QA tasks"
   @moduledoc """
-  Runs `mix phx.server` in single-tenant Postgres mode for the QA tasks. Creates the
-  backend database, then creates and migrates the dev database.
+  Runs `mix phx.server` in single-tenant Postgres mode as the distributed node that
+  `mix qa.ingest` connects to. Creates the backend database, then creates and migrates
+  the dev database.
 
       mix qa.server
   """
@@ -19,8 +20,13 @@ defmodule Mix.Tasks.Qa.Server do
       "POSTGRES_BACKEND_URL" => Config.backend_url(),
       "LOGFLARE_PUBLIC_ACCESS_TOKEN" => Config.public_token(),
       "GOOGLE_PROJECT_ID" => "logflare-qa",
-      "PHX_HTTP_PORT" => to_string(URI.parse(Config.url()).port)
+      "PHX_HTTP_PORT" => to_string(URI.parse(Config.url()).port),
+      "LOGFLARE_GRPC_PORT" => Config.grpc_port()
     })
+
+    {_, 0} = System.cmd("epmd", ["-daemon"])
+    {:ok, _} = Node.start(Config.node_name(), name_domain: :shortnames)
+    Node.set_cookie(Config.cookie())
 
     Mix.Task.run("ecto.create", ["--quiet"])
     Mix.Task.run("ecto.migrate", ["--quiet"])
