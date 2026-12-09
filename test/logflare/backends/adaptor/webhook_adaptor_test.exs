@@ -472,10 +472,12 @@ defmodule Logflare.Backends.WebhookAdaptorTest do
     end
 
     test "leaves request framing to the transport" do
-      for {http, body, gzip} <- [
-            {"http1", "dummy", false},
-            {"http2", [%{message: "hello"}], true}
-          ] do
+      configs = [
+        {"http1", "dummy", false},
+        {"http2", [%{message: "hello"}], true}
+      ]
+
+      for {http, body, gzip} <- configs do
         ref = capture_request_headers()
 
         assert {:ok, _} =
