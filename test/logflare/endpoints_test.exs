@@ -1,6 +1,7 @@
 defmodule Logflare.EndpointsTest do
   use Logflare.DataCase
 
+  import ExUnit.CaptureLog
   import Logflare.ClickHouseMappedEvents, only: [build_mapped_log_event: 1]
 
   alias Logflare.Backends
@@ -993,6 +994,53 @@ defmodule Logflare.EndpointsTest do
 
     assert mapping == %{}
     assert stored_sql =~ "my.date"
+  end
+
+  describe "saved SQL rewrite warnings" do
+    test "name the endpoint whose saved-query expansion changes when parsed again" do
+      user = insert(:user)
+
+      insert(:endpoint,
+        user: user,
+        name: "saved",
+        query: ~S|select 'a\\b' as a|,
+        language: :ch_sql
+      )
+
+      endpoint =
+        insert(:endpoint, user: user, query: "select a from saved", language: :ch_sql)
+
+      logs =
+        capture_log([level: :warning, metadata: [:endpoint_id]], fn ->
+          assert {:ok, _sql} = Endpoints.expand_query_subqueries(endpoint)
+        end)
+
+      assert logs =~ "Rewritten saved SQL changes when parsed again"
+      assert logs =~ "endpoint_id=#{endpoint.id}"
+      refute Keyword.has_key?(Logger.metadata(), :endpoint_id)
+    end
+
+    test "name the endpoint whose source remap changes when parsed again" do
+      user = insert(:user)
+      source = insert(:source, user: user, name: "new_name")
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          query: ~S|select a from old_name where a = 'a\\b'|,
+          language: :ch_sql,
+          source_mapping: %{"old_name" => Atom.to_string(source.token)}
+        )
+
+      logs =
+        capture_log([level: :warning, metadata: [:endpoint_id]], fn ->
+          assert %EndpointQuery{} = EndpointQuery.map_query_sources(endpoint)
+        end)
+
+      assert logs =~ "Rewritten saved SQL changes when parsed again"
+      assert logs =~ "endpoint_id=#{endpoint.id}"
+      refute Keyword.has_key?(Logger.metadata(), :endpoint_id)
+    end
   end
 
   describe "language inference from backend" do

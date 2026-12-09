@@ -17,6 +17,7 @@ defmodule Logflare.Endpoints.EndpointQuery do
   alias Logflare.SingleTenant
   alias Logflare.Sql
   alias Logflare.User
+  alias Logflare.Utils.LoggerMetadata
 
   @version_snapshot_fields [
     :name,
@@ -294,7 +295,12 @@ defmodule Logflare.Endpoints.EndpointQuery do
   def map_query_sources(
         %__MODULE__{query: query, source_mapping: source_mapping, user_id: user_id} = q
       ) do
-    case Sql.source_mapping(query, user_id, source_mapping, dialect: Sql.to_dialect(q.language)) do
+    mapped =
+      LoggerMetadata.with_metadata([endpoint_id: q.id], fn ->
+        Sql.source_mapping(query, user_id, source_mapping, dialect: Sql.to_dialect(q.language))
+      end)
+
+    case mapped do
       {:ok, query} ->
         Map.put(q, :query, query)
 

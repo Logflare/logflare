@@ -36,6 +36,7 @@ defmodule Logflare.Endpoints do
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
   alias Logflare.Utils
+  alias Logflare.Utils.LoggerMetadata
   alias PaperTrail.Version
 
   @endpoint_version_label "endpoint_version"
@@ -1319,9 +1320,15 @@ defmodule Logflare.Endpoints do
              include_cte_aliases: true
            ),
          {:ok, queries} <- queries_for_names(caller, names) do
-      Sql.expand_subqueries(language, query, queries)
+      LoggerMetadata.with_metadata(saved_query_metadata(caller), fn ->
+        Sql.expand_subqueries(language, query, queries)
+      end)
     end
   end
+
+  @spec saved_query_metadata(EndpointQuery.t() | AlertQuery.t()) :: keyword()
+  defp saved_query_metadata(%EndpointQuery{id: id}), do: [endpoint_id: id]
+  defp saved_query_metadata(%AlertQuery{}), do: []
 
   @spec queries_for_names(EndpointQuery.t() | AlertQuery.t(), [String.t()]) ::
           {:ok, [EndpointQuery.t() | AlertQuery.t()]} | {:error, :database_unavailable}
