@@ -27,6 +27,9 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     user = insert(:user)
     source = insert(:source, user: user)
 
+    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
+
     for child_spec <- ContextCache.Supervisor.buster_specs() do
       start_supervised!(child_spec)
     end
@@ -71,9 +74,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   end
 
   test "backend WAL events invalidate rows and owner membership", %{user: user} do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
-
     other = insert(:user)
     assert [] = QueryContext.list_backends(user.id)
     assert [] = QueryContext.list_backends(other.id)
@@ -114,9 +114,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   end
 
   test "backend WAL updates without old ownership leave unrelated owners warm", %{user: user} do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
-
     other = insert(:user)
     backend = insert(:backend, user: user)
     assert [_] = QueryContext.list_backends(user.id)
@@ -295,9 +292,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   end
 
   test "backend ownership WAL changes invalidate both owners and the type snapshot", %{user: user} do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
-
     other = insert(:user)
     backend = insert(:backend, user: user)
     assert {_, :bigquery, _} = snapshot = QueryContext.backend_type_snapshot(backend.id)
@@ -556,9 +550,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
        %{
          user: user
        } do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
-
     backend =
       insert(:backend,
         user: user,
@@ -589,9 +580,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   test "a non-default backend update does not refresh the owner's default ingest lookup", %{
     user: user
   } do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
-
     backend =
       insert(:backend,
         user: user,
@@ -840,7 +828,8 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     test_pid = self()
 
     expect(Backends, :sync_backend_across_cluster, 2, fn ^backend_id ->
-      send(test_pid, :backend_synced)
+      send(test_pid, {:backend_sync_started, self()})
+      assert_receive :finish_backend_sync, to_timeout(second: 2)
       :ok
     end)
 
@@ -862,9 +851,14 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
       send(CacheBuster, %Transaction{changes: [change]})
 
-      # Wait for local tree eviction and the separate backend sync task.
-      assert_receive :rule_trees_busted, to_timeout(second: 1)
-      assert_receive :backend_synced, to_timeout(second: 1)
+      assert_receive {:backend_sync_started, sync_task}, to_timeout(second: 1)
+
+      # Tree eviction should finish even while backend sync is blocked.
+      try do
+        assert_receive :rule_trees_busted, to_timeout(second: 1)
+      after
+        send(sync_task, :finish_backend_sync)
+      end
 
       # Both sources gain their drain match on enable and lose it on disable.
       for {drain_source, rule} <- [{first_source, first_rule}, {second_source, second_rule}] do

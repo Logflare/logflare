@@ -10,7 +10,7 @@ Logflare's multi-backend capabilities allows 3rd party services and other data s
 Multi-backend support is a private alpha feature. Contact us if you wish to preview these features.
 :::
 
-When there are multiple attached backends, the Logflare service will always insert into the managed BigQuery (or a configured BYOB), as well as any other attached backends to that source.
+When a source has attached backends, Logflare sends events to managed BigQuery (or a configured BYOB) and to each enabled backend attached to that source.
 
 As such, a backend can be attached to multiple sources, and the underlying data storage mechanisms will be automatically managed by Logflare. Details for each are further explained in the documentation for each backend.
 
@@ -20,12 +20,14 @@ A backend can be any one of the following types:
 - **Query-only**: The backend can only be queried. Data storage is handled externally, outside of Logflare.
 - **Fully-featured**: The backend can ingest data, and can be queried by supported query languages.
 
+Logflare skips disabled backends when sending alert notifications.
+
 ## Default ingest backend
 
-Backends with a consolidated ingest pipeline (_currently ClickHouse_) can be marked as the account's **default ingest** backend, one per backend type. Every source in the account that has *default ingest* enabled sends its events to that backend, without attaching the backend to each source.
+Backends with a consolidated ingest pipeline (_currently ClickHouse_) can be marked as the account's **default ingest** backend, one per backend type. While the backend is enabled, every source in the account that has *default ingest* enabled sends its events there without a direct attachment.
 
 New sources are opted in by default. To create a source opted out, set `default_ingest_backend_enabled?` to `false` in the API or, when the Multi Backends feature is enabled, untick the default ingest checkbox on the new source form. When the checkbox is hidden, new sources are still opted in. Change an existing source from its edit page, with the same API field, or in bulk with **Opt in all sources** on the default backend's page. System sources (`system.logs` and `system.metrics`) are created opted out and are skipped by the bulk action.
 
 On the page of a backend that can be a default, an **Enable default ingest** or **Disable default ingest** button is shown. Once it is the default, the page also shows how many sources are opted in. **Opt in all sources** and **Opt out all sources** appear only when they would change at least one source.
 
-Opting a source out of default ingest does not stop events from reaching a backend attached to that source directly or through a rule.
+Opting a source out of default ingest does not stop events from reaching an enabled backend attached to that source directly or through a rule.

@@ -11,6 +11,7 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
   alias Logflare.Backends.Adaptor.WebhookAdaptor.Client, as: WebhookClient
+  alias Logflare.Backends.Adaptor.WebhookAdaptor.Pipeline, as: WebhookPipeline
   alias Logflare.Backends.Backend
   alias Logflare.Cluster.Utils, as: ClusterUtils
   alias Logflare.Backends.DynamicPipeline
@@ -2364,26 +2365,36 @@ defmodule Logflare.BackendsTest do
       assert {:ok, []} = IngestEventQueue.fetch_events({source.id, backend.id}, 10)
     end
 
-    test "does not fan out source ingestion to an attached disabled backend", %{source: source} do
-      user = Repo.get!(User, source.user_id)
-
-      backend =
+    test "fans out to enabled attached backends only", %{source: source} do
+      disabled_backend =
         insert(:backend,
           enabled: false,
           sources: [source],
           type: :webhook,
           config: %{url: "https://disabled.example.com"},
-          user: user
+          user_id: source.user_id
+        )
+
+      enabled_backend =
+        insert(:backend,
+          sources: [source],
+          type: :webhook,
+          config: %{url: "https://enabled.example.com"},
+          user_id: source.user_id
         )
 
       Backends.clear_list_backends_cache(source.id)
-      IngestEventQueue.upsert_tid({source.id, backend.id, nil})
+      IngestEventQueue.upsert_tid({source.id, disabled_backend.id, nil})
+      IngestEventQueue.upsert_tid({source.id, enabled_backend.id, nil})
 
-      assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "keep local"}], source)
-      assert {:ok, []} = IngestEventQueue.fetch_events({source.id, backend.id}, 10)
+      assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "send to enabled"}], source)
+      assert {:ok, []} = IngestEventQueue.fetch_events({source.id, disabled_backend.id}, 10)
+
+      assert {:ok, [%{body: %{"event_message" => "send to enabled"}}]} =
+               IngestEventQueue.fetch_events({source.id, enabled_backend.id}, 10)
     end
 
-    test "attached backend admission resumes after backend-ID cache invalidation", %{
+    test "attached backend drains queued events while paused and resumes admission", %{
       source: source
     } do
       backend =
@@ -2394,24 +2405,39 @@ defmodule Logflare.BackendsTest do
           config: %{url: "https://toggle.example.com"}
         )
 
-      reject(&WebhookClient.send/1)
-      Backends.clear_list_backends_cache(source.id)
-      IngestEventQueue.upsert_tid({source.id, backend.id, nil})
+      test_pid = self()
+
+      expect(WebhookClient, :send, 2, fn request ->
+        send(test_pid, {:webhook_batch, request[:body]})
+        %Tesla.Env{}
+      end)
+
+      assert :ok = Backends.sync_backends_local(backend, [source])
+      pipeline = Backends.via_source(source, WebhookPipeline, backend)
+      [producer] = Broadway.producer_names(pipeline)
       {:ok, initial_count} = Counters.get_inserts(source.token)
+      :ok = :sys.suspend(producer)
 
-      assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "before pause"}], source)
+      backend =
+        try do
+          assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "before pause"}], source)
 
-      assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
-               IngestEventQueue.fetch_events({source.id, backend.id}, 10)
+          backend = backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
+          Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
-      backend = backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
-      Logflare.ContextCache.bust_keys([{Backends, backend.id}])
+          assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "during pause"}], source)
 
-      assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "during pause"}], source)
+          assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
+                   IngestEventQueue.fetch_events({source.id, backend.id}, 10)
 
-      # The queue still contains only the event from before the pause.
-      assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
-               IngestEventQueue.fetch_events({source.id, backend.id}, 10)
+          assert :ok = Backends.sync_backends_local(backend, [source])
+          backend
+        after
+          :sys.resume(producer)
+        end
+
+      assert_receive {:webhook_batch, [%{"event_message" => "before pause"}]},
+                     to_timeout(second: 1)
 
       assert {:ok, paused_count} = Counters.get_inserts(source.token)
       assert paused_count == initial_count + 2
@@ -2420,37 +2446,36 @@ defmodule Logflare.BackendsTest do
       Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
       assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "after resume"}], source)
-      assert {:ok, resumed_events} = IngestEventQueue.fetch_events({source.id, backend.id}, 10)
 
-      messages = Enum.map(resumed_events, & &1.body["event_message"]) |> Enum.sort()
-      assert messages == ["after resume", "before pause"]
+      assert_receive {:webhook_batch, [%{"event_message" => "after resume"}]},
+                     to_timeout(second: 1)
 
       assert {:ok, resumed_count} = Counters.get_inserts(source.token)
       assert resumed_count == initial_count + 3
     end
 
-    test "does not route or bill events for a disabled drain destination", %{source: source} do
-      user = Repo.get!(User, source.user_id)
-
+    test "does not route or bill events when a matching rule's backend is missing", %{
+      source: source
+    } do
       backend =
         insert(:backend,
-          enabled: false,
           type: :webhook,
-          config: %{url: "https://disabled.example.com"},
-          user: user
+          config: %{url: "https://missing.example.com"},
+          user_id: source.user_id
         )
 
-      insert(:rule, lql_string: "testing", backend: backend, source_id: source.id)
-      Logflare.ContextCache.bust_keys([{Rules, [source_id: source.id]}])
-      IngestEventQueue.upsert_tid({source.id, backend.id, nil})
+      insert(:rule, source: source, backend: backend, lql_string: "testing")
+      Logflare.ContextCache.bust_keys([{Rules, source_id: source.id}])
+      backend_id = backend.id
+      expect(Backends.Cache, :get_backend, fn ^backend_id -> nil end)
+      reject(&SourceSup.start_rule_child/1)
+      reject(&Backends.ingest_logs/3)
       {:ok, initial_count} = Counters.get_inserts(source.token)
 
       assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "testing"}], source)
 
-      # A drain copy would add a second insert. Only the original source event counts here.
       assert {:ok, count} = Counters.get_inserts(source.token)
       assert count == initial_count + 1
-      assert {:ok, []} = IngestEventQueue.fetch_events({source.id, backend.id}, 10)
     end
 
     test "does not route to a disabled drain destination through a stale rule tree", %{
