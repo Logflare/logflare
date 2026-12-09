@@ -40,7 +40,9 @@ defmodule LogflareWeb.QueryErrorHelpersTest do
           "Quoted identifiers in sandboxed BigQuery SQL cannot contain backslashes or backticks",
           "Raw string literals in sandboxed BigQuery SQL cannot end with an odd number of backslashes",
           "Pipe syntax is not supported in sandboxed BigQuery SQL",
-          "Table functions and other non-CTE relations are not allowed in sandboxed BigQuery SQL"
+          "Table functions and other non-CTE relations are not allowed in sandboxed BigQuery SQL",
+          "Query is too large to parse (limit 1000 bytes).",
+          "Query is too complex to parse (limit 100 significant tokens)."
         ] do
       @message message
 

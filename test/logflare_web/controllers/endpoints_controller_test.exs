@@ -115,6 +115,34 @@ defmodule LogflareWeb.EndpointsControllerTest do
       assert get_resp_header(conn, "retry-after") == ["5"]
     end
 
+    test "a ClickHouse consumer quoting policy error is returned to the caller", %{
+      conn: conn,
+      user: user
+    } do
+      reject(&ClickHouseAdaptor.execute_query/3)
+      backend = insert(:backend, type: :clickhouse, user: user)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          enable_auth: false,
+          sandboxable: true,
+          query: "WITH rows AS (SELECT 'a' AS value) SELECT value FROM rows"
+        )
+
+      conn =
+        get(conn, ~p"/endpoints/query/#{endpoint.token}", %{
+          "sql" => ~S|SELECT value FROM rows WHERE value = 'a\\b'|
+        })
+
+      assert %{
+               "error" =>
+                 "String literals in sandboxed ClickHouse SQL cannot contain backslashes, NUL bytes, or consecutive apostrophes"
+             } = json_response(conn, 200)
+    end
+
     test "a referenced endpoint's lower-only settings return an actionable error", %{
       conn: conn,
       user: user
