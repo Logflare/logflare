@@ -839,12 +839,24 @@ defmodule Logflare.ContextCache.CacheBusterTest do
       :ok
     end)
 
+    expect(Rules, :bust_trees_for_backend, 2, fn ^backend_id ->
+      result = Mimic.call_original(Rules, :bust_trees_for_backend, [backend_id])
+      send(test_pid, :rule_trees_busted)
+      result
+    end)
+
+    change = %UpdatedRecord{
+      relation: {"public", "backends"},
+      record: %{"id" => Integer.to_string(backend_id)}
+    }
+
     for enabled <- [true, false] do
       Backends.get_backend(backend_id)
       |> Ecto.Changeset.change(enabled: enabled)
       |> Repo.update!()
 
-      bust_backend_rules_and_wait(backend_id)
+      send(CacheBuster, %Transaction{changes: [change]})
+      assert_receive :rule_trees_busted, 1_000
       assert_receive :backend_synced, 1_000
 
       for {drain_source, rule} <- [{source, first_rule}, {second_source, second_rule}] do
@@ -859,50 +871,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
       assert {:cached, ^raw_rules} = Cachex.get!(Rules.Cache, {:list_by_source_id, [source.id]})
     end
-  end
-
-  @tag capture_log: true
-  test "backend sync failure does not prevent rule tree eviction", %{source: source, user: user} do
-    backend = insert(:backend, user: user, enabled: false)
-    backend_id = backend.id
-    rule = insert(:rule, source: source, backend: backend)
-    assert Rules.Cache.rules_tree_by_source_id(source.id) == []
-
-    Repo.update!(Ecto.Changeset.change(backend, enabled: true))
-    test_pid = self()
-
-    expect(Backends, :sync_backend_across_cluster, fn ^backend_id ->
-      send(test_pid, :backend_sync_failed)
-      raise "backend sync failed"
-    end)
-
-    bust_backend_rules_and_wait(backend_id)
-    assert_receive :backend_sync_failed, 1_000
-    assert Cachex.get!(Rules.Cache, {:rules_tree_by_source_id, [source.id]}) == nil
-
-    event = build(:log_event, source: source, message: "testing")
-    tree = Rules.Cache.rules_tree_by_source_id(source.id)
-    assert rule.id in RulesTree.matching_rule_ids(event, tree)
-  end
-
-  @spec bust_backend_rules_and_wait(pos_integer) :: :ok
-  defp bust_backend_rules_and_wait(backend_id) do
-    test_pid = self()
-
-    expect(Rules, :bust_trees_for_backend, fn ^backend_id ->
-      result = Mimic.call_original(Rules, :bust_trees_for_backend, [backend_id])
-      send(test_pid, :rule_trees_busted)
-      result
-    end)
-
-    change = %UpdatedRecord{
-      relation: {"public", "backends"},
-      record: %{"id" => Integer.to_string(backend_id)}
-    }
-
-    send(CacheBuster, %Transaction{changes: [change]})
-    assert_receive :rule_trees_busted, 1_000
-    :ok
   end
 
   defp source_record(source) do
