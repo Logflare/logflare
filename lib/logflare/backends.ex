@@ -965,15 +965,19 @@ defmodule Logflare.Backends do
 
   @doc """
   Stops a deleted backend's processes on the local node.
+
+  Waits for other applies of the backend on this node, and exits if that takes over 5 s.
   """
   @spec apply_backend_deletion_local(pos_integer(), atom()) :: :ok
   def apply_backend_deletion_local(backend_id, type)
       when is_pos_integer(backend_id) and is_atom(type) do
-    with :ok <- ConsolidatedSup.stop_pipeline(backend_id) do
-      Logger.info("Stopped consolidated pipeline", backend_id: backend_id)
-    end
+    with_apply_lock(backend_id, fn ->
+      with :ok <- ConsolidatedSup.stop_pipeline(backend_id) do
+        Logger.info("Stopped consolidated pipeline", backend_id: backend_id)
+      end
 
-    Adaptor.on_backend_deleted(backend_id, type)
+      Adaptor.on_backend_deleted(backend_id, type)
+    end)
   end
 
   @doc """
@@ -993,14 +997,23 @@ defmodule Logflare.Backends do
   to 5 s, which blocks the caller. Notifies the adaptor when the configuration changed.
   Expects `backend` with its sources loaded. The saved rows in `change` are cached first, so
   restarted processes don't read them from a lagging read replica.
+
+  Waits for other applies of the backend on this node, and exits if that takes over 5 s.
+  The replacement delay doesn't hold up other applies.
   """
   @spec apply_backend_change_local(Backend.t(), change()) :: :ok
   def apply_backend_change_local(%Backend{} = backend, change) do
-    Enum.each(change.cache, fn {key, value} -> __MODULE__.Cache.put(key, value) end)
-    Enum.each(backend.sources, &restart_source_sup/1)
-    apply_pipeline_change(backend, change.pipelines)
-    if change.config_changed?, do: Adaptor.on_backend_config_changed(backend)
-    :ok
+    {locked_change, deferred_change} =
+      if change.pipelines == :replace, do: {:keep, :replace}, else: {change.pipelines, :keep}
+
+    with_apply_lock(backend.id, fn ->
+      Enum.each(change.cache, fn {key, value} -> __MODULE__.Cache.put(key, value) end)
+      Enum.each(backend.sources, &restart_source_sup/1)
+      apply_pipeline_change(backend, locked_change)
+      if change.config_changed?, do: Adaptor.on_backend_config_changed(backend)
+    end)
+
+    apply_pipeline_change(backend, deferred_change)
   end
 
   @doc """
@@ -1011,12 +1024,25 @@ defmodule Logflare.Backends do
   Replacing outdated consolidated pipelines first waits a random delay of up to 5 s,
   which blocks the caller. A deleted backend is left to `apply_backend_deletion_local/2`.
   A failed read logs a warning and changes nothing.
+
+  Waits for other applies of the backend on this node, and exits if that takes over 5 s.
+  The replacement delay doesn't hold up other applies.
   """
   @spec apply_saved_backend_local(pos_integer()) :: :ok
   def apply_saved_backend_local(backend_id) when is_pos_integer(backend_id) do
+    case with_apply_lock(backend_id, fn -> apply_saved_backend(backend_id) end) do
+      :replace -> _ = replace_pipelines_after_delay(backend_id)
+      :keep -> :ok
+    end
+
+    :ok
+  end
+
+  @spec apply_saved_backend(pos_integer()) :: :replace | :keep
+  defp apply_saved_backend(backend_id) do
     case read_backend_from_primary(backend_id) do
       {:ok, nil} ->
-        :ok
+        :keep
 
       {:ok, backend} ->
         cache_saved_backend(backend)
@@ -1028,8 +1054,14 @@ defmodule Logflare.Backends do
           backend_id: backend_id,
           error_string: inspect(error)
         )
+
+        :keep
     end
   end
+
+  @spec with_apply_lock(pos_integer(), (-> result)) :: result when result: term()
+  defp with_apply_lock(backend_id, fun),
+    do: Registry.lock(BackendRegistry, {:apply, backend_id}, fun)
 
   @spec cache_saved_backend(Backend.t()) :: :ok
   defp cache_saved_backend(%Backend{id: id} = backend) do
@@ -1041,7 +1073,7 @@ defmodule Logflare.Backends do
     :ok
   end
 
-  @spec apply_saved_ingest_local(Backend.t()) :: :ok
+  @spec apply_saved_ingest_local(Backend.t()) :: :replace | :keep
   defp apply_saved_ingest_local(%Backend{consolidated_ingest?: true} = backend) do
     for source <- Sources.list_sources(backend_id: backend.id), source_sup_started?(source) do
       stop_source_backend_child(source, backend.id)
@@ -1050,15 +1082,14 @@ defmodule Logflare.Backends do
     cond do
       not ConsolidatedSup.pipeline_running?(backend) ->
         if backend.default_ingest?, do: maybe_start_consolidated_pipeline(backend)
+        :keep
 
       Adaptor.pipelines_current?(backend) ->
-        :ok
+        :keep
 
       true ->
-        _ = replace_pipelines_after_delay(backend.id)
+        :replace
     end
-
-    :ok
   end
 
   defp apply_saved_ingest_local(%Backend{} = backend) do
@@ -1071,6 +1102,8 @@ defmodule Logflare.Backends do
         start_source_sup(source)
       end
     end)
+
+    :keep
   end
 
   @spec stop_source_backend_child(Source.t(), pos_integer()) :: :ok | {:error, :not_found}

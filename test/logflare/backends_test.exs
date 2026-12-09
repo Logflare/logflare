@@ -945,6 +945,77 @@ defmodule Logflare.BackendsTest do
     end
   end
 
+  describe "concurrent applies on one node" do
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      test_pid = self()
+
+      stub(Adaptor, :on_backend_config_changed, fn %Backend{id: id} ->
+        send(test_pid, {:entered, id, self()})
+
+        receive do
+          :go -> :ok
+        end
+      end)
+
+      [backend: insert(:backend, user: user), other: insert(:backend, user: user)]
+    end
+
+    for {scenario, second_apply} <- [
+          {"saved backend", quote(do: &Backends.apply_saved_backend_local(&1.id))},
+          {"multicast backend",
+           quote do
+             fn backend ->
+               backend
+               |> Backends.preload_sources()
+               |> Backends.apply_backend_change_local(%{
+                 pipelines: :keep,
+                 config_changed?: true,
+                 cache: []
+               })
+             end
+           end}
+        ] do
+      test "#{scenario} applied while another apply of the backend runs", %{backend: backend} do
+        %{id: id} = backend
+        spawn(fn -> Backends.apply_saved_backend_local(id) end)
+        assert_receive {:entered, ^id, first}
+
+        spawn(fn -> unquote(second_apply).(backend) end)
+        refute_receive {:entered, ^id, _second}, 100
+
+        send(first, :go)
+        assert_receive {:entered, ^id, second}
+        send(second, :go)
+      end
+    end
+
+    test "backend applied while an apply of another backend runs", %{
+      backend: %{id: id},
+      other: %{id: other_id}
+    } do
+      spawn(fn -> Backends.apply_saved_backend_local(id) end)
+      assert_receive {:entered, ^id, first}
+
+      spawn(fn -> Backends.apply_saved_backend_local(other_id) end)
+
+      assert_receive {:entered, ^other_id, second}
+      Enum.each([first, second], &send(&1, :go))
+    end
+
+    test "backend applied after a running apply of it was killed", %{backend: %{id: id}} do
+      spawn(fn -> Backends.apply_saved_backend_local(id) end)
+      assert_receive {:entered, ^id, first}
+      spawn(fn -> Backends.apply_saved_backend_local(id) end)
+
+      Process.exit(first, :kill)
+
+      assert_receive {:entered, ^id, second}
+      send(second, :go)
+    end
+  end
+
   describe "typecast_config_string_map_to_atom_map/1" do
     test "sets consolidated_ingest? virtual field based on adaptor callback" do
       backend = insert(:backend, type: :webhook, config: %{url: "https://example.com"})
