@@ -29,6 +29,8 @@ defmodule Logflare.Users do
 
   @max_limit 100
 
+  @destination_fields [:bigquery_project_id, :bigquery_dataset_id, :bigquery_dataset_location]
+
   @bigquery_fields [
     :bigquery_project_id,
     :bigquery_dataset_location,
@@ -345,7 +347,7 @@ defmodule Logflare.Users do
       )
     end
 
-    if Map.has_key?(changes, :bigquery_project_id), do: Supervisor.reset_all_user_sources(user)
+    if destination_change?(changes), do: Supervisor.reset_all_user_sources(user)
 
     if iam_change?(changes, updated), do: BigQueryAdaptor.update_iam_policy(updated)
 
@@ -353,6 +355,10 @@ defmodule Logflare.Users do
   end
 
   defp apply_bigquery_changes(result, _user), do: result
+
+  @spec destination_change?(map()) :: boolean()
+  defp destination_change?(changes),
+    do: Enum.any?(@destination_fields, &Map.has_key?(changes, &1))
 
   @spec iam_change?(map(), User.t()) :: boolean()
   defp iam_change?(%{bigquery_enable_managed_service_accounts: _change}, _updated), do: true

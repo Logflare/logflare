@@ -5,9 +5,11 @@ defmodule Logflare.UsersTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Google.BigQuery
   alias Logflare.Mailer
   alias Logflare.Sources
   alias Logflare.Sources.Source
+  alias Logflare.Sources.Source.Supervisor
   alias Logflare.User
   alias Logflare.Users
 
@@ -561,6 +563,102 @@ defmodule Logflare.UsersTest do
       assert {:ok, _user} = Users.change_owner(team_user, user)
 
       assert Repo.get!(User, user.id).name == team_user.name
+    end
+  end
+
+  describe "update_account_by_api/2 BigQuery destination" do
+    setup %{user: user} do
+      insert(:plan, name: "Lifetime")
+      insert(:billing_account, user: user, lifetime_plan: true)
+
+      user =
+        Repo.update!(
+          Ecto.Changeset.change(user,
+            bigquery_project_id: "acme-byob",
+            bigquery_dataset_id: "acme_logs",
+            bigquery_dataset_location: "EU"
+          )
+        )
+
+      [user: user]
+    end
+
+    test "a dataset change resets the sources", %{user: user} do
+      user_id = user.id
+      expect(Supervisor, :reset_all_user_sources, fn %User{id: ^user_id} -> :ok end)
+
+      assert {:ok, _user} =
+               Users.update_account_by_api(user, %{"bigquery_dataset_id" => "acme_logs_v2"})
+
+      assert Repo.get!(User, user.id).bigquery_dataset_id == "acme_logs_v2"
+    end
+
+    test "a project change creates the stored dataset in its stored location", %{user: user} do
+      user_id = user.id
+      pid = self()
+
+      expect(BigQuery, :create_dataset, fn ^user_id, dataset_id, location, project_id ->
+        send(pid, {:create_dataset, dataset_id, location, project_id})
+        {:ok, []}
+      end)
+
+      expect(Supervisor, :reset_all_user_sources, fn %User{id: ^user_id} -> :ok end)
+
+      assert {:ok, _user} =
+               Users.update_account_by_api(user, %{"bigquery_project_id" => "acme-byob-2"})
+
+      assert_received {:create_dataset, "acme_logs", "EU", "acme-byob-2"}
+    end
+
+    test "a name change does not reset the sources", %{user: user} do
+      reject(Supervisor, :reset_all_user_sources, 1)
+      reject(BigQuery, :create_dataset, 4)
+
+      assert {:ok, _user} = Users.update_account_by_api(user, %{"name" => "Acme"})
+    end
+
+    test "null for bigquery_processed_bytes_limit resets it to the default", %{user: user} do
+      user = Repo.update!(Ecto.Changeset.change(user, bigquery_processed_bytes_limit: 5))
+
+      assert {:ok, _user} =
+               Users.update_account_by_api(user, %{"bigquery_processed_bytes_limit" => nil})
+
+      assert Repo.get!(User, user.id).bigquery_processed_bytes_limit == 10_000_000_000
+    end
+  end
+
+  describe "bigquery_additional_projects on the default project" do
+    setup %{user: user} do
+      insert(:plan, name: "Lifetime")
+      insert(:billing_account, user: user, lifetime_plan: true)
+      stub(BigQueryAdaptor, :update_iam_policy, fn _user -> :ok end)
+
+      user =
+        Repo.update!(
+          Ecto.Changeset.change(user,
+            bigquery_project_id: User.bq_project_id(),
+            bigquery_additional_projects: "proj-a"
+          )
+        )
+
+      [user: user]
+    end
+
+    test "get_api_view/1 shows the stored value and hides the default project", %{user: user} do
+      view = Users.get_api_view(user.id)
+
+      assert view.bigquery_additional_projects == "proj-a"
+      assert view.bigquery_project_id == nil
+      assert view.bigquery_dataset_id == nil
+    end
+
+    test "update_account_by_api/2 with null clears it", %{user: user} do
+      assert {:ok, _user} =
+               Users.update_account_by_api(user, %{"bigquery_additional_projects" => nil})
+
+      stored = Repo.get!(User, user.id)
+      assert stored.bigquery_additional_projects == nil
+      assert stored.bigquery_project_id == User.bq_project_id()
     end
   end
 

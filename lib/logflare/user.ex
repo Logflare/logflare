@@ -51,6 +51,7 @@ defmodule Logflare.User do
   @default_user_api_quota 150
 
   @default_dataset_location "US"
+  @default_processed_bytes_limit 10_000_000_000
   @valid_bq_dataset_locations [
     "US",
     "EU",
@@ -232,8 +233,17 @@ defmodule Logflare.User do
     user
     |> hide_bigquery_defaults()
     |> cast(attrs, @account_settings_fields)
+    |> reset_null_to_default(:bigquery_processed_bytes_limit, @default_processed_bytes_limit)
     |> hide_default_project_change()
     |> hide_default_dataset_change(user)
+  end
+
+  @spec reset_null_to_default(Ecto.Changeset.t(), atom(), term()) :: Ecto.Changeset.t()
+  defp reset_null_to_default(changeset, field, default) do
+    case fetch_change(changeset, field) do
+      {:ok, nil} -> put_change(changeset, field, default)
+      _other -> changeset
+    end
   end
 
   @spec hide_default_project_change(Ecto.Changeset.t()) :: Ecto.Changeset.t()
@@ -350,22 +360,33 @@ defmodule Logflare.User do
     |> Enum.reject(&(&1 == ""))
   end
 
+  @doc """
+  Shows `nil` for the BigQuery settings that hold the Logflare defaults, when the account uses
+  the default project. Values that the user set, such as `bigquery_additional_projects`, stay.
+  """
+  @spec hide_bigquery_defaults(t()) :: t()
   def hide_bigquery_defaults(user) do
-    if user.bigquery_project_id == bq_project_id() do
-      %{
+    case user.bigquery_project_id == bq_project_id() do
+      true ->
+        %{
+          user
+          | bigquery_project_id: nil,
+            bigquery_dataset_id:
+              hide_default(user.bigquery_dataset_id, generate_bq_dataset_id(user)),
+            bigquery_dataset_location:
+              hide_default(user.bigquery_dataset_location, @default_dataset_location),
+            bigquery_processed_bytes_limit:
+              hide_default(user.bigquery_processed_bytes_limit, @default_processed_bytes_limit)
+        }
+
+      false ->
         user
-        | bigquery_project_id: nil,
-          bigquery_dataset_id: nil,
-          bigquery_dataset_location: nil,
-          bigquery_processed_bytes_limit: nil,
-          bigquery_reservation_alerts: nil,
-          bigquery_reservation_search: nil,
-          bigquery_additional_projects: nil
-      }
-    else
-      user
     end
   end
+
+  @spec hide_default(term(), term()) :: term()
+  defp hide_default(default, default), do: nil
+  defp hide_default(value, _default), do: value
 
   def downcase_email_provider_uid(changeset, user) do
     if user.provider == "email" do
@@ -379,10 +400,10 @@ defmodule Logflare.User do
   def validate_gcp_project(changeset, field, options \\ []) do
     validate_change(changeset, field, fn _, bigquery_project_id ->
       dataset_id =
-        changeset.changes[:bigquery_dataset_id] ||
+        get_field(changeset, :bigquery_dataset_id) ||
           "#{options[:user_id]}" <> GCPConfig.dataset_id_append()
 
-      location = changeset.changes[:bigquery_dataset_location] || @default_dataset_location
+      location = get_field(changeset, :bigquery_dataset_location) || @default_dataset_location
 
       project_id = bigquery_project_id || bq_project_id()
 
