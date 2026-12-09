@@ -120,6 +120,47 @@ defmodule Logflare.SqlTest do
       assert {:ok, _result} = Sql.transform(:bq_sql, input, user)
     end
 
+    test "sandboxed queries reject consumer SQL that serializes to a different query" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            ~S|select a from src where a = 'x\\' and a = ' b from other -- '|,
+            ~S|select '\'' as a, '\' b from other -- ' as b from src|
+          ] do
+        assert {:error, "Unsupported query syntax in sandboxed SQL"} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed queries keep consumer SQL that serializes unchanged" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            ~S|select a from src where regexp_contains(a, r'\d+')|,
+            ~S|select -(-2) as b, 1 - -1 as c, 'it''s' as d, '''triple''' as e from src|,
+            "select a, 'line one\nline two' as d from src"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed queries report the parser size limit when the combined query is too large" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      values = Enum.map_join(1..6_000, ", ", &Integer.to_string/1)
+      cte_query = "with src as (select a from my_table where a in (#{values})) select a from src"
+      consumer_query = "select a from src where a in (#{values})"
+
+      assert {:ok, _sql} = Sql.transform(:bq_sql, {cte_query, "select a from src"}, user)
+
+      assert {:error, "sql parser error: Query is too complex to parse" <> _} =
+               Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+    end
+
     test "parser can handle complex sql" do
       user = insert(:user)
 
@@ -869,6 +910,15 @@ defmodule Logflare.SqlTest do
                  {cte_query, "SELECT N'ordinary text' AS label FROM src"},
                  user
                )
+    end
+
+    test "sandboxed ClickHouse SQL keeps negation and multi-line strings that serialize unchanged" do
+      user = insert(:user)
+      cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"
+      consumer_query = "SELECT -(-2) AS b, 1 - -1 AS c, 'line one\nline two' AS d FROM src"
+
+      assert {:ok, sql} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      assert sql =~ "'line one\nline two'"
     end
 
     test "ClickHouse quoting restrictions apply to the endpoint CTE only when sandboxing" do

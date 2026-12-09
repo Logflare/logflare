@@ -38,6 +38,13 @@ defmodule Logflare.Sql.DialectTransformer.ClickHouseTest do
       end
     end
 
+    test "sandboxed limits keep negation that serializes unchanged" do
+      assert {:ok, "SELECT -(-a) AS n FROM t LIMIT 10"} =
+               ClickHouse.apply_limit("SELECT -(-a) AS n FROM t", 10,
+                 sandboxed_clickhouse_sql: true
+               )
+    end
+
     test "preserves a stricter existing limit and its offset" do
       assert {:ok, "SELECT number FROM numbers(100) LIMIT least(5, 10) OFFSET 2"} =
                ClickHouse.apply_limit(

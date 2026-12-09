@@ -35,7 +35,8 @@ defmodule LogflareWeb.QueryErrorHelpersTest do
           "String literals in sandboxed ClickHouse SQL cannot contain backslashes, NUL bytes, or consecutive apostrophes",
           "Table not found in CTE: only unqualified CTE references are allowed",
           "Table functions and other non-CTE relations are not allowed in sandboxed ClickHouse SQL",
-          "JSONExtract requires a literal supported return type"
+          "JSONExtract requires a literal supported return type",
+          "Unsupported query syntax in sandboxed SQL"
         ] do
       @message message
 

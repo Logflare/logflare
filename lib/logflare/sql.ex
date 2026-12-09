@@ -379,7 +379,7 @@ defmodule Logflare.Sql do
 
       statements
       |> do_transform(data)
-      |> Parser.to_string()
+      |> serialize_bigquery(sandboxed_query_ast)
     end
   end
 
@@ -660,6 +660,12 @@ defmodule Logflare.Sql do
   end
 
   defp replace_subquery_reference(node, _subqueries), do: {:recurse, node}
+
+  @spec serialize_bigquery([map()], [map()] | nil) :: {:ok, String.t()} | {:error, String.t()}
+  defp serialize_bigquery(statements, nil), do: Parser.to_string(statements)
+
+  defp serialize_bigquery(statements, _consumer),
+    do: Parser.to_string_verified(statements, "bigquery")
 
   defp sandboxed_ast(query, dialect) when is_non_empty_binary(query),
     do: Parser.parse(dialect, query)

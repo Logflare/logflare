@@ -31,7 +31,8 @@ defmodule LogflareWeb.QueryErrorHelpers do
     "arrayReduce requires a literal approved aggregate name and array arguments",
     "JSONExtract requires a literal supported return type",
     "Table functions and other non-CTE relations are not allowed in sandboxed ClickHouse SQL",
-    "restricted wildcard (*) in a result column"
+    "restricted wildcard (*) in a result column",
+    "Unsupported query syntax in sandboxed SQL"
   ]
 
   @doc """

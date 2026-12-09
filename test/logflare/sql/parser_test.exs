@@ -258,6 +258,27 @@ defmodule Logflare.Sql.ParserTest do
     end
   end
 
+  describe "to_string_verified/2" do
+    for dialect <- ["bigquery", "clickhouse"] do
+      @dialect dialect
+
+      test "refuses an AST that prints as a different #{dialect} query" do
+        {:ok, ast} = Parser.parse(@dialect, "SELECT a AS n FROM t")
+        ast = rename_identifier(ast, "n", "n FROM other --")
+
+        assert {:ok, "SELECT a AS n FROM other -- FROM t"} = Parser.to_string(ast)
+
+        assert {:error, "Unsupported query syntax in sandboxed SQL"} =
+                 Parser.to_string_verified(ast, @dialect)
+      end
+
+      test "keeps an AST that prints as the same #{dialect} query" do
+        {:ok, ast} = Parser.parse(@dialect, "SELECT -(-a) AS n FROM t")
+        assert {:ok, "SELECT -(-a) AS n FROM t"} = Parser.to_string_verified(ast, @dialect)
+      end
+    end
+  end
+
   describe "to_string/1" do
     test "Converts a parsed query AST back to a string" do
       bq_query = "SELECT * FROM `foo`.`bar`.`baz`"
@@ -284,4 +305,15 @@ defmodule Logflare.Sql.ParserTest do
     |> Map.get("name")
     |> Enum.map(&Map.fetch!(&1, "Identifier"))
   end
+
+  defp rename_identifier(%{"value" => from, "quote_style" => nil} = identifier, from, to),
+    do: %{identifier | "value" => to}
+
+  defp rename_identifier(%{} = node, from, to),
+    do: Map.new(node, fn {key, value} -> {key, rename_identifier(value, from, to)} end)
+
+  defp rename_identifier(nodes, from, to) when is_list(nodes),
+    do: Enum.map(nodes, &rename_identifier(&1, from, to))
+
+  defp rename_identifier(value, _from, _to), do: value
 end
