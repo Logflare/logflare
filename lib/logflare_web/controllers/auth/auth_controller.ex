@@ -3,6 +3,8 @@ defmodule LogflareWeb.AuthController do
 
   alias Logflare.Auth
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.ManagedBy
+  alias Logflare.TeamMembers
   alias Logflare.TeamUsers
   alias Logflare.Teams
   alias Logflare.Users
@@ -32,6 +34,8 @@ defmodule LogflareWeb.AuthController do
   end
 
   def check_invite_token_and_signin(conn, auth_params) do
+    TeamMembers.claim_invites(auth_params)
+
     case get_session(conn, :invite_token) do
       nil ->
         signin(conn, auth_params)
@@ -70,7 +74,31 @@ defmodule LogflareWeb.AuthController do
       |> put_session(:invite_token, nil)
       |> signin(auth_params)
     else
+      signin_unmanaged_invitee(conn, auth_params, team)
+    end
+  end
+
+  defp signin_unmanaged_invitee(conn, auth_params, team) do
+    case ManagedBy.check_account_unmanaged(team.user) do
+      :ok ->
+        signin_invitee(conn, auth_params, team)
+
+      {:error, {:managed_account, lock}} ->
+        signin_managed_invitee(conn, auth_params, team, lock)
+    end
+  end
+
+  defp signin_managed_invitee(conn, auth_params, team, %{managed_by: managed_by}) do
+    if TeamMembers.member?(team, auth_params) do
       signin_invitee(conn, auth_params, team)
+    else
+      conn
+      |> put_flash(
+        :error,
+        "This invite link does not work. #{managed_by} manages the members of this team. Ask the account owner to add your email."
+      )
+      |> put_session(:invite_token, nil)
+      |> redirect(to: Routes.auth_path(conn, :login))
     end
   end
 
