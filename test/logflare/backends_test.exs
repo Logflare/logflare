@@ -667,6 +667,284 @@ defmodule Logflare.BackendsTest do
     end
   end
 
+  describe "apply_saved_backend_local/1 with a consolidated backend" do
+    setup do
+      insert(:plan, name: "Free")
+      user = insert(:user)
+      {:ok, backend} = Backends.create_backend(user, clickhouse_backend_attrs())
+      on_exit(fn -> Backends.ConsolidatedSup.stop_pipeline(backend.id) end)
+
+      [backend: backend]
+    end
+
+    for {scenario, config_changes} <- [
+          {"unchanged config", %{}},
+          {"changed runtime config", %{read_pool_size: 7}}
+        ] do
+      test "backend saved with #{scenario}", %{backend: backend} do
+        adaptor_sup = TestUtils.consolidated_sup_pid(backend)
+        pipeline_sup = Backends.via_backend(backend, ClickHousePipeline)
+        pipelines = DynamicPipeline.list_pipelines(pipeline_sup)
+        save_backend_config!(backend, unquote(Macro.escape(config_changes)))
+
+        assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+        assert TestUtils.consolidated_sup_pid(backend) == adaptor_sup
+        assert ^pipelines = DynamicPipeline.list_pipelines(pipeline_sup)
+      end
+    end
+
+    test "backend saved with a changed database", %{backend: backend} do
+      adaptor_sup = TestUtils.consolidated_sup_pid(backend)
+      saved = save_backend_config!(backend, %{database: "other_db"})
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      assert TestUtils.consolidated_sup_pid(backend) == adaptor_sup
+      assert Adaptor.pipelines_current?(saved)
+    end
+
+    test "deleted backend", %{backend: backend} do
+      adaptor_sup = TestUtils.consolidated_sup_pid(backend)
+      Repo.delete!(backend)
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      assert TestUtils.consolidated_sup_pid(backend) == adaptor_sup
+    end
+
+    test "stopped backend with default ingest enabled", %{backend: backend} do
+      Backends.ConsolidatedSup.stop_pipeline(backend)
+      backend |> Backend.changeset(%{default_ingest?: true}) |> Repo.update!()
+      save_backend_config!(backend, %{batch_size: 2_000, batch_timeout: 1_500})
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      assert %{batch_size: 2_000, batch_timeout: 1_500} =
+               TestUtils.clickhouse_batcher_state(backend)
+    end
+
+    test "stopped backend with default ingest disabled", %{backend: backend} do
+      Backends.ConsolidatedSup.stop_pipeline(backend)
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      refute Backends.ConsolidatedSup.pipeline_running?(backend.id)
+    end
+  end
+
+  describe "apply_saved_backend_local/1 with a running read pool" do
+    setup do
+      insert(:plan, name: "Free")
+      user = insert(:user)
+
+      backend =
+        insert(:backend,
+          type: :clickhouse,
+          user: user,
+          config: %{
+            url: "http://localhost:8123",
+            port: 8123,
+            database: "logflare_test",
+            username: "logflare",
+            password: "logflare"
+          }
+        )
+
+      {:ok, _manager_pid} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
+
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
+
+      [backend: backend]
+    end
+
+    for {scenario, config_changes} <- [
+          {"unchanged config", %{}},
+          {"new batch limits", %{batch_size: 1_000, batch_timeout: 1_500}}
+        ] do
+      test "backend saved with #{scenario}", %{backend: backend} do
+        pool_pid = ConnectionManager.get_pool_pid(backend)
+        save_backend_config!(backend, unquote(Macro.escape(config_changes)))
+
+        assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+        assert ^pool_pid = ConnectionManager.get_pool_pid(backend)
+      end
+    end
+  end
+
+  describe "apply_saved_backend_local/1 with a non-consolidated backend" do
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      source = insert(:source, user: user)
+      :ok = Backends.start_source_sup(source)
+      on_exit(fn -> Backends.stop_source_sup(source) end)
+
+      [user: user, source: source]
+    end
+
+    test "backend linked to a running source", %{user: user, source: source} do
+      source_sup = source_sup_pid(source)
+      backend = insert_webhook_backend(user, source)
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      refute source_sup_pid(source) == source_sup
+      assert {_pid, %Backend{config: %{url: "http://test.com"}}} = webhook_child(source)
+    end
+
+    for {scenario, with_failing_primary} <- [
+          {"failing the backend read", quote(do: &in_aborted_transaction/1)},
+          {"pool without available connections", quote(do: &with_unavailable_primary/1)}
+        ] do
+      test "primary database #{scenario}", %{user: user, source: source} do
+        source_sup = source_sup_pid(source)
+        backend = insert_webhook_backend(user, source)
+        apply = fn -> assert :ok = Backends.apply_saved_backend_local(backend.id) end
+
+        log = capture_log(fn -> unquote(with_failing_primary).(apply) end)
+
+        assert log =~ "Applying saved backend failed"
+        assert ^source_sup = source_sup_pid(source)
+      end
+    end
+
+    test "linked source without a running source sup", %{user: user} do
+      idle_source = insert(:source, user: user)
+      backend = insert_webhook_backend(user, idle_source)
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      assert [] = Registry.lookup(SourceRegistry, {idle_source.id, SourceSup})
+    end
+
+    test "linked backend whose config changed", %{user: user, source: source} do
+      backend = insert_webhook_backend(user, source)
+      :ok = Backends.apply_saved_backend_local(backend.id)
+      source_sup = source_sup_pid(source)
+      save_backend_config!(backend, %{url: "http://other.com"})
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      refute source_sup_pid(source) == source_sup
+      assert {_pid, %Backend{config: %{url: "http://other.com"}}} = webhook_child(source)
+    end
+
+    test "linked backend whose config changed while the read replica lags", %{
+      user: user,
+      source: source
+    } do
+      backend = insert_webhook_backend(user, source)
+      :ok = Backends.apply_saved_backend_local(backend.id)
+      source_id = source.id
+      stale_backends = Backends.list_backends(source_id: source_id)
+
+      stub_lagging_replica(:list_backends, fn
+        [[source_id: ^source_id]] -> {:ok, stale_backends}
+        _args -> :error
+      end)
+
+      save_backend_config!(backend, %{url: "http://other.com"})
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      assert {_pid, %Backend{config: %{url: "http://other.com"}}} = webhook_child(source)
+    end
+
+    test "linked sources whose source sups include one that exits when checked", %{
+      user: user,
+      source: source
+    } do
+      exiting_source = insert(:source, user: user)
+      later_source = insert(:source, user: user)
+      :ok = Backends.start_source_sup(later_source)
+      on_exit(fn -> Backends.stop_source_sup(later_source) end)
+
+      {:ok, _agent} =
+        Agent.start(fn -> nil end, name: Backends.via_source(exiting_source, SourceSup))
+
+      backend =
+        insert(:backend,
+          user: user,
+          sources: [source, exiting_source, later_source],
+          type: :webhook,
+          config: %{url: "http://test.com"}
+        )
+
+      capture_log(fn ->
+        assert :ok = Backends.apply_saved_backend_local(backend.id)
+      end)
+
+      for linked_source <- [source, later_source] do
+        assert {_pid, %Backend{config: %{url: "http://test.com"}}} = webhook_child(linked_source)
+      end
+    end
+
+    test "linked backend saved with an unchanged config", %{user: user, source: source} do
+      backend = insert_webhook_backend(user, source)
+      :ok = Backends.apply_saved_backend_local(backend.id)
+      source_sup = source_sup_pid(source)
+      {pid, _backend} = webhook_child(source)
+      save_backend_config!(backend, %{})
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      assert source_sup_pid(source) == source_sup
+      assert {^pid, _backend} = webhook_child(source)
+    end
+
+    test "linked backend switched to a consolidated type", %{user: user, source: source} do
+      backend = insert_webhook_backend(user, source)
+      :ok = Backends.apply_saved_backend_local(backend.id)
+      via = Backends.via_source(source, SourceSup)
+      backend_id = backend.id
+      assert [^backend_id] = backend_child_ids(via)
+
+      backend
+      |> Ecto.Changeset.change(
+        type: :clickhouse,
+        config_encrypted: clickhouse_backend_attrs().config
+      )
+      |> Repo.update!()
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      assert [] = backend_child_ids(via)
+      Backends.ConsolidatedSup.stop_pipeline(backend.id)
+    end
+
+    test "cached backend matching the saved row", %{user: user, source: source} do
+      backend = insert_webhook_backend(user, source)
+      :ok = Backends.apply_saved_backend_local(backend.id)
+      source_backends = Backends.Cache.list_backends(source_id: source.id)
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      assert {:ok, {:cached, ^source_backends}} =
+               Cachex.get(Backends.Cache, {:list_backends, [[source_id: source.id]]})
+    end
+
+    test "cached backend older than the saved row", %{user: user, source: source} do
+      backend = insert_webhook_backend(user, source)
+      :ok = Backends.apply_saved_backend_local(backend.id)
+      _source_backends = Backends.Cache.list_backends(source_id: source.id)
+
+      backend
+      |> Backend.changeset(%{config: %{url: "http://other.com"}})
+      |> Repo.update!()
+
+      assert :ok = Backends.apply_saved_backend_local(backend.id)
+
+      assert {:ok, %Backend{config: %{url: "http://other.com"}}} =
+               Backends.Cache.peek_backend(backend.id)
+
+      assert [%Backend{config: %{url: "http://other.com"}}] =
+               Backends.Cache.list_backends(source_id: source.id)
+    end
+  end
+
   describe "typecast_config_string_map_to_atom_map/1" do
     test "sets consolidated_ingest? virtual field based on adaptor callback" do
       backend = insert(:backend, type: :webhook, config: %{url: "https://example.com"})
@@ -3887,6 +4165,22 @@ defmodule Logflare.BackendsTest do
           Supervisor.which_children(source_sup),
         is_integer(backend_id),
         do: backend_id
+  end
+
+  defp with_unavailable_primary(fun) do
+    stub(Repo, :with_primary, fn _fun ->
+      exit({:noproc, {DBConnection.Holder, :checkout, [Repo, [self()], []]}})
+    end)
+
+    fun.()
+  end
+
+  defp in_aborted_transaction(fun) do
+    Repo.transaction(fn ->
+      {:error, _division_by_zero} = Repo.query("SELECT 1 / 0")
+      fun.()
+      Repo.rollback(:aborted)
+    end)
   end
 
   defp stub_lagging_replica(fun, stale_result) do

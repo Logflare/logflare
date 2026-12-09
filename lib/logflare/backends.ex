@@ -715,12 +715,13 @@ defmodule Logflare.Backends do
 
   @spec saved_cache_entries(Backend.t()) :: [{term(), term()}]
   defp saved_cache_entries(%Backend{id: id, sources: sources}) do
-    source_entries =
-      for %Source{id: source_id} <- sources,
-          filters <- [[source_id: source_id], [rules_source_id: source_id]],
-          do: {{:list_backends, [filters]}, list_backends(filters)}
+    [{{:get_backend, [id]}, get_backend(id)} | Enum.flat_map(sources, &source_cache_entries/1)]
+  end
 
-    [{{:get_backend, [id]}, get_backend(id)} | source_entries]
+  @spec source_cache_entries(Source.t()) :: [{term(), [Backend.t()]}]
+  defp source_cache_entries(%Source{id: source_id}) do
+    for filters <- [[source_id: source_id], [rules_source_id: source_id]],
+        do: {{:list_backends, [filters]}, list_backends(filters)}
   end
 
   @spec validate_query_policy_backend(Backend.t()) :: :ok | {:error, :not_clickhouse_backend}
@@ -972,6 +973,90 @@ defmodule Logflare.Backends do
     apply_pipeline_change(backend, change.pipelines)
     if change.config_changed?, do: Adaptor.on_backend_config_changed(backend)
     :ok
+  end
+
+  @doc """
+  Brings the backend's processes on the local node in line with its row in the primary
+  database, and caches that row here. Safe to repeat: a node already running the saved
+  backend restarts nothing and keeps its cached entries.
+
+  Replacing outdated consolidated pipelines first waits a random delay of up to 5 s,
+  which blocks the caller. A deleted backend is left to `apply_backend_deletion_local/2`.
+  A failed read logs a warning and changes nothing.
+  """
+  @spec apply_saved_backend_local(pos_integer()) :: :ok
+  def apply_saved_backend_local(backend_id) when is_pos_integer(backend_id) do
+    case read_backend_from_primary(backend_id) do
+      {:ok, nil} ->
+        :ok
+
+      {:ok, backend} ->
+        cache_saved_backend(backend)
+        Adaptor.on_backend_config_changed(backend)
+        apply_saved_ingest_local(backend)
+
+      {:error, error} ->
+        Logger.warning("Applying saved backend failed",
+          backend_id: backend_id,
+          error_string: inspect(error)
+        )
+    end
+  end
+
+  @spec cache_saved_backend(Backend.t()) :: :ok
+  defp cache_saved_backend(%Backend{id: id} = backend) do
+    if __MODULE__.Cache.peek_backend(id) != {:ok, backend} do
+      ContextCache.bust_keys([{__MODULE__, id}])
+      __MODULE__.Cache.put({:get_backend, [id]}, backend)
+    end
+
+    :ok
+  end
+
+  @spec apply_saved_ingest_local(Backend.t()) :: :ok
+  defp apply_saved_ingest_local(%Backend{consolidated_ingest?: true} = backend) do
+    for source <- Sources.list_sources(backend_id: backend.id), source_sup_started?(source) do
+      stop_source_backend_child(source, backend.id)
+    end
+
+    cond do
+      not ConsolidatedSup.pipeline_running?(backend) ->
+        if backend.default_ingest?, do: maybe_start_consolidated_pipeline(backend)
+
+      Adaptor.pipelines_current?(backend) ->
+        :ok
+
+      true ->
+        _ = replace_pipelines_after_delay(backend.id)
+    end
+
+    :ok
+  end
+
+  defp apply_saved_ingest_local(%Backend{} = backend) do
+    [backend_id: backend.id]
+    |> Sources.list_sources()
+    |> Enum.reject(&SourceSup.backend_child_current?(&1, backend))
+    |> Enum.each(fn source ->
+      with :ok <- stop_source_sup(source) do
+        cache_source_backends(source)
+        start_source_sup(source)
+      end
+    end)
+  end
+
+  @spec stop_source_backend_child(Source.t(), pos_integer()) :: :ok | {:error, :not_found}
+  defp stop_source_backend_child(source, backend_id) do
+    SourceSup.stop_backend_child(source, backend_id)
+  catch
+    :exit, _reason -> {:error, :not_found}
+  end
+
+  @spec cache_source_backends(Source.t()) :: :ok
+  defp cache_source_backends(source) do
+    source
+    |> source_cache_entries()
+    |> Enum.each(fn {key, value} -> __MODULE__.Cache.put(key, value) end)
   end
 
   @doc """
