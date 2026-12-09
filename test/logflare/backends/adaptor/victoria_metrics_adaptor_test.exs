@@ -274,6 +274,38 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       assert [%{value: 42.5, timestamp: ^timestamp_ms}] = ts.samples
     end
 
+    test "gauge collisions keep the latest timestamp per series and millisecond",
+         %{source: source} do
+      timestamp_ms = 1_700_000_000_000
+
+      events =
+        for {offset_ns, value, method} <- [
+              {1_000_000, 3, "GET"},
+              {900_000, 7, "GET"},
+              {900_000, 2, "GET"},
+              {100_000, 9, "GET"},
+              {100_000, 4, "POST"}
+            ] do
+          metric_event(source,
+            metric_type: "gauge",
+            value: value,
+            timestamp: timestamp_ms * 1_000_000 + offset_ns,
+            attributes: %{"method" => method}
+          )
+        end
+
+      assert [get, post] = events |> decode() |> Enum.sort_by(&label_map(&1)["method"])
+      assert label_map(get)["method"] == "GET"
+      assert label_map(post)["method"] == "POST"
+
+      assert Enum.map(get.samples, &{&1.timestamp, &1.value}) == [
+               {timestamp_ms, 2.0},
+               {timestamp_ms + 1, 3.0}
+             ]
+
+      assert [%{timestamp: ^timestamp_ms, value: 4.0}] = post.samples
+    end
+
     test "sum samples share a series sorted by timestamp", %{source: source} do
       events =
         for {offset, value} <- [{0, 100}, {2, 300}, {1, 200}] do
@@ -319,6 +351,47 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
                "500" => [%{value: 7.0}],
                "+Inf" => [%{value: 10.0}]
              } = buckets(timeseries, "latency_bucket")
+    end
+
+    test "histogram collisions keep all components from the same point", %{source: source} do
+      timestamp_ms = 1_700_000_000_000
+
+      latest =
+        metric_event(source,
+          event_message: "latency",
+          metric_type: "histogram",
+          count: 6,
+          sum: 250.0,
+          bucket_counts: [1, 3, 2],
+          explicit_bounds: [100.0, 300.0],
+          timestamp: timestamp_ms * 1_000_000 + 900_000
+        )
+
+      older =
+        metric_event(source,
+          event_message: "latency",
+          metric_type: "histogram",
+          count: 10,
+          sum: 500.0,
+          bucket_counts: [2, 5, 3],
+          explicit_bounds: [100.0, 500.0],
+          timestamp: timestamp_ms * 1_000_000 + 100_000
+        )
+
+      samples =
+        for ts <- decode([latest, older]), into: %{} do
+          labels = label_map(ts)
+          assert [%{timestamp: ^timestamp_ms, value: value}] = ts.samples
+          {{labels["__name__"], labels["le"]}, value}
+        end
+
+      assert samples == %{
+               {"latency_count", nil} => 6.0,
+               {"latency_sum", nil} => 250.0,
+               {"latency_bucket", "100"} => 1.0,
+               {"latency_bucket", "300"} => 4.0,
+               {"latency_bucket", "+Inf"} => 6.0
+             }
     end
 
     test "formats le bounds as plain decimals", %{source: source} do

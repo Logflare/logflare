@@ -22,6 +22,7 @@ Implementation is based on the [webhook backend](/backends/webhook).
 
 - Only metric events are sent: OpenTelemetry metrics, and JSON events that Logflare classifies as metrics, such as `{"metric": "queue.depth", "gauge": 42}`.
 - Gauges and sums are sent as a single series. Histograms are sent as `_count`, `_sum` (when the data point has a sum) and cumulative `_bucket` series with an `le` label, formatted as a plain decimal such as `0.005` or `1000`. The `+Inf` bucket is the data point's count.
+- Within each request, Logflare keeps one point per logical series and millisecond using the latest stored microsecond timestamp. The last point in the batch wins exact ties. Logical series are identified by the normalized metric name and resulting labels, with histograms grouped separately from gauges and sums. All histogram components come from the selected point. Separate requests can still contain points for the same series and millisecond.
 - Sums and histograms must use cumulative temporality. Remote write has no way to represent delta temporality, so those data points are dropped.
 - NaN and infinite values are sent as such.
 - Log and trace events, exponential histograms, delta data points and malformed data points (for example, bucket counts that do not match the bounds) are dropped and counted in the `logflare.backends.victoria_metrics.drop` metric, tagged by reason. A batch that drops metric data points also logs a warning.
