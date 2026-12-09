@@ -288,7 +288,7 @@ defmodule LogflareWeb.Api.QueryControllerTest do
 
       params = [
         backend_id: backend.id,
-        sql: "SELECT toInt64(getSetting('priority')) AS priority SETTINGS priority = 10"
+        sql: "SELECT 1 AS one SETTINGS priority = 10"
       ]
 
       for route <- [~p"/api/query?#{params}", ~p"/api/query/parse?#{params}"] do
@@ -302,6 +302,12 @@ defmodule LogflareWeb.Api.QueryControllerTest do
       end
 
       params = Keyword.update!(params, :sql, &String.replace(&1, " SETTINGS priority = 10", ""))
+      test_pid = self()
+
+      stub(Ch, :query, fn pool, statement, params, opts ->
+        send(test_pid, {:clickhouse_statement, statement})
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      end)
 
       response =
         conn
@@ -309,7 +315,9 @@ defmodule LogflareWeb.Api.QueryControllerTest do
         |> get(~p"/api/query?#{params}")
         |> json_response(200)
 
-      assert %{"result" => [%{"priority" => 5}]} = response
+      assert %{"result" => [%{"one" => 1}]} = response
+      assert_received {:clickhouse_statement, statement}
+      assert statement =~ ~r/\bpriority = 5\b/
     end
 
     test "?ch_sql= without backend_id uses ClickHouse backend", %{

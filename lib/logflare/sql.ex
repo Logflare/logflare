@@ -813,11 +813,14 @@ defmodule Logflare.Sql do
   defp has_restricted_functions(ast, data) when is_list(ast),
     do: has_restricted_functions(ast, :ok, data)
 
-  defp has_restricted_functions({"Function", %{"name" => names}}, :ok, %{
-         dialect: dialect
-       })
+  defp has_restricted_functions(
+         {"Function", %{"name" => names} = function},
+         :ok,
+         %{dialect: dialect} = data
+       )
        when is_list(names) do
-    check_names_against_dialect(names, dialect)
+    with :ok <- check_names_against_dialect(names, dialect),
+         do: has_restricted_functions(Map.delete(function, "name"), :ok, data)
   end
 
   defp has_restricted_functions(

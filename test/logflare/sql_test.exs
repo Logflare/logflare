@@ -239,6 +239,27 @@ defmodule Logflare.SqlTest do
       end
     end
 
+    test "restricted functions are rejected inside another function's arguments" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            "select lower(session_user()) as u from src",
+            "select concat('x', case when true then session_user() else '' end) as u from src",
+            "select count(a) over (partition by lower(session_user())) as n from src"
+          ] do
+        assert {:error, "Restricted function session_user"} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+
+        assert {:error, "Restricted function session_user"} =
+                 Sql.transform(:bq_sql, String.replace(consumer_query, "src", "my_table"), user)
+      end
+
+      assert {:ok, _sql} =
+               Sql.transform(:bq_sql, {cte_query, "select lower(upper(a)) as b from src"}, user)
+    end
+
     test "sandboxed queries report the parser size limit when the combined query is too large" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")
@@ -1472,6 +1493,26 @@ defmodule Logflare.SqlTest do
                Sql.transform(:pg_sql, "SELECT pg_read_file('/etc/passwd'), id FROM #{name}", user)
 
       assert msg =~ "Restricted function"
+    end
+
+    test "rejects restricted functions nested in another function's arguments", %{
+      source: %{name: name},
+      user: user
+    } do
+      for query <- [
+            "SELECT length(pg_read_file('/etc/passwd')), id FROM #{name}",
+            "SELECT coalesce(NULL, upper(current_setting('server_version'))), id FROM #{name}",
+            "SELECT count(*) FILTER (WHERE pg_read_file('x') IS NULL), id FROM #{name} GROUP BY id"
+          ] do
+        assert {:error, "Restricted function " <> _} = Sql.transform(:pg_sql, query, user)
+      end
+
+      assert {:ok, _sql} =
+               Sql.transform(
+                 :pg_sql,
+                 "SELECT upper(lower(pg_typeof(id)::text)) FROM #{name}",
+                 user
+               )
     end
 
     test "rejects restricted function lo_import", %{source: %{name: name}, user: user} do
