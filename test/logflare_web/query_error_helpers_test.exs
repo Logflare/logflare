@@ -41,6 +41,8 @@ defmodule LogflareWeb.QueryErrorHelpersTest do
           "Raw string literals in sandboxed BigQuery SQL cannot end with an odd number of backslashes",
           "Pipe syntax is not supported in sandboxed BigQuery SQL",
           "Table functions and other non-CTE relations are not allowed in sandboxed BigQuery SQL",
+          "Unsupported FORMAT clause in sandboxed ClickHouse SQL",
+          "Unsupported locking clause in sandboxed ClickHouse SQL",
           "Query is too large to parse (limit 1000 bytes).",
           "Query is too complex to parse (limit 100 significant tokens)."
         ] do
@@ -58,7 +60,9 @@ defmodule LogflareWeb.QueryErrorHelpersTest do
           "can't find source otel_logs_abc123def",
           "Backend not found",
           "Unsupported backend type",
-          "CTE src could not be loaded"
+          "CTE src could not be loaded",
+          "Unsupported format_clause clause in sandboxed ClickHouse SQL in a wrapped error",
+          "CTE src shadows an existing CTE"
         ] do
       @message message
 

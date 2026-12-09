@@ -1051,6 +1051,23 @@ defmodule Logflare.SqlTest do
       end
     end
 
+    test "sandboxed ClickHouse SQL names unsupported clauses and shadowed CTEs in its errors" do
+      user = insert(:user)
+      cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"
+
+      for {consumer_query, message} <- [
+            {"SELECT a FROM src FORMAT JSON",
+             "Unsupported FORMAT clause in sandboxed ClickHouse SQL"},
+            {"SELECT a INTO t FROM src", "Unsupported INTO clause in sandboxed ClickHouse SQL"},
+            {"SELECT a FROM src FOR UPDATE",
+             "Unsupported locking clause in sandboxed ClickHouse SQL"},
+            {"WITH src AS (SELECT 2 AS a) SELECT a FROM src",
+             "CTE src shadows an existing CTE in sandboxed ClickHouse SQL"}
+          ] do
+        assert {:error, ^message} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
     test "sandboxed ClickHouse SQL rejects string values the formatter cannot preserve" do
       user = insert(:user)
       cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"

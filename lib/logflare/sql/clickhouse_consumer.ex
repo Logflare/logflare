@@ -6,6 +6,15 @@ defmodule Logflare.Sql.ClickHouseConsumer do
   alias Logflare.Sql.AstUtils
   alias Logflare.Sql.ClickHouseJsonType
 
+  @unsupported_clauses %{
+    "into" => "INTO",
+    "lateral_views" => "LATERAL VIEW",
+    "pipe_operators" => "pipe operator",
+    "locks" => "locking",
+    "for_clause" => "FOR",
+    "format_clause" => "FORMAT"
+  }
+
   @functions MapSet.new(~w(
     abs accuratecastornull addminutes any argmax argmaxif argmin arrayconcat arraycount
     arraydistinct arrayelement arrayexists arrayfilter arrayjoin arraymap arrayslice
@@ -214,9 +223,8 @@ defmodule Logflare.Sql.ClickHouseConsumer do
     do: {:error, "Only allowlisted functions are supported in sandboxed ClickHouse SQL"}
 
   defp validate_node({key, value}, _scope)
-       when key in ~w(into lateral_views pipe_operators locks for_clause format_clause) and
-              value not in [nil, []],
-       do: {:error, "Unsupported #{key} clause in sandboxed ClickHouse SQL"}
+       when is_map_key(@unsupported_clauses, key) and value not in [nil, []],
+       do: {:error, "Unsupported #{@unsupported_clauses[key]} clause in sandboxed ClickHouse SQL"}
 
   defp validate_node({_key, child}, scope), do: validate_node(child, scope)
 
