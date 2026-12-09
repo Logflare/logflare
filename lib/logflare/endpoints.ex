@@ -1207,6 +1207,12 @@ defmodule Logflare.Endpoints do
       QueryContext.cached_backend_type(id, query.backend_type_snapshot) ||
         QueryContext.get_backend_type(id)
 
+  @spec validate_backend_language(language(), Backend.t()) :: :ok | {:error, String.t()}
+  defp validate_backend_language(language, %Backend{type: :bigquery}) when language != :bq_sql,
+    do: {:error, "Only BigQuery SQL can run on a BigQuery backend"}
+
+  defp validate_backend_language(_language, %Backend{}), do: :ok
+
   @spec validate_override_backend(EndpointQuery.t(), Backend.t(), boolean()) ::
           :ok | {:error, :sandboxing_disabled}
   defp validate_override_backend(
@@ -1494,6 +1500,7 @@ defmodule Logflare.Endpoints do
 
     with {:ok, %{backend: backend} = route} <- query_route(endpoint_query, opts),
          :ok <- allow_cache_execution(cache_execution_route, route, endpoint_query, opts),
+         :ok <- validate_backend_language(sql_language, backend),
          :ok <- validate_override_backend(endpoint_query, backend, query_override?(input_params)),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
          {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params) do

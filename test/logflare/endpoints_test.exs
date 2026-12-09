@@ -1219,6 +1219,41 @@ defmodule Logflare.EndpointsTest do
       assert backend_id == backend.id
     end
 
+    test "a BigQuery backend refuses queries validated as another language" do
+      pid = self()
+
+      stub(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        send(pid, :bigquery_called)
+        {:ok, TestUtils.gen_bq_response([%{"testing" => "123"}])}
+      end)
+
+      user = insert(:user)
+      bigquery_backend = insert(:backend, user: user, type: :bigquery)
+      query_string = "select 1 as testing"
+      message = "Only BigQuery SQL can run on a BigQuery backend"
+
+      for language <- [:ch_sql, :pg_sql] do
+        assert {:error, ^message} = Endpoints.run_query_string(user, {language, query_string})
+
+        assert {:error, ^message} =
+                 Endpoints.run_query_string(user, {language, query_string},
+                   backend_id: bigquery_backend.id
+                 )
+
+        endpoint = insert(:endpoint, user: user, language: language, query: query_string)
+        assert {:error, ^message} = Endpoints.run_query(endpoint)
+      end
+
+      refute_received :bigquery_called
+
+      assert {:ok, %{rows: [%{"testing" => "123"}]}} =
+               Endpoints.run_query_string(user, {:bq_sql, query_string},
+                 backend_id: bigquery_backend.id
+               )
+
+      assert_received :bigquery_called
+    end
+
     for unavailable <- [nil, {:error, :database_unavailable}] do
       @tag telemetry_backend: unavailable
       test "successful queries survive a telemetry backend lookup returning #{inspect(unavailable)}",

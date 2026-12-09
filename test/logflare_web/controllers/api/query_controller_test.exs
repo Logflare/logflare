@@ -156,6 +156,24 @@ defmodule LogflareWeb.Api.QueryControllerTest do
       refute inspect(response) =~ "some error"
     end
 
+    test "?ch_sql= and ?pg_sql= on an account whose queries run on BigQuery return 400", %{
+      conn: conn,
+      user: user
+    } do
+      reject(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, 3)
+
+      for param <- [:ch_sql, :pg_sql] do
+        response =
+          conn
+          |> recycle()
+          |> add_access_token(user, ~w(private))
+          |> get(~p"/api/query?#{[{param, "select 1 as value"}]}")
+          |> json_response(400)
+
+        assert %{"error" => "Only BigQuery SQL can run on a BigQuery backend"} = response
+      end
+    end
+
     test "deprecated param bq_sql has precedence over others", %{
       conn: conn,
       user: user
