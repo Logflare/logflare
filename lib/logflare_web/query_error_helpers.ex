@@ -32,7 +32,9 @@ defmodule LogflareWeb.QueryErrorHelpers do
     "JSONExtract requires a literal supported return type",
     "Table functions and other non-CTE relations are not allowed in sandboxed ClickHouse SQL",
     "restricted wildcard (*) in a result column",
-    "Unsupported query syntax in sandboxed SQL"
+    "Unsupported query syntax in sandboxed SQL",
+    "Quoted identifiers in sandboxed BigQuery SQL",
+    "Raw string literals in sandboxed BigQuery SQL"
   ]
 
   @doc """

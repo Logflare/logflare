@@ -148,6 +148,43 @@ defmodule Logflare.SqlTest do
       end
     end
 
+    test "sandboxed queries reject raw strings and backtick identifiers that end early for BigQuery" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            ~S|select r'x\' as a, ' b from other -- ' as b from src|,
+            ~S|select r"x\" as a, " b from other -- " as b from src|,
+            ~S|select r'''x\\\''' as a from src|
+          ] do
+        assert {:error, "Raw string literals in sandboxed BigQuery SQL" <> _} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+
+      for consumer_query <- [
+            ~S|select a from src as `x\` join src as ` b from other -- ` on true|,
+            ~S|select a as `x\\y` from src|
+          ] do
+        assert {:error, "Quoted identifiers in sandboxed BigQuery SQL" <> _} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed queries keep raw strings and backtick identifiers BigQuery reads the same way" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            ~S|select a from src where regexp_contains(a, r'\d+\.\w')|,
+            ~S|select r'x\\' as a, r"y" as b, r'''z\'q''' as c from src|,
+            "select `a` as `b c` from `src`"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
     test "sandboxed queries report the parser size limit when the combined query is too large" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")

@@ -19,6 +19,7 @@ defmodule Logflare.Sql do
   alias Logflare.Sources.Catalog
   alias Logflare.Sources.Catalog.Cache, as: SourceCatalog
   alias Logflare.Sql.AstUtils
+  alias Logflare.Sql.BigQuerySandbox
   alias Logflare.Sql.ClickHouseConsumer
   alias Logflare.Sql.DialectTransformer
   alias Logflare.Sql.DialectTranslation
@@ -664,8 +665,10 @@ defmodule Logflare.Sql do
   @spec serialize_bigquery([map()], [map()] | nil) :: {:ok, String.t()} | {:error, String.t()}
   defp serialize_bigquery(statements, nil), do: Parser.to_string(statements)
 
-  defp serialize_bigquery(statements, _consumer),
-    do: Parser.to_string_verified(statements, "bigquery")
+  defp serialize_bigquery(statements, _consumer) do
+    with :ok <- BigQuerySandbox.validate(statements),
+         do: Parser.to_string_verified(statements, "bigquery")
+  end
 
   defp sandboxed_ast(query, dialect) when is_non_empty_binary(query),
     do: Parser.parse(dialect, query)
