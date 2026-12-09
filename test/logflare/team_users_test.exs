@@ -282,7 +282,10 @@ defmodule Logflare.TeamUsersTest do
       valid_attrs = Map.put(@valid_attrs, :team, team)
       team_user = insert(:team_user, valid_attrs)
 
-      attrs_new_uid = Map.put(valid_attrs, :provider_uid, "new_uid_#{System.unique_integer()}")
+      attrs_new_uid =
+        valid_attrs
+        |> Map.put(:provider_uid, "new_uid_#{System.unique_integer()}")
+        |> Map.put(:email_verified, true)
 
       assert {:ok, updated} = TeamUsers.insert_or_update_team_user(team, attrs_new_uid)
       assert updated.id == team_user.id
@@ -298,7 +301,12 @@ defmodule Logflare.TeamUsersTest do
       team_user =
         insert(:team_user, team: team, email: "Ann@x.com", provider: "github", provider_uid: "gh")
 
-      attrs = %{email: "ann@x.com", provider: "google", provider_uid: "google-uid"}
+      attrs = %{
+        email: "ann@x.com",
+        provider: "google",
+        provider_uid: "google-uid",
+        email_verified: true
+      }
 
       assert {:ok, %TeamUser{id: id}} = TeamUsers.insert_or_update_team_user(team, attrs)
       assert id == team_user.id
@@ -314,6 +322,24 @@ defmodule Logflare.TeamUsersTest do
 
       assert {:error, %Ecto.Changeset{}} = TeamUsers.insert_or_update_team_user(team, attrs)
       assert %TeamUser{email: "a@x.com", provider: "google"} = Repo.reload!(team_user)
+      assert Repo.aggregate(TeamUser, :count) == 1
+    end
+
+    test "an unverified email of an existing member returns an error and changes nothing", %{
+      team: team
+    } do
+      team_user =
+        insert(:team_user, team: team, email: "ann@x.com", provider: "google", provider_uid: "g")
+
+      Repo.update_all(Logflare.Billing.Plan, set: [limit_team_users_limit: 5])
+
+      for email <- ["ann@x.com", "Ann@x.com"] do
+        attrs = %{email: email, provider: "github", provider_uid: "gh", email_verified: false}
+
+        assert {:error, :unverified_email} = TeamUsers.insert_or_update_team_user(team, attrs)
+      end
+
+      assert %TeamUser{provider: "google", provider_uid: "g"} = Repo.reload!(team_user)
       assert Repo.aggregate(TeamUser, :count) == 1
     end
 

@@ -62,8 +62,10 @@ defmodule Logflare.TeamUsers do
 
   @doc """
   Signs a person in to a team. It updates the team user that matches the provider and the
-  provider uid, or else the email (case-insensitive). Otherwise it creates a team user when
-  the team has a free slot.
+  provider uid, or else the email (case-insensitive) when the provider verified it
+  (`email_verified: true`). An unverified email of an existing team user returns
+  `{:error, :unverified_email}`. Otherwise it creates a team user when the team has a free
+  slot.
 
   Active members and unexpired pending invites (`Logflare.TeamMembers.TeamInvite`) count
   toward the plan limit. The invite of the same email does not count, because it holds the
@@ -71,7 +73,7 @@ defmodule Logflare.TeamUsers do
   cannot race with another member change.
   """
   @spec insert_or_update_team_user(Team.t(), map()) ::
-          {:ok, TeamUser.t()} | {:error, :limit_reached | Changeset.t()}
+          {:ok, TeamUser.t()} | {:error, :limit_reached | :unverified_email | Changeset.t()}
   def insert_or_update_team_user(%Team{} = team, auth_params) do
     Repo.transact(fn ->
       :ok = Teams.lock_team(team)
@@ -114,7 +116,7 @@ defmodule Logflare.TeamUsers do
   defp exclude_email(query, email),
     do: where(query, [m], m.email != ^TeamInvite.normalize_email(email))
 
-  @spec find_team_user(Team.t(), map()) :: TeamUser.t() | nil
+  @spec find_team_user(Team.t(), map()) :: TeamUser.t() | :unverified_email | nil
   defp find_team_user(team, auth_params) do
     find_by_provider_uid(team, auth_params) || find_by_email(team, auth_params)
   end
@@ -130,8 +132,8 @@ defmodule Logflare.TeamUsers do
 
   defp find_by_provider_uid(_team, _auth_params), do: nil
 
-  @spec find_by_email(Team.t(), map()) :: TeamUser.t() | nil
-  defp find_by_email(%Team{id: team_id}, %{email: email}) when is_binary(email) do
+  @spec find_by_email(Team.t(), map()) :: TeamUser.t() | :unverified_email | nil
+  defp find_by_email(%Team{id: team_id}, %{email: email} = auth_params) when is_binary(email) do
     from(tu in TeamUser,
       where:
         tu.team_id == ^team_id and
@@ -140,12 +142,20 @@ defmodule Logflare.TeamUsers do
       limit: 1
     )
     |> Repo.one()
+    |> verified_match(auth_params)
   end
 
   defp find_by_email(_team, _auth_params), do: nil
 
-  @spec upsert_team_user(TeamUser.t() | nil, Team.t(), map()) ::
-          {:ok, TeamUser.t()} | {:error, :limit_reached | Changeset.t()}
+  @spec verified_match(TeamUser.t() | nil, map()) :: TeamUser.t() | :unverified_email | nil
+  defp verified_match(%TeamUser{} = team_user, %{email_verified: true}), do: team_user
+  defp verified_match(%TeamUser{}, _auth_params), do: :unverified_email
+  defp verified_match(nil, _auth_params), do: nil
+
+  @spec upsert_team_user(TeamUser.t() | :unverified_email | nil, Team.t(), map()) ::
+          {:ok, TeamUser.t()} | {:error, :limit_reached | :unverified_email | Changeset.t()}
+  defp upsert_team_user(:unverified_email, _team, _auth_params), do: {:error, :unverified_email}
+
   defp upsert_team_user(%TeamUser{} = team_user, _team, auth_params),
     do: update_team_user(team_user, auth_params)
 
@@ -161,9 +171,9 @@ defmodule Logflare.TeamUsers do
   end
 
   @spec delete_claimed_invites(
-          {:ok, TeamUser.t()} | {:error, :limit_reached | Changeset.t()},
+          {:ok, TeamUser.t()} | {:error, :limit_reached | :unverified_email | Changeset.t()},
           Team.t()
-        ) :: {:ok, TeamUser.t()} | {:error, :limit_reached | Changeset.t()}
+        ) :: {:ok, TeamUser.t()} | {:error, :limit_reached | :unverified_email | Changeset.t()}
   defp delete_claimed_invites({:ok, %TeamUser{email: email}} = result, %Team{id: team_id}) do
     from(i in TeamInvite,
       where: i.team_id == ^team_id and i.email == ^TeamInvite.normalize_email(email)

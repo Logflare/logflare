@@ -72,7 +72,8 @@ defmodule LogflareWeb.Auth.OauthController do
       image: auth.info.image,
       name: auth.info.name,
       provider_uid: generate_provider_uid(auth, auth.provider),
-      valid_google_account: true
+      valid_google_account: true,
+      email_verified: email_verified?(auth)
     }
 
     AuthController.check_invite_token_and_signin(conn, auth_params)
@@ -86,7 +87,8 @@ defmodule LogflareWeb.Auth.OauthController do
       provider: Atom.to_string(auth.provider),
       image: auth.info.image,
       name: auth.info.name,
-      provider_uid: generate_provider_uid(auth, auth.provider)
+      provider_uid: generate_provider_uid(auth, auth.provider),
+      email_verified: email_verified?(auth)
     }
 
     AuthController.check_invite_token_and_signin(conn, auth_params)
@@ -144,6 +146,24 @@ defmodule LogflareWeb.Auth.OauthController do
     |> put_flash(:error, "Authentication error! Please contact support if this continues.")
     |> redirect(to: ~p"/dashboard")
   end
+
+  @spec email_verified?(Ueberauth.Auth.t()) :: boolean()
+  defp email_verified?(%Ueberauth.Auth{
+         provider: :google,
+         extra: %{raw_info: %{user: %{"email_verified" => true}}}
+       }),
+       do: true
+
+  defp email_verified?(%Ueberauth.Auth{
+         provider: :github,
+         info: %{email: email},
+         extra: %{raw_info: %{user: %{"emails" => emails}}}
+       })
+       when is_binary(email) and is_list(emails) do
+    Enum.any?(emails, &match?(%{"email" => ^email, "verified" => true}, &1))
+  end
+
+  defp email_verified?(_auth), do: false
 
   defp generate_provider_uid(auth, :slack) do
     auth.credentials.other.user_id
