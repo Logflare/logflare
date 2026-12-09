@@ -2607,6 +2607,52 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       assert {:ok, %QueryResult{rows: [%{"param_result" => "hello"}]}} = result
     end
 
+    test "binds `@param` outside quotes and leaves quoted text containing it unchanged", %{
+      backend: backend
+    } do
+      query = """
+      SELECT @email AS bound, 'team@email.org' AS plain, 'it''s @email' AS doubled,
+        'a\\'@email' AS escaped, 1 AS "col@email", 2 AS `tick@email` -- @email
+      """
+
+      assert {:ok, %QueryResult{rows: [row]}} =
+               ClickHouseAdaptor.execute_query(
+                 backend,
+                 {query, ["email"], %{"email" => "ops@example.org"}},
+                 []
+               )
+
+      assert row == %{
+               "bound" => "ops@example.org",
+               "plain" => "team@email.org",
+               "doubled" => "it's @email",
+               "escaped" => "a'@email",
+               "col@email" => 1,
+               "tick@email" => 2
+             }
+    end
+
+    test "binds every occurrence of a declared `@param`", %{
+      backend: backend
+    } do
+      parent = self()
+
+      expect(Ch, :query, fn pool, statement, params, opts ->
+        send(parent, {:ch_statement, statement})
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      end)
+
+      assert {:ok, %QueryResult{rows: [%{"a" => "x", "b" => "x"}]}} =
+               ClickHouseAdaptor.execute_query(
+                 backend,
+                 {"SELECT @v AS a, @v AS b", ["v"], %{"v" => "x"}},
+                 []
+               )
+
+      assert_received {:ch_statement, statement}
+      assert statement =~ "{v:String} AS a, {v:String} AS b"
+    end
+
     test "sends the configured routing param as the replica tag header" do
       backend = start_replica_routing_backend("project")
       parent = self()

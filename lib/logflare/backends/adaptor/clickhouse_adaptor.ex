@@ -94,6 +94,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @replica_tag_max_bytes 256
   @replica_tag_value_pattern ~r/\A[\x21-\x7E]+\z/
   @param_name_pattern ~r/\A\w+\z/
+  @query_param_pattern ~r/'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|`(?:[^`\\]|\\.|``)*`|--[^\n]*|\/\*.*?\*\/|@(\w+)/s
 
   @spec async_insert_flush_bounds() :: %{
           async_insert_busy_timeout_max_ms: %{min: pos_integer(), max: pos_integer()},
@@ -1825,12 +1826,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
        when is_non_empty_binary(sql_statement) and is_list(allowed_params) do
     allowed_set = MapSet.new(allowed_params)
 
-    Regex.replace(~r/@(\w+)/, sql_statement, fn match, param ->
-      if MapSet.member?(allowed_set, param) do
-        "{#{param}:String}"
-      else
-        match
-      end
+    Regex.replace(@query_param_pattern, sql_statement, fn match, param ->
+      if MapSet.member?(allowed_set, param), do: "{#{param}:String}", else: match
     end)
   end
 
