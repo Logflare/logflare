@@ -3,6 +3,7 @@ defmodule Logflare.Alerting.IssuesTest do
 
   alias Logflare.Alerting.Fingerprint
   alias Logflare.Alerting.Issues
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Sources
@@ -119,6 +120,40 @@ defmodule Logflare.Alerting.IssuesTest do
     assert [first, second] = bodies(user, backend, :alert_issues)
     assert second["title"] == "B"
     assert second["first_seen"] == first["first_seen"]
+  end
+
+  test "transition/4 inserts both issue sources into the ClickHouse logs table", %{
+    user: user,
+    alert: alert
+  } do
+    backend = insert(:backend, user: user, type: :clickhouse)
+    table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
+    issues = Sources.get_by(user_id: user.id, system_source_type: :alert_issues)
+    updates = Sources.get_by(user_id: user.id, system_source_type: :alert_issue_updates)
+
+    expect(ClickHouseAdaptor, :execute_ch_query, fn ^backend, sql, params, [] ->
+      assert sql =~ "INSERT INTO #{table} "
+      assert sql =~ "FROM (SELECT 1) c"
+      assert sql =~ "'system.alert_issues'"
+      assert sql =~ "'system.alert_issue_updates'"
+      assert sql =~ "FROM changed WHERE opened"
+
+      assert %{
+               "issues" => issues_uuid,
+               "updates" => updates_uuid,
+               "rule_key" => "db.conns",
+               "severity" => "critical",
+               "category" => "database",
+               "run_id" => _,
+               "now" => _
+             } = params
+
+      assert issues_uuid == Atom.to_string(issues.token)
+      assert updates_uuid == Atom.to_string(updates.token)
+      {:ok, {[], 0}}
+    end)
+
+    assert {:ok, %{}} = Issues.transition(backend, alert, "SELECT 1")
   end
 
   test "issue_store/1 returns nil without a ClickHouse or Postgres store", %{user: user} do
