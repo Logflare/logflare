@@ -111,7 +111,10 @@ defmodule Logflare.Rules.CacheTest do
       matching_ids =
         RulesTree.matching_rule_ids(event, @subject.rules_tree_by_source_id(source.id))
 
+      # The tree skips the disabled drain and matches the enabled drains and source-to-source rule.
       assert MapSet.new(matching_ids) == MapSet.new([source_rule.id | rule_ids])
+
+      # The saved disabled rule is still visible in rule listings by source and by backend.
       assert Enum.any?(@subject.list_rules(source), &(&1.id == disabled_rule.id))
       assert [%{id: id}] = @subject.list_rules(disabled)
       assert id == disabled_rule.id

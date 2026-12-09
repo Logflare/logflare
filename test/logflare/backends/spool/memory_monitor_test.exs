@@ -262,6 +262,7 @@ defmodule Logflare.Backends.Spool.MemoryMonitorTest do
       Backends.clear_list_backends_cache(source.id)
       force_refresh(pid)
 
+      # New events skip the disabled backend, so the spool can resume while its queue is still full.
       assert MemoryMonitor.consumer_throttled?() == false
       assert IngestEventQueue.get_table_size(backend_table_key) > Backends.max_buffer_queue_len()
 

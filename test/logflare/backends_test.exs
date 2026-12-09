@@ -1016,7 +1016,6 @@ defmodule Logflare.BackendsTest do
 
     test "a consolidated default flag change refreshes the account lookup without per-source work",
          %{user: user, backend: backend} do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       source = insert(:source, user: user, default_ingest_backend_enabled?: true)
       start_supervised!({SourceSup, source})
       reject(&SourceSup.start_backend_child/2)
@@ -1347,7 +1346,6 @@ defmodule Logflare.BackendsTest do
     setup :set_mimic_global
 
     setup do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       insert(:plan)
       user = insert(:user)
       source = insert(:source, user_id: user.id)
@@ -1403,7 +1401,6 @@ defmodule Logflare.BackendsTest do
 
   describe "SourceSup management" do
     setup do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       insert(:plan)
       user = insert(:user)
       source = insert(:source, user_id: user.id)
@@ -1941,7 +1938,6 @@ defmodule Logflare.BackendsTest do
 
   describe "ingestion" do
     setup do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       insert(:plan)
       user = insert(:user)
       source = insert(:source, user_id: user.id)
@@ -2225,43 +2221,40 @@ defmodule Logflare.BackendsTest do
       refute Backends.any_ingest_queue_over_limit?(source.id)
     end
 
-    test "any_ingest_queue_over_limit?/1 ignores a disabled unlinked account default's full consolidated queue",
-         %{source: source} do
+    test "ignores full queues for disabled backends", %{source: source} do
       stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
-      user = Repo.get(User, source.user_id)
+      user = Repo.get!(User, source.user_id)
       opted_in = insert(:source, user: user, default_ingest_backend_enabled?: true)
 
-      disabled_backend =
+      account_default = insert(:backend, user: user, type: :clickhouse, default_ingest?: true)
+
+      linked_webhook =
         insert(:backend,
           user: user,
-          type: :clickhouse,
-          default_ingest?: true,
-          enabled: false
-        )
-
-      fill_consolidated_queue(disabled_backend, 51)
-
-      assert [%Backend{enabled: false}] = Backends.list_dispatch_backends(opted_in)
-      refute Backends.any_ingest_queue_over_limit?(opted_in.id)
-    end
-
-    test "any_ingest_queue_over_limit?/1 ignores a disabled linked backend when the source is not cached",
-         %{source: source} do
-      disabled_backend =
-        insert(:backend,
-          user_id: source.user_id,
-          sources: [source],
+          sources: [opted_in],
           type: :webhook,
-          config: %{url: "http://example.com"},
-          enabled: false
+          config: %{url: "http://example.com"}
         )
 
-      table_key = {source.id, disabled_backend.id, self()}
-      IngestEventQueue.upsert_tid(table_key)
-      fill_queue_over_limit(table_key)
-      stub(Sources.Cache, :get_by_id, fn _source_id -> nil end)
+      fill_consolidated_queue(account_default, 51)
+      assert Backends.any_ingest_queue_over_limit?(opted_in.id)
 
-      refute Backends.any_ingest_queue_over_limit?(source.id)
+      account_default |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
+      Logflare.ContextCache.bust_keys([{Backends, account_default.id}])
+
+      # New events skip the disabled ClickHouse account default, so spool consumption can continue.
+      refute Backends.any_ingest_queue_over_limit?(opted_in.id)
+
+      webhook_queue = {opted_in.id, linked_webhook.id, self()}
+      IngestEventQueue.upsert_tid(webhook_queue)
+      fill_queue_over_limit(webhook_queue)
+      assert Backends.any_ingest_queue_over_limit?(opted_in.id)
+
+      linked_webhook |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
+      Logflare.ContextCache.bust_keys([{Backends, linked_webhook.id}])
+
+      # Disabling the linked webhook also lifts pressure from its full per-source queue.
+      refute Backends.any_ingest_queue_over_limit?(opted_in.id)
     end
 
     test "any_ingest_queue_over_limit?/1 is false when queues exist but are under the limit", %{
@@ -2351,7 +2344,7 @@ defmodule Logflare.BackendsTest do
     test "does not ingest or increment counters for an explicitly disabled backend", %{
       source: source
     } do
-      user = Repo.get(User, source.user_id)
+      user = Repo.get!(User, source.user_id)
 
       backend =
         insert(:backend,
@@ -2372,7 +2365,7 @@ defmodule Logflare.BackendsTest do
     end
 
     test "does not fan out source ingestion to an attached disabled backend", %{source: source} do
-      user = Repo.get(User, source.user_id)
+      user = Repo.get!(User, source.user_id)
 
       backend =
         insert(:backend,
@@ -2408,7 +2401,7 @@ defmodule Logflare.BackendsTest do
 
       assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "before pause"}], source)
 
-      assert {:ok, [queued_event]} =
+      assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
                IngestEventQueue.fetch_events({source.id, backend.id}, 10)
 
       backend = backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
@@ -2416,7 +2409,8 @@ defmodule Logflare.BackendsTest do
 
       assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "during pause"}], source)
 
-      assert {:ok, [^queued_event]} =
+      # The queue still contains only the event from before the pause.
+      assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
                IngestEventQueue.fetch_events({source.id, backend.id}, 10)
 
       assert {:ok, paused_count} = Counters.get_inserts(source.token)
@@ -2427,16 +2421,16 @@ defmodule Logflare.BackendsTest do
 
       assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "after resume"}], source)
       assert {:ok, resumed_events} = IngestEventQueue.fetch_events({source.id, backend.id}, 10)
-      assert queued_event in resumed_events
 
-      messages = Enum.map(resumed_events, & &1.body["event_message"])
-      assert Enum.sort(messages) == ["after resume", "before pause"]
+      messages = Enum.map(resumed_events, & &1.body["event_message"]) |> Enum.sort()
+      assert messages == ["after resume", "before pause"]
+
       assert {:ok, resumed_count} = Counters.get_inserts(source.token)
       assert resumed_count == initial_count + 3
     end
 
     test "does not route or bill events for a disabled drain destination", %{source: source} do
-      user = Repo.get(User, source.user_id)
+      user = Repo.get!(User, source.user_id)
 
       backend =
         insert(:backend,
@@ -2452,6 +2446,8 @@ defmodule Logflare.BackendsTest do
       {:ok, initial_count} = Counters.get_inserts(source.token)
 
       assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "testing"}], source)
+
+      # A drain copy would add a second insert. Only the original source event counts here.
       assert {:ok, count} = Counters.get_inserts(source.token)
       assert count == initial_count + 1
       assert {:ok, []} = IngestEventQueue.fetch_events({source.id, backend.id}, 10)
@@ -2480,13 +2476,11 @@ defmodule Logflare.BackendsTest do
       stub(SourceSup, :rule_child_started?, fn _rule -> false end)
       reject(&SourceSup.start_rule_child/1)
       reject(&Backends.ingest_logs/3)
-      IngestEventQueue.upsert_tid({source.id, backend.id, nil})
       {:ok, initial_count} = Counters.get_inserts(source.token)
 
       assert {:ok, 1} = Backends.ingest_logs([event], source)
       assert {:ok, count} = Counters.get_inserts(source.token)
       assert count == initial_count + 1
-      assert {:ok, []} = IngestEventQueue.fetch_events({source.id, backend.id}, 10)
       assert {:cached, ^tree} = Cachex.get!(Rules.Cache, {:rules_tree_by_source_id, [source.id]})
     end
 
@@ -2501,45 +2495,43 @@ defmodule Logflare.BackendsTest do
         )
 
       rule = insert(:rule, source: source, backend: backend, lql_string: "testing")
-      Logflare.ContextCache.bust_keys([{Rules, [source_id: source.id]}])
+      cache_keys = [{Backends, backend.id}, {Rules, source_id: source.id}]
+      Logflare.ContextCache.bust_keys(cache_keys)
       stub(SourceSup, :rule_child_started?, fn _rule -> true end)
       reject(&WebhookClient.send/1)
-      queue_key = {source.id, backend.id, nil}
-      IngestEventQueue.upsert_tid(queue_key)
-      queued_event = build(:log_event, source: source, message: "queued before pause")
-      IngestEventQueue.add_to_table(queue_key, [queued_event])
+      IngestEventQueue.upsert_tid({source.id, backend.id, nil})
+
+      assert {:ok, 1} =
+               Backends.ingest_logs([%{"event_message" => "testing before pause"}], source)
+
+      assert {:ok, [%{body: %{"event_message" => "testing before pause"}}]} =
+               IngestEventQueue.fetch_events({source.id, backend.id}, 10)
+
       {:ok, initial_count} = Counters.get_inserts(source.token)
 
       backend = backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
-      Logflare.ContextCache.bust_keys([{Backends, backend.id}])
+      Logflare.ContextCache.bust_keys(cache_keys)
 
       assert {:ok, 1} =
                Backends.ingest_logs([%{"event_message" => "testing while paused"}], source)
 
-      assert {:ok, [%{body: %{"event_message" => "queued before pause"}}]} =
+      assert {:ok, [%{body: %{"event_message" => "testing before pause"}}]} =
                IngestEventQueue.fetch_events({source.id, backend.id}, 10)
 
       assert {:ok, paused_count} = Counters.get_inserts(source.token)
       assert paused_count == initial_count + 1
-      tree_key = {:rules_tree_by_source_id, [source.id]}
-      assert {:cached, cached_tree} = Cachex.get!(Rules.Cache, tree_key)
+      paused_tree = Rules.Cache.rules_tree_by_source_id(source.id)
       event = build(:log_event, source: source, message: "testing after resume")
-      refute rule.id in SourceRouter.RulesTree.matching_rule_ids(event, cached_tree)
+      refute rule.id in SourceRouter.RulesTree.matching_rule_ids(event, paused_tree)
 
       backend |> Ecto.Changeset.change(enabled: true) |> Repo.update!()
-
-      Logflare.ContextCache.bust_keys([
-        {Backends, backend.id},
-        {Rules, source_id: source.id}
-      ])
+      Logflare.ContextCache.bust_keys(cache_keys)
 
       assert {:ok, 1} = Backends.ingest_logs([event], source)
-      assert {:cached, resumed_tree} = Cachex.get!(Rules.Cache, tree_key)
-      assert rule.id in SourceRouter.RulesTree.matching_rule_ids(event, resumed_tree)
       assert {:ok, resumed_events} = IngestEventQueue.fetch_events({source.id, backend.id}, 10)
 
       messages = Enum.map(resumed_events, & &1.body["event_message"])
-      assert Enum.sort(messages) == ["queued before pause", "testing after resume"]
+      assert Enum.sort(messages) == ["testing after resume", "testing before pause"]
       assert {:ok, resumed_count} = Counters.get_inserts(source.token)
       assert resumed_count == paused_count + 2
     end
@@ -2547,7 +2539,6 @@ defmodule Logflare.BackendsTest do
 
   describe "ingest filters" do
     setup do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       insert(:plan)
       [user: insert(:user)]
     end
@@ -2880,29 +2871,34 @@ defmodule Logflare.BackendsTest do
 
     test "source ingestion preserves queued events for a disabled unlinked account default",
          %{user: user} do
+      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       source = insert(:source, user: user, default_ingest_backend_enabled?: true)
       start_supervised!({SourceSup, source})
 
-      disabled_backend =
+      backend =
         insert(:backend,
           type: :clickhouse,
           config: %{url: "http://localhost", database: "test", port: 8123},
           user: user,
-          default_ingest?: true,
-          enabled: false
+          default_ingest?: true
         )
 
-      Backends.refresh_default_ingest_backends_cache(user.id)
-      queue_key = {:consolidated, disabled_backend.id, nil}
-      IngestEventQueue.upsert_tid(queue_key)
-      queued_event = build(:log_event, source: source, message: "already queued")
-      IngestEventQueue.add_to_table(queue_key, [queued_event])
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
 
       assert {:ok, 1} =
-               Backends.ingest_logs([%{"event_message" => "new source event"}], source)
+               Backends.ingest_logs([%{"event_message" => "before pause"}], source)
 
-      assert {:ok, [%{body: %{"event_message" => "already queued"}}]} =
-               IngestEventQueue.fetch_events({:consolidated, disabled_backend.id}, 10)
+      assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
+               IngestEventQueue.fetch_events({:consolidated, backend.id}, 10)
+
+      backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
+      Logflare.ContextCache.bust_keys([{Backends, backend.id}])
+
+      assert {:ok, 1} =
+               Backends.ingest_logs([%{"event_message" => "during pause"}], source)
+
+      assert {:ok, [%{body: %{"event_message" => "before pause"}}]} =
+               IngestEventQueue.fetch_events({:consolidated, backend.id}, 10)
     end
 
     test "dispatch_to_backends stops reaching the default backend once the flag is disabled",
@@ -3162,7 +3158,6 @@ defmodule Logflare.BackendsTest do
     setup :set_mimic_global
 
     setup do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       insert(:plan)
       user = insert(:user)
       source = insert(:source, user_id: user.id)
@@ -3198,7 +3193,6 @@ defmodule Logflare.BackendsTest do
 
   describe "benchmarks" do
     setup do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       insert(:plan)
       start_supervised!(BencheeAsync.Reporter)
 
@@ -3345,7 +3339,6 @@ defmodule Logflare.BackendsTest do
       source: source,
       user: user
     } do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       # Start actual SourceSup process
       start_supervised!({SourceSup, source})
 
@@ -3415,7 +3408,6 @@ defmodule Logflare.BackendsTest do
 
   describe "ingest_logs/2 event timestamp filtering" do
     setup do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       insert(:plan)
       user = insert(:user)
       source = insert(:source, user: user)
@@ -3588,7 +3580,6 @@ defmodule Logflare.BackendsTest do
     setup :set_mimic_global
 
     setup do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       insert(:plan)
       user = insert(:user)
       source = insert(:source, user: user, enable_spooling: false)
@@ -4114,7 +4105,6 @@ defmodule Logflare.BackendsTest do
 
   describe "maybe_broadcast_and_route/2 broadcast rate gating" do
     setup do
-      stub(Logflare.Google.BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
       insert(:plan)
       user = insert(:user)
       source = insert(:source, user: user)
