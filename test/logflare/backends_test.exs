@@ -421,7 +421,7 @@ defmodule Logflare.BackendsTest do
 
     for {scenario, config_changes} <- [
           {"unchanged config", %{}},
-          {"a changed database", %{database: "other_db"}}
+          {"changed runtime config", %{read_pool_size: 7}}
         ] do
       test "replace_pipelines_with_latest/1 for a backend saved with #{scenario}", %{user: user} do
         assert {:ok, backend} = Backends.create_backend(user, clickhouse_backend_attrs())
@@ -436,8 +436,46 @@ defmodule Logflare.BackendsTest do
       end
     end
 
+    test "replace_pipelines_with_latest/1 for a backend saved with a changed database", %{
+      user: user
+    } do
+      assert {:ok, backend} = Backends.create_backend(user, clickhouse_backend_attrs())
+      on_exit(fn -> Backends.ConsolidatedSup.stop_pipeline(backend) end)
+      saved = save_backend_config!(backend, %{database: "other_db"})
+
+      assert :ok = Backends.replace_pipelines_with_latest(backend.id)
+
+      assert Adaptor.pipelines_current?(saved)
+    end
+
     test "replace_pipelines_with_latest/1 is a no-op for a deleted backend" do
       assert :ok = Backends.replace_pipelines_with_latest(-1)
+    end
+
+    for {scenario, config_changes, current?} <- [
+          {"unchanged config", %{}, true},
+          {"changed runtime config", %{read_pool_size: 7}, true},
+          {"a changed database", %{database: "other_db"}, false},
+          {"changed batch limits", %{batch_size: 3_000, batch_timeout: 2_500}, false}
+        ] do
+      test "Adaptor.pipelines_current?/1 for a running backend saved with #{scenario}", %{
+        user: user
+      } do
+        assert {:ok, backend} = Backends.create_backend(user, clickhouse_backend_attrs())
+        on_exit(fn -> Backends.ConsolidatedSup.stop_pipeline(backend) end)
+        saved = save_backend_config!(backend, unquote(Macro.escape(config_changes)))
+
+        assert Adaptor.pipelines_current?(saved) == unquote(current?)
+      end
+    end
+
+    test "Adaptor.pipelines_current?/1 for a backend without running pipelines", %{user: user} do
+      assert {:ok, backend} = Backends.create_backend(user, clickhouse_backend_attrs())
+      :ok = Backends.ConsolidatedSup.stop_pipeline(backend)
+      saved = save_backend_config!(backend, %{batch_size: 3_000})
+
+      assert Adaptor.pipelines_current?(saved)
+      assert Adaptor.pipelines_current?(%Backend{type: :webhook})
     end
 
     test "update_backend/2 restarts the consolidated pipeline when other config changes", %{
