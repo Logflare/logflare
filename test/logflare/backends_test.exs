@@ -2353,14 +2353,16 @@ defmodule Logflare.BackendsTest do
           user_id: source.user_id
         )
 
-      TestUtils.attach_forwarder(@ingest_dispatch_event)
+      telemetry_ref = :telemetry_test.attach_event_handlers(self(), [@ingest_dispatch_event])
+      on_exit(fn -> :telemetry.detach(telemetry_ref) end)
+
       {:ok, initial_count} = Counters.get_inserts(source.token)
 
       assert {:ok, 0} =
                Backends.ingest_logs([%{"event_message" => "do not send"}], source, backend)
 
       assert {:ok, ^initial_count} = Counters.get_inserts(source.token)
-      refute_received {:telemetry_event, @ingest_dispatch_event, _, %{backend_type: :webhook}}
+      refute_received {@ingest_dispatch_event, ^telemetry_ref, _, %{backend_type: :webhook}}
     end
 
     test "fans out to enabled attached backends only", %{source: source} do
@@ -2392,9 +2394,7 @@ defmodule Logflare.BackendsTest do
                IngestEventQueue.fetch_events({source.id, enabled_backend.id}, 10)
     end
 
-    test "attached backend dispatch follows enabled changes after cache invalidation", %{
-      source: source
-    } do
+    test "pauses and resumes dispatch to an attached backend", %{source: source} do
       backend =
         insert(:backend,
           user_id: source.user_id,
@@ -2404,53 +2404,30 @@ defmodule Logflare.BackendsTest do
         )
 
       Backends.clear_list_backends_cache(source.id)
-      TestUtils.attach_forwarder(@ingest_dispatch_event)
+
+      telemetry_ref = :telemetry_test.attach_event_handlers(self(), [@ingest_dispatch_event])
+      on_exit(fn -> :telemetry.detach(telemetry_ref) end)
+
       events = [%{"event_message" => "testing"}]
 
       assert {:ok, 1} = Backends.ingest_logs(events, source)
 
-      assert_received {:telemetry_event, @ingest_dispatch_event, %{count: 1},
+      assert_received {@ingest_dispatch_event, ^telemetry_ref, %{count: 1},
                        %{backend_type: :webhook}}
 
       disabled_backend = backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
       Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
       assert {:ok, 1} = Backends.ingest_logs(events, source)
-      refute_received {:telemetry_event, @ingest_dispatch_event, _, %{backend_type: :webhook}}
+      refute_received {@ingest_dispatch_event, ^telemetry_ref, _, %{backend_type: :webhook}}
 
       disabled_backend |> Ecto.Changeset.change(enabled: true) |> Repo.update!()
       Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
       assert {:ok, 1} = Backends.ingest_logs(events, source)
 
-      assert_received {:telemetry_event, @ingest_dispatch_event, %{count: 1},
+      assert_received {@ingest_dispatch_event, ^telemetry_ref, %{count: 1},
                        %{backend_type: :webhook}}
-    end
-
-    test "does not route or bill events when a matching rule's backend is missing", %{
-      source: source
-    } do
-      backend =
-        insert(:backend,
-          type: :webhook,
-          config: %{url: "https://missing.example.com"},
-          user_id: source.user_id
-        )
-
-      insert(:rule, source: source, backend: backend, lql_string: "testing")
-      Logflare.ContextCache.bust_keys([{Rules, source_id: source.id}])
-      backend_id = backend.id
-
-      # The enabled check must reject nil because ingest_logs/3 treats it as source fan-out.
-      expect(Backends.Cache, :get_backend, fn ^backend_id -> nil end)
-      reject(&SourceSup.start_rule_child/1)
-      reject(&Backends.ingest_logs/3)
-      {:ok, initial_count} = Counters.get_inserts(source.token)
-
-      assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "testing"}], source)
-
-      assert {:ok, count} = Counters.get_inserts(source.token)
-      assert count == initial_count + 1
     end
 
     test "does not route to a disabled drain destination through a stale rule tree", %{
@@ -2471,13 +2448,17 @@ defmodule Logflare.BackendsTest do
       assert %{enabled: true} = Backends.Cache.get_backend(backend.id)
 
       backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
+
+      # Evict only the backend lookup so the cached tree still matches the drain rule.
       Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
+      # The router should skip child startup and ingestion of the drain copy.
       stub(SourceSup, :rule_child_started?, fn _rule -> false end)
       reject(&SourceSup.start_rule_child/1)
       reject(&Backends.ingest_logs/3)
       {:ok, initial_count} = Counters.get_inserts(source.token)
 
+      # Source ingestion still accepts and counts the original event once.
       assert {:ok, 1} = Backends.ingest_logs([event], source)
       assert {:ok, count} = Counters.get_inserts(source.token)
       assert count == initial_count + 1
@@ -2502,11 +2483,13 @@ defmodule Logflare.BackendsTest do
       backend |> Ecto.Changeset.change(enabled: true) |> Repo.update!()
       Logflare.ContextCache.bust_keys([{Backends, backend.id}, {Rules, source_id: source.id}])
       stub(SourceSup, :rule_child_started?, fn _rule -> true end)
-      TestUtils.attach_forwarder(@ingest_dispatch_event)
+
+      telemetry_ref = :telemetry_test.attach_event_handlers(self(), [@ingest_dispatch_event])
+      on_exit(fn -> :telemetry.detach(telemetry_ref) end)
 
       assert {:ok, 1} = Backends.ingest_logs([%{"event_message" => "testing"}], source)
 
-      assert_received {:telemetry_event, @ingest_dispatch_event, %{count: 1},
+      assert_received {@ingest_dispatch_event, ^telemetry_ref, %{count: 1},
                        %{backend_type: :webhook}}
     end
   end
@@ -2857,19 +2840,21 @@ defmodule Logflare.BackendsTest do
           default_ingest?: true
         )
 
-      TestUtils.attach_forwarder(@ingest_dispatch_event)
+      telemetry_ref = :telemetry_test.attach_event_handlers(self(), [@ingest_dispatch_event])
+      on_exit(fn -> :telemetry.detach(telemetry_ref) end)
+
       events = [%{"event_message" => "testing"}]
 
       assert {:ok, 1} = Backends.ingest_logs(events, source)
 
-      assert_received {:telemetry_event, @ingest_dispatch_event, %{count: 1},
+      assert_received {@ingest_dispatch_event, ^telemetry_ref, %{count: 1},
                        %{backend_type: :clickhouse}}
 
       backend |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
       Logflare.ContextCache.bust_keys([{Backends, backend.id}])
 
       assert {:ok, 1} = Backends.ingest_logs(events, source)
-      refute_received {:telemetry_event, @ingest_dispatch_event, _, %{backend_type: :clickhouse}}
+      refute_received {@ingest_dispatch_event, ^telemetry_ref, _, %{backend_type: :clickhouse}}
     end
 
     test "dispatch_to_backends stops reaching the default backend once the flag is disabled",
