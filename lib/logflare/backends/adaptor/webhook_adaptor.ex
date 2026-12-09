@@ -373,7 +373,6 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
       |> request(opts)
     end
 
-    # Finch owns request framing for the final body.
     # Header names the client's own middleware will set for this request, so they
     # must be dropped from user-supplied headers to avoid duplicates (see
     # `Headers.drop_reserved/2`). `content-type` is only owned when the JSON
