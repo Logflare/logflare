@@ -56,7 +56,8 @@ defmodule Logflare.Rules do
         from r in Rule,
           left_join: b in Backend,
           on: r.backend_id == b.id,
-          where: r.source_id == ^id and (is_nil(r.backend_id) or b.enabled)
+          where: r.source_id == ^id,
+          where: is_nil(r.backend_id) or b.enabled
       )
 
     RulesTree.build(rules)
