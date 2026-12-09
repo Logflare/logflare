@@ -372,8 +372,10 @@ defmodule Logflare.Endpoints.ResultsCache do
   defp result_key(language, {query_id, version_key}, params, :legacy),
     do: {query_id, version_key, cache_params_key(language, params, params["sql"], params["lql"])}
 
-  defp result_key(_language, {query_id, version_key}, params, route),
-    do: {query_id, version_key, params_digest(params), route}
+  defp result_key(language, {query_id, version_key}, params, route),
+    do:
+      {query_id, version_key, cache_params_key(language, params, params["sql"], params["lql"]),
+       route}
 
   @spec params_digest(map()) :: binary()
   defp params_digest(params),

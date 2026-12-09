@@ -276,12 +276,14 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
 
     assert ResultsCache.name(endpoint, params, quarantine) ==
-             {:via, :syn, {:endpoint_isolated_results, {id, version, digest, quarantine}}}
+             {:via, :syn,
+              {:endpoint_isolated_results, {id, version, {:params_v1, digest}, quarantine}}}
 
     routed = {:routed, {1, "quarantine", false}}
 
     assert ResultsCache.name(endpoint, params, routed) ==
-             {:via, :syn, {:endpoint_isolated_results, {id, version, digest, routed}}}
+             {:via, :syn,
+              {:endpoint_isolated_results, {id, version, {:params_v1, digest}, routed}}}
 
     assert ResultsCache.name(endpoint, params, quarantine) ==
              ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), quarantine)
@@ -291,6 +293,18 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
 
     legacy = {:via, :syn, {legacy_scope, {id, version, {:params_v1, digest}}}}
     assert ResultsCache.name(endpoint, params) == legacy
+  end
+
+  test "routed and quarantine entries for query overrides carry the sandbox policy version" do
+    endpoint = insert(:endpoint)
+    {id, version} = ResultsCache.endpoint_cache_key(endpoint)
+
+    for override <- [%{"sql" => "select 1 as a"}, %{"lql" => "s:a"}],
+        route <- [{:quarantine, 1, false}, {:routed, {1, "quarantine", false}}] do
+      assert {:via, :syn,
+              {:endpoint_isolated_results, {^id, ^version, {:sandbox_v5, _digest}, ^route}}} =
+               ResultsCache.name(endpoint, override, route)
+    end
   end
 
   test "a version carries the type of its own backend, not the latest backend" do
