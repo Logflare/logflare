@@ -640,6 +640,28 @@ defmodule Logflare.SqlTest do
       end
     end
 
+    test "fully qualified names must start with exactly the user's bigquery project" do
+      user = insert(:user, bigquery_project_id: "ogflare-project-id")
+
+      for name <- [
+            "#{@logflare_project_id}.other_dataset.other_table",
+            "#{@logflare_project_id}.region-us.INFORMATION_SCHEMA.SCHEMATA",
+            "xogflare-project-id.other_dataset.other_table",
+            "ogflare-project-id.other_dataset",
+            "ogflare-project-id..other_table"
+          ] do
+        assert {:error, "can't find source " <> _} =
+                 Sql.transform(:bq_sql, "select a from `#{name}`", user)
+      end
+
+      for name <- [
+            "ogflare-project-id.my_dataset.my_table",
+            "ogflare-project-id.region-us.INFORMATION_SCHEMA.SCHEMATA"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:bq_sql, "select a from `#{name}`", user)
+      end
+    end
+
     # This test checks if a source name starting with a logflare project id will # get transformed correctly to the
     # source value this ensures  users cannot access other users' sources.
     test "source name replacement attack check - transform sources that have a fully-qualified name starting with global logflare project id" do
@@ -677,6 +699,13 @@ defmodule Logflare.SqlTest do
       assert {:ok, transformed} = Sql.transform(:bq_sql, input, user)
       assert transformed =~ "`#{@single_tenant_bq_project_id}`.`my_dataset`.`my_table`"
       refute transformed =~ @logflare_project_id
+    end
+
+    test "fully qualified names in another project ending with the configured id are rejected" do
+      user = SingleTenant.get_default_user()
+      input = "select a from `other-#{@single_tenant_bq_project_id}.ds.tbl`"
+
+      assert {:error, "can't find source " <> _} = Sql.transform(:bq_sql, input, user)
     end
   end
 

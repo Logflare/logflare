@@ -1345,8 +1345,10 @@ defmodule Logflare.Sql do
 
   defp project_fully_qualified_name?(table_name, project_id)
        when is_non_empty_binary(project_id) do
-    {:ok, regex} = Regex.compile("#{project_id}\\..+\\..+")
-    Regex.match?(regex, table_name)
+    case String.split(table_name, ".") do
+      [^project_id | [_dataset, _table | _rest] = parts] -> "" not in parts
+      _parts -> false
+    end
   end
 
   @spec source_mapping(sources :: [Logflare.Sources.Source.t()]) :: %{
