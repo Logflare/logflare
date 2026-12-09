@@ -799,8 +799,7 @@ defmodule Logflare.Sql do
           # single tenant mode, allow user to use the global BQ project id
           true
 
-        # user bigquery id is set
-        user_project_id != nil ->
+        user_project_id not in [nil, logflare_project_id] ->
           project_fully_qualified_name?(name, user_project_id)
 
         # all else are unknown

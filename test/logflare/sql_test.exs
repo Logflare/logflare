@@ -662,6 +662,30 @@ defmodule Logflare.SqlTest do
       end
     end
 
+    test "fully qualified names in the shared Logflare project are refused when loading the user by id" do
+      free_user = insert(:user)
+      insert(:source, user: free_user, name: "my_table")
+      shared_user = insert(:user, bigquery_project_id: @logflare_project_id)
+      byob_user = insert(:user, bigquery_project_id: @user_project_id)
+      shared_table = "`#{@logflare_project_id}.999_prod.other_table`"
+
+      for user <- [free_user, shared_user], consistency <- [:cached, :fresh] do
+        assert {:error, "can't find source " <> _} =
+                 Sql.transform(:bq_sql, "select a from #{shared_table}", user.id,
+                   consistency: consistency
+                 )
+      end
+
+      assert {:ok, _sql} = Sql.transform(:bq_sql, "select a from my_table", free_user.id)
+
+      assert {:ok, _sql} =
+               Sql.transform(
+                 :bq_sql,
+                 "select a from `#{@user_project_id}.my_dataset.my_table`",
+                 byob_user.id
+               )
+    end
+
     test "fully qualified names accept a domain-scoped user project" do
       user = insert(:user, bigquery_project_id: "example.com:proj")
 

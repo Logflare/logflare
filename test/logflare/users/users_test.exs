@@ -5,6 +5,7 @@ defmodule Logflare.UsersTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Google.BigQuery
   alias Logflare.Mailer
   alias Logflare.Sources
   alias Logflare.Sources.Source
@@ -478,6 +479,22 @@ defmodule Logflare.UsersTest do
     test "filters empty entries from extra commas or whitespace" do
       user = %User{bigquery_additional_projects: "proj-a,,  ,proj-b"}
       assert ["proj-a", "proj-b"] = User.parse_bigquery_additional_projects(user)
+    end
+  end
+
+  describe "User.user_allowed_changeset/2 bigquery_project_id" do
+    test "refuses the shared Logflare project and accepts another project", %{user: user} do
+      stub(BigQuery, :create_dataset, fn _user_id, _dataset_id, _location, _project_id ->
+        {:ok, %{}}
+      end)
+
+      changeset = User.user_allowed_changeset(user, %{bigquery_project_id: User.bq_project_id()})
+
+      assert {"must be a Google Cloud project you own", _} =
+               changeset.errors[:bigquery_project_id]
+
+      changeset = User.user_allowed_changeset(user, %{bigquery_project_id: "my-own-project"})
+      refute Keyword.has_key?(changeset.errors, :bigquery_project_id)
     end
   end
 
