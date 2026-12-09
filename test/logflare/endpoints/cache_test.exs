@@ -341,6 +341,68 @@ defmodule Logflare.Endpoints.CacheTest do
       end
     end
 
+    test "different parameters never share a result cache name, even when their phash2 values match",
+         %{user: user} do
+      endpoint = insert(:endpoint, user: user, query: "select @project as project")
+      first = %{"project" => "project-8986"}
+      second = %{"project" => "project-10511"}
+
+      assert :erlang.phash2(first) == :erlang.phash2(second)
+
+      assert {:via, :syn, {_scope, first_key}} = Endpoints.ResultsCache.name(endpoint, first)
+      assert {:via, :syn, {_scope, second_key}} = Endpoints.ResultsCache.name(endpoint, second)
+      assert first_key != second_key
+
+      for override <- [%{"sql" => "select project from src"}, %{"lql" => "s:project"}] do
+        assert {:via, :syn, {_scope, first_override_key}} =
+                 Endpoints.ResultsCache.name(endpoint, Map.merge(first, override))
+
+        assert {:via, :syn, {_scope, second_override_key}} =
+                 Endpoints.ResultsCache.name(endpoint, Map.merge(second, override))
+
+        assert first_override_key != second_override_key
+      end
+    end
+
+    test "a caller never receives cached rows computed for different parameters", %{user: user} do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          query: "select @project as project",
+          cache_duration_seconds: 60,
+          proactive_requerying_seconds: 60
+        )
+
+      {first, second} = colliding_params(endpoint)
+
+      GoogleApi.BigQuery.V2.Api.Jobs
+      |> expect(:bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{"project" => first["project"]}])}
+      end)
+      |> expect(:bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{"project" => second["project"]}])}
+      end)
+
+      first_project = first["project"]
+      second_project = second["project"]
+
+      assert {:ok, %{rows: [%{"project" => ^first_project}]}} =
+               Endpoints.run_cached_query(endpoint, first)
+
+      assert {:ok, %{rows: [%{"project" => ^second_project}]}} =
+               Endpoints.run_cached_query(endpoint, second)
+    end
+
+    test "identical parameters share a result cache name", %{user: user} do
+      endpoint = insert(:endpoint, user: user, query: "select @project as project")
+      params = %{"project" => "project-8986", "iso_timestamp_start" => "2026-12-01T00:00:00Z"}
+
+      rebuilt = params |> Map.to_list() |> Enum.reverse() |> Map.new()
+
+      assert Endpoints.ResultsCache.name(endpoint, params) ==
+               Endpoints.ResultsCache.name(endpoint, rebuilt)
+    end
+
     @tag :clickhouse_cache
     test "sandboxed ClickHouse overrides do not reuse result caches from earlier validation policies",
          %{
@@ -367,7 +429,8 @@ defmodule Logflare.Endpoints.CacheTest do
             :erlang.phash2(params),
             {:clickhouse_sandbox_v1, hash},
             {:clickhouse_sandbox_v2, hash},
-            {:clickhouse_sandbox_v3, hash}
+            {:clickhouse_sandbox_v3, hash},
+            {:clickhouse_sandbox_v4, hash}
           ] do
         assert :ok = :syn.register(scope, {id, version, old_key}, self())
       end
@@ -679,5 +742,22 @@ defmodule Logflare.Endpoints.CacheTest do
     )
 
     endpoint
+  end
+
+  @spec colliding_params(Endpoints.EndpointQuery.t()) :: {map(), map()}
+  defp colliding_params(endpoint) do
+    {id, version} = Endpoints.ResultsCache.endpoint_cache_key(endpoint)
+
+    1..500_000
+    |> Stream.map(&%{"project" => "project-#{&1}"})
+    |> Enum.reduce_while(%{}, fn params, seen ->
+      [scope | _isolated] = Endpoints.ResultsCache.version_cache_scopes({id, version, params})
+      key = {:erlang.phash2(params), scope}
+
+      case seen do
+        %{^key => earlier} -> {:halt, {earlier, params}}
+        _seen -> {:cont, Map.put(seen, key, params)}
+      end
+    end)
   end
 end

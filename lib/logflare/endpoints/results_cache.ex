@@ -379,13 +379,12 @@ defmodule Logflare.Endpoints.ResultsCache do
   defp params_digest(params),
     do: :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
 
-  @spec cache_params_key(atom(), map(), term(), term()) ::
-          non_neg_integer() | {:clickhouse_sandbox_v4, binary()}
-  defp cache_params_key(:ch_sql, params, sql, lql)
+  @spec cache_params_key(atom(), map(), term(), term()) :: {:sandbox_v5 | :params_v1, binary()}
+  defp cache_params_key(_language, params, sql, lql)
        when is_non_empty_binary(sql) or is_non_empty_binary(lql),
-       do: {:clickhouse_sandbox_v4, params_digest(params)}
+       do: {:sandbox_v5, params_digest(params)}
 
-  defp cache_params_key(_language, params, _sql, _lql), do: :erlang.phash2(params)
+  defp cache_params_key(_language, params, _sql, _lql), do: {:params_v1, params_digest(params)}
 
   @spec cache_partition_key(EndpointQuery.t(), map(), route()) :: tuple()
   def cache_partition_key(%EndpointQuery{} = query, params, route) do

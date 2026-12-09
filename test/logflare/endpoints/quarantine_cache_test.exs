@@ -289,7 +289,7 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     refute ResultsCache.name(endpoint, params, quarantine) ==
              ResultsCache.name(endpoint, %{params | "region" => "west"}, quarantine)
 
-    legacy = {:via, :syn, {legacy_scope, {id, version, :erlang.phash2(params)}}}
+    legacy = {:via, :syn, {legacy_scope, {id, version, {:params_v1, digest}}}}
     assert ResultsCache.name(endpoint, params) == legacy
   end
 
