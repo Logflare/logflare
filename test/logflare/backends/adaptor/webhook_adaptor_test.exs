@@ -483,6 +483,7 @@ defmodule Logflare.Backends.WebhookAdaptorTest do
                    url: @public_url,
                    body: body,
                    headers: %{
+                     # Include both framing headers to check that the client drops them.
                      "Content-Length" => "5",
                      "Transfer-Encoding" => "chunked",
                      "X-Tenant" => "dummy"
