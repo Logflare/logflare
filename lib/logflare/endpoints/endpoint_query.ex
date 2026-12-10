@@ -178,6 +178,7 @@ defmodule Logflare.Endpoints.EndpointQuery do
     ])
     |> ManagedBy.cast_and_validate(attrs)
     |> infer_language_from_backend()
+    |> revalidate_query_on_language_change()
     |> validate_query(:query)
     |> validate_sandboxable_clickhouse_query()
     |> FilesystemCachePolicy.validate()
@@ -276,24 +277,46 @@ defmodule Logflare.Endpoints.EndpointQuery do
     )
   end
 
-  @spec infer_language_from_backend(%Changeset{}) :: %Changeset{}
-  defp infer_language_from_backend(%Changeset{} = changeset) do
-    case get_change(changeset, :language) do
-      nil ->
-        case get_field(changeset, :backend_id) do
-          nil ->
-            put_change(changeset, :language, default_language())
-
-          backend_id ->
-            backend = Backends.get_backend(backend_id)
-            language = map_backend_to_language(backend, SingleTenant.bigquery_sql_on_postgres?())
-            put_change(changeset, :language, language)
-        end
-
-      _ ->
+  @spec infer_language_from_backend(Changeset.t()) :: Changeset.t()
+  defp infer_language_from_backend(changeset) do
+    case fetch_change(changeset, :language) do
+      {:ok, language} when not is_nil(language) ->
         changeset
+
+      _unchanged ->
+        changeset
+        |> delete_change(:language)
+        |> maybe_infer_language()
     end
   end
+
+  @spec maybe_infer_language(Changeset.t()) :: Changeset.t()
+  defp maybe_infer_language(%Changeset{data: %{__meta__: %{state: :built}}} = changeset),
+    do: put_change(changeset, :language, inferred_language(changeset))
+
+  defp maybe_infer_language(%Changeset{changes: %{backend_id: _}} = changeset),
+    do: put_change(changeset, :language, inferred_language(changeset))
+
+  defp maybe_infer_language(changeset), do: changeset
+
+  @spec inferred_language(Changeset.t()) :: :bq_sql | :ch_sql | :pg_sql
+  defp inferred_language(changeset) do
+    case get_field(changeset, :backend_id) do
+      nil ->
+        default_language()
+
+      backend_id ->
+        backend_id
+        |> Backends.get_backend()
+        |> map_backend_to_language(SingleTenant.bigquery_sql_on_postgres?())
+    end
+  end
+
+  @spec revalidate_query_on_language_change(Changeset.t()) :: Changeset.t()
+  defp revalidate_query_on_language_change(%Changeset{changes: %{language: _}} = changeset),
+    do: force_change(changeset, :query, get_field(changeset, :query))
+
+  defp revalidate_query_on_language_change(changeset), do: changeset
 
   @doc """
   Replaces a query with latest source names.
