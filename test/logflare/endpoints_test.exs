@@ -1146,6 +1146,38 @@ defmodule Logflare.EndpointsTest do
 
       assert %{query: [_error]} = errors_on(changeset)
     end
+
+    test "an explicit language is kept on create even when it matches the schema default" do
+      stub(SingleTenant, :backend_type, fn -> :postgres end)
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> false end)
+      user = insert(:user)
+
+      assert {:ok, endpoint} =
+               Endpoints.create_query(
+                 user,
+                 %{name: "explicit-bq", query: "select 1 as `a`", language: "bq_sql"},
+                 user
+               )
+
+      assert endpoint.language == :bq_sql
+    end
+
+    test "an explicit language is kept when the backend changes" do
+      user = insert(:user)
+      endpoint = insert(:endpoint, user: user, language: :bq_sql, query: "select 1 as a")
+      backend = insert(:backend, user: user, type: :postgres)
+
+      assert {:ok, updated} =
+               Endpoints.update_query(
+                 user,
+                 endpoint,
+                 %{backend_id: backend.id, language: "bq_sql"},
+                 user
+               )
+
+      assert updated.language == :bq_sql
+      assert updated.backend_id == backend.id
+    end
   end
 
   describe "running queries in bigquery backends" do

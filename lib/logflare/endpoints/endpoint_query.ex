@@ -278,16 +278,14 @@ defmodule Logflare.Endpoints.EndpointQuery do
   end
 
   @spec infer_language_from_backend(Changeset.t()) :: Changeset.t()
-  defp infer_language_from_backend(changeset) do
-    case fetch_change(changeset, :language) do
-      {:ok, language} when not is_nil(language) ->
-        changeset
+  defp infer_language_from_backend(%Changeset{params: %{"language" => language}} = changeset)
+       when language not in [nil, ""],
+       do: changeset
 
-      _unchanged ->
-        changeset
-        |> delete_change(:language)
-        |> maybe_infer_language()
-    end
+  defp infer_language_from_backend(changeset) do
+    changeset
+    |> delete_change(:language)
+    |> maybe_infer_language()
   end
 
   @spec maybe_infer_language(Changeset.t()) :: Changeset.t()
