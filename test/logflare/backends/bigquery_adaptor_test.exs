@@ -452,6 +452,83 @@ defmodule Logflare.Backends.BigQueryAdaptorTest do
     end
   end
 
+  describe "goth_child_spec/2 impersonation" do
+    setup do
+      key = :public_key.generate_key({:rsa, 2048, 65_537})
+      pem = :public_key.pem_encode([:public_key.pem_entry_encode(:RSAPrivateKey, key)])
+
+      json =
+        Jason.encode!(%{
+          "private_key" => pem,
+          "client_email" => "caller@p.iam.gserviceaccount.com",
+          "token_uri" => "https://oauth2.googleapis.com/token"
+        })
+
+      %{json: json}
+    end
+
+    defp fake_http_client(test_pid) do
+      fn opts ->
+        send(test_pid, {:http_request, opts})
+
+        body =
+          if String.contains?(opts[:url], "generateAccessToken") do
+            Jason.encode!(%{
+              "accessToken" => "impersonated_token",
+              "expireTime" => DateTime.to_iso8601(DateTime.add(DateTime.utc_now(), 3600))
+            })
+          else
+            Jason.encode!(%{
+              "access_token" => "caller_token",
+              "expires_in" => 3600,
+              "token_type" => "Bearer"
+            })
+          end
+
+        {:ok, %{status: 200, headers: [], body: body}}
+      end
+    end
+
+    test "impersonate_service_account exchanges the caller token for an impersonated token", %{
+      json: json
+    } do
+      target = "managed@p.iam.gserviceaccount.com"
+      {Goth, opts} = BigQueryAdaptor.goth_child_spec(json, target)
+
+      assert {:ok, token} =
+               Goth.Token.fetch(%{
+                 source: Keyword.fetch!(opts, :source),
+                 http_client: {fake_http_client(self()), []}
+               })
+
+      assert token.token == "impersonated_token"
+      assert_receive {:http_request, oauth}
+      assert oauth[:url] =~ "/oauth2/"
+      assert_receive {:http_request, iam}
+
+      assert iam[:url] ==
+               "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/#{target}:generateAccessToken"
+
+      assert {"authorization", "Bearer caller_token"} in Enum.map(iam[:headers], fn {k, v} ->
+               {String.downcase(k), v}
+             end)
+    end
+
+    test "without an impersonation target only the caller token is fetched", %{json: json} do
+      {Goth, opts} = BigQueryAdaptor.goth_child_spec(json)
+
+      assert {:ok, token} =
+               Goth.Token.fetch(%{
+                 source: Keyword.fetch!(opts, :source),
+                 http_client: {fake_http_client(self()), []}
+               })
+
+      assert token.token == "caller_token"
+      assert_receive {:http_request, _}
+      refute_receive {:http_request, _}
+    end
+  end
+
   describe "managed service accounts" do
     setup do
       original_pool_size =

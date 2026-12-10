@@ -10,27 +10,26 @@ defmodule Logflare.Sql.DialectTranslation do
   alias Logflare.Sql.Parser
   alias Logflare.Sql.AstUtils
 
+  @bq_string_literals ~w(
+    DoubleQuotedString
+    TripleSingleQuotedString
+    TripleDoubleQuotedString
+    SingleQuotedRawStringLiteral
+    DoubleQuotedRawStringLiteral
+    TripleSingleQuotedRawStringLiteral
+    TripleDoubleQuotedRawStringLiteral
+  )
+
   @doc """
   Translates BigQuery SQL to PostgreSQL SQL.
   """
   @spec translate_bq_to_pg(query :: String.t(), schema_prefix :: String.t() | nil) ::
           {:ok, String.t()} | {:error, String.t()}
   def translate_bq_to_pg(query, schema_prefix \\ nil) when is_non_empty_binary(query) do
-    {:ok, stmts} = Parser.parse("bigquery", query)
-
-    for ast <- stmts do
-      ast
-      |> bq_to_pg_convert_tables()
-      |> bq_to_pg_convert_functions()
-      |> bq_to_pg_field_references()
-      |> pg_traverse_final_pass()
-    end
-    |> then(fn ast ->
+    with {:ok, stmts} <- Parser.parse("bigquery", query),
+         ast = Enum.map(stmts, &convert_bq_statement/1),
+         {:ok, query_string} <- Parser.to_string(ast) do
       params = AstUtils.extract_parameters(ast)
-
-      {:ok, query_string} =
-        ast
-        |> Parser.to_string()
 
       # explicitly set the schema prefix of the table
       replacement_pattern =
@@ -53,7 +52,17 @@ defmodule Logflare.Sql.DialectTranslation do
       )
 
       {:ok, converted}
-    end)
+    end
+  end
+
+  @spec convert_bq_statement(map()) :: map()
+  defp convert_bq_statement(ast) do
+    ast
+    |> bq_to_pg_convert_string_literals()
+    |> bq_to_pg_convert_tables()
+    |> bq_to_pg_convert_functions()
+    |> bq_to_pg_field_references()
+    |> pg_traverse_final_pass()
   end
 
   @spec bq_to_pg_convert_parameters(string :: String.t(), params :: [String.t()]) :: String.t()
@@ -88,6 +97,17 @@ defmodule Logflare.Sql.DialectTranslation do
       Map.put(acc, index, String.trim(param))
     end)
   end
+
+  @spec bq_to_pg_convert_string_literals(ast :: any()) :: any()
+  defp bq_to_pg_convert_string_literals(ast) do
+    AstUtils.transform_recursive(ast, nil, &do_bq_to_pg_convert_string_literals/2)
+  end
+
+  defp do_bq_to_pg_convert_string_literals({literal, value}, _data)
+       when literal in @bq_string_literals,
+       do: {"SingleQuotedString", value}
+
+  defp do_bq_to_pg_convert_string_literals(ast_node, _data), do: {:recurse, ast_node}
 
   @spec bq_to_pg_convert_tables(ast :: any()) :: any()
   defp bq_to_pg_convert_tables(ast) do
@@ -124,7 +144,7 @@ defmodule Logflare.Sql.DialectTranslation do
             %{"Identifier" => _arr} = identifier ->
               identifier
 
-            %{"Value" => %{"value" => %{"DoubleQuotedString" => value}}}
+            %{"Value" => %{"value" => %{"SingleQuotedString" => value}}}
             when is_non_empty_binary(value) ->
               AstUtils.build_value(%{"SingleQuotedString" => value})
 
@@ -135,10 +155,6 @@ defmodule Logflare.Sql.DialectTranslation do
         pattern =
           get_function_arg(v, 1)
           |> case do
-            %{"Value" => %{"value" => %{"DoubleQuotedString" => value}}}
-            when is_non_empty_binary(value) ->
-              AstUtils.build_value(%{"SingleQuotedString" => value})
-
             %{"Value" => %{"value" => %{"SingleQuotedString" => value}}}
             when is_non_empty_binary(value) ->
               AstUtils.build_value(%{"SingleQuotedString" => value})
@@ -455,7 +471,7 @@ defmodule Logflare.Sql.DialectTranslation do
   end
 
   # handle InList expressions - convert Arrow to LongArrow for text comparison
-  defp pg_traverse_final_pass({"InList" = k, %{"expr" => expr} = v}) do
+  defp pg_traverse_final_pass({"In" = k, %{"expr" => expr, "target" => %{"List" => _}} = v}) do
     processed_expr =
       case expr do
         %{"Nested" => %{"BinaryOp" => %{"op" => "Arrow"} = bin_op}} ->
@@ -473,11 +489,6 @@ defmodule Logflare.Sql.DialectTranslation do
 
   # ensure SingleQuotedString always has a string value, never null
   defp pg_traverse_final_pass({"SingleQuotedString" = k, v}) when not is_binary(v) do
-    {k, ""}
-  end
-
-  # ensure DoubleQuotedString always has a string value, never null
-  defp pg_traverse_final_pass({"DoubleQuotedString" = k, v}) when not is_binary(v) do
     {k, ""}
   end
 
@@ -936,7 +947,7 @@ defmodule Logflare.Sql.DialectTranslation do
 
   defp process_array_expression(_, _acc, _table_aliases), do: []
 
-  defp traverse_convert_identifiers({"InList" = k, v}, data) do
+  defp traverse_convert_identifiers({"In" = k, %{"target" => %{"List" => _}} = v}, data) do
     {k, traverse_convert_identifiers(v, Map.put(data, :in_inlist, true))}
   end
 

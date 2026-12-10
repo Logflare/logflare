@@ -351,13 +351,15 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
       adaptor =
         cond do
           is_possible_pool(pool_name) ->
-            {Tesla.Adapter.Finch, name: pool_name, receive_timeout: 5_000}
+            {Tesla.Adapter.Finch, name: pool_name, receive_timeout: 5_000, request_timeout: 5_000}
 
           http_opt == "http2" ->
-            {Tesla.Adapter.Finch, name: Logflare.FinchDefault, receive_timeout: 5_000}
+            {Tesla.Adapter.Finch,
+             name: Logflare.FinchDefault, receive_timeout: 5_000, request_timeout: 5_000}
 
           true ->
-            {Tesla.Adapter.Finch, name: Logflare.FinchDefaultHttp1, receive_timeout: 5_000}
+            {Tesla.Adapter.Finch,
+             name: Logflare.FinchDefaultHttp1, receive_timeout: 5_000, request_timeout: 5_000}
         end
 
       reserved = reserved_header_names(opts)
@@ -408,12 +410,15 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     @moduledoc false
     use Broadway
 
+    import Logflare.Utils.Guards, only: [is_atom_value: 1]
+
     require Logger
 
     alias Broadway.Message
-    alias Logflare.Backends.BufferProducer
     alias Logflare.Backends.Adaptor.WebhookAdaptor
     alias Logflare.Backends.Adaptor.WebhookAdaptor.Client
+    alias Logflare.Backends.Backend
+    alias Logflare.Backends.BufferProducer
 
     @batch_timeout if Application.compile_env(:logflare, :env) == :test, do: 10, else: 1_000
     @producer_interval if Application.compile_env(:logflare, :env) == :test, do: 10, else: 1_000
@@ -455,6 +460,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
           http: [concurrency: 6, batch_size: 250, batch_timeout: @batch_timeout]
         ],
         context: %{
+          telemetry_tags: %{backend_type: backend_type(args.backend)},
           startup_config: args.config,
           source_id: args.source.id,
           backend_id: Map.get(args.backend || %{}, :id),
@@ -464,6 +470,10 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
         }
       )
     end
+
+    @spec backend_type(Backend.t() | nil) :: atom()
+    defp backend_type(%Backend{type: type}) when is_atom_value(type), do: type
+    defp backend_type(_backend), do: :webhook
 
     # see the implementation for Backends.via_source/2 for how tuples are used to identify child processes
     def process_name({:via, module, {registry, identifier}}, base_name) do
@@ -480,9 +490,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
       :telemetry.execute(
         [:logflare, :backends, :pipeline, :handle_batch],
         %{batch_size: batch_info.size, batch_trigger: batch_info.trigger},
-        %{
-          backend_type: :webhook
-        }
+        context.telemetry_tags
       )
 
       %{metadata: backend_metadata} = backend = Backends.Cache.get_backend(context.backend_id)

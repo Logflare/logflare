@@ -27,7 +27,6 @@ defmodule LogflareWeb.Source.SearchLV do
   alias Logflare.TeamUsers
   alias Logflare.User
   alias Logflare.Users
-  alias LogflareWeb.Helpers.BqSchema, as: BqSchemaHelpers
   alias LogflareWeb.QueryErrorHelpers
   alias LogflareWeb.Router.Helpers, as: Routes
   alias LogflareWeb.SearchLive.AiAssist
@@ -545,7 +544,7 @@ defmodule LogflareWeb.Source.SearchLV do
       timestamp_rules = adjust_timestamp_rules(timestamp_rules, socket.assigns.search_timezone)
 
       rules = Rules.update_timestamp_rules(rules, timestamp_rules)
-      new_rules = Rules.jump_timestamp(rules, String.to_atom(direction))
+      new_rules = Rules.jump_timestamp(rules, jump_direction(direction))
       qs = Lql.encode!(new_rules)
 
       socket =
@@ -1119,7 +1118,7 @@ defmodule LogflareWeb.Source.SearchLV do
         Map.update!(
           la,
           "timestamp",
-          &BqSchemaHelpers.format_timestamp(&1, socket.assigns.search_timezone)
+          &Utils.format_timestamp(&1, socket.assigns.search_timezone)
         )
       end)
 
@@ -1368,6 +1367,10 @@ defmodule LogflareWeb.Source.SearchLV do
 
     push_patch(socket, to: path, replace: false)
   end
+
+  @spec jump_direction(String.t()) :: :backwards | :forwards
+  defp jump_direction("backwards"), do: :backwards
+  defp jump_direction("forwards"), do: :forwards
 
   defp adjust_timestamp_rules(timestamp_rules, search_timezone) do
     case DateTime.now(search_timezone) do

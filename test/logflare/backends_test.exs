@@ -22,9 +22,14 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Backends.SourceRegistry
   alias Logflare.Backends.SourceSup
   alias Logflare.Backends.SourceSupWorker
+  alias Logflare.KeyValues.CacheWarmer
+  alias Logflare.KeyValues.KeyFilter
   alias Logflare.LogEvent
   alias Logflare.LogEvent.PipelineError
+  alias Logflare.Logs.RejectedLogEvents
+  alias Logflare.Logs.Validators.BigQuerySchemaChange
   alias Logflare.Lql
+  alias Logflare.Lql.Rules.FilterRule
   alias Logflare.PubSubRates
   alias Logflare.Repo
   alias Logflare.Rules
@@ -37,6 +42,7 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Sources.Source.RateCounterServer
   alias Logflare.Sources.Source.RateSampler
   alias Logflare.Sources.SourceRouter
+  alias Logflare.SourceSchemas
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.User
 
@@ -142,10 +148,57 @@ defmodule Logflare.BackendsTest do
       }
 
       assert {:ok, backend} = Backends.create_backend(user, attrs)
-      assert Backends.ConsolidatedSup.pipeline_running?(backend)
+      {_, pid} = List.keyfind(Backends.ConsolidatedSup.list_pipelines(), backend.id, 0)
+      ref = Process.monitor(pid)
 
       assert {:ok, _} = Backends.delete_backend(backend)
-      refute Backends.ConsolidatedSup.pipeline_running?(backend.id)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
+    end
+
+    test "delete_user_backends/1 deletes the user's backends and stops their pipelines", %{
+      user: user
+    } do
+      attrs = %{
+        type: :clickhouse,
+        name: "Test ClickHouse",
+        config: %{
+          url: "http://localhost",
+          port: 8123,
+          database: "test_db",
+          username: "user",
+          password: "pass"
+        }
+      }
+
+      assert {:ok, backend} = Backends.create_backend(user, attrs)
+      source = insert(:source, user: user)
+      linked = insert(:backend, user: user, sources: [source])
+      other = insert(:backend, user: insert(:user))
+
+      {_, pid} = List.keyfind(Backends.ConsolidatedSup.list_pipelines(), backend.id, 0)
+      ref = Process.monitor(pid)
+
+      assert {2, _deleted} = Backends.delete_user_backends(user)
+
+      refute Repo.reload(backend)
+      refute Repo.reload(linked)
+      assert Repo.reload(source)
+      assert Repo.reload(other)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
+    end
+
+    test "delete_user_backends/1 runs every backend's hooks when one raises", %{user: user} do
+      [first, second] = insert_pair(:backend, user: user)
+      test_pid = self()
+
+      stub(Adaptor, :on_backend_deleted, fn
+        %{id: id} when id == first.id -> raise "boom"
+        %{id: id} -> send(test_pid, {:deleted, id})
+      end)
+
+      assert {2, _} = Backends.delete_user_backends(user)
+      second_id = second.id
+      assert_receive {:deleted, ^second_id}
     end
 
     test "update_backend/2 keeps consolidated pipeline running", %{user: user} do
@@ -328,6 +381,23 @@ defmodule Logflare.BackendsTest do
       Backends.ConsolidatedSup.stop_pipeline(backend)
     end
 
+    for {scenario, config_changes} <- [
+          {"unchanged config", %{}},
+          {"a changed database", %{database: "other_db"}}
+        ] do
+      test "replace_pipelines_with_latest/1 for a backend saved with #{scenario}", %{user: user} do
+        assert {:ok, backend} = Backends.create_backend(user, clickhouse_backend_attrs())
+        on_exit(fn -> Backends.ConsolidatedSup.stop_pipeline(backend) end)
+        pipeline_sup = Backends.via_backend(backend, ClickHousePipeline)
+        pipelines = DynamicPipeline.list_pipelines(pipeline_sup)
+        save_backend_config!(backend, unquote(Macro.escape(config_changes)))
+
+        assert :ok = Backends.replace_pipelines_with_latest(backend.id)
+
+        assert ^pipelines = DynamicPipeline.list_pipelines(pipeline_sup)
+      end
+    end
+
     test "replace_pipelines_with_latest/1 is a no-op for a deleted backend" do
       assert :ok = Backends.replace_pipelines_with_latest(-1)
     end
@@ -383,7 +453,7 @@ defmodule Logflare.BackendsTest do
                    database: "logflare_test",
                    username: "logflare",
                    password: "logflare",
-                   pool_size: 5
+                   read_pool_size: 5
                  }
                })
 
@@ -394,15 +464,21 @@ defmodule Logflare.BackendsTest do
       Backends.ConsolidatedSup.stop_pipeline(updated)
     end
 
-    test "update_backend/2 leaves read pools running when config is unchanged", %{
-      backend: backend
-    } do
-      assert {:ok, updated} = Backends.update_backend(backend, %{name: "Updated Name"})
+    for {scenario, attrs} <- [
+          {"a new name", %{name: "Updated Name"}},
+          {"new batch limits", %{config: %{batch_size: 1_000, batch_timeout: 1_500}}}
+        ] do
+      test "update_backend/2 with #{scenario}", %{backend: backend} do
+        pool_pid = ConnectionManager.get_pool_pid(backend)
 
-      Process.sleep(200)
-      assert ConnectionManager.pool_active?(backend)
+        assert {:ok, updated} = Backends.update_backend(backend, unquote(Macro.escape(attrs)))
 
-      Backends.ConsolidatedSup.stop_pipeline(updated)
+        Process.sleep(200)
+        assert ^pool_pid = ConnectionManager.get_pool_pid(backend)
+        assert Process.alive?(pool_pid)
+
+        Backends.ConsolidatedSup.stop_pipeline(updated)
+      end
     end
 
     test "delete_backend/1 terminates read connection managers", %{
@@ -428,6 +504,19 @@ defmodule Logflare.BackendsTest do
 
     test "returns nil for nil input" do
       assert Backends.typecast_config_string_map_to_atom_map(nil) == nil
+    end
+  end
+
+  describe "read_backend_from_primary/1" do
+    test "a saved backend" do
+      %Backend{id: backend_id} = insert(:backend, type: :webhook, config: %{url: "https://x.io"})
+
+      assert {:ok, %Backend{id: ^backend_id, config: %{url: "https://x.io"}}} =
+               Backends.read_backend_from_primary(backend_id)
+    end
+
+    test "a missing backend" do
+      assert {:ok, nil} = Backends.read_backend_from_primary(-1)
     end
   end
 
@@ -978,6 +1067,73 @@ defmodule Logflare.BackendsTest do
 
       assert {:ok, _deleted} = Backends.delete_backend(backend)
       assert [] = Backends.Cache.list_default_ingest_backends(user.id)
+    end
+  end
+
+  describe "__LF_ONLY_DEFAULT_BACKENDS dispatch" do
+    setup do
+      stub(ClusterUtils, :rpc_multicast, fn mod, fun, args ->
+        apply(mod, fun, args)
+        :ok
+      end)
+
+      insert(:plan)
+      user = insert(:user)
+      config = %{url: "http://localhost", database: "test", port: 8123}
+
+      default =
+        insert(:backend, user: user, type: :clickhouse, config: config, default_ingest?: true)
+
+      linked = insert(:backend, user: user, type: :clickhouse, config: config)
+
+      source =
+        insert(:source,
+          user: user,
+          default_ingest_backend_enabled?: true,
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config"
+        )
+
+      {:ok, _} = Backends.update_source_backends(source, [linked])
+
+      pid = self()
+
+      stub(IngestEventQueue, :add_to_table, fn key, events ->
+        send(pid, {:queued, key, Enum.map(events, & &1.body["event_message"])})
+        {:ok, length(events)}
+      end)
+
+      {:ok, source: source, default: default, linked: linked}
+    end
+
+    test "flagged events skip linked backends that are not default", %{
+      source: source,
+      default: default,
+      linked: linked
+    } do
+      le = build(:log_event, source: source, message: "flagged", excluded_by_user_config: true)
+
+      Backends.ingest_logs([le], source)
+
+      default_key = {:consolidated, default.id}
+      assert_received {:queued, {_, nil}, ["flagged"]}
+      assert_received {:queued, ^default_key, ["flagged"]}
+      linked_id = linked.id
+      refute_received {:queued, {:consolidated, ^linked_id}, _}
+    end
+
+    test "unflagged and string flagged events still reach linked backends", %{
+      source: source,
+      linked: linked
+    } do
+      unflagged = build(:log_event, source: source, message: "plain")
+
+      string_flag =
+        build(:log_event, source: source, message: "string", excluded_by_user_config: "true")
+
+      Backends.ingest_logs([unflagged, string_flag], source)
+
+      linked_id = linked.id
+      assert_received {:queued, {:consolidated, ^linked_id}, ["string", "plain"]}
     end
   end
 
@@ -1836,6 +1992,139 @@ defmodule Logflare.BackendsTest do
       assert Backends.fetch_latest_timestamp(source) != 0
     end
 
+    test "ingest_logs/2 applies key values and then drop fields before queueing", %{
+      source: source
+    } do
+      source = with_kv_and_drop_fields(source)
+      pid = self()
+      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      assert {:ok, 1} = Backends.ingest_logs([%{"service" => "router", "msg" => "x"}], source)
+
+      assert_receive {:queued, [%LogEvent{body: body}]}
+      assert body["enriched"] == %{"org_id" => "acme"}
+      refute Map.has_key?(body, "service")
+    end
+
+    test "dispatch_from_spool/3 applies key values and then drop fields before queueing", %{
+      source: source
+    } do
+      source = with_kv_and_drop_fields(source)
+      pid = self()
+      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      record = %{
+        "id" => Ecto.UUID.generate(),
+        "body" => %{"service" => "router", "timestamp" => System.system_time(:microsecond)},
+        "event_type" => "log",
+        "ingested_at" => DateTime.to_iso8601(DateTime.utc_now())
+      }
+
+      assert {:ok, 1} = Backends.dispatch_from_spool([record], source)
+
+      assert_receive {:queued, [%LogEvent{body: body}]}
+      assert body["enriched"] == %{"org_id" => "acme"}
+      refute Map.has_key?(body, "service")
+    end
+
+    test "ingest_logs/2 counts and returns only the events a drop LQL on a copied field keeps",
+         %{source: source} do
+      source =
+        %{
+          source
+          | transform_copy_fields: "service:routing.service",
+            drop_lql_string: "routing.service:router",
+            drop_lql_filters: [
+              %FilterRule{path: "routing.service", operator: :=, value: "router", modifiers: %{}}
+            ]
+        }
+        |> Source.parse_copy_fields_config()
+
+      pid = self()
+      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      assert {:ok, 1} =
+               Backends.ingest_logs([%{"service" => "router"}, %{"service" => "other"}], source)
+
+      assert_receive {:queued, [%LogEvent{body: body}]}
+      assert body["service"] == "other"
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+    end
+
+    test "ingest_logs/2 returns validation errors found at dispatch", %{source: source} do
+      enable_schema_validation(source, %{"service" => :string})
+
+      assert {:error, [message]} = Backends.ingest_logs([%{"service" => %{"a" => 1}}], source)
+      assert message =~ "service"
+    end
+
+    test "dispatch_from_spool/3 records events that fail validation as rejected", %{
+      source: source
+    } do
+      enable_schema_validation(source, %{"service" => :string})
+      on_exit(fn -> RejectedLogEvents.delete_by_source(source) end)
+
+      record = %{
+        "id" => Ecto.UUID.generate(),
+        "body" => %{"service" => %{"a" => 1}, "timestamp" => System.system_time(:microsecond)},
+        "event_type" => "log",
+        "ingested_at" => DateTime.to_iso8601(DateTime.utc_now())
+      }
+
+      assert {:ok, 1} = Backends.dispatch_from_spool([record], source)
+
+      assert [%LogEvent{valid: false, id: id}] = RejectedLogEvents.get_by_source(source)
+      assert id == record["id"]
+    end
+
+    test "dispatch_from_spool/3 counts no inserts, the producer counted them when it spooled them",
+         %{source: source} do
+      enable_schema_validation(source, %{"service" => :string})
+      on_exit(fn -> RejectedLogEvents.delete_by_source(source) end)
+
+      records =
+        for service <- [%{"a" => 1}, "router"] do
+          %{
+            "id" => Ecto.UUID.generate(),
+            "body" => %{"service" => service, "timestamp" => System.system_time(:microsecond)},
+            "event_type" => "log",
+            "ingested_at" => DateTime.to_iso8601(DateTime.utc_now())
+          }
+        end
+
+      assert {:ok, 2} = Backends.dispatch_from_spool(records, source)
+      assert {:ok, 0} = Counters.get_inserts(source.token)
+    end
+
+    defp enable_schema_validation(source, schema_flat_map) do
+      config = Application.get_env(:logflare, BigQuerySchemaChange, [])
+      Application.put_env(:logflare, BigQuerySchemaChange, Keyword.put(config, :enabled, true))
+      on_exit(fn -> Application.put_env(:logflare, BigQuerySchemaChange, config) end)
+
+      {:ok, _} =
+        SourceSchemas.create_or_update_source_schema(source, %{
+          bigquery_schema: TestUtils.default_bq_schema(),
+          schema_flat_map: schema_flat_map
+        })
+
+      {:ok, _} = Cachex.clear(SourceSchemas.Cache)
+    end
+
+    defp with_kv_and_drop_fields(source) do
+      insert(:key_value,
+        user: Repo.get!(User, source.user_id),
+        key: "router",
+        value: %{"org_id" => "acme"}
+      )
+
+      {:ok, _} = CacheWarmer.rebuild_filter()
+      on_exit(&KeyFilter.clear/0)
+
+      %{source | transform_key_values: "service:enriched", transform_drop_fields: "service"}
+      |> Source.parse_key_values_config()
+      |> Source.parse_drop_fields_config()
+    end
+
     defp fill_queue_over_limit(table_key) do
       events = build_queue_saturation_events(Backends.max_buffer_queue_len() + 500)
       IngestEventQueue.add_to_table(table_key, events)
@@ -1984,6 +2273,35 @@ defmodule Logflare.BackendsTest do
       # for system default
       assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :dispatch],
                       %{count: ^log_count}, %{backend_type: :bigquery}}
+
+      # for direct dispatch, including the path used by backend-routing rules
+      assert {:ok, ^log_count} = Backends.ingest_logs(events, source, backend)
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :dispatch],
+                      %{count: ^log_count}, %{backend_type: :postgres}}
+    end
+
+    test "emits count telemetry for direct consolidated backend ingestion", %{source: source} do
+      user = Repo.get(User, source.user_id)
+
+      backend =
+        :backend
+        |> insert(user: user, type: :clickhouse)
+        |> Map.merge(%{consolidated_ingest?: true, config: %{max_event_age_hours: 0}})
+
+      queue_key = {:consolidated, backend.id}
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      TestUtils.attach_forwarder([:logflare, :backends, :ingest, :dispatch])
+
+      log_count = 3
+      events = for _n <- 1..log_count, do: build(:log_event, source: source)
+
+      assert {:ok, ^log_count} = Backends.ingest_logs(events, source, backend)
+      assert {:ok, queued_events} = IngestEventQueue.fetch_events(queue_key, log_count + 1)
+      assert Enum.sort(Enum.map(queued_events, & &1.id)) == Enum.sort(Enum.map(events, & &1.id))
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :dispatch],
+                      %{count: ^log_count}, %{backend_type: :clickhouse}}
     end
   end
 
@@ -2086,6 +2404,39 @@ defmodule Logflare.BackendsTest do
         assert Backends.list_recent_logs_local(source) |> length() == 2
         # 1 events
         assert Backends.list_recent_logs_local(target) |> length() == 1
+      end)
+    end
+
+    test "routed events get the sink's drop filter and custom event message", %{user: user} do
+      {:ok, drop_filters} = Lql.Parser.parse("secret", TestUtils.default_bq_schema())
+      source = insert(:source, user: user)
+
+      target =
+        insert(:source,
+          user: user,
+          drop_lql_string: "secret",
+          drop_lql_filters: drop_filters,
+          custom_event_message_keys: "metadata.tag"
+        )
+
+      insert(:rule, lql_string: "testing", sink: target.token, source_id: source.id)
+      source = Repo.preload(source, :rules, force: true)
+      start_supervised!({SourceSup, source}, id: :source)
+      start_supervised!({SourceSup, target}, id: :target)
+
+      assert {:ok, 2} =
+               Backends.ingest_logs(
+                 [
+                   %{"message" => "testing secret"},
+                   %{"message" => "testing 123", "metadata" => %{"tag" => "routed"}}
+                 ],
+                 source
+               )
+
+      TestUtils.retry_assert(fn ->
+        assert Backends.list_recent_logs_local(source) |> length() == 2
+        assert [%LogEvent{body: body}] = Backends.list_recent_logs_local(target)
+        assert body["event_message"] =~ "routed"
       end)
     end
 
@@ -3122,6 +3473,40 @@ defmodule Logflare.BackendsTest do
       assert pending_entry_count() == 0
     end
 
+    test "in :producer mode, counts the spooled events at ingest, since the API rate limiter reads this node's counter",
+         %{source: source} do
+      merge_spool_config!(mode: :producer)
+
+      params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
+
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+    end
+
+    test "in :producer mode, does not count or spool an event the drop LQL filter matches", %{
+      source: source
+    } do
+      merge_spool_config!(mode: :producer)
+
+      source = %{
+        source
+        | drop_lql_string: "m.level:error",
+          drop_lql_filters: [
+            %FilterRule{path: "metadata.level", operator: :=, value: "error", modifiers: %{}}
+          ]
+      }
+
+      now = System.system_time(:microsecond)
+
+      params = [
+        %{"message" => "keep", "metadata" => %{"level" => "info"}, "timestamp" => now},
+        %{"message" => "drop", "metadata" => %{"level" => "error"}, "timestamp" => now}
+      ]
+
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+    end
+
     test "in :both mode, does not dispatch to the spool producer once :wal mode's disk health is unhealthy, even if everything else is enabled",
          %{source: source} do
       Application.put_env(:logflare, :spool,
@@ -3540,5 +3925,100 @@ defmodule Logflare.BackendsTest do
         password: "pass"
       }
     }
+  end
+
+  describe "add_alert_query/3 and remove_alert_query/3" do
+    setup do
+      user = insert(:user)
+      [user: user, backend: insert(:backend, user: user, type: :incidentio)]
+    end
+
+    test "change one dependent alert and keep the others", %{user: user, backend: backend} do
+      kept = insert(:alert, user: user, backends: [backend])
+      alert = insert(:alert, user: user)
+
+      assert :ok = Backends.add_alert_query(backend, alert)
+      assert :ok = Backends.add_alert_query(backend, alert)
+      assert dependent_alert_ids(backend) == Enum.sort([kept.id, alert.id])
+
+      assert :ok = Backends.remove_alert_query(backend, alert)
+      assert dependent_alert_ids(backend) == [kept.id]
+    end
+
+    test "return an error when the backend no longer exists", %{user: user, backend: backend} do
+      alert = insert(:alert, user: user)
+      Repo.delete!(backend)
+
+      for result <- [
+            Backends.add_alert_query(backend, alert),
+            Backends.remove_alert_query(backend, alert)
+          ] do
+        assert {:error, %Ecto.Changeset{errors: [base: {"Backend no longer exists", []}]}} =
+                 result
+      end
+    end
+
+    test "add returns an error when the alert no longer exists", %{user: user, backend: backend} do
+      alert = insert(:alert, user: user)
+      Repo.delete!(alert)
+
+      assert {:error, %Ecto.Changeset{errors: [base: {"Alert no longer exists", []}]}} =
+               Backends.add_alert_query(backend, alert)
+
+      assert dependent_alert_ids(backend) == []
+    end
+
+    test "remove returns an error for an alert that is not a dependent", %{
+      user: user,
+      backend: backend
+    } do
+      kept = insert(:alert, user: user, backends: [backend])
+      managed = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      assert {:error, %Ecto.Changeset{errors: [base: {"Alert not found on this backend", []}]}} =
+               Backends.remove_alert_query(backend, managed, guard_managed: true)
+
+      assert dependent_alert_ids(backend) == [kept.id]
+    end
+
+    test "guard_managed checks the locked alert; without it the change works", %{
+      user: user,
+      backend: backend
+    } do
+      alert = insert(:alert, user: user, backends: [backend])
+      other = insert(:alert, user: user)
+
+      for managed <- [alert, other] do
+        Repo.update!(
+          Ecto.Changeset.change(managed,
+            managed_by: "logflare-iac",
+            managed_by_url: "https://github.com/acme/infra"
+          )
+        )
+      end
+
+      lock = %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"}
+
+      assert {:error, {:managed, ^lock}} =
+               Backends.remove_alert_query(backend, alert, guard_managed: true)
+
+      assert {:error, {:managed, ^lock}} =
+               Backends.add_alert_query(backend, other, guard_managed: true)
+
+      assert dependent_alert_ids(backend) == [alert.id]
+
+      assert :ok = Backends.add_alert_query(backend, other)
+      assert :ok = Backends.remove_alert_query(backend, alert)
+      assert dependent_alert_ids(backend) == [other.id]
+    end
+  end
+
+  defp dependent_alert_ids(backend) do
+    backend.id
+    |> Backends.get_backend()
+    |> Backends.preload_alerts()
+    |> Map.get(:alert_queries)
+    |> Enum.map(& &1.id)
+    |> Enum.sort()
   end
 end

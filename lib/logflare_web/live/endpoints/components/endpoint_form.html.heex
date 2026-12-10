@@ -1,6 +1,5 @@
 <div class="tw-flex tw-my-10 tw-gap-2">
   <.form :let={f} for={@endpoint_changeset} as={:endpoint} id="endpoint" phx-change="validate" phx-submit="save-endpoint" class="tw-w-1/2 tw-border-r-1 pr-2 tw-border-l-0 tw-border-t-0 tw-border-b-0 tw-border-solid tw-border-gray-600">
-    {hidden_input(f, :language)}
     <div class="tw-sticky tw-flex tw-justify-between tw-gap-4">
       <button :if={@show_endpoint} data-confirm="Are you sure? This cannot be undone" phx-click="delete-endpoint" phx-value-endpoint_id={@show_endpoint.id} class="btn btn-outline-danger" type="button">
         <i class="fas fa-trash"></i> Delete
@@ -17,7 +16,7 @@
       )}
       {error_tag(f, :name)}
       <small class="form-text text-muted">
-        This endpoint will can be queried at:<br />
+        This endpoint can be queried at:<br />
         <code>{url(~p"/api/endpoints/query/YourApp.EndpointName")}</code>
       </small>
     </div>
@@ -162,7 +161,7 @@
         </div>
         {error_tag(f, :proactive_requerying_seconds)}
         <small class="form-text text-muted">
-          Cached results will be refreshed at this interval. Ignored if caching is disabled.
+          Cached results will be refreshed at this interval. Set to <code>0</code> to disable proactive refresh without disabling caching. Ignored if caching is disabled.
         </small>
       </div>
       <div>

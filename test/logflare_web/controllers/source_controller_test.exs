@@ -308,6 +308,20 @@ defmodule LogflareWeb.SourceControllerTest do
       [conn: conn, free_user: free_user]
     end
 
+    test "monitoring labels help describes the exclude bytes directive", %{
+      conn: conn,
+      free_user: user
+    } do
+      user = Repo.update!(Ecto.Changeset.change(user, system_monitoring: true))
+      source = insert(:source, user: user)
+
+      conn
+      |> login_user(user)
+      |> visit(~p"/sources/#{source}/edit")
+      |> assert_has("h5", text: "Monitoring Labels")
+      |> assert_has("small", text: "Directive label __LF_MONITORING_EXCLUDE_BYTES=field.path")
+    end
+
     test "pipeline", %{conn: conn, free_user: user} do
       source = insert(:source, user: user)
 
@@ -486,7 +500,7 @@ defmodule LogflareWeb.SourceControllerTest do
       |> fill_in("Source Name", with: "MyApp.Logs")
       |> submit()
       |> assert_path(~p"/sources/*", query_params: %{new: true})
-      |> assert_has("a", href: ~p"/dashboard?t=#{team.id}")
+      |> assert_has(~s(a[href="#{~p"/dashboard?t=#{team.id}"}"]))
     end
 
     test "returns 403 for a user not logged in", %{conn: conn} do
@@ -777,7 +791,7 @@ defmodule LogflareWeb.SourceControllerTest do
       conn
       |> login_user(u1)
       |> visit(~p"/dashboard")
-      |> assert_has("a", href: ~p"/sources/#{s1}", text: s1.name)
+      |> assert_has(~s(a[href^="#{~p"/sources/#{s1}"}"]), text: s1.name)
 
       assert conn
              |> login_user(u1)
@@ -789,7 +803,23 @@ defmodule LogflareWeb.SourceControllerTest do
       conn
       |> login_user(u1)
       |> visit(~p"/dashboard")
-      |> refute_has("a", href: ~p"/sources/#{s1}", text: s1.name)
+      |> refute_has(~s(a[href^="#{~p"/sources/#{s1}"}"]), text: s1.name)
+    end
+
+    test "deletes a source attached to a backend", %{
+      conn: conn,
+      sources: [s1 | _],
+      users: [u1 | _]
+    } do
+      backend = insert(:backend, user: u1, sources: [s1])
+
+      assert conn
+             |> login_user(u1)
+             |> delete(~p"/sources/#{s1}/force-delete")
+             |> redirected_to(302) =~ "/dashboard"
+
+      refute Sources.get(s1.id)
+      assert Repo.reload(backend)
     end
   end
 
@@ -1223,6 +1253,240 @@ defmodule LogflareWeb.SourceControllerTest do
       assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Source created!"
       assert Sources.get_by(name: "OAuth Source")
     end
+  end
+
+  describe "managed by IaC" do
+    @notice "Managed by logflare-iac. Change it in code, not here."
+
+    setup [:create_plan]
+
+    setup %{conn: conn} do
+      user = insert(:user)
+      insert(:team, user: user)
+
+      source =
+        insert(:source,
+          user: user,
+          managed_by: "logflare-iac",
+          slack_hook_url: "https://hooks.slack.com/test"
+        )
+
+      [conn: login_user(conn, user), user: user, source: source]
+    end
+
+    test "edit page shows the notice, disables the forms and hides delete", %{
+      conn: conn,
+      source: source
+    } do
+      html =
+        conn
+        |> get(~p"/sources/#{source}/edit")
+        |> html_response(200)
+        |> Floki.parse_document!()
+
+      assert html |> Floki.find("#managed-notice") |> Floki.text() =~ @notice
+      assert [_, _] = Floki.find(html, "fieldset[disabled]")
+      assert [unlock] = Floki.find(html, "#managed-unlock[data-confirm]")
+      assert Floki.attribute(unlock, "data-method") == ["post"]
+      assert Floki.attribute(unlock, "data-to") == [~p"/sources/#{source}/unlock"]
+      assert Floki.find(html, "fieldset[disabled] #managed-unlock") == []
+      assert Floki.find(html, "img[alt='Add to Slack']") == []
+      refute Floki.text(html) =~ "Delete Source"
+      refute Floki.text(html) =~ "Delete Slack webhook"
+    end
+
+    for source_params <- [
+          %{"name" => "changed"},
+          %{"notifications_every" => "60000"},
+          %{"drop_lql_string" => "testing"},
+          %{"default_search_lql" => "testing"},
+          %{"lock_schema" => "true"}
+        ] do
+      test "update with #{inspect(Map.keys(source_params))} is refused", %{
+        conn: conn,
+        source: source
+      } do
+        conn =
+          patch(conn, ~p"/sources/#{source}", %{"source" => unquote(Macro.escape(source_params))})
+
+        assert redirected_to(conn, 302) == ~p"/sources/#{source}/edit"
+        assert error_flash(conn) == @notice
+
+        reloaded = Sources.get_by(id: source.id)
+        assert reloaded.name == source.name
+        assert reloaded.notifications_every == source.notifications_every
+        assert reloaded.lock_schema == source.lock_schema
+        assert reloaded.drop_lql_string == source.drop_lql_string
+        assert reloaded.default_search_lql == source.default_search_lql
+      end
+    end
+
+    test "delete and force delete are refused", %{user: user, source: source} do
+      for path <- [~p"/sources/#{source}", ~p"/sources/#{source}/force-delete"] do
+        conn = build_conn() |> login_user(user) |> delete(path)
+
+        assert redirected_to(conn, 302) == ~p"/sources/#{source}/edit"
+        assert error_flash(conn) == @notice
+      end
+
+      assert Sources.get(source.id)
+    end
+
+    test "delete Slack hook is refused", %{conn: conn, source: source} do
+      conn = get(conn, ~p"/sources/#{source}/delete-slack-hook")
+
+      assert error_flash(conn) == @notice
+      assert Sources.get_by(id: source.id).slack_hook_url == source.slack_hook_url
+    end
+
+    test "the copy path button is not disabled", %{conn: conn, user: user} do
+      source = insert(:source, user: user, managed_by: "logflare-iac", public_token: "public")
+
+      html =
+        conn
+        |> get(~p"/sources/#{source}/edit")
+        |> html_response(200)
+        |> Floki.parse_document!()
+
+      assert [_button] = Floki.find(html, "button#copy-path")
+      assert Floki.find(html, "fieldset[disabled] #copy-path") == []
+      assert Floki.find(html, "fieldset[disabled] input[name='source[public_token]']") != []
+    end
+
+    test "the notice links managed_by_url", %{conn: conn, user: user} do
+      source =
+        insert(:source,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      html =
+        conn
+        |> get(~p"/sources/#{source}/edit")
+        |> html_response(200)
+        |> Floki.parse_document!()
+
+      assert [link] = Floki.find(html, "#managed-notice a[target=_blank]")
+      assert Floki.attribute(link, "href") == ["https://github.com/acme/infra"]
+      assert Floki.attribute(link, "rel") == ["noopener noreferrer"]
+    end
+
+    test "unlock clears the fields, then the source can be edited", %{conn: conn, user: user} do
+      source =
+        insert(:source,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      conn = post(conn, ~p"/sources/#{source}/unlock")
+
+      assert redirected_to(conn, 302) == ~p"/sources/#{source}/edit"
+      assert %{managed_by: nil, managed_by_url: nil} = Sources.get_by(id: source.id)
+
+      html =
+        build_conn()
+        |> login_user(user)
+        |> get(~p"/sources/#{source}/edit")
+        |> html_response(200)
+        |> Floki.parse_document!()
+
+      assert Floki.find(html, "#managed-notice") == []
+      assert Floki.find(html, "fieldset[disabled]") == []
+
+      build_conn()
+      |> login_user(user)
+      |> patch(~p"/sources/#{source}", %{"source" => %{"name" => "renamed"}})
+
+      assert Sources.get_by(id: source.id).name == "renamed"
+    end
+
+    test "unlock is refused for a source of another user", %{source: source} do
+      other = insert(:user)
+      insert(:team, user: other)
+
+      conn = build_conn() |> login_user(other) |> post(~p"/sources/#{source}/unlock")
+
+      assert conn.status == 404
+      assert Sources.get_by(id: source.id).managed_by == "logflare-iac"
+    end
+
+    test "an unmanaged source has no Unlock button", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+
+      html =
+        conn
+        |> get(~p"/sources/#{source}/edit")
+        |> html_response(200)
+        |> Floki.parse_document!()
+
+      assert Floki.find(html, "#managed-notice") == []
+      assert Floki.find(html, "#managed-unlock") == []
+    end
+
+    test "delete of an unmanaged sink is refused while a managed source routes into it", %{
+      user: user,
+      source: managed
+    } do
+      Repo.update!(
+        Ecto.Changeset.change(managed, managed_by_url: "https://github.com/acme/infra")
+      )
+
+      sink = insert(:source, user: user)
+      rule = insert(:rule, source: managed, sink: sink.token, lql_string: "testing")
+
+      reject(&SourceSupervisor.delete_source/1)
+
+      for path <- [~p"/sources/#{sink}", ~p"/sources/#{sink}/force-delete"] do
+        conn = build_conn() |> login_user(user) |> delete(path)
+
+        assert redirected_to(conn, 302) == ~p"/sources/#{sink}/edit"
+        message = error_flash(conn)
+
+        assert message =~
+                 "Managed resources depend on this source: source &quot;#{managed.name}&quot;"
+
+        assert message =~ ~s(<a href="https://github.com/acme/infra")
+      end
+
+      assert Sources.get(sink.id)
+      assert Logflare.Rules.get_rule(rule.id)
+    end
+
+    test "a managed source in another account does not block the delete of a sink", %{
+      user: user
+    } do
+      sink = insert(:source, user: user)
+      foreign = insert(:source, user: insert(:user), managed_by: "other-tool")
+      insert(:rule, source: foreign, sink: sink.token, lql_string: "testing")
+
+      expect(SourceSupervisor, :delete_source, fn _token -> {:ok, sink.token} end)
+
+      conn = build_conn() |> login_user(user) |> delete(~p"/sources/#{sink}/force-delete")
+
+      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Source deleted!"
+      refute Sources.get(sink.id)
+    end
+
+    test "the UI cannot set managed_by on an unmanaged source", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+
+      patch(conn, ~p"/sources/#{source}", %{
+        "source" => %{"name" => "renamed", "managed_by" => "someone"}
+      })
+
+      reloaded = Sources.get_by(id: source.id)
+      assert reloaded.name == "renamed"
+      assert reloaded.managed_by == nil
+    end
+  end
+
+  defp error_flash(conn) do
+    conn.assigns.flash
+    |> Phoenix.Flash.get(:error)
+    |> HTML.safe_to_string()
   end
 
   defp create_plan(_) do
