@@ -1,9 +1,3 @@
-
-
-#saved-searches {
-  
-}
-
 #saved-searches li {
   word-break: break-word;
   margin-bottom: 0.5em;
@@ -31,25 +25,22 @@
   color: white;
   font-size: 80%;
 }
+
 .content {
   margin-top: 50px;
 }
 
-.dashboard {
-  & a {
-    color: white;
-  }
-
-  & .favorite a {
-    color: #fff86c;
-    width: 2em;
-    padding-top: 0.5em;
-    padding-bottom: 1.5em;
-  }
-
-  & .favorite a:hover {
-    color: yellow;
-  }
+.dashboard a {
+  color: white;
+}
+.dashboard .favorite a {
+  color: #fff86c;
+  width: 2em;
+  padding-top: 0.5em;
+  padding-bottom: 1.5em;
+}
+.dashboard .favorite a:hover {
+  color: yellow;
 }
 
 .dashboard-row-aligned-icon {
@@ -76,17 +67,17 @@
 }
 
 .my-badge-info {
-  background-color: $brand-green;
+  background-color: #5eeb8f;
   color: black;
 }
 
 .my-badge-warning {
-  background-color: $orangecolor;
+  background-color: #f1ba58;
   color: black;
 }
 
 .my-badge-error {
-  background-color: $redcolor;
+  background-color: #dc3545;
   color: black;
 }
 
@@ -98,21 +89,18 @@
   background-color: #1d1d1d;
   border: 0;
   overflow: hidden;
-  &.active {
-    background-color: $brand-black;
-
-  }
+}
+.list-group-item.active {
+  background-color: #161616;
 }
 
-.badge {
-  &.badge-primary {
-    background-color: $brand-fuscia;
-    color: $brand-black;
-  }
-  &.badge-secondary {
-    background-color: $brand-light-gray;
-    color: $brand-black;
-  }
+.badge.badge-primary {
+  background-color: #e35b8d;
+  color: #161616;
+}
+.badge.badge-secondary {
+  background-color: #e5e5e5;
+  color: #161616;
 }
 
 /* Fixes artifacts in Chrome */
@@ -135,6 +123,6 @@
 
 .source-details {
   margin-right: 1em;
-  color: $brand-gray;
+  color: #9a9a9a;
   font-variant-numeric: tabular-nums;
 }

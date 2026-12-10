@@ -1,5 +1,5 @@
 .bg-primary {
-  background-color: $brand-green !important;
+  background-color: #5eeb8f !important;
 }
 
 .progress-bar {
@@ -16,7 +16,7 @@
   word-wrap: break-word;
   display: flex;
   flex-direction: column;
-  background-color: $brand-light-black;
+  background-color: #1d1d1d;
   background-clip: border-box;
   border-radius: 1rem;
   min-width: 250px;

@@ -1,37 +1,28 @@
-@import "mixins";
-
-@include tablet {
+@media screen and (min-width: 768px) {
   .value {
     margin-right: 15%;
     margin-left: 15%;
   }
-
   .live-pause {
     width: 100px;
   }
 }
-
-@include tablet(max) {
+@media screen and (max-width: 768px) {
   .hide-on-mobile {
     display: none !important;
   }
-
   .container {
     max-width: 100% !important;
   }
-
   .live-pause {
     width: 45px;
   }
-
   .btn {
     margin-right: 0;
   }
-
   .parent {
     flex-direction: column;
   }
-
   #saved-searches {
     float: none;
     width: 100%;

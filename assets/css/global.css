@@ -1,35 +1,4 @@
 /* This file is for your main application css. */
-@import "~bootstrap/scss/bootstrap";
-@import "../../deps/live_monaco_editor/priv/static/live_monaco_editor.min.css";
-
-@import "named_variables";
-@import "dashboard";
-@import "header";
-@import "buttons";
-@import "marketing";
-@import "homepage";
-@import "source_log_search";
-@import "ui";
-@import "contact";
-@import "guides";
-@import "guide_page";
-@import "marketing_responsive";
-@import "media_queries";
-@import "legal";
-@import "forms";
-@import "admin";
-@import "lql";
-@import "oauth";
-@import "pricing";
-@import "errors";
-@import "marketing_pricing";
-@import "log_event";
-@import "json_formatter_logflare";
-@import "alerts";
-@import "billing";
-@import "modal";
-@import "live_view";
-@import "command_palette";
 
 /* Try this for zooming on iPhone */
 button,
@@ -71,7 +40,7 @@ main.app {
 }
 
 .loading {
-  background-color: $brand-light-black;
+  background-color: #1d1d1d;
 }
 
 .tooltip-inner {
@@ -83,7 +52,7 @@ main.app {
 }
 
 .tooltip.tw-text-left .tooltip-inner {
-    text-align: left;
+  text-align: left;
 }
 
 .source-meta-data {
@@ -97,13 +66,13 @@ main.app {
 }
 
 .modal-content {
-  color: $brand-gray;
-  background-color: $brand-black;
+  color: #9a9a9a;
+  background-color: #161616;
 }
 
 .modal-header {
   color: black;
-  background-color: $brand-green;
+  background-color: #5eeb8f;
 }
 
 .modal-header {
@@ -112,18 +81,9 @@ main.app {
   border-top-right-radius: 0.1rem;
 }
 
-.modal-body {
-  table {
-    @extend .table;
-    @extend .table-dark;
-  }
-  h1, h2, h3, h4, h5 {
-    @extend .header-margin
-  }
-  img {
-    max-width: 100%;
-    height: auto;
-  }
+.modal-body img {
+  max-width: 100%;
+  height: auto;
 }
 
 #login {
@@ -151,10 +111,9 @@ main.app {
 }
 
 .copyable-code {
-  font-family: SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
-    "Courier New", monospace;
-  background-color: $brand-light-black;
-  color: $brand-light-gray;
+  font-family: SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  background-color: #1d1d1d;
+  color: #e5e5e5;
   display: block;
   font-size: 87.5%;
   width: 1200px;
@@ -226,22 +185,17 @@ pre {
   justify-content: space-between;
   color: black;
   margin: 0 auto;
-
-  & button {
-    padding-left: 5px;
-  }
+}
+.inner-message button {
+  padding-left: 5px;
 }
 
 .close {
-  text-shadow: 1px 1px 1px #ffffff75;
+  text-shadow: 1px 1px 1px rgba(255, 255, 255, 0.4588235294);
 }
 
 a, button.btn-link {
   color: #e35b8d;
-}
-
-.lf-modal-header {
-  @extend .align-items-center;
 }
 
 a.phx-modal-close {
@@ -258,7 +212,7 @@ a:hover {
 }
 
 a:focus, button.btn-link:focus {
-  outline: 3px dashed $brand-fuscia;
+  outline: 3px dashed #e35b8d;
   outline-offset: 3px;
   box-shadow: none;
 }
@@ -274,55 +228,50 @@ a:focus, button.btn-link:focus {
 .text-bold {
   font-weight: bold;
 }
+
 .hidden {
   display: none;
 }
-.w-full{
+
+.w-full {
   width: 100%;
 }
+
 .subhead a:hover {
   text-decoration: none;
   color: black !important;
 }
 
 mark {
-    /* default, used for info and no log level */
-    background-color: #5eeb8f;
-
-    &[class^="log-level-"] {
-        background: none;
-    }
-
-    &.log-level-info {
-        color: #5eeb8f;
-    }
-    &.log-level-error {
-        color: #dc3545;
-    }
-
-    &.log-level-warning {
-        color: #f1ba58;
-    }
-
-    &.log-level-debug {
-        color: #3787ff;
-    }
-
-    &.log-level-critical {
-        color: #bd1550;
-    }
-
-    &.log-level-emergency {
-        color: #b11226;
-    }
-
-    &.log-level-alert {
-        color: #dc3545;
-    }
-
-    &.log-level-notice {
-        color: #03c03c;
-    }
+  /* default, used for info and no log level */
+  background-color: #5eeb8f;
+}
+mark[class^=log-level-] {
+  background: none;
+}
+mark.log-level-info {
+  color: #5eeb8f;
+}
+mark.log-level-error {
+  color: #dc3545;
+}
+mark.log-level-warning {
+  color: #f1ba58;
+}
+mark.log-level-debug {
+  color: #3787ff;
+}
+mark.log-level-critical {
+  color: #bd1550;
+}
+mark.log-level-emergency {
+  color: #b11226;
+}
+mark.log-level-alert {
+  color: #dc3545;
+}
+mark.log-level-notice {
+  color: #03c03c;
 }
 
 .example-log-code {
@@ -332,7 +281,7 @@ mark {
 .console-text {
   font-family: monospace;
   font-size: 1em;
-  color: $brand-light-gray;
+  color: #e5e5e5;
   word-break: break-word;
   overflow-wrap: break-word;
   /* overflow-x: scroll;
@@ -341,8 +290,6 @@ mark {
   /* display: flex;
   flex-direction: column-reverse; */
 }
-
-.console-text-list {}
 
 .container {
   max-width: 95%;
@@ -358,7 +305,6 @@ mark {
   max-width: 90%;
 }
 
-
 .flash-text {
   animation: flashText ease 1s;
   -webkit-animation: flashText ease 1s;
@@ -371,38 +317,24 @@ mark {
   0% {
     color: #2a6cce;
   }
-
-  100% {}
 }
-
 @-moz-keyframes flashText {
   0% {
     color: #3787ff;
   }
-
-  100% {}
 }
-
 @-webkit-keyframes flashText {
   0% {
     color: #3787ff;
   }
-
-  100% {}
 }
-
 @-o-keyframes flashText {
   0% {
     color: #3787ff;
   }
-
-  100% {}
 }
-
 @-ms-keyframes flashText {
   0% {
     color: #3787ff;
   }
-
-  100% {}
 }

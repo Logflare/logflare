@@ -1,5 +1,3 @@
-@import "mixins";
-
 .banner {
   padding: 10px;
   display: flex;
@@ -67,15 +65,14 @@
   margin-left: 0.75em;
   color: #f58220;
 }
-@include tablet(max) {
+
+@media screen and (max-width: 768px) {
   #pwa {
     flex-direction: column;
   }
-
   #pwa h3 {
     margin-top: 1.5em;
   }
-
   .guide-img {
     max-width: 100%;
   }

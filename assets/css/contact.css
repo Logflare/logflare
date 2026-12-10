@@ -1,0 +1,284 @@
+.contactcon {
+  background: url("/images/marketing/contact_us/contactBackground.png") no-repeat bottom center, linear-gradient(rgb(24, 24, 24) 100%, rgb(24, 24, 24) 100%);
+  -webkit-background-size: cover;
+  -moz-background-size: cover;
+  -o-background-size: cover;
+  background-size: cover;
+  padding-bottom: 20px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.contactcon .gidepr h1 {
+  margin-top: 206px;
+  min-height: 96px;
+  color: #FFFFFF;
+  font-size: 44px;
+  font-weight: bold;
+  line-height: 52px;
+  text-align: center;
+}
+.contactcon .gidepr h2 {
+  color: #FFFFFF;
+  font-size: 26px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+}
+.contactcon .gidepr .paragraph {
+  min-height: 72px;
+  max-width: 627px;
+  color: #fff;
+  font-size: 18px;
+  line-height: 26px;
+  text-align: center;
+  margin: 22px auto 56px;
+}
+.contactcon .gidepr .paragraph a {
+  color: #5EEB8F;
+}
+.contactcon .gidepr h3 {
+  color: #FFFFFF;
+  font-size: 26px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+  margin-bottom: 36px;
+}
+.contactcon .gidepr .boxforcontact {
+  max-width: 409px;
+  margin: auto auto 75px;
+}
+.contactcon .gidepr form {
+  position: relative;
+}
+.contactcon .gidepr form input {
+  width: 100%;
+  padding: 13px 24px;
+  background-color: rgba(0, 0, 0, 0.5);
+  border-radius: 3px;
+  color: #969696;
+  font-weight: 500;
+  font-size: 16px;
+  line-height: 26px;
+  border: 0;
+  margin-top: 15px;
+  display: block;
+}
+.contactcon .gidepr form textarea {
+  width: 100%;
+  padding: 13px 24px;
+  background-color: rgba(0, 0, 0, 0.5);
+  border-radius: 3px;
+  color: #969696;
+  font-weight: 500;
+  font-size: 16px;
+  line-height: 26px;
+  border: 0;
+  margin-top: 15px;
+  display: block;
+  min-height: 233px;
+  max-height: 233px;
+}
+.contactcon .gidepr form .forselect {
+  position: relative;
+}
+.contactcon .gidepr form .forselect:after {
+  content: "\f107";
+  font-size: 21px;
+  font-family: "Font Awesome 5 Free";
+  font-weight: 600;
+  /* width: 19px; */
+  /* height: 19px; */
+  position: absolute;
+  margin-left: -30px;
+  margin-top: 0;
+  color: #474747;
+  top: 9px;
+  right: 15px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.contactcon .gidepr form select {
+  background: #fff;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  -webkit-appearance: none;
+  padding: 13px 24px;
+  background-color: rgba(0, 0, 0, 0.5);
+  border-radius: 3px;
+  color: #969696;
+  font-weight: 500;
+  font-size: 16px;
+  line-height: 26px;
+  border: 0;
+  margin-bottom: 15px;
+  display: block;
+}
+.contactcon .gidepr form input:focus,
+.contactcon .gidepr form select:focus,
+.contactcon .gidepr form textarea:focus {
+  outline: none;
+}
+.contactcon .gidepr form *::placeholder {
+  /* Chrome, Firefox, Opera, Safari 10.1+ */
+  color: #969696;
+  opacity: 1;
+  /* Firefox */
+}
+.contactcon .gidepr form *:-ms-input-placeholder {
+  /* Internet Explorer 10-11 */
+  color: #969696;
+}
+.contactcon .gidepr form *::-ms-input-placeholder {
+  /* Microsoft Edge */
+  color: #969696;
+}
+.contactcon .gidepr form button {
+  border-radius: 3px;
+  padding: 10px 15px;
+  margin: auto;
+  display: block;
+  min-width: 139px;
+  margin-top: 15px;
+  border: 0;
+  background-color: #E35B8D;
+  color: #fff;
+  font-size: 13px;
+  font-weight: bold;
+  letter-spacing: 1.5px;
+  line-height: 26px;
+  text-align: center;
+  text-transform: uppercase;
+  margin-top: 25px;
+}
+.contactcon .gidepr form button:hover {
+  opacity: 0.7;
+}
+.contactcon .gidepr form .leftside {
+  position: absolute;
+  top: 15px;
+  margin: auto;
+  max-width: 302px;
+  right: -330px;
+}
+.contactcon .gidepr form .leftside h4 {
+  color: #FFFFFF;
+  font-size: 18px;
+  font-weight: bold;
+  line-height: 26px;
+  margin-bottom: 16px;
+}
+.contactcon .gidepr form .leftside p {
+  color: #FFFFFF;
+  font-size: 16px;
+  line-height: 26px;
+  margin: 0;
+}
+.contactcon .gidepr form .leftside p span {
+  color: #E35B8D;
+}
+.contactcon .gidepr form .leftside .lastone {
+  margin-top: 26px;
+}
+.contactcon .mapdown {
+  margin-top: 90px;
+  position: relative;
+}
+.contactcon .mapdown .map {
+  width: auto;
+  max-width: unset;
+}
+.contactcon .mapdown .imgbox {
+  min-height: 168px;
+  overflow: hidden;
+  width: 100%;
+  border-radius: 20px;
+}
+.contactcon .mapdown .boxofcont {
+  position: absolute;
+  max-width: 295px;
+  margin: auto;
+  top: -25px;
+  left: 0;
+  right: 0;
+}
+.contactcon .mapdown .boxofcont img {
+  position: absolute;
+  z-index: 100;
+  margin-top: 40px;
+}
+.contactcon .mapdown .boxofcont .whitebox {
+  width: 230px;
+  height: 230px;
+  background: #fff;
+  border-radius: 50%;
+  float: right;
+  position: relative;
+  z-index: 99;
+}
+.contactcon .mapdown .boxofcont .text {
+  max-width: 109px;
+  position: absolute;
+  right: 31px;
+  top: 66px;
+}
+.contactcon .mapdown .boxofcont .text h2 {
+  color: #474747;
+  font-size: 21px;
+  font-weight: bold;
+  line-height: 26px;
+  text-align: left;
+  margin: 0;
+}
+.contactcon .mapdown .boxofcont .text p {
+  color: #969696;
+  font-size: 13px;
+  font-weight: bold;
+  letter-spacing: 1.5px;
+  line-height: 26px;
+  text-align: left;
+  margin: 0;
+}
+.contactcon .mapdown .boxofcont .text i {
+  margin: 0;
+  color: #2155A3;
+  font-family: FontAwesome;
+  font-size: 28px;
+  line-height: 39px;
+}
+.contactcon .mapdown .maxboxd {
+  display: block;
+  margin: auto;
+  max-width: 409px;
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+}
+.contactcon .mapdown .maxboxd .leftside {
+  position: absolute;
+  top: 35px;
+  margin: auto;
+  max-width: 302px;
+  right: -330px;
+}
+.contactcon .mapdown .maxboxd .leftside h4 {
+  color: #FFFFFF;
+  font-size: 18px;
+  font-weight: bold;
+  line-height: 26px;
+  margin-bottom: 16px;
+}
+.contactcon .mapdown .maxboxd .leftside p {
+  color: #FFFFFF;
+  font-size: 16px;
+  line-height: 26px;
+  margin: 0;
+}
+.contactcon .mapdown .maxboxd .leftside p span {
+  color: #E35B8D;
+}
+.contactcon .mapdown .maxboxd .leftside .lastone {
+  margin-top: 26px;
+}

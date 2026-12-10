@@ -1,0 +1,166 @@
+.heroguides {
+  background: url("/images/marketing/guides/guidesBackground.png") no-repeat top center;
+  -webkit-background-size: cover;
+  -moz-background-size: cover;
+  -o-background-size: cover;
+  background-size: cover;
+  padding-bottom: 20px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.heroguides .gidepr h1 {
+  min-height: 80px;
+  margin-top: 206px;
+  color: #FFFFFF;
+  font-size: 44px;
+  font-weight: bold;
+  line-height: 52px;
+  text-align: center;
+}
+.heroguides .gidepr .paragraph {
+  min-height: 72px;
+  max-width: 600px;
+  color: #969696;
+  font-size: 18px;
+  line-height: 26px;
+  text-align: center;
+  margin: auto auto 13px;
+}
+
+.getstartguide {
+  background: rgb(24, 24, 24);
+  background: -moz-linear-gradient(top, rgb(24, 24, 24) 0%, rgb(15, 15, 15) 100%);
+  background: -webkit-gradient(left top, left bottom, color-stop(0%, rgb(24, 24, 24)), color-stop(100%, rgb(15, 15, 15)));
+  background: -webkit-linear-gradient(top, rgb(24, 24, 24) 0%, rgb(15, 15, 15) 100%);
+  background: -o-linear-gradient(top, rgb(24, 24, 24) 0%, rgb(15, 15, 15) 100%);
+  background: -ms-linear-gradient(top, rgb(24, 24, 24) 0%, rgb(15, 15, 15) 100%);
+  background: linear-gradient(to bottom, rgb(24, 24, 24) 0%, rgb(15, 15, 15) 100%);
+  /* filter: progid:DXImageTransform.Microsoft.gradient( startColorstr='#181818', endColorstr='#0f0f0f', GradientType=0 ); */
+  padding-top: 25px;
+}
+.getstartguide .bigbox {
+  background: url("/images/marketing/guides/gettingStartedBg.png") no-repeat center center;
+  -webkit-background-size: cover;
+  -moz-background-size: cover;
+  -o-background-size: cover;
+  background-size: cover;
+  padding: 40px 40px 50px;
+  border-radius: 15px;
+  margin-bottom: 70px;
+  position: relative;
+}
+.getstartguide .bigbox h1 {
+  color: #FFFFFF;
+  font-size: 32px;
+  font-weight: bold;
+  line-height: 39px;
+  margin: 0;
+}
+.getstartguide .bigbox p {
+  color: #FFFFFF;
+  font-size: 18px;
+  line-height: 26px;
+  max-width: 870px;
+  padding-right: 70px;
+  z-index: 0;
+  position: relative;
+  margin: 25px 0 0;
+}
+.getstartguide .bigbox .btnopen {
+  z-index: 1;
+  position: absolute;
+  right: 40px;
+  bottom: 50px;
+  padding: 0;
+  max-width: 164px;
+  width: 100%;
+}
+.getstartguide .bigbox .btnopen a {
+  color: #FFFFFF;
+  font-size: 16px;
+  font-weight: bold;
+  letter-spacing: 1.5px;
+  line-height: 26px;
+  text-align: center;
+  background: #9667E6;
+  border-radius: 10px;
+  padding: 15px 18px;
+  max-width: 164px;
+  width: 100%;
+  display: block;
+}
+.getstartguide .bigbox .btnopen a:hover {
+  opacity: 0.7;
+}
+.getstartguide .miniboxguid {
+  background: #34008C;
+  width: 100%;
+  min-height: 235px;
+  display: block;
+  border-radius: 15px;
+  margin-bottom: 50px;
+  box-shadow: 0 0 39px 0 rgba(0, 0, 0, 0.2);
+  position: relative;
+}
+.getstartguide .miniboxguid .leftbg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  opacity: 1;
+}
+.getstartguide .miniboxguid h2 {
+  color: #FFFFFF;
+  font-size: 21px;
+  font-weight: bold;
+  line-height: 26px;
+  padding-left: 140px;
+  padding-right: 15px;
+  padding-top: 40px;
+  margin: 0;
+}
+.getstartguide .miniboxguid p {
+  color: #FFFFFF;
+  font-size: 16px;
+  line-height: 26px;
+  padding-left: 140px;
+  padding-right: 15px;
+  padding-top: 30px;
+  margin: 0;
+}
+.getstartguide .miniboxguid .miniimgbox {
+  z-index: 1;
+  position: absolute;
+  top: 86.5px;
+  left: 26px;
+  width: 62px;
+  height: 62px;
+  border-radius: 50%;
+  background: #fff;
+}
+.getstartguide .miniboxguid .miniimgbox img {
+  display: block;
+  position: relative;
+  margin: 12px auto auto;
+  width: 40px;
+  height: 40px;
+}
+.getstartguide .miniboxguid:hover {
+  opacity: 0.8;
+}
+.getstartguide .fr1 {
+  background: #311a53;
+}
+.getstartguide .fr2 {
+  background: #6a0e3d;
+}
+.getstartguide .fr3 {
+  background: #0c2e5d;
+}
+.getstartguide .fr4 {
+  background: #6B063D;
+}
+
+#vercel-logo {
+  height: 30px;
+  width: 30px;
+}

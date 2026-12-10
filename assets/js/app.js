@@ -1,4 +1,4 @@
-import "../css/app.scss";
+import "../css/app.css";
 import "phoenix"
 import "phoenix_html"
 import { Socket } from "phoenix";

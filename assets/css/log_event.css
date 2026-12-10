@@ -28,23 +28,20 @@
 }
 
 .fas-copy {
-  color: $brand-brighter-green;
+  color: #63ff99;
 }
 
-#metadata-viewer-tabs {
-  & pre#metadata-raw-json {
-    padding: 0;
-    font-size: 0.875em;
-  }
-
-  & pre.blurred {
-    padding: 0;
-    font-size: 1em;
-    will-change: all;
-    transform: translateZ(0);
-    transition: 0.2s filter linear;
-    width: 100%;
-    border: 0;
-    filter: blur(1px);
-  }
+#metadata-viewer-tabs pre#metadata-raw-json {
+  padding: 0;
+  font-size: 0.875em;
+}
+#metadata-viewer-tabs pre.blurred {
+  padding: 0;
+  font-size: 1em;
+  will-change: all;
+  transform: translateZ(0);
+  transition: 0.2s filter linear;
+  width: 100%;
+  border: 0;
+  filter: blur(1px);
 }

@@ -1,0 +1,22 @@
+body.experimental-ui nav.navbar {
+  max-height: 7vh;
+  align-items: baseline;
+  min-height: 55px;
+}
+body.experimental-ui nav.navbar .source-name {
+  margin-top: 0;
+  color: #161616;
+}
+body.experimental-ui nav.navbar .live-tail-search {
+  padding-left: 1vw;
+  font-weight: 400;
+  color: #161616;
+}
+body.experimental-ui main {
+  margin-top: 110px;
+}
+
+.navbar-collapse {
+  background: #5eeb8f;
+  padding: 10px;
+}

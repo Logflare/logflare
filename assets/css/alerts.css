@@ -1,0 +1,47 @@
+.alert {
+  border-radius: 0.25rem;
+  margin-bottom: 0;
+}
+
+/* Info */
+.alert-info {
+  background-color: #c7a1ff;
+  border-width: 0;
+}
+
+.alert-info a {
+  color: white;
+  text-shadow: 0;
+}
+
+/* Warning */
+.alert-warning {
+  background-color: #fff86c;
+  border-width: 0;
+}
+
+.alert-warning a {
+  color: #e35b8d;
+  text-shadow: 0;
+}
+
+.alert-warning a:hover {
+  color: #e35b8d;
+  text-shadow: 0;
+}
+
+/* Danger */
+.alert-danger {
+  background-color: #fff86c;
+  border-width: 0;
+}
+
+.alert-danger a {
+  color: #e35b8d;
+  text-shadow: 0;
+}
+
+.alert-danger a:hover {
+  color: #e35b8d;
+  text-shadow: 0;
+}

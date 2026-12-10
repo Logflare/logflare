@@ -8,7 +8,7 @@
   padding-left: 5%;
 }
 
-.header-margin {
+.header-margin, .modal-body h1, .modal-body h2, .modal-body h3, .modal-body h4, .modal-body h5 {
   padding: 1em 0 0.25em;
   color: #fff;
 }
@@ -38,38 +38,33 @@
   box-shadow: 0 0 35px #000000;
   opacity: 100;
   z-index: 1029;
-
-  & code {
-    color: white;
-    background-color: #e35b8d;
-    padding: 0.2em;
-  }
-
-  & h5 {
-    margin-top: .25em;
-    margin-bottom: .25em;
-    display: flex;
-    max-width: 100%;
-    white-space: nowrap;
-  }
-
-  & h5 > a {
-    display: block;
-    text-overflow: ellipsis;
-    overflow: hidden;
-    white-space: nowrap;
-  }
-
-  & li {
-    display: inline-block;
-    margin-left: 1em;
-    margin-bottom: .25em;
-  }
-
-  & ul {
-    margin: 0;
-    padding: 0;
-  }
+}
+.subhead code {
+  color: white;
+  background-color: #e35b8d;
+  padding: 0.2em;
+}
+.subhead h5 {
+  margin-top: 0.25em;
+  margin-bottom: 0.25em;
+  display: flex;
+  max-width: 100%;
+  white-space: nowrap;
+}
+.subhead h5 > a {
+  display: block;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.subhead li {
+  display: inline-block;
+  margin-left: 1em;
+  margin-bottom: 0.25em;
+}
+.subhead ul {
+  margin: 0;
+  padding: 0;
 }
 
 .bg-light {
