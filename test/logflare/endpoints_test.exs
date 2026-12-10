@@ -1829,6 +1829,18 @@ defmodule Logflare.EndpointsTest do
       end
     end
 
+    test "Supabase mode runs BigQuery double-quoted strings as PostgreSQL string literals", %{
+      backend: backend,
+      user: user
+    } do
+      stub_supabase_postgres_mode()
+
+      assert {:ok, %{rows: [%{"a" => "hello"}]}} =
+               Endpoints.run_query_string(user, {:bq_sql, ~s|select "hello" as a|},
+                 backend_id: backend.id
+               )
+    end
+
     test "a failed translation is not run untranslated", %{backend: backend, user: user} do
       stub_supabase_postgres_mode()
 

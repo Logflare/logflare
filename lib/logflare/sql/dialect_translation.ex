@@ -10,27 +10,26 @@ defmodule Logflare.Sql.DialectTranslation do
   alias Logflare.Sql.Parser
   alias Logflare.Sql.AstUtils
 
+  @bq_string_literals ~w(
+    DoubleQuotedString
+    TripleSingleQuotedString
+    TripleDoubleQuotedString
+    SingleQuotedRawStringLiteral
+    DoubleQuotedRawStringLiteral
+    TripleSingleQuotedRawStringLiteral
+    TripleDoubleQuotedRawStringLiteral
+  )
+
   @doc """
   Translates BigQuery SQL to PostgreSQL SQL.
   """
   @spec translate_bq_to_pg(query :: String.t(), schema_prefix :: String.t() | nil) ::
           {:ok, String.t()} | {:error, String.t()}
   def translate_bq_to_pg(query, schema_prefix \\ nil) when is_non_empty_binary(query) do
-    {:ok, stmts} = Parser.parse("bigquery", query)
-
-    for ast <- stmts do
-      ast
-      |> bq_to_pg_convert_tables()
-      |> bq_to_pg_convert_functions()
-      |> bq_to_pg_field_references()
-      |> pg_traverse_final_pass()
-    end
-    |> then(fn ast ->
+    with {:ok, stmts} <- Parser.parse("bigquery", query),
+         ast = Enum.map(stmts, &convert_bq_statement/1),
+         {:ok, query_string} <- Parser.to_string(ast) do
       params = AstUtils.extract_parameters(ast)
-
-      {:ok, query_string} =
-        ast
-        |> Parser.to_string()
 
       # explicitly set the schema prefix of the table
       replacement_pattern =
@@ -53,7 +52,16 @@ defmodule Logflare.Sql.DialectTranslation do
       )
 
       {:ok, converted}
-    end)
+    end
+  end
+
+  @spec convert_bq_statement(map()) :: map()
+  defp convert_bq_statement(ast) do
+    ast
+    |> bq_to_pg_convert_tables()
+    |> bq_to_pg_convert_functions()
+    |> bq_to_pg_field_references()
+    |> pg_traverse_final_pass()
   end
 
   @spec bq_to_pg_convert_parameters(string :: String.t(), params :: [String.t()]) :: String.t()
@@ -476,10 +484,8 @@ defmodule Logflare.Sql.DialectTranslation do
     {k, ""}
   end
 
-  # ensure DoubleQuotedString always has a string value, never null
-  defp pg_traverse_final_pass({"DoubleQuotedString" = k, v}) when not is_binary(v) do
-    {k, ""}
-  end
+  defp pg_traverse_final_pass({literal, v}) when literal in @bq_string_literals,
+    do: pg_traverse_final_pass({"SingleQuotedString", v})
 
   # Clean up CompoundIdentifier by filtering out null/empty values
   # This prevents Rust NIF panics while preserving semantic meaning

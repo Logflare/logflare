@@ -431,4 +431,21 @@ defmodule Logflare.Sql.DialectTranslationTest do
     assert pg_query =~
              ~r/coalesce\(\(body #> '\{metadata,level\}'\), \(body #> '\{metadata,severity\}'\)\)/i
   end
+
+  test "translates every BigQuery string literal quote style to a PostgreSQL string literal" do
+    bq_query = ~S|SELECT "hello" AS a, 'x' AS b, """tri""" AS c, r"raw\d" AS d, "it's" AS e|
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+    assert pg_query =~ "'hello' AS a"
+    assert pg_query =~ "'x' AS b"
+    assert pg_query =~ "'tri' AS c"
+    assert pg_query =~ ~S|'raw\d' AS d|
+    assert pg_query =~ "'it''s' AS e"
+    refute pg_query =~ ~s|"hello"|
+  end
+
+  test "returns an error instead of raising when the query cannot be parsed" do
+    assert {:error, "sql parser error: " <> _} =
+             DialectTranslation.translate_bq_to_pg("SELEC broken")
+  end
 end
