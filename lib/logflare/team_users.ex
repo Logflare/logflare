@@ -6,8 +6,10 @@ defmodule Logflare.TeamUsers do
 
   alias Ecto.Changeset
   alias Logflare.Teams
+  alias Logflare.Teams.Team
   alias Logflare.Billing
   alias Logflare.Repo
+  alias Logflare.TeamMembers.TeamInvite
   alias Logflare.TeamUsers.TeamUser
 
   @doc """
@@ -58,34 +60,130 @@ defmodule Logflare.TeamUsers do
   """
   def get_team_user_by(kv), do: Repo.get_by(TeamUser, kv)
 
-  def insert_or_update_team_user(team, auth_params) do
-    team_id = team.id
-    user = team.user
+  @doc """
+  Signs a person in to a team. It updates the team user that matches the provider and the
+  provider uid, or else the email (case-insensitive) when the provider verified it
+  (`email_verified: true`). An unverified email of an existing team user returns
+  `{:error, :unverified_email}`. Otherwise it creates a team user when the team has a free
+  slot.
 
-    cond do
-      team_user =
-          from(u in TeamUser,
-            where: u.team_id == ^team_id and u.provider_uid == ^auth_params.provider_uid
-          )
-          |> Repo.one() ->
-        update_team_user(team_user, auth_params)
+  Active members and unexpired pending invites (`Logflare.TeamMembers.TeamInvite`) count
+  toward the plan limit. The invite of the same email does not count, because it holds the
+  slot for this person. The function deletes that invite. It takes the team row lock, so it
+  cannot race with another member change.
+  """
+  @spec insert_or_update_team_user(Team.t(), map()) ::
+          {:ok, TeamUser.t()} | {:error, :limit_reached | :unverified_email | Changeset.t()}
+  def insert_or_update_team_user(%Team{} = team, auth_params) do
+    Repo.transact(fn ->
+      :ok = Teams.lock_team(team)
 
-      team_user =
-          from(u in TeamUser, where: u.team_id == ^team_id and u.email == ^auth_params.email)
-          |> Repo.one() ->
-        update_team_user(team_user, auth_params)
+      team
+      |> find_team_user(auth_params)
+      |> upsert_team_user(team, auth_params)
+      |> delete_claimed_invites(team)
+    end)
+  end
 
-      true ->
-        count = list_team_users_by(team_id: team_id) |> Enum.count()
-        %Billing.Plan{limit_team_users_limit: limit} = Billing.get_plan_by_user(user)
+  @doc """
+  Counts the members of a team: the distinct lowercased emails of the team users and of the
+  unexpired pending invites. It does not count `except_email`.
+  """
+  @spec count_members(Team.t(), String.t() | nil) :: non_neg_integer()
+  def count_members(%Team{id: team_id}, except_email \\ nil) do
+    valid_since = TeamInvite.valid_since()
 
-        if count < limit do
-          create_team_user(team_id, auth_params)
-        else
-          {:error, :limit_reached}
-        end
+    invite_emails =
+      from(i in TeamInvite,
+        where: i.team_id == ^team_id and i.inserted_at > ^valid_since,
+        select: %{email: i.email}
+      )
+
+    from(tu in TeamUser,
+      where: tu.team_id == ^team_id,
+      select: %{email: fragment("lower(?)", tu.email)}
+    )
+    |> union(^invite_emails)
+    |> subquery()
+    |> exclude_email(except_email)
+    |> select([m], count(m.email, :distinct))
+    |> Repo.one()
+  end
+
+  @spec exclude_email(Ecto.Query.t(), String.t() | nil) :: Ecto.Query.t()
+  defp exclude_email(query, nil), do: query
+
+  defp exclude_email(query, email),
+    do: where(query, [m], m.email != ^TeamInvite.normalize_email(email))
+
+  @spec find_team_user(Team.t(), map()) :: TeamUser.t() | :unverified_email | nil
+  defp find_team_user(team, auth_params) do
+    find_by_provider_uid(team, auth_params) || find_by_email(team, auth_params)
+  end
+
+  @spec find_by_provider_uid(Team.t(), map()) :: TeamUser.t() | nil
+  defp find_by_provider_uid(%Team{id: team_id}, %{provider: provider, provider_uid: uid})
+       when is_binary(provider) and is_binary(uid) do
+    from(tu in TeamUser,
+      where: tu.team_id == ^team_id and tu.provider == ^provider and tu.provider_uid == ^uid
+    )
+    |> Repo.one()
+  end
+
+  defp find_by_provider_uid(_team, _auth_params), do: nil
+
+  @spec find_by_email(Team.t(), map()) :: TeamUser.t() | :unverified_email | nil
+  defp find_by_email(%Team{id: team_id}, %{email: email} = auth_params) when is_binary(email) do
+    from(tu in TeamUser,
+      where:
+        tu.team_id == ^team_id and
+          fragment("lower(?)", tu.email) == ^TeamInvite.normalize_email(email),
+      order_by: tu.id,
+      limit: 1
+    )
+    |> Repo.one()
+    |> verified_match(auth_params)
+  end
+
+  defp find_by_email(_team, _auth_params), do: nil
+
+  @spec verified_match(TeamUser.t() | nil, map()) :: TeamUser.t() | :unverified_email | nil
+  defp verified_match(%TeamUser{} = team_user, %{email_verified: true}), do: team_user
+  defp verified_match(%TeamUser{}, _auth_params), do: :unverified_email
+  defp verified_match(nil, _auth_params), do: nil
+
+  @spec upsert_team_user(TeamUser.t() | :unverified_email | nil, Team.t(), map()) ::
+          {:ok, TeamUser.t()} | {:error, :limit_reached | :unverified_email | Changeset.t()}
+  defp upsert_team_user(:unverified_email, _team, _auth_params), do: {:error, :unverified_email}
+
+  defp upsert_team_user(%TeamUser{} = team_user, _team, auth_params),
+    do: update_team_user(team_user, auth_params)
+
+  defp upsert_team_user(nil, team, auth_params) do
+    %Billing.Plan{limit_team_users_limit: limit} =
+      team |> Teams.preload_user() |> Map.fetch!(:user) |> Billing.get_plan_by_user()
+
+    if count_members(team, Map.get(auth_params, :email)) < limit do
+      create_team_user(team.id, auth_params)
+    else
+      {:error, :limit_reached}
     end
   end
+
+  @spec delete_claimed_invites(
+          {:ok, TeamUser.t()} | {:error, :limit_reached | :unverified_email | Changeset.t()},
+          Team.t()
+        ) :: {:ok, TeamUser.t()} | {:error, :limit_reached | :unverified_email | Changeset.t()}
+  defp delete_claimed_invites({:ok, %TeamUser{email: email}} = result, %Team{id: team_id}) do
+    from(i in TeamInvite,
+      where: i.team_id == ^team_id and i.email == ^TeamInvite.normalize_email(email)
+    )
+    |> Repo.delete_all()
+
+    result
+  end
+
+  defp delete_claimed_invites(error, _team), do: error
 
   def get_team_user!(id), do: Repo.get!(TeamUser, id)
 
