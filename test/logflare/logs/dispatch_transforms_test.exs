@@ -198,7 +198,29 @@ defmodule Logflare.Logs.DispatchTransformsTest do
       refute Map.has_key?(body, "lookup")
     end
 
-    test "the drop LQL filter sees fields added by key values", %{source: source, user: user} do
+    test "the drop LQL filter sees fields added by copy fields", %{source: source} do
+      source =
+        %{
+          source
+          | transform_copy_fields: "service:routing.service",
+            drop_lql_string: "routing.service:router",
+            drop_lql_filters: [
+              %FilterRule{path: "routing.service", operator: :=, value: "router", modifiers: %{}}
+            ]
+        }
+        |> Source.parse_copy_fields_config()
+
+      kept = build(:log_event, source: source, service: "other")
+      dropped = build(:log_event, source: source, service: "router")
+
+      assert [%LogEvent{id: id}] = DispatchTransforms.apply_pre_spool([dropped, kept], source)
+      assert id == kept.id
+    end
+
+    test "the drop LQL filter does not see fields added by key values", %{
+      source: source,
+      user: user
+    } do
       put_key_value(user, "router", %{"org_id" => "acme"})
 
       source = %{
@@ -209,11 +231,11 @@ defmodule Logflare.Logs.DispatchTransformsTest do
           ]
       }
 
-      kept = build(:log_event, source: source, service: "other")
-      dropped = build(:log_event, source: source, service: "router")
+      event = build(:log_event, source: source, service: "router")
 
-      assert {[%LogEvent{id: id}], []} = DispatchTransforms.apply_all([dropped, kept], source)
-      assert id == kept.id
+      assert [%LogEvent{}] = DispatchTransforms.apply_pre_spool([event], source)
+      assert [%LogEvent{body: body}] = dispatch([event], source)
+      assert body["enriched"] == %{"org_id" => "acme"}
     end
 
     test "the custom event message reads fields added by key values", %{
@@ -265,7 +287,7 @@ defmodule Logflare.Logs.DispatchTransformsTest do
         | via_rule_id: 1
       }
 
-      assert {[%LogEvent{id: id}], []} = DispatchTransforms.apply_all([dropped, kept], source)
+      assert [%LogEvent{id: id}] = DispatchTransforms.apply_pre_spool([dropped, kept], source)
       assert id == kept.id
     end
 
@@ -326,7 +348,11 @@ defmodule Logflare.Logs.DispatchTransformsTest do
   end
 
   defp dispatch(events, source) do
-    {kept, []} = DispatchTransforms.apply_all(events, source)
+    {kept, []} =
+      events
+      |> DispatchTransforms.apply_pre_spool(source)
+      |> DispatchTransforms.apply_all(source)
+
     kept
   end
 end

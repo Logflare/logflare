@@ -1947,15 +1947,18 @@ defmodule Logflare.BackendsTest do
       refute Map.has_key?(body, "service")
     end
 
-    test "ingest_logs/2 counts and returns only the events a drop LQL on an enriched field keeps",
+    test "ingest_logs/2 counts and returns only the events a drop LQL on a copied field keeps",
          %{source: source} do
-      source = %{
-        with_kv_and_drop_fields(source)
-        | drop_lql_string: "enriched.org_id:acme",
-          drop_lql_filters: [
-            %FilterRule{path: "enriched.org_id", operator: :=, value: "acme", modifiers: %{}}
-          ]
-      }
+      source =
+        %{
+          source
+          | transform_copy_fields: "service:routing.service",
+            drop_lql_string: "routing.service:router",
+            drop_lql_filters: [
+              %FilterRule{path: "routing.service", operator: :=, value: "router", modifiers: %{}}
+            ]
+        }
+        |> Source.parse_copy_fields_config()
 
       pid = self()
       stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
@@ -1964,7 +1967,7 @@ defmodule Logflare.BackendsTest do
                Backends.ingest_logs([%{"service" => "router"}, %{"service" => "other"}], source)
 
       assert_receive {:queued, [%LogEvent{body: body}]}
-      refute Map.has_key?(body, "enriched")
+      assert body["service"] == "other"
       assert {:ok, 1} = Counters.get_inserts(source.token)
     end
 
@@ -3395,6 +3398,30 @@ defmodule Logflare.BackendsTest do
       merge_spool_config!(mode: :producer)
 
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
+
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+    end
+
+    test "in :producer mode, does not count or spool an event the drop LQL filter matches", %{
+      source: source
+    } do
+      merge_spool_config!(mode: :producer)
+
+      source = %{
+        source
+        | drop_lql_string: "m.level:error",
+          drop_lql_filters: [
+            %FilterRule{path: "metadata.level", operator: :=, value: "error", modifiers: %{}}
+          ]
+      }
+
+      now = System.system_time(:microsecond)
+
+      params = [
+        %{"message" => "keep", "metadata" => %{"level" => "info"}, "timestamp" => now},
+        %{"message" => "drop", "metadata" => %{"level" => "error"}, "timestamp" => now}
+      ]
 
       assert {:ok, 1} = Backends.ingest_client_logs(params, source)
       assert {:ok, 1} = Counters.get_inserts(source.token)

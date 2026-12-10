@@ -1,8 +1,13 @@
 defmodule Logflare.Logs.DispatchTransforms do
   @moduledoc """
-  Transforms applied to a source's events when they are dispatched, before routing, in one pass
-  over the events: copy fields, key-value enrichment, enrichment rules, drop fields, validation,
-  the drop LQL filter and the custom event message.
+  The source's transforms, split across the two points they can run at.
+
+  `apply_pre_spool/2` runs at ingest, before an event can reach the spool: copy fields and the
+  drop LQL filter. Keeping the filter here means a dropped event is never counted, rate limited,
+  billed or written to the spool.
+
+  `apply_all/2` runs at dispatch, in one pass over the events: key-value enrichment, enrichment
+  rules, drop fields, validation and the custom event message.
   """
 
   alias Logflare.EnrichmentRules
@@ -13,11 +18,41 @@ defmodule Logflare.Logs.DispatchTransforms do
   alias Logflare.Sources.SourceRouter
 
   @doc """
-  Applies the source's transforms to each event, and returns the events to dispatch, with their
-  sizes cached, and the events that failed validation. Events matching the drop LQL filter are left
-  out of both. Routed events
-  only get the drop LQL filter and the custom event message, and enrichment rules are skipped when
-  they cannot be loaded.
+  Applies the source's copy fields and drop LQL filter, and returns the events to keep. Events
+  matching the filter are left out. Routed events keep their body and only get the filter.
+  """
+  @spec apply_pre_spool([LogEvent.t()], Source.t()) :: [LogEvent.t()]
+  def apply_pre_spool([], %Source{}), do: []
+
+  def apply_pre_spool(events, %Source{} = source) do
+    source = parse_copy_fields(source)
+
+    {kept, tally} =
+      Enum.reduce(events, {[], %{}}, fn event, {kept, tally} ->
+        case copy_and_mark(event, source) do
+          %LogEvent{drop: true} -> {kept, bump(tally, :drop_lql)}
+          event -> {[event | kept], tally}
+        end
+      end)
+
+    emit_telemetry(tally, source)
+    Enum.reverse(kept)
+  end
+
+  @spec copy_and_mark(LogEvent.t(), Source.t()) :: LogEvent.t()
+  defp copy_and_mark(%LogEvent{via_rule_id: id} = event, source) when id != nil,
+    do: mark_dropped_by_lql(event, source)
+
+  defp copy_and_mark(%LogEvent{} = event, source) do
+    event
+    |> LogEvent.apply_copy_fields(source)
+    |> mark_dropped_by_lql(source)
+  end
+
+  @doc """
+  Applies the source's dispatch transforms to each event, and returns the events to dispatch,
+  with their sizes cached, and the events that failed validation. Routed events only get the
+  custom event message, and enrichment rules are skipped when they cannot be loaded.
   """
   @spec apply_all([LogEvent.t()], Source.t()) :: {[LogEvent.t()], [LogEvent.t()]}
   def apply_all(events, %Source{} = source) do
@@ -34,25 +69,18 @@ defmodule Logflare.Logs.DispatchTransforms do
   end
 
   @spec apply_one(LogEvent.t(), Source.t(), EnrichmentRules.compiled() | nil) :: LogEvent.t()
-  defp apply_one(%LogEvent{via_rule_id: id} = event, source, _compiled) when id != nil do
-    event
-    |> mark_dropped_by_lql(source)
-    |> LogEvent.apply_custom_event_message(source)
-  end
+  defp apply_one(%LogEvent{via_rule_id: id} = event, source, _compiled) when id != nil,
+    do: LogEvent.apply_custom_event_message(event, source)
 
   defp apply_one(%LogEvent{} = event, source, compiled) do
     event
     |> LogEvent.transform(source, compiled)
     |> LogEvent.validate(source)
-    |> mark_dropped_by_lql(source)
     |> LogEvent.apply_custom_event_message(source)
   end
 
   @spec classify(LogEvent.t(), {[LogEvent.t()], [LogEvent.t()], map()}) ::
           {[LogEvent.t()], [LogEvent.t()], map()}
-  defp classify(%LogEvent{drop: true}, {kept, rejected, tally}),
-    do: {kept, rejected, bump(tally, :drop_lql)}
-
   defp classify(%LogEvent{valid: false} = event, {kept, rejected, tally}),
     do: {kept, [event | rejected], bump(tally, :rejected)}
 
@@ -115,7 +143,6 @@ defmodule Logflare.Logs.DispatchTransforms do
   @spec parse_transforms(Source.t()) :: Source.t()
   defp parse_transforms(%Source{} = source) do
     source
-    |> parse_copy_fields()
     |> parse_key_values()
     |> parse_drop_fields()
   end

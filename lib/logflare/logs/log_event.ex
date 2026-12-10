@@ -256,30 +256,34 @@ defmodule Logflare.LogEvent do
   defp clean_ingest_body(params), do: IngestTransformers.transform_with_byte_size(params)
 
   @doc """
-  Applies the source's copy fields, key values, the given compiled enrichment rules and drop fields.
+  Applies the source's key values, the given compiled enrichment rules and drop fields. Copy
+  fields run earlier, at ingest, in `apply_copy_fields/2`.
   """
   @spec transform(LE.t(), Source.t(), EnrichmentRules.compiled() | nil) :: LE.t()
   def transform(%LE{} = le, %Source{} = source, compiled_rules) do
-    with {:ok, le} <- copy_fields(le, source),
-         {:ok, le} <- kv_enrich(le, source),
+    with {:ok, le} <- kv_enrich(le, source),
          le = EnrichmentRules.apply_compiled(le, compiled_rules),
          {:ok, le} <- drop_fields(le, source) do
       le
     end
   end
 
-  @spec copy_fields(LE.t(), Source.t()) :: {:ok, LE.t()}
-  defp copy_fields(%LE{} = le, %Source{
-         transform_copy_fields_parsed: nil,
-         transform_copy_fields: blank
-       })
-       when blank in [nil, ""],
-       do: {:ok, le}
+  @doc """
+  Applies the source's copy fields. Runs at ingest, so a copied field reaches the spool and is
+  seen by the drop LQL filter.
+  """
+  @spec apply_copy_fields(LE.t(), Source.t()) :: LE.t()
+  def apply_copy_fields(%LE{} = le, %Source{
+        transform_copy_fields_parsed: nil,
+        transform_copy_fields: blank
+      })
+      when blank in [nil, ""],
+      do: le
 
-  defp copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: []}), do: {:ok, le}
+  def apply_copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: []}), do: le
 
-  defp copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: parsed})
-       when is_list(parsed) do
+  def apply_copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: parsed})
+      when is_list(parsed) do
     new_body =
       Enum.reduce(parsed, le.body, fn %{from_path: from_path, to_path: to_path}, acc ->
         case get_in(acc, from_path) do
@@ -288,11 +292,11 @@ defmodule Logflare.LogEvent do
         end
       end)
 
-    {:ok, replace_body(le, new_body)}
+    replace_body(le, new_body)
   end
 
-  defp copy_fields(%LE{} = le, %Source{} = source) do
-    copy_fields(le, Source.parse_copy_fields_config(source))
+  def apply_copy_fields(%LE{} = le, %Source{} = source) do
+    apply_copy_fields(le, Source.parse_copy_fields_config(source))
   end
 
   @spec kv_enrich(LE.t(), Source.t()) :: {:ok, LE.t()}

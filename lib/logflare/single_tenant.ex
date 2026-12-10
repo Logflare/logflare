@@ -329,7 +329,12 @@ defmodule Logflare.SingleTenant do
     source = Sources.refresh_source_metrics_for_ingest(source)
     Logger.info("Updating schemas for #{source.name}")
     event = read_ingest_sample_json(source.name)
-    log_event = LogEvent.make(event, %{source: source})
+
+    log_event =
+      event
+      |> LogEvent.make(%{source: source})
+      |> LogEvent.apply_copy_fields(source)
+      |> LogEvent.transform(source, nil)
 
     source
     |> Backends.via_source(Schema)

@@ -940,8 +940,15 @@ defmodule Logflare.Backends do
           dispatch_result()
   defp dispatch_to_backend_path(source, backend, log_events) do
     {kept, rejected} = enrich_route_and_dispatch(source, backend, log_events)
-    {:ok, length(kept), Enum.map(rejected, & &1.pipeline_error.message)}
+    {:ok, length(kept), Enum.map(rejected, &rejection_message/1)}
   end
+
+  @spec rejection_message(LogEvent.t()) :: String.t()
+  defp rejection_message(%LogEvent{pipeline_error: %{message: message}})
+       when is_non_empty_binary(message),
+       do: message
+
+  defp rejection_message(%LogEvent{}), do: "event failed validation"
 
   @spec enrich_route_and_dispatch(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
           {[LogEvent.t()], [LogEvent.t()]}
@@ -1051,20 +1058,29 @@ defmodule Logflare.Backends do
     {:ok, count}
   end
 
+  @spec split_valid_events(Source.t(), [log_param()]) :: [LogEvent.t()]
   defp split_valid_events(source, event_params) do
+    total = length(event_params)
+
+    event_params
+    |> Enum.map(&param_to_log_event(&1, source))
+    |> DispatchTransforms.apply_pre_spool(source)
+    |> drop_future_events(source, total)
+  end
+
+  @spec drop_future_events([LogEvent.t()], Source.t(), non_neg_integer()) :: [LogEvent.t()]
+  defp drop_future_events(events, source, total) do
     max_allowed = System.system_time(:microsecond) + @max_future_event_us
 
-    {events, total, dropped_future} =
-      for param <- event_params, reduce: {[], 0, 0} do
-        {events, total, dropped_future} ->
-          case param_to_log_event(param, source) do
-            %{body: %{"timestamp" => timestamp}} when timestamp > max_allowed ->
-              {events, total + 1, dropped_future + 1}
+    {events, dropped_future} =
+      Enum.reduce(events, {[], 0}, fn
+        %{body: %{"timestamp" => timestamp}}, {events, dropped_future}
+        when timestamp > max_allowed ->
+          {events, dropped_future + 1}
 
-            le ->
-              {[le | events], total + 1, dropped_future}
-          end
-      end
+        event, {events, dropped_future} ->
+          {[event | events], dropped_future}
+      end)
 
     if dropped_future > 0 do
       emit_ingest_telemetry(%{drop_future: dropped_future}, source)

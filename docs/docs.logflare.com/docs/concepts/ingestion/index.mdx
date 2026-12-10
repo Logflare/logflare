@@ -149,21 +149,28 @@ At ingestion, the pipeline will perform the following in sequence:
 
 - Any fields that are automatically adjusted will be prefixed with an underscore (`_`).
 
-When events are dispatched to backends, before routing rules are evaluated:
+3. If set, fields will be copied in sequence. See [field copying](#copy-fields) for more details.
 
-1. If set, fields will be copied in sequence. See [field copying](#copy-fields) for more details.
+4. If set, events matching the **Drop Log Events** LQL statement are dropped. A dropped event is not counted towards the source's ingest rate and does not count against your API quota.
 
-2. If set, key-value enrichment will be applied. See [key-value enrichment](#key-value-enrichment) for more details.
+The remaining steps run when the event is dispatched to backends, before routing rules are evaluated:
 
-3. [Enrichment rules](#enrichment-rules) set fields on matching events.
+5. If set, key-value enrichment will be applied. See [key-value enrichment](#key-value-enrichment) for more details.
 
-4. If set, configured fields will be dropped from the event body. See [drop fields](#drop-fields) for more details.
+6. [Enrichment rules](#enrichment-rules) set fields on matching events.
 
-5. The event is validated against the source schema, unless schema validation is disabled.
+7. If set, configured fields will be dropped from the event body. See [drop fields](#drop-fields) for more details.
 
-6. If set, events matching the **Drop Log Events** LQL statement are dropped, and the **Custom Event Message** is applied.
+8. The event is validated against the source schema, unless schema validation is disabled.
 
-For sources that spool events, these steps run when an event is read from the spool, with the source's settings at that time.
+9. If set, the **Custom Event Message** is applied.
+
+Because the **Drop Log Events** filter runs at ingestion, it is evaluated against the event as sent, plus any copied fields. It cannot match a field that key-value enrichment or an enrichment rule adds.
+
+For sources that spool events, steps 5 to 9 run when the event is read from the spool, with the source's settings at that time. Two consequences are worth knowing:
+
+- Fields listed in **drop fields** are written to the spool and are removed only when the consumer reads the record. If you drop a field because it must not be stored, it is still held in the spool until then.
+- Schema validation failures are not returned to the client. The API accepts the events, and each failure is recorded under the source's rejected events instead.
 
 ### Key Transformation
 
@@ -278,6 +285,8 @@ Key-value enrichment runs after field copying, so copied fields can be used as l
 ### Enrichment Rules
 
 An enrichment rule sets fields on every event of a source that meets its conditions. Rules are managed in the source settings, under **Enrichment Rules**. They can also be managed through the Management API: the `enrichment_rules` list on `GET /api/sources` and `GET /api/sources/:token` holds a source's rules in order, and sending `enrichment_rules` with `POST /api/sources` or `PUT /api/sources/:token` replaces all of them.
+
+A rule that sets `event_message` is overwritten when the source also sets **Custom Event Message**, because the custom message is applied after the rules.
 
 Each rule has:
 
