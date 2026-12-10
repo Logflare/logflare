@@ -14,7 +14,7 @@
       {if @alert.enabled, do: "Enabled", else: "Disabled"}
     </span>
     <div :if={!ManagedBy.managed?(@alert)} class="custom-control custom-switch tw-ml-2">
-      <input type="checkbox" class="custom-control-input" id="alert-enabled-toggle" checked={@alert.enabled} phx-click="toggle-enabled" />
+      <input type="checkbox" class="custom-control-input" id="alert-enabled-toggle" checked={@alert.enabled} phx-click="toggle-enabled" phx-value-enabled={to_string(!@alert.enabled)} />
       <label class="custom-control-label" for="alert-enabled-toggle">
         {if @alert.enabled, do: "Enabled", else: "Disabled"}
       </label>

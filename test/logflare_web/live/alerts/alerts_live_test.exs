@@ -934,6 +934,74 @@ defmodule LogflareWeb.AlertsLiveTest do
       assert length(Alerting.list_future_jobs(alert_query.id)) == 5
     end
 
+    test "toggle checkbox carries the target state and renders from @alert.enabled", %{
+      conn: conn,
+      alert_query: alert_query
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert_query.id}")
+
+      assert has_element?(
+               view,
+               "input[phx-click='toggle-enabled'][phx-value-enabled='false'][checked]"
+             )
+    end
+
+    test "toggle applies the clicked target, not the inverse of the stored state", %{
+      conn: conn,
+      alert_query: alert_query
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert_query.id}")
+      {:ok, _} = Alerting.update_alert_query(alert_query, %{enabled: false})
+
+      html = render_hook(view, "toggle-enabled", %{"enabled" => "false"})
+
+      assert html =~ "Alert disabled"
+      refute Alerting.get_alert_query_by(id: alert_query.id).enabled
+      refute has_element?(view, "input[phx-click='toggle-enabled'][checked]")
+    end
+
+    test "toggle ignores a missing or invalid target", %{conn: conn, alert_query: alert_query} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert_query.id}")
+
+      render_hook(view, "toggle-enabled", %{})
+      render_hook(view, "toggle-enabled", %{"enabled" => "nope"})
+
+      assert Alerting.get_alert_query_by(id: alert_query.id).enabled
+      assert has_element?(view, "input[phx-click='toggle-enabled'][checked]")
+    end
+
+    test "toggle flashes instead of crashing when the alert was deleted", %{
+      conn: conn,
+      alert_query: alert_query
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert_query.id}")
+      {:ok, _} = Alerting.delete_alert_query(alert_query)
+
+      assert render_hook(view, "toggle-enabled", %{"enabled" => "false"}) =~ "Alert not found."
+    end
+
+    test "failed toggle flashes the error and keeps the checkbox state", %{
+      conn: conn,
+      alert_query: alert_query
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert_query.id}")
+
+      stub(Alerting, :update_alert_query, fn alert, attrs ->
+        {:error,
+         alert |> Ecto.Changeset.change(attrs) |> Ecto.Changeset.add_error(:enabled, "is invalid")}
+      end)
+
+      html = render_hook(view, "toggle-enabled", %{"enabled" => "false"})
+
+      assert html =~ "Failed to update alert"
+      assert Alerting.get_alert_query_by(id: alert_query.id).enabled
+
+      assert has_element?(
+               view,
+               "input[phx-click='toggle-enabled'][phx-value-enabled='false'][checked]"
+             )
+    end
+
     test "index shows the enabled state of each alert", %{
       conn: conn,
       user: user,
@@ -1263,7 +1331,7 @@ defmodule LogflareWeb.AlertsLiveTest do
 
       assert render_hook(view, "remove-backend", %{"backend_id" => backend.id}) =~ @notice
       assert render_hook(view, "delete", %{"alert_id" => to_string(alert.id)}) =~ @notice
-      assert render_hook(view, "toggle-enabled", %{}) =~ @notice
+      assert render_hook(view, "toggle-enabled", %{"enabled" => "false"}) =~ @notice
 
       reloaded = alert.id |> Alerting.get_alert_query!() |> Alerting.preload_alert_query()
       assert reloaded.name == alert.name

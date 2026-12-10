@@ -37,6 +37,28 @@ defmodule LogflareWeb.AlertsLive do
   def render(%{live_action: :new} = assigns), do: new_action(assigns)
   def render(%{live_action: :edit} = assigns), do: edit_action(assigns)
 
+  @spec toggle_enabled(Phoenix.LiveView.Socket.t(), AlertQuery.t(), AlertQuery.t(), boolean()) ::
+          Phoenix.LiveView.Socket.t()
+  defp toggle_enabled(socket, alert, stored, target) do
+    with :ok <- ManagedBy.check_unmanaged(stored),
+         {:ok, updated} <- Alerting.update_alert_query(stored, %{enabled: target}) do
+      socket
+      |> assign(:alert, %{alert | enabled: updated.enabled})
+      |> assign(:future_jobs, Repo.with_primary(fn -> Alerting.list_future_jobs(alert.id) end))
+      |> put_flash(:info, if(updated.enabled, do: "Alert enabled", else: "Alert disabled"))
+    else
+      {:error, {:managed, lock}} ->
+        ManagedByHelpers.put_managed_flash(socket, lock)
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        put_flash(
+          socket,
+          :error,
+          stringify_changeset_errors(changeset, "Failed to update alert")
+        )
+    end
+  end
+
   defp render_docs_link(assigns) do
     ~H"""
     <.subheader_link to="https://docs.logflare.app/alerts" external={true} text="docs" fa_icon="book" />
@@ -404,32 +426,22 @@ defmodule LogflareWeb.AlertsLive do
 
   def handle_event(
         "toggle-enabled",
-        _params,
+        %{"enabled" => enabled},
         %{assigns: %{alert: %AlertQuery{} = alert}} = socket
-      ) do
-    stored = Alerting.get_alert_query!(alert.id)
+      )
+      when enabled in ["true", "false"] do
+    target = enabled == "true"
 
     socket =
-      with :ok <- ManagedBy.check_unmanaged(stored),
-           {:ok, updated} <- Alerting.update_alert_query(stored, %{enabled: !stored.enabled}) do
-        socket
-        |> assign(:alert, %{alert | enabled: updated.enabled})
-        |> assign(:future_jobs, Alerting.list_future_jobs(alert.id))
-        |> put_flash(:info, if(updated.enabled, do: "Alert enabled", else: "Alert disabled"))
-      else
-        {:error, {:managed, lock}} ->
-          ManagedByHelpers.put_managed_flash(socket, lock)
-
-        {:error, %Ecto.Changeset{} = changeset} ->
-          put_flash(
-            socket,
-            :error,
-            stringify_changeset_errors(changeset, "Failed to update alert")
-          )
+      case Repo.with_primary(fn -> Alerting.get_alert_query_by(id: alert.id) end) do
+        nil -> put_flash(socket, :error, "Alert not found.")
+        stored -> toggle_enabled(socket, alert, stored, target)
       end
 
     {:noreply, socket}
   end
+
+  def handle_event("toggle-enabled", _params, socket), do: {:noreply, socket}
 
   def handle_event("toggle-add-backend", _params, socket) do
     socket =
