@@ -1337,7 +1337,23 @@ defmodule Logflare.Backends do
   defp dispatch_to_backends(source, nil, log_events) do
     backends = list_dispatch_backends(source)
 
-    for backend <- [nil | backends] do
+    case Sources.get_directive_path(source, Sources.only_default_backends_directive()) do
+      nil ->
+        dispatch_to_all([nil | backends], source, log_events)
+
+      path ->
+        {flagged, unflagged} = Enum.split_with(log_events, &Sources.directive_set?(path, &1))
+        default_backends = Enum.filter(backends, & &1.default_ingest?)
+
+        dispatch_to_all([nil | default_backends], source, flagged)
+        dispatch_to_all([nil | backends], source, unflagged)
+    end
+  end
+
+  defp dispatch_to_all(_backends, _source, []), do: :ok
+
+  defp dispatch_to_all(backends, source, log_events) do
+    for backend <- backends do
       dispatch_to_default_backend(source, backend, log_events)
     end
   end
