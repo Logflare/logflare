@@ -1,0 +1,50 @@
+<% opted_out? = Ecto.Changeset.get_field(@changeset, :bigquery_manage_access) == false %>
+    <div class="form-check">
+      <%= checkbox @form, :bigquery_manage_access, class: "form-check-input", checked_value: "false", unchecked_value: "true", data: [manage_access_toggle: true] %>
+      <%= label @form, :bigquery_manage_access, "Do not let Logflare change access in my Google Cloud project", class: "form-check-label" %>
+    </div>
+    <%= for error <- manage_access_errors(@form) do %>
+    <span class="help-block"><%= translate_error(error) %></span>
+    <% end %>
+    <small class="form-text text-muted">
+      Optional. Logflare does not change dataset access or IAM policies in your project. You grant access to the Logflare service account and to your team members in Google Cloud IAM.
+      Existing datasets keep their current access. See <%= link "the docs", to: "https://docs.logflare.app/backends/bigquery/#opt-out-of-access-changes" %>.
+    </small>
+    <%= for {lead, failures} <- access_check_errors(@form) do %>
+    <div id="access-check-error" class="text-danger small">
+      <p class="mb-1"><%= lead %></p>
+      <%= if failures != [] do %>
+      <ul class="mb-0">
+        <%= for {email, reason} <- failures do %>
+        <li><code><%= email %></code>: <%= reason %></li>
+        <% end %>
+      </ul>
+      <% end %>
+    </div>
+    <% end %>
+
+    <div id="managed-service-accounts-enable" data-manage-access-show="managed" class="<%= if opted_out?, do: "d-none" %>">
+      <div class="form-check">
+        <%= checkbox @form, :bigquery_enable_managed_service_accounts, class: "form-check-input" %>
+        <%= label @form, :bigquery_enable_managed_service_accounts, "Enable managed service accounts", class: "form-check-label" %>
+      </div>
+      <%= error_tag @form, :bigquery_enable_managed_service_accounts %>
+      <small class="form-text text-muted">
+        Optional. Enable routing API requests through managed service accounts for queries made to BigQuery.
+        Requires the <code>resourcemanager.projects.setIamPolicy</code> permission on the project.
+      </small>
+    </div>
+    <div id="managed-service-account-selection" data-manage-access-show="opted-out" class="<%= unless opted_out?, do: "d-none" %>">
+      <p>
+        Managed service accounts. Optional. Logflare routes queries only through the accounts that you select.
+        Grant each selected account the <code>roles/bigquery.admin</code> role in your project first. Logflare tests the access of each selected account when you save.
+      </p>
+      <input type="hidden" name="<%= input_name(@form, :bigquery_managed_service_accounts) %>[]" value="">
+      <%= for email <- managed_service_account_emails() do %>
+      <div class="form-check">
+        <input type="checkbox" class="form-check-input" id="<%= input_id(@form, :bigquery_managed_service_accounts, email) %>" name="<%= input_name(@form, :bigquery_managed_service_accounts) %>[]" value="<%= email %>"<%= if email in Ecto.Changeset.get_field(@changeset, :bigquery_managed_service_accounts), do: " checked" %>>
+        <label class="form-check-label" for="<%= input_id(@form, :bigquery_managed_service_accounts, email) %>"><code><%= email %></code> needs <code>roles/bigquery.admin</code></label>
+      </div>
+      <% end %>
+      <%= error_tag @form, :bigquery_managed_service_accounts %>
+    </div>

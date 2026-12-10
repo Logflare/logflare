@@ -9,7 +9,7 @@
     <%= text_input e, :bigquery_dataset_id, placeholder: "wobbly_wombat", class: "form-control form-control-margin", readonly: true %>
     <%= error_tag e, :bigquery_dataset_id %>
     <small class="form-text text-muted">
-      Optional. Your dataset name. Alphanumberic string, and underscores are valid. Creates a new dataset if it doesn't exist.
+      Optional. Your dataset name. Alphanumeric string, and underscores are valid. Creates a new dataset if it doesn't exist.
     </small>
     <%= text_input e, :bigquery_dataset_location, placeholder: "US", class: "form-control form-control-margin", readonly: true %>
     <%= error_tag e, :bigquery_dataset_location %>
@@ -36,15 +36,7 @@
     </small>
 
 
-    <div class="form-check">
-      <%= checkbox e, :bigquery_enable_managed_service_accounts, class: "form-check-input" %>
-      <%= label e, :bigquery_enable_managed_service_accounts, "Enable managed service accounts", class: "form-check-label" %>
-    </div>
-    <%= error_tag e, :bigquery_enable_managed_service_accounts %>
-    <small class="form-text text-muted">
-      Optional. Enable routing API requests through managed service accounts for queries made to BigQuery.
-      Requires the <code>resourcemanager.projects.setIamPolicy</code> permission on the project.
-    </small>
+    <%= render(LogflareWeb.UserView, "bq_access_fields.html", form: e, changeset: @changeset) %>
     <%= text_input e, :bigquery_additional_projects, placeholder: "project-id-1, project-id-2", class: "form-control form-control-margin", readonly: true %>
     <%= error_tag e, :bigquery_additional_projects %>
     <small class="form-text text-muted">
@@ -75,7 +67,7 @@
     <%= text_input e, :bigquery_dataset_id, placeholder: "wobbly_wombat", class: "form-control form-control-margin" %>
     <%= error_tag e, :bigquery_dataset_id %>
     <small class="form-text text-muted">
-      Optional. Your dataset name. Alphanumberic string, and underscores are valid. Creates a new dataset if it doesn't exist.
+      Optional. Your dataset name. Alphanumeric string, and underscores are valid. Creates a new dataset if it doesn't exist.
     </small>
     <%= text_input e, :bigquery_dataset_location, placeholder: "US", class: "form-control form-control-margin" %>
     <%= error_tag e, :bigquery_dataset_location %>
@@ -103,15 +95,7 @@
     <small class="form-text text-muted">
       Optional. Set the processed bytes limit for queries. Defaults to 10 GB (10000000000 bytes).
     </small>
-    <div class="form-check">
-      <%= checkbox e, :bigquery_enable_managed_service_accounts, class: "form-check-input" %>
-      <%= label e, :bigquery_enable_managed_service_accounts, "Enable managed service accounts", class: "form-check-label" %>
-    </div>
-    <%= error_tag e, :bigquery_enable_managed_service_accounts %>
-    <small class="form-text text-muted">
-      Optional. Enable routing API requests through managed service accounts for queries made to BigQuery.
-      Requires the <code>resourcemanager.projects.setIamPolicy</code> permission on the project.
-    </small>
+    <%= render(LogflareWeb.UserView, "bq_access_fields.html", form: e, changeset: @changeset) %>
     <%= text_input e, :bigquery_additional_projects, placeholder: "project-id-1, project-id-2", class: "form-control form-control-margin" %>
     <%= error_tag e, :bigquery_additional_projects %>
     <small class="form-text text-muted">
