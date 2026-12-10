@@ -1061,7 +1061,7 @@ defmodule Logflare.Endpoints do
 
   @spec query_route(EndpointQuery.t(), keyword()) :: query_route_result()
   defp query_route(query, opts) do
-    case get_backend_for_query(query) do
+    case route_backend(query, Keyword.get(opts, :default_backend)) do
       {:ok, %Backend{type: :clickhouse, config: config} = backend} ->
         case ReadClusterOverrides.match(config, query, opts[:read_cluster]) do
           {label, index} -> {:ok, %{backend: backend, effective_label: label, rule_index: index}}
@@ -1075,6 +1075,11 @@ defmodule Logflare.Endpoints do
         error
     end
   end
+
+  @spec route_backend(EndpointQuery.t(), Backend.t() | nil) ::
+          {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
+  defp route_backend(%EndpointQuery{backend_id: nil}, %Backend{} = backend), do: {:ok, backend}
+  defp route_backend(query, _default_backend), do: get_backend_for_query(query)
 
   @spec unmatched_route(Backend.t() | nil, keyword()) :: query_route()
   defp unmatched_route(backend, opts),
@@ -1662,6 +1667,11 @@ defmodule Logflare.Endpoints do
     backend_type = language_to_backend_type(language)
     find_backend_by_type_or_default(user_id, backend_type)
   end
+
+  @spec default_query_backend(User.t()) ::
+          {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
+  def default_query_backend(%User{id: user_id}),
+    do: find_backend_by_type_or_default(user_id, :bigquery)
 
   @spec language_to_backend_type(:bq_sql | :ch_sql | :pg_sql) ::
           :bigquery | :clickhouse | :postgres

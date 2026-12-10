@@ -3,7 +3,9 @@ defmodule LogflareWeb.Api.QueryControllerTest do
 
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
+  alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.DataCase
+  alias Logflare.SingleTenant
 
   setup do
     insert(:plan)
@@ -252,6 +254,43 @@ defmodule LogflareWeb.Api.QueryControllerTest do
         |> json_response(200)
 
       assert %{"result" => [%{"my_time" => _}]} = response
+    end
+
+    test "single-tenant PostgreSQL runs ?sql= without backend_id on the configured default backend",
+         %{conn: conn, user: user} do
+      stub(SingleTenant, :single_tenant?, fn -> true end)
+      stub(SingleTenant, :postgres_backend?, fn -> true end)
+      stub(SingleTenant, :supabase_mode?, fn -> false end)
+      stub(SingleTenant, :backend_type, fn -> :postgres end)
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> false end)
+
+      stub(SingleTenant, :postgres_backend_adapter_opts, fn ->
+        [url: "postgresql://default/db"]
+      end)
+
+      [persisted] = Logflare.Backends.list_backends_by_user_id(user.id)
+      test_pid = self()
+
+      stub(PostgresAdaptor, :execute_query, fn backend, _query, _opts ->
+        send(test_pid, {:executed_on, backend})
+        {:ok, QueryResult.new([%{"a" => 1}], %{})}
+      end)
+
+      conn
+      |> add_access_token(user, ~w(private))
+      |> get(~p"/api/query?#{[sql: "select 1 as a"]}")
+      |> json_response(200)
+
+      assert_received {:executed_on, %{id: nil, name: "Default PostgreSQL backend"}}
+
+      conn
+      |> recycle()
+      |> add_access_token(user, ~w(private))
+      |> get(~p"/api/query?#{[pg_sql: "select 1 as a"]}")
+      |> json_response(200)
+
+      persisted_id = persisted.id
+      assert_received {:executed_on, %{id: ^persisted_id}}
     end
   end
 
