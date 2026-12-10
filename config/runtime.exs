@@ -32,6 +32,18 @@ defmodule Env do
     end
   end
 
+  @spec parse_scale_to_zero_idle_ms!(String.t()) :: pos_integer()
+  def parse_scale_to_zero_idle_ms!(value) do
+    case value |> String.trim() |> Integer.parse() do
+      {idle_ms, ""} when idle_ms > 0 ->
+        idle_ms
+
+      _ ->
+        raise ArgumentError,
+              "Invalid LOGFLARE_SCALE_TO_ZERO_IDLE_MS=#{inspect(value)}. Must be a positive integer."
+    end
+  end
+
   @spec parse_broadway_message_sample_denominator(String.t() | nil) ::
           :default | :disabled | pos_integer()
   def parse_broadway_message_sample_denominator(nil), do: :default
@@ -864,7 +876,7 @@ if groups = System.get_env("LOGFLARE_SCALE_TO_ZERO_ADAPTORS") do
 end
 
 if idle_ms = System.get_env("LOGFLARE_SCALE_TO_ZERO_IDLE_MS") do
-  config :logflare, :scale_to_zero_idle_ms, Utils.parse_non_neg_integer!(idle_ms)
+  config :logflare, :scale_to_zero_idle_ms, Env.parse_scale_to_zero_idle_ms!(idle_ms)
 end
 
 spool_ack_stale? =
