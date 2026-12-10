@@ -1,11 +1,15 @@
 defmodule Logflare.Alerting.IssuesTest do
   use Logflare.DataCase, async: false
 
+  import Logflare.ClickHouseMappedEvents, only: [build_mapped_log_event: 1]
+
+  alias Logflare.Alerting
   alias Logflare.Alerting.Fingerprint
   alias Logflare.Alerting.Issues
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
+  alias Logflare.Endpoints
   alias Logflare.Sources
 
   setup do
@@ -122,40 +126,6 @@ defmodule Logflare.Alerting.IssuesTest do
     assert second["first_seen"] == first["first_seen"]
   end
 
-  test "transition/4 inserts both issue sources into the ClickHouse logs table", %{
-    user: user,
-    alert: alert
-  } do
-    backend = insert(:backend, user: user, type: :clickhouse)
-    table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
-    issues = Sources.get_by(user_id: user.id, system_source_type: :alert_issues)
-    updates = Sources.get_by(user_id: user.id, system_source_type: :alert_issue_updates)
-
-    expect(ClickHouseAdaptor, :execute_ch_query, fn ^backend, sql, params, [] ->
-      assert sql =~ "INSERT INTO #{table} "
-      assert sql =~ "FROM (SELECT 1) c"
-      assert sql =~ "'system.alert_issues'"
-      assert sql =~ "'system.alert_issue_updates'"
-      assert sql =~ "FROM changed WHERE opened"
-
-      assert %{
-               "issues" => issues_uuid,
-               "updates" => updates_uuid,
-               "rule_key" => "db.conns",
-               "severity" => "critical",
-               "category" => "database",
-               "run_id" => _,
-               "now" => _
-             } = params
-
-      assert issues_uuid == Atom.to_string(issues.token)
-      assert updates_uuid == Atom.to_string(updates.token)
-      {:ok, {[], 0}}
-    end)
-
-    assert {:ok, %{}} = Issues.transition(backend, alert, "SELECT 1")
-  end
-
   test "issue_store/1 returns nil without a ClickHouse or Postgres store", %{user: user} do
     assert Issues.issue_store(user) == nil
   end
@@ -169,5 +139,209 @@ defmodule Logflare.Alerting.IssuesTest do
   test "issue_store/1 returns the single-tenant Postgres backend", %{user: user, url: url} do
     single_tenant(url)
     assert %{type: :postgres} = Issues.issue_store(user)
+  end
+
+  describe "run_alert/1 with an issue rule" do
+    setup %{url: url}, do: single_tenant(url)
+
+    test "runs a check on the issue store inside the transition", %{alert: alert} do
+      alert = %{alert | language: :pg_sql}
+      reject(Endpoints, :run_query_string, 3)
+
+      assert {:error, _} = Alerting.run_alert(%{alert | query: "SELECT nope"})
+
+      alert = %{alert | query: check([{"p1", "f1", "Too many"}])}
+      assert {:ok, %{"snapshots" => 1, "opened" => 1}} = Alerting.run_alert(alert)
+      assert {:ok, %{"snapshots" => 0, "opened" => 0}} = Alerting.run_alert(alert)
+    end
+
+    test "sends the rows of a check on another backend in one batch", %{user: user, alert: alert} do
+      other = insert(:backend, user: user, type: :bigquery)
+      alert = %{alert | language: :bq_sql, query: "select 1", check_backend_id: other.id}
+      other_id = other.id
+
+      expect(Endpoints, :run_query_string, fn _user, {:bq_sql, sql}, opts ->
+        assert sql =~ "FROM (select 1) c"
+        assert opts[:backend_id] == other_id
+
+        {:ok,
+         %{
+           rows: [
+             %{"fingerprint" => "fp", "project" => "p1", "title" => "t", "description" => "d"}
+           ]
+         }}
+      end)
+
+      assert {:ok, %{"snapshots" => 1, "opened" => 1}} = Alerting.run_alert(alert)
+    end
+
+    test "rejects a check backend of another user", %{alert: alert} do
+      other = insert(:backend, user: insert(:user), type: :bigquery)
+
+      reject(Endpoints, :run_query_string, 3)
+
+      assert {:error, :check_backend_not_found} =
+               Alerting.run_alert(%{alert | language: :bq_sql, check_backend_id: other.id})
+    end
+  end
+
+  describe "ClickHouse issue store" do
+    setup do
+      user = insert(:user)
+      {_source, backend} = setup_clickhouse_test(user: user, default_ingest_backend?: true)
+      start_supervised!({ClickHouseAdaptor, backend})
+      :ok = ClickHouseAdaptor.provision_ingest_tables(backend)
+
+      alert =
+        insert(:alert,
+          user: user,
+          language: :ch_sql,
+          query: check([{"p1", "f1", "Too many"}, {"p1", "f2", "Too many"}]),
+          rule_key: "db.conns",
+          group_by_keys: ["project", "function"],
+          severity: :critical,
+          category: "database",
+          title_column: "title",
+          description_column: "body"
+        )
+
+      %{ch_user: user, ch_backend: backend, ch_alert: alert}
+    end
+
+    defp ingest(backend, source, events) do
+      events =
+        for {project, message} <- events,
+            do:
+              build_mapped_log_event(
+                source: source,
+                message: message,
+                body: %{"project" => project}
+              )
+
+      :ok = ClickHouseAdaptor.insert_log_events(backend, events, :log)
+    end
+
+    defp ch_events(backend) do
+      table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
+
+      {:ok, {rows, _}} =
+        ClickHouseAdaptor.execute_ch_query(
+          backend,
+          "SELECT source_name, event_message, log_attributes FROM #{table} " <>
+            "WHERE source_name LIKE 'system.alert_issue%' ORDER BY source_name, event_message",
+          %{},
+          []
+        )
+
+      rows
+    end
+
+    test "run_alert/1 opens issues from signals ingested into a source", %{
+      ch_user: user,
+      ch_backend: backend,
+      ch_alert: alert
+    } do
+      source = insert(:source, user: user, name: "postgres.logs")
+      table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
+
+      alert = %{
+        alert
+        | group_by_keys: ["project"],
+          query: """
+          SELECT project, count() AS errors,
+            concat('Too many connections: ', toString(errors)) AS title, 'Refused' AS body
+          FROM #{table}
+          WHERE source_uuid = '#{source.token}' AND event_message LIKE '%too many connections%'
+          GROUP BY project HAVING errors >= 2
+          """
+      }
+
+      ingest(backend, source, [{"p1", "too many connections"}, {"p1", "too many connections"}])
+      ingest(backend, source, [{"p1", "checkpoint complete"}, {"p2", "too many connections"}])
+
+      assert {:ok, _} = Alerting.run_alert(alert)
+
+      fingerprint = Fingerprint.compute("db.conns", %{"project" => "p1"})
+
+      assert [
+               %{"source_name" => "system.alert_issue_updates", "log_attributes" => opened},
+               %{"source_name" => "system.alert_issues", "log_attributes" => issue}
+             ] = ch_events(backend)
+
+      assert %{"fingerprint" => ^fingerprint, "change_type" => "opened", "status" => "open"} =
+               opened
+
+      assert %{
+               "fingerprint" => ^fingerprint,
+               "project" => "p1",
+               "rule_key" => "db.conns",
+               "title" => "Too many connections: 2",
+               "description" => "Refused",
+               "severity" => "critical",
+               "category" => "database"
+             } = issue
+
+      ingest(backend, source, [{"p2", "too many connections"}])
+      assert {:ok, _} = Alerting.run_alert(alert)
+      assert {:ok, _} = Alerting.run_alert(alert)
+
+      ingest(backend, source, [{"p1", "too many connections"}])
+      assert {:ok, _} = Alerting.run_alert(alert)
+
+      events = ch_events(backend)
+
+      assert [
+               {"system.alert_issue_updates", "p1", "opened"},
+               {"system.alert_issue_updates", "p2", "opened"},
+               {"system.alert_issues", "p1", "Too many connections: 2"},
+               {"system.alert_issues", "p1", "Too many connections: 3"},
+               {"system.alert_issues", "p2", "Too many connections: 2"}
+             ] =
+               events
+               |> Enum.map(
+                 &{&1["source_name"], &1["log_attributes"]["project"], &1["event_message"]}
+               )
+               |> Enum.sort()
+
+      assert [first_seen] =
+               for(
+                 %{
+                   "source_name" => "system.alert_issues",
+                   "log_attributes" => %{"project" => "p1"} = a
+                 } <-
+                   events,
+                 uniq: true,
+                 do: a["first_seen"]
+               )
+
+      assert first_seen == issue["first_seen"]
+    end
+
+    test "run_alert/1 writes the rows of a check on another backend", %{
+      ch_user: user,
+      ch_backend: backend,
+      ch_alert: alert
+    } do
+      other = insert(:backend, user: user, type: :bigquery)
+
+      expect(Endpoints, :run_query_string, fn _user, {:bq_sql, _sql}, _opts ->
+        {:ok,
+         %{
+           rows: [
+             %{"fingerprint" => "fp", "project" => nil, "title" => "t", "description" => "d"}
+           ]
+         }}
+      end)
+
+      assert {:ok, _} =
+               Alerting.run_alert(%{alert | language: :bq_sql, check_backend_id: other.id})
+
+      assert [
+               %{"source_name" => "system.alert_issue_updates"},
+               %{"source_name" => "system.alert_issues", "log_attributes" => attributes}
+             ] = ch_events(backend)
+
+      assert %{"fingerprint" => "fp", "project" => "", "title" => "t"} = attributes
+    end
   end
 end
