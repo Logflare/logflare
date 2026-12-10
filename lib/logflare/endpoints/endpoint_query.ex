@@ -180,9 +180,7 @@ defmodule Logflare.Endpoints.EndpointQuery do
     ])
     |> ManagedBy.cast_and_validate(attrs)
     |> infer_language_from_backend()
-    |> validate_inclusion(:language, @sql_languages,
-      message: "must be BigQuery SQL, ClickHouse SQL or PostgreSQL SQL"
-    )
+    |> validate_sql_language()
     |> validate_language_runs_on_backend()
     |> revalidate_query_on_language_change()
     |> validate_query(:query)
@@ -344,6 +342,20 @@ defmodule Logflare.Endpoints.EndpointQuery do
         |> map_backend_to_language(SingleTenant.bigquery_sql_on_postgres?())
     end
   end
+
+  @spec validate_sql_language(Changeset.t()) :: Changeset.t()
+  defp validate_sql_language(%Changeset{changes: changes} = changeset)
+       when is_map_key(changes, :language) or is_map_key(changes, :query) do
+    case get_field(changeset, :language) do
+      language when language in @sql_languages ->
+        changeset
+
+      _other ->
+        add_error(changeset, :language, "must be BigQuery SQL, ClickHouse SQL or PostgreSQL SQL")
+    end
+  end
+
+  defp validate_sql_language(changeset), do: changeset
 
   @spec validate_language_runs_on_backend(Changeset.t()) :: Changeset.t()
   defp validate_language_runs_on_backend(%Changeset{valid?: true, changes: changes} = changeset)

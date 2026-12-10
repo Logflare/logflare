@@ -1194,6 +1194,19 @@ defmodule Logflare.EndpointsTest do
       assert endpoint.language == :bq_sql
     end
 
+    test "a stored endpoint in a language that cannot run refuses SQL edits but keeps metadata edits" do
+      user = insert(:user)
+      endpoint = insert(:endpoint, user: user, language: :lql, query: "select 1 as a")
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Endpoints.update_query(user, endpoint, %{query: "select 2 as b"}, user)
+
+      assert %{language: [_message]} = errors_on(changeset)
+
+      assert {:ok, %{language: :lql, description: "edited"}} =
+               Endpoints.update_query(user, endpoint, %{description: "edited"}, user)
+    end
+
     test "an explicit language is kept when the backend changes" do
       stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> true end)
       user = insert(:user)
