@@ -1196,6 +1196,10 @@ defmodule Logflare.Endpoints do
     do: {:error, :sandboxing_disabled}
 
   defp validate_override_target(%EndpointQuery{language: :ch_sql}), do: :ok
+
+  defp validate_override_target(%EndpointQuery{language: :pg_sql}),
+    do: {:error, :sandboxing_disabled}
+
   defp validate_override_target(%EndpointQuery{backend_id: nil}), do: :ok
 
   defp validate_override_target(%EndpointQuery{} = query) do

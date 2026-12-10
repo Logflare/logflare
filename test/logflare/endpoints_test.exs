@@ -1763,6 +1763,29 @@ defmodule Logflare.EndpointsTest do
                )
     end
 
+    test "a sandboxable PostgreSQL SQL endpoint refuses consumer overrides", %{
+      backend: backend,
+      user: user
+    } do
+      reject(PostgresAdaptor, :execute_query, 3)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :pg_sql,
+          sandboxable: true,
+          cache_duration_seconds: 60,
+          query: "with src as (select 1 as a) select a from src"
+        )
+
+      for params <- [%{"sql" => "select a from src"}, %{"lql" => "a:1"}] do
+        assert {:error, :sandboxing_disabled} = Endpoints.run_query(endpoint, params)
+        assert {:error, :sandboxing_disabled} = Endpoints.run_cached_query(endpoint, params)
+        assert {:error, :sandboxing_disabled} = Endpoints.get_transformed_query(endpoint, params)
+      end
+    end
+
     test "a failed translation is not run untranslated", %{backend: backend, user: user} do
       stub_supabase_postgres_mode()
 
