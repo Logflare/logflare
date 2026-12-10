@@ -1217,6 +1217,27 @@ defmodule Logflare.Endpoints do
       QueryContext.cached_backend_type(id, query.backend_type_snapshot) ||
         QueryContext.get_backend_type(id)
 
+  @spec check_backend_language(EndpointQuery.t(), Backend.t()) :: :ok | {:error, String.t()}
+  defp check_backend_language(%EndpointQuery{id: endpoint_id, language: language}, backend) do
+    with {:error, reason} = error <- validate_backend_language(language, backend) do
+      log_language_refusal(endpoint_id, language, backend, reason)
+      error
+    end
+  end
+
+  @spec log_language_refusal(integer() | nil, language(), Backend.t(), String.t()) :: :ok
+  defp log_language_refusal(nil, _language, _backend, _reason), do: :ok
+
+  defp log_language_refusal(endpoint_id, language, backend, reason) do
+    Logger.warning("Endpoint language does not match its backend, query not run",
+      endpoint_id: endpoint_id,
+      language: language,
+      backend_id: backend.id,
+      backend_type: backend.type,
+      reason: reason
+    )
+  end
+
   @spec validate_backend_language(language(), Backend.t()) :: :ok | {:error, String.t()}
   defp validate_backend_language(:bq_sql, %Backend{type: :bigquery}), do: :ok
 
@@ -1524,7 +1545,7 @@ defmodule Logflare.Endpoints do
 
     with {:ok, %{backend: backend} = route} <- query_route(endpoint_query, opts),
          :ok <- allow_cache_execution(cache_execution_route, route, endpoint_query, opts),
-         :ok <- validate_backend_language(sql_language, backend),
+         :ok <- check_backend_language(endpoint_query, backend),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
          {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params),
          {:ok, final_query} <-

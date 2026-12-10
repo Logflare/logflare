@@ -1378,6 +1378,28 @@ defmodule Logflare.EndpointsTest do
       assert_received :bigquery_called
     end
 
+    test "a refused saved endpoint logs a warning naming it" do
+      user = insert(:user)
+      insert(:backend, user: user, type: :bigquery)
+      endpoint = insert(:endpoint, user: user, language: :pg_sql, query: "select 1 as a")
+
+      logs =
+        capture_log([level: :warning, metadata: [:endpoint_id, :language]], fn ->
+          assert {:error, _message} = Endpoints.run_query(endpoint)
+        end)
+
+      assert logs =~ "Endpoint language does not match its backend, query not run"
+      assert logs =~ "endpoint_id=#{endpoint.id}"
+      assert logs =~ "language=pg_sql"
+
+      ad_hoc_logs =
+        capture_log([level: :warning], fn ->
+          assert {:error, _message} = Endpoints.run_query_string(user, {:pg_sql, "select 1 as a"})
+        end)
+
+      refute ad_hoc_logs =~ "Endpoint language does not match its backend"
+    end
+
     test "a ClickHouse backend refuses queries validated as another language" do
       reject(ClickHouseAdaptor, :execute_query, 3)
 
