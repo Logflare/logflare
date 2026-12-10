@@ -481,7 +481,7 @@ defmodule Logflare.Backends.DynamicPipelineTest do
            end) =~ "some error"
   end
 
-  test "pending startup events are delivered and acked at zero pipelines when the resolver raises", %{
+  test "starts a shard and acks the startup event when the resolver raises", %{
     name: name,
     pipeline_args: pipeline_args
   } do
@@ -495,6 +495,7 @@ defmodule Logflare.Backends.DynamicPipelineTest do
       send(parent, {:acked, acked_handle})
       :ok
     end)
+
     assert :ok = SpoolAck.register(handle, QueueMod, "queue-url")
     on_exit(fn -> :ets.delete(:spool_ack, handle) end)
 
