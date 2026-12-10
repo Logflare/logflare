@@ -6,7 +6,6 @@ defmodule Logflare.Backends.Adaptor.IdlePipelineTest do
   alias Logflare.Backends.Adaptor.WebhookAdaptor
   alias Logflare.Backends.DynamicPipeline
   alias Logflare.Backends.SourceSup
-  alias Logflare.ShutdownDrain
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.Tesla.MockAdapter
 
@@ -90,7 +89,7 @@ defmodule Logflare.Backends.Adaptor.IdlePipelineTest do
     end
 
     @tag group: :webhook
-    test "shutdown drain wakes a webhook pipeline at zero", %{
+    test "a webhook pipeline at zero delivers a pending startup event", %{
       name: name,
       source: source,
       backend: backend
@@ -98,23 +97,20 @@ defmodule Logflare.Backends.Adaptor.IdlePipelineTest do
       TestUtils.retry_assert(fn -> assert DynamicPipeline.pipeline_count(name) == 0 end)
       stub_delivery(:webhook, self())
 
-      event = build(:log_event, source: source)
+      %{id: id} = event = build(:log_event, source: source)
+      startup_key = {source.id, backend.id, nil}
       coordinator = DynamicPipeline.find_coordinator_name(name)
       :ok = :sys.suspend(coordinator)
 
       try do
         assert {:ok, _} = Backends.ingest_logs([event], source)
-        assert IngestEventQueue.total_pending({source.id, backend.id, nil}) == 1
+        assert IngestEventQueue.total_pending(startup_key) == 1
       after
         :ok = :sys.resume(coordinator)
       end
 
-      now = System.monotonic_time(:millisecond)
-      budget = %{queues: {now + 2_000, 2_000}, sync: nil, cleanup: {now + 3_000, 1_000}}
-
-      assert ShutdownDrain.run(budget, :ok, nil, poll_interval_ms: 10) == :drained
-      assert_receive {:delivered, id}, 1_000
-      assert id == event.id
+      assert_receive {:delivered, ^id}, 2_500
+      assert IngestEventQueue.total_pending(startup_key) == 0
     end
   end
 
