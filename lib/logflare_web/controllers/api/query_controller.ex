@@ -185,12 +185,12 @@ defmodule LogflareWeb.Api.QueryController do
   defp fetch_backend(_user, _params), do: {:ok, nil}
 
   @spec default_backend(:infer | :bq_sql | :ch_sql | :pg_sql, Backend.t() | nil, User.t()) ::
-          {:ok, Backend.t() | nil} | {:error, String.t() | :database_unavailable}
+          {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
   defp default_backend(:infer, nil, user), do: Endpoints.default_query_backend(user)
+  defp default_backend(language, nil, user), do: Endpoints.first_query_backend(user, language)
   defp default_backend(_requested_language, backend, _user), do: {:ok, backend}
 
-  @spec build_query_opts(Backend.t() | nil) :: keyword()
-  defp build_query_opts(nil), do: []
+  @spec build_query_opts(Backend.t()) :: keyword()
   defp build_query_opts(%Backend{id: nil} = backend), do: [default_backend: backend]
   defp build_query_opts(%Backend{id: id}), do: [backend_id: id]
 end

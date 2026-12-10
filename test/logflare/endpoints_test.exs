@@ -1781,6 +1781,38 @@ defmodule Logflare.EndpointsTest do
       assert {:ok, %{rows: []}} = Endpoints.run_query_string(user, {:pg_sql, query})
     end
 
+    test "self-hosted PostgreSQL runs endpoints without a backend on the configured default", %{
+      user: user
+    } do
+      stub(SingleTenant, :single_tenant?, fn -> true end)
+      stub(SingleTenant, :postgres_backend?, fn -> true end)
+      stub(SingleTenant, :supabase_mode?, fn -> false end)
+      stub(SingleTenant, :backend_type, fn -> :postgres end)
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> false end)
+
+      stub(SingleTenant, :postgres_backend_adapter_opts, fn ->
+        [url: "postgresql://default/db"]
+      end)
+
+      test_pid = self()
+
+      stub(PostgresAdaptor, :execute_query, fn executed_on, _query, _opts ->
+        send(test_pid, {:executed_on, executed_on})
+        {:ok, QueryResult.new([%{"a" => 1}], %{})}
+      end)
+
+      assert {:ok, endpoint} =
+               Endpoints.create_query(user, %{name: "default-pg", query: "select 1 as a"}, user)
+
+      assert %{backend_id: nil, language: :pg_sql} = endpoint
+
+      assert {:ok, _result} = Endpoints.run_query(endpoint)
+      assert_received {:executed_on, %{id: nil, name: "Default PostgreSQL backend"}}
+
+      assert {:ok, _result} = Endpoints.run_query_string(user, {:pg_sql, "select 1 as a"})
+      assert_received {:executed_on, %{id: nil, name: "Default PostgreSQL backend"}}
+    end
+
     test "run_cached_query/1", %{source: source, user: user} do
       query = "select body from #{source.name}"
       endpoint = insert(:endpoint, user: user, query: query, language: :pg_sql)

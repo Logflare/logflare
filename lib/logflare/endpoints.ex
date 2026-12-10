@@ -1668,14 +1668,28 @@ defmodule Logflare.Endpoints do
   end
 
   defp get_backend_for_query(%EndpointQuery{user_id: user_id, language: language}) do
-    backend_type = language_to_backend_type(language)
+    backend_type = unassigned_backend_type(language, EndpointQuery.default_language())
     find_backend_by_type_or_default(user_id, backend_type)
   end
+
+  @spec unassigned_backend_type(
+          language :: :bq_sql | :ch_sql | :pg_sql,
+          default_language :: :bq_sql | :pg_sql
+        ) :: :bigquery | :clickhouse | :postgres
+  defp unassigned_backend_type(default_language, default_language), do: :bigquery
+
+  defp unassigned_backend_type(language, _default_language),
+    do: language_to_backend_type(language)
 
   @spec default_query_backend(User.t()) ::
           {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
   def default_query_backend(%User{id: user_id}),
     do: find_backend_by_type_or_default(user_id, :bigquery)
+
+  @spec first_query_backend(User.t(), :bq_sql | :ch_sql | :pg_sql) ::
+          {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
+  def first_query_backend(%User{id: user_id}, language),
+    do: find_backend_by_type_or_default(user_id, language_to_backend_type(language))
 
   @spec language_to_backend_type(:bq_sql | :ch_sql | :pg_sql) ::
           :bigquery | :clickhouse | :postgres
