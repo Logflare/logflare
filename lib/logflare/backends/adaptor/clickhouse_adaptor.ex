@@ -38,6 +38,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints.ClickHouseSettings
   alias Logflare.Endpoints.ClickHouseSqlSettings
+  alias Logflare.Endpoints.EndpointQuery
   alias Logflare.LogEvent
   alias Logflare.LogEvent.TypeDetection
   alias Logflare.Sources.Source
@@ -255,6 +256,35 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
         {ch_sql, ch_params},
         Keyword.put(opts, :validated_clickhouse_sql, true)
       )
+    end
+  end
+
+  @impl Logflare.Backends.Adaptor
+  @spec explain_query(
+          Backend.t(),
+          {String.t(), [String.t()], map(), EndpointQuery.t()},
+          Keyword.t()
+        ) :: {:ok, String.t()} | {:error, QueryError.t()}
+  def explain_query(
+        %Backend{} = backend,
+        {query_string, declared_params, input_params, endpoint_query},
+        opts
+      )
+      when is_non_empty_binary(query_string) and is_list(declared_params) and is_map(input_params) and
+             is_list(opts) do
+    with {:ok, {limited_query, _max_rows}} <- limit_endpoint_query(query_string, endpoint_query),
+         {:ok, %QueryResult{rows: rows}} <-
+           execute_query_with_params(
+             backend,
+             limited_query,
+             declared_params,
+             input_params,
+             Keyword.put(opts, :explain_query, true)
+           ) do
+      {:ok, Enum.map_join(rows, "\n", fn %{"explain" => line} -> line end)}
+    else
+      {:error, %QueryError{} = error} -> {:error, error}
+      {:error, reason} -> {:error, query_error(:invalid_query, reason)}
     end
   end
 
@@ -809,6 +839,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     label = resolve_read_cluster_label(backend, requested)
 
     with {:ok, statement} <- prepare_query_result(backend, statement, opts) do
+      statement =
+        if Keyword.get(opts, :explain_query, false),
+          do: "EXPLAIN PLAN indexes = 1 " <> statement,
+          else: statement
+
       warn_on_unconfigured_read_cluster(backend, requested, label)
       headers = Keyword.get(opts, :headers, [])
 

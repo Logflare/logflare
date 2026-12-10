@@ -1059,7 +1059,11 @@ defmodule Logflare.EndpointsTest do
       %{id: endpoint_id} =
         endpoint = insert(:endpoint, user: user, query: "select current_datetime() as testing")
 
-      assert {:ok, %{rows: [%{"testing" => _}]}} = Endpoints.run_query(endpoint)
+      assert {:ok, %{rows: [%{"testing" => _}]} = result} =
+               Endpoints.run_query(endpoint)
+
+      refute Map.has_key?(result, :query_plan_request)
+      assert result.execution_details == nil
 
       endpoint_id_label_value = Integer.to_string(endpoint_id)
 
@@ -1546,6 +1550,85 @@ defmodule Logflare.EndpointsTest do
     end
   end
 
+  describe "query plans" do
+    test "ClickHouse plans retain the effective read-cluster override" do
+      {source, original} = setup_clickhouse_test()
+
+      endpoint =
+        insert(:endpoint,
+          user: source.user,
+          backend: original,
+          language: :ch_sql,
+          query: "SELECT 1 AS value"
+        )
+
+      assert {:ok, backend} =
+               Backends.configure_read_cluster_overrides(source.user, original, [
+                 %{"match" => %{"endpoint_id" => endpoint.id}, "read_cluster" => "quarantine"}
+               ])
+
+      start_supervised!({ClickHouseAdaptor, backend})
+      test_pid = self()
+
+      stub(Ch, :query, fn pool, sql, params, opts ->
+        send(test_pid, {:clickhouse_query, sql})
+        Mimic.call_original(Ch, :query, [pool, sql, params, opts])
+      end)
+
+      assert {:ok, %{rows: [%{"value" => 1}], query_plan_request: request}} =
+               Endpoints.run_query(endpoint, %{},
+                 read_cluster: "default",
+                 prepare_query_plan: true
+               )
+
+      assert request.opts[:read_cluster] == "quarantine"
+      assert_received {:clickhouse_query, query}
+      assert query =~ "max_threads = 2"
+      assert query =~ "priority = 20"
+
+      assert {:ok, plan} = Endpoints.explain_query(request)
+      assert is_binary(plan) and plan != ""
+      assert_received {:clickhouse_query, explain_query}
+      assert String.starts_with?(explain_query, "EXPLAIN PLAN indexes = 1 ")
+      assert explain_query =~ "max_threads = 2"
+      assert explain_query =~ "priority = 20"
+    end
+
+    test "ClickHouse plans use endpoint parameters and are not truncated by the row limit" do
+      {source, backend} = setup_clickhouse_test()
+      start_supervised!({ClickHouseAdaptor, backend})
+      assert :ok = ClickHouseAdaptor.provision_ingest_tables(backend)
+
+      events =
+        for message <- ["match", "other", "match"] do
+          build_mapped_log_event(source: source, message: message)
+        end
+
+      assert :ok = ClickHouseAdaptor.insert_log_events(backend, events, :log)
+      table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
+
+      endpoint =
+        insert(:endpoint,
+          user: source.user,
+          backend: backend,
+          language: :ch_sql,
+          max_limit: 1,
+          query: "SELECT event_message FROM #{table} WHERE event_message = @message"
+        )
+
+      assert {:ok, %{rows: [%{"event_message" => "match"}]} = result} =
+               Endpoints.run_query(endpoint, %{"message" => "match"}, prepare_query_plan: true)
+
+      assert {:ok, plan} = Endpoints.explain_query(result.query_plan_request)
+      assert plan =~ "ReadFromMergeTree"
+      assert plan =~ "Indexes:"
+      assert length(String.split(plan, "\n")) > 1
+
+      assert {:ok, result_without_plan} = Endpoints.run_query(endpoint, %{"message" => "match"})
+      refute Map.has_key?(result_without_plan, :query_plan_request)
+    end
+  end
+
   describe "running queries in postgres backends" do
     setup do
       cfg = Application.get_env(:logflare, Logflare.Repo)
@@ -1582,6 +1665,22 @@ defmodule Logflare.EndpointsTest do
     test "run_query_string/3", %{source: source, user: user} do
       query = "select body from #{source.name}"
       assert {:ok, %{rows: []}} = Endpoints.run_query_string(user, {:pg_sql, query})
+    end
+
+    test "query plans use transformed PostgreSQL source names", %{source: source, user: user} do
+      query = "SELECT body FROM #{source.name} WHERE body ->> 'ip' = '203.0.113.5'"
+
+      assert {:ok, %{rows: [], query_plan_request: request}} =
+               Endpoints.run_query_string(user, {:pg_sql, query},
+                 prepare_query_plan: true,
+                 redact_pii: true
+               )
+
+      assert {:ok, plan} = Endpoints.explain_query(request)
+      assert plan =~ PostgresAdaptor.table_name(source)
+      assert plan =~ "Filter:"
+      assert plan =~ "REDACTED"
+      refute plan =~ "203.0.113.5"
     end
 
     test "run_cached_query/1", %{source: source, user: user} do
