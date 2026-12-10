@@ -184,13 +184,14 @@ defmodule LogflareWeb.CoreComponents do
   confirms.
   """
   attr :account, :map, required: true
+  attr :id, :string, default: "managed-account-notice"
   attr :class, :string, default: ""
   attr :unlock_to, :string, default: nil
 
   @spec managed_account_notice(map()) :: Phoenix.LiveView.Rendered.t()
   def managed_account_notice(assigns) do
     ~H"""
-    <div :if={ManagedBy.managed?(@account)} class={["alert alert-info", @class]} role="alert" id="managed-account-notice">
+    <div :if={ManagedBy.managed?(@account)} class={["alert alert-info", @class]} role="alert" id={@id}>
       <i class="fas fa-lock"></i> {ManagedByHelpers.account_notice(@account)}
       <.link :if={@unlock_to} id="managed-unlock" href={@unlock_to} method="post" class="btn btn-sm btn-outline-dark tw-ml-2" data-confirm={ManagedByHelpers.account_unlock_confirm(@account)}>
         <i class="fas fa-lock-open"></i> Unlock
