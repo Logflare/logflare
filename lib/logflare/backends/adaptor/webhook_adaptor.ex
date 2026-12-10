@@ -405,6 +405,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     require Logger
 
     alias Broadway.Message
+    alias Logflare.Backends.AckTelemetry
     alias Logflare.Backends.Adaptor.WebhookAdaptor
     alias Logflare.Backends.Adaptor.WebhookAdaptor.Client
     alias Logflare.Backends.Backend
@@ -428,7 +429,9 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
                source_id: args.source.id,
                interval: @producer_interval
              ]},
-          transformer: {__MODULE__, :transform, []},
+          transformer:
+            {__MODULE__, :transform,
+             [source_id: args.source.id, backend_id: Map.get(args.backend || %{}, :id)]},
           concurrency: 1
         ],
         processors: [
@@ -534,11 +537,8 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     end
 
     # Broadway transformer for custom producer
-    def transform(event, _opts) do
-      %Message{
-        data: event,
-        acknowledger: {__MODULE__, :ack_id, :ack_data}
-      }
+    def transform(event, opts) do
+      AckTelemetry.message(event, opts[:source_id], opts[:backend_id])
     end
 
     @doc """
@@ -582,10 +582,6 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
         _key, _v1, v2 ->
           v2
       end)
-    end
-
-    def ack(_ack_ref, _successful, _failed) do
-      # TODO: re-queue failed
     end
   end
 end

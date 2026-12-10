@@ -33,12 +33,14 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
+  alias Logflare.Backends.Adaptor.PostgresAdaptor.Pipeline
   alias Logflare.Backends.Adaptor.PostgresAdaptor.SharedRepo
   alias Logflare.Backends.AdaptorSupervisor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
   alias Logflare.SystemMetrics.AllLogsLogged
+  alias Logflare.TestUtils
 
   setup do
     start_supervised!(AllLogsLogged)
@@ -62,6 +64,28 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
     backend = insert(:backend, type: :postgres, sources: [source], config: config)
 
     %{backend: backend, source: source, postgres_url: url}
+  end
+
+  describe "Pipeline.ack/3" do
+    test "emits the acked count for the backend", %{source: source, backend: backend} do
+      TestUtils.attach_forwarder([:logflare, :backends, :ingest, :ack])
+
+      message =
+        Pipeline.transform(build(:log_event, source: source),
+          source_id: source.id,
+          backend_id: backend.id
+        )
+
+      {acknowledger, ack_ref, _ack_data} = message.acknowledger
+
+      acknowledger.ack(ack_ref, [message, message], [message])
+
+      source_id = source.id
+      backend_id = backend.id
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :ack], %{count: 2},
+                      %{"source_id" => ^source_id, "backend_id" => ^backend_id}}
+    end
   end
 
   describe "sanitize_config_for_display/1" do

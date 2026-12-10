@@ -1335,6 +1335,19 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.PipelineTest do
       assert Pipeline.ack(:ack_ref, [], []) == :ok
     end
 
+    test "emits the acked count for the backend", %{source: source, backend: backend} do
+      TestUtils.attach_forwarder([:logflare, :backends, :ingest, :ack])
+      event = build(:log_event, source: source)
+      gen_tid = setup_generation_events([event])
+
+      assert :ok = Pipeline.ack(:ack_ref, [batch_message(event, gen_tid, backend.id)], [])
+
+      backend_id = backend.id
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :ack], %{count: 1},
+                      %{"backend_id" => ^backend_id}}
+    end
+
     test "decrements each producer's atomics ref across successful and failed messages", %{
       source: source,
       backend: backend

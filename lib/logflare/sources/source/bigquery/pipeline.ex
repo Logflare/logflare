@@ -8,6 +8,7 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
   alias GoogleApi.BigQuery.V2.Model
   alias Logflare.AccountEmail
   alias Logflare.Backends
+  alias Logflare.Backends.AckTelemetry
   alias Logflare.Google.BigQuery
   alias Logflare.Google.BigQuery.EventUtils
   alias Logflare.Google.BigQuery.GenUtils
@@ -144,9 +145,12 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
     finalize_acked_events({sid, bid}, successful)
     maybe_requeue_failed({sid, bid}, failed, config)
 
+    successful_count = length(successful)
+    AckTelemetry.execute(sid, bid, successful_count)
+
     :telemetry.execute(
       [:logflare, :backends, :pipeline, :ack],
-      %{successful: length(successful), failed: length(failed)},
+      %{successful: successful_count, failed: length(failed)},
       %{}
     )
 

@@ -11,6 +11,7 @@ defmodule Logflare.Backends.Adaptor.S3Adaptor.Pipeline do
   require Logger
 
   alias Broadway.Message
+  alias Logflare.Backends.AckTelemetry
   alias Logflare.Backends.Adaptor.S3Adaptor
   alias Logflare.Backends.BufferProducer
   alias Logflare.Backends.IngestEventQueue
@@ -115,9 +116,9 @@ defmodule Logflare.Backends.Adaptor.S3Adaptor.Pipeline do
           successful :: [Message.t()],
           failed :: [Message.t()]
         ) :: :ok
-  def ack(_source_backend, _successful, []), do: :ok
+  def ack({source_id, backend_id}, successful, failed) do
+    AckTelemetry.execute(source_id, backend_id, length(successful))
 
-  def ack({source_id, backend_id}, _successful, failed) do
     {retriable, exhausted} =
       failed
       |> Enum.map(fn %Message{data: %LogEvent{} = event} -> event end)

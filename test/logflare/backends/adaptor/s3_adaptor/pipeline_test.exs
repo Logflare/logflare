@@ -6,6 +6,7 @@ defmodule Logflare.Backends.Adaptor.S3Adaptor.PipelineTest do
   alias Broadway.Message
   alias Logflare.Backends.Adaptor.S3Adaptor.Pipeline
   alias Logflare.Backends.IngestEventQueue
+  alias Logflare.TestUtils
 
   setup do
     insert(:plan)
@@ -121,6 +122,22 @@ defmodule Logflare.Backends.Adaptor.S3Adaptor.PipelineTest do
 
       assert :ok = Pipeline.ack({source.id, backend.id}, [message], [])
     end
+  end
+
+  test "ack emits the acked count for successful messages", %{
+    source: source,
+    backend: backend,
+    message: message
+  } do
+    TestUtils.attach_forwarder([:logflare, :backends, :ingest, :ack])
+
+    assert :ok = Pipeline.ack({source.id, backend.id}, [message, message], [])
+
+    source_id = source.id
+    backend_id = backend.id
+
+    assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :ack], %{count: 2},
+                    %{"source_id" => ^source_id, "backend_id" => ^backend_id}}
   end
 
   defp batch_context(%Message{acknowledger: {Pipeline, {source_id, backend_id}, nil}}) do
