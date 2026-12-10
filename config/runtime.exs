@@ -442,7 +442,7 @@ cond do
            filter_nil_kv_pairs.(
              clickhouse_backend_config ++
                [
-                 pool_size:
+                 read_pool_size:
                    case System.get_env("CLICKHOUSE_BACKEND_POOL_SIZE") do
                      nil -> nil
                      value -> String.to_integer(value)

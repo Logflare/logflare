@@ -1,12 +1,14 @@
 defmodule Logflare.RuntimeConfigTest do
   use ExUnit.Case, async: false
 
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.SingleTenant
 
   @backend_env_vars [
     "GOOGLE_SERVICE_ACCOUNT",
     "POSTGRES_BACKEND_URL",
     "CLICKHOUSE_BACKEND_URL",
+    "CLICKHOUSE_BACKEND_POOL_SIZE",
     "LOGFLARE_CLICKHOUSE_TABLE_SUFFIX"
   ]
   @clickhouse_backend_url "http://localhost:8123/logflare"
@@ -45,6 +47,17 @@ defmodule Logflare.RuntimeConfigTest do
     System.put_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", "custom")
 
     assert get_in(runtime_config(), [:logflare, :clickhouse_table_suffix]) == "custom"
+  end
+
+  test "configures the default ClickHouse read pool size" do
+    System.put_env("CLICKHOUSE_BACKEND_URL", @clickhouse_backend_url)
+
+    config = runtime_config() |> get_in([:logflare, :clickhouse_backend_adapter]) |> Map.new()
+    assert ConnectionManager.read_pool_size(config, nil) == 50
+
+    System.put_env("CLICKHOUSE_BACKEND_POOL_SIZE", "3")
+    config = runtime_config() |> get_in([:logflare, :clickhouse_backend_adapter]) |> Map.new()
+    assert ConnectionManager.read_pool_size(config, nil) == 3
   end
 
   test "selects the configured backend" do

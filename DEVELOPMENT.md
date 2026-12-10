@@ -94,7 +94,7 @@ make start.st.ch
 `make start.st.ch` loads `.single_tenant_ch.env`. The main settings are:
 
 - `CLICKHOUSE_BACKEND_URL` - the ClickHouse HTTP connection URL, including the database name
-- `CLICKHOUSE_BACKEND_POOL_SIZE` - optional connection pool size
+- `CLICKHOUSE_BACKEND_POOL_SIZE` - optional default query read pool size (defaults to 50; does not change ingestion pools)
 - `LOGFLARE_CLICKHOUSE_TABLE_SUFFIX` - suffix for the single-tenant `otel_logs`, `otel_metrics`, and `otel_traces` tables (defaults to `default`)
 - `LOGFLARE_PUBLIC_ACCESS_TOKEN` and `LOGFLARE_PRIVATE_ACCESS_TOKEN` - local API tokens
 
