@@ -145,6 +145,12 @@ defmodule Logflare.Backends.Adaptor.BrontoAdaptorTest do
       assert :ok = @subject.test_connection(ctx.backend)
     end
 
+    test "succeeds on 200 response with an empty body and no content-type", ctx do
+      mock_adapter(fn _env -> {:ok, %Tesla.Env{status: 200, body: ""}} end)
+
+      assert :ok = @subject.test_connection(ctx.backend)
+    end
+
     test "returns error on failure", ctx do
       error_responses = [
         {:ok, %Tesla.Env{status: 401, body: "forbidden"}},
