@@ -9,6 +9,7 @@ defmodule Logflare.Factory do
   alias Logflare.Billing.PaymentMethod
   alias Logflare.Billing.Plan
   alias Logflare.Endpoints.EndpointQuery
+  alias Logflare.EnrichmentRules.EnrichmentRule
   alias Logflare.LogEvent
   alias Logflare.Lql
   alias Logflare.OauthAccessTokens.OauthAccessToken
@@ -135,6 +136,19 @@ defmodule Logflare.Factory do
       source: attrs[:source],
       backend: attrs[:backend],
       backend_id: attrs[:backend_id]
+    }
+  end
+
+  def enrichment_rule_factory(attrs) do
+    %EnrichmentRule{
+      match: Map.get(attrs, :match, :all),
+      conditions:
+        Map.get(attrs, :conditions, [
+          %{"path" => "event_message", "predicate" => "equals", "value" => "testing"}
+        ]),
+      set_fields: Map.get(attrs, :set_fields, %{"enriched" => true}),
+      source_id: attrs[:source_id],
+      source: attrs[:source]
     }
   end
 

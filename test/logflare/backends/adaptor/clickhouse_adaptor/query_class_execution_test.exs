@@ -5,6 +5,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
 
@@ -148,6 +149,20 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
              )
   end
 
+  test "quarantine uses its built-in limits on the default cluster without a named pool",
+       %{original: backend} do
+    sql = """
+    SELECT toUInt64(getSetting('priority')) AS priority,
+           toUInt64(getSetting('max_threads')) AS threads,
+           toUInt64(getSetting('max_execution_time')) AS seconds,
+           toUInt64(getSetting('max_bytes_to_read')) AS bytes
+    """
+
+    assert {:ok,
+            {[%{"priority" => 20, "threads" => 2, "seconds" => 10, "bytes" => 1_073_741_824}], _}} =
+             ClickHouseAdaptor.execute_ch_query(backend, sql, [], read_cluster: "quarantine")
+  end
+
   test "effective priorities use requested classes despite routing fallback", %{backend: backend} do
     for {label, priority} <-
           Enum.map(@policy, fn {label, settings} -> {label, settings["priority"]} end) ++
@@ -180,14 +195,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
                }
              })
 
-    api_pool = ClickHouseAdaptor.connection_pool_via(backend, "api_paid")
-
-    stub(Ch, :query, fn
-      ^api_pool, _sql, _params, _opts ->
+    stub(Ch, :query, fn pool, sql, params, opts ->
+      if pool == ConnectionManager.get_pool_pid(backend, "api_paid") do
         {:error, %DBConnection.ConnectionError{message: "unreachable"}}
-
-      pool, sql, params, opts ->
+      else
         Mimic.call_original(Ch, :query, [pool, sql, params, opts])
+      end
     end)
 
     log =
@@ -204,14 +217,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
     assert log =~ "read cluster unhealthy"
   end
 
-  test "results stay class-agnostic while refreshes use live policy and the original class",
+  test "ordinary results stay class-agnostic while refreshes use live policy and the original class",
        context do
     endpoint =
       insert(:endpoint,
         user: Logflare.Users.get(context.backend.user_id),
         backend: context.backend,
         language: :ch_sql,
-        query: "SELECT 'cached-policy' AS value",
+        query: "SELECT 'cached-policy' AS value SETTINGS max_threads = 3",
         cache_duration_seconds: 60,
         proactive_requerying_seconds: 60
       )
@@ -231,6 +244,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
 
     assert_received {:executed, first_sql}
     assert first_sql =~ "priority = 10"
+    assert first_sql =~ "max_threads = 3"
 
     assert {:ok, %{rows: [%{"value" => "cached-policy"}]}} =
              Endpoints.run_cached_query(endpoint, %{}, read_cluster: "dashboard_logs_paid")
@@ -239,8 +253,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
 
     policy = Map.put(@policy, "api_paid", %{"priority" => 12, "max_threads" => 2})
 
-    pool_via = ClickHouseAdaptor.connection_pool_via(context.backend, "dashboard_logs_paid")
-    pool_pid = GenServer.whereis(pool_via)
+    pool_pid = ConnectionManager.get_pool_pid(context.backend, "dashboard_logs_paid")
     assert is_pid(pool_pid)
     assert Backends.Cache.get_backend(context.backend.id).config.query_class_settings == @policy
 
@@ -248,12 +261,158 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
              Backends.configure_query_class_settings(context.admin, context.backend, policy)
 
     assert Backends.Cache.get_backend(context.backend.id).config.query_class_settings == policy
-    assert GenServer.whereis(pool_via) == pool_pid
+    assert ConnectionManager.get_pool_pid(context.backend, "dashboard_logs_paid") == pool_pid
     send(pid, :refresh)
     assert_receive {:executed, refreshed_sql}, 5_000
     assert refreshed_sql =~ "priority = 12"
     assert refreshed_sql =~ "max_threads = 2"
     TestUtils.retry_assert(fn -> assert :sys.get_state(pid).query_tasks == [] end)
+  end
+
+  for {first_class, second_class} <- [{"quarantine", "api_paid"}, {"api_paid", "quarantine"}] do
+    @tag first_class: first_class, second_class: second_class
+    test "quarantine fills are isolated when #{first_class} arrives first", context do
+      endpoint =
+        insert(:endpoint,
+          user: Logflare.Users.get(context.backend.user_id),
+          backend: context.backend,
+          language: :ch_sql,
+          query: "SELECT 'quarantine-cache-fill' AS value",
+          cache_duration_seconds: 60
+        )
+
+      test_pid = self()
+      timeout = %Ch.Error{code: 159, message: "Timeout exceeded"}
+
+      stub(Ch, :query, fn conn, sql, params, opts ->
+        sql = IO.iodata_to_binary(sql)
+
+        if sql =~ "quarantine-cache-fill" do
+          class = if sql =~ "max_threads = 2", do: "quarantine", else: "api_paid"
+          send(test_pid, {:filling, class, self()})
+
+          receive do
+            :finish ->
+              if class == "quarantine",
+                do: {:error, timeout},
+                else: Mimic.call_original(Ch, :query, [conn, sql, params, opts])
+          after
+            10_000 -> raise "test did not release the cache fill"
+          end
+        else
+          Mimic.call_original(Ch, :query, [conn, sql, params, opts])
+        end
+      end)
+
+      %{first_class: first, second_class: second} = context
+
+      first_call =
+        Task.async(fn -> Endpoints.run_cached_query(endpoint, %{}, read_cluster: first) end)
+
+      assert_receive {:filling, ^first, first_fill}, 5_000
+
+      second_call =
+        Task.async(fn -> Endpoints.run_cached_query(endpoint, %{}, read_cluster: second) end)
+
+      assert_receive {:filling, ^second, second_fill}, 5_000
+      assert first_fill != second_fill
+      assert length(Endpoints.Resolver.list_caches(endpoint)) == 2
+      assert length(Endpoints.Resolver.list_caches(endpoint, :all_versions)) == 2
+
+      send(second_fill, :finish)
+      second_result = Task.await(second_call)
+      send(first_fill, :finish)
+      first_result = Task.await(first_call)
+      results = %{first => first_result, second => second_result}
+
+      assert {:error, %QueryError{raw_error: ^timeout}} = results["quarantine"]
+      assert {:ok, %{rows: [%{"value" => "quarantine-cache-fill"}]}} = results["api_paid"]
+
+      assert results["api_paid"] ==
+               Endpoints.run_cached_query(endpoint, %{}, read_cluster: "api_free")
+
+      refute_received {:filling, _, _}
+    end
+  end
+
+  test "concurrent cross-class retries share one successful cache fill", %{backend: backend} do
+    endpoint =
+      insert(:endpoint,
+        user: Logflare.Users.get(backend.user_id),
+        backend: backend,
+        language: :ch_sql,
+        query: "SELECT 3 AS threads SETTINGS max_threads = 3",
+        cache_duration_seconds: 60,
+        proactive_requerying_seconds: 60
+      )
+
+    test_pid = self()
+    backend_id = backend.id
+    handler_id = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :clickhouse, :read_pool, :query_error],
+        fn _event, _measurements, metadata, _config ->
+          if metadata.backend_id == backend_id and metadata.error_kind == :policy_rejection do
+            send(test_pid, {:policy_rejection, self()})
+
+            receive do
+              :continue -> :ok
+            after
+              5_000 -> raise "test did not release rejected query"
+            end
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+    TestUtils.attach_forwarder([:logflare, :endpoints, :query])
+
+    pid =
+      start_supervised!(
+        {Endpoints.ResultsCache, {endpoint, %{}, [read_cluster: "dashboard_logs_paid"]}}
+      )
+
+    first =
+      Task.async(fn ->
+        Endpoints.run_cached_query(endpoint, %{}, read_cluster: "dashboard_logs_paid")
+      end)
+
+    assert_receive {:policy_rejection, rejected_task}, 5_000
+
+    callers =
+      for _ <- 1..3 do
+        Task.async(fn -> Endpoints.run_cached_query(endpoint, %{}, read_cluster: "api_paid") end)
+      end
+
+    TestUtils.retry_assert(fn -> assert length(:sys.get_state(pid).waiting_callers) == 4 end)
+    send(rejected_task, :continue)
+
+    assert {:error, %QueryError{description: reason}} = Task.await(first)
+    assert reason == "ClickHouse setting max_threads requires an explicit inherited policy limit"
+
+    for caller <- callers do
+      assert {:ok, %{rows: [%{"threads" => 3}]}} = Task.await(caller)
+    end
+
+    endpoint_id = endpoint.id
+
+    assert_received {:telemetry_event, [:logflare, :endpoints, :query], _,
+                     %{"endpoint_id" => ^endpoint_id}}
+
+    refute_received {:telemetry_event, [:logflare, :endpoints, :query], _,
+                     %{"endpoint_id" => ^endpoint_id}}
+
+    assert {:ok, %{rows: [%{"threads" => 3}]}} =
+             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "dashboard_logs_paid")
+
+    refute_received {:telemetry_event, [:logflare, :endpoints, :query], _,
+                     %{"endpoint_id" => ^endpoint_id}}
+
+    refute_received {:policy_rejection, _}
   end
 
   test "endpoint previews and execution merge class policy with endpoint policy",
@@ -265,8 +424,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
         user: Logflare.Users.get(backend.user_id),
         backend: backend,
         language: :ch_sql,
-        query:
-          "SELECT @value AS value, toInt64(getSetting('priority')) AS priority, toInt64(getSetting('max_threads')) AS threads",
+        query: "SELECT @value AS value",
         enforced_clickhouse_settings: %{"max_threads" => 2, "max_execution_time" => 0.5}
       )
 
@@ -287,11 +445,22 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
       assert sql =~ "max_execution_time = 0.5"
     end
 
-    assert {:ok, %{rows: [%{"value" => "hello", "priority" => 10, "threads" => 2}]}} =
+    test_pid = self()
+
+    stub(Ch, :query, fn pool, statement, params, opts ->
+      send(test_pid, {:clickhouse_statement, statement})
+      Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+    end)
+
+    assert {:ok, %{rows: [%{"value" => "hello"}]}} =
              Endpoints.run_query(endpoint, %{"value" => "hello"},
                read_cluster: "api_paid",
                enforced_clickhouse_settings: %{"priority" => 1}
              )
+
+    assert_received {:clickhouse_statement, statement}
+    assert statement =~ ~r/\bpriority = 10\b/
+    assert statement =~ ~r/\bmax_threads = 2\b/
 
     assert {:error, %QueryError{kind: :invalid_query, description: reason}} =
              ClickHouseAdaptor.execute_ch_query(
@@ -302,6 +471,34 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
              )
 
     assert reason =~ "priority is enforced"
+  end
+
+  test "endpoint timeouts reject unrepresentable requests and reach ClickHouse at supported precision",
+       %{backend: backend} do
+    endpoint =
+      insert(:endpoint,
+        user: Logflare.Users.get(backend.user_id),
+        backend: backend,
+        language: :ch_sql,
+        query: "SELECT 1 AS n SETTINGS max_execution_time = 0.25",
+        enforced_clickhouse_settings: %{"max_execution_time" => 2}
+      )
+
+    test_pid = self()
+
+    stub(Ch, :query, fn pool, statement, params, opts ->
+      send(test_pid, {:clickhouse_statement, statement})
+      Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+    end)
+
+    assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_query(endpoint)
+    assert_received {:clickhouse_statement, statement}
+    assert statement =~ ~r/\bmax_execution_time = 0\.25\b/
+
+    query = String.replace(endpoint.query, "0.25", "9e-7")
+
+    assert {:error, message} = Endpoints.run_query(%{endpoint | query: query})
+    assert message =~ "positive signed 64-bit microsecond duration"
   end
 
   test "effective API settings are recorded in system.query_log.Settings", context do

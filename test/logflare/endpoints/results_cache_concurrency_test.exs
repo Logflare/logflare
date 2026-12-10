@@ -64,11 +64,11 @@ defmodule Logflare.Endpoints.ResultsCacheConcurrencyTest do
       {:ok, QueryResult.new([%{"n" => 2}], %{total_bytes_processed: 0})}
     end)
 
-    stub(Endpoints.Resolver, :resolve, fn query, params, opts ->
-      Mimic.call_original(Endpoints.Resolver, :resolve, [query, params, opts])
+    stub(Endpoints.Resolver, :resolve, fn query, params, opts, route ->
+      Mimic.call_original(Endpoints.Resolver, :resolve, [query, params, opts, route])
     end)
 
-    expect(Endpoints.Resolver, :resolve, fn _, _, _ -> context.cache end)
+    expect(Endpoints.Resolver, :resolve, fn _, _, _, _ -> context.cache end)
 
     assert {:ok, %{rows: [%{"n" => 2}]}} = Endpoints.run_cached_query(context.endpoint)
     replacement = GenServer.whereis(ResultsCache.name(context.endpoint, %{}))
@@ -91,7 +91,7 @@ defmodule Logflare.Endpoints.ResultsCacheConcurrencyTest do
 
   test "stale PID retries are bounded", context do
     assert {:ok, :stopped} = ResultsCache.invalidate(context.cache)
-    expect(Endpoints.Resolver, :resolve, 3, fn _, _, _ -> context.cache end)
+    expect(Endpoints.Resolver, :resolve, 3, fn _, _, _, _ -> context.cache end)
 
     assert {:error, %{"status" => "CACHE_REPLACED"}} =
              Endpoints.run_cached_query(context.endpoint)

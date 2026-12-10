@@ -4,9 +4,14 @@ defmodule LogflareWeb.Api.SourceControllerTest do
 
   alias Logflare.Backends
   alias Logflare.Backends.SourceSup
+  alias Logflare.EnrichmentRules
   alias Logflare.Sources
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.TestUtils
+  alias LogflareWeb.OpenApiSchemas.ManagedBy
+  alias LogflareWeb.OpenApiSchemas.ManagedByUrl
+  alias LogflareWeb.OpenApiSchemas.Source
+  alias LogflareWeb.OpenApiSchemas.SourceParams
 
   setup do
     start_supervised!(AllLogsLogged)
@@ -76,15 +81,18 @@ defmodule LogflareWeb.Api.SourceControllerTest do
     test "creates a new source for an authenticated user", %{conn: conn, user: user} do
       name = TestUtils.random_string()
       description = "My new source"
+      requested_token = Ecto.UUID.generate()
 
       response =
         conn
         |> add_access_token(user, "private")
-        |> post("/api/sources", %{name: name, description: description})
+        |> post("/api/sources", %{name: name, description: description, token: requested_token})
         |> json_response(201)
 
       assert response["name"] == name
       assert response["description"] == description
+      assert {:ok, _} = Ecto.UUID.cast(response["token"])
+      refute response["token"] == requested_token
     end
 
     test "returns 422 on missing arguments", %{conn: conn, user: user} do
@@ -226,6 +234,155 @@ defmodule LogflareWeb.Api.SourceControllerTest do
         |> json_response(200)
 
       assert response["default_ingest_backend_enabled?"] == true
+    end
+  end
+
+  describe "enrichment_rules" do
+    @debug_rule %{
+      "match" => "all",
+      "conditions" => [
+        %{"path" => "debug_mode", "predicate" => "equals", "value" => "errors_only"},
+        %{"path" => "m.response.status_code", "predicate" => "less_than", "value" => 400}
+      ],
+      "set_fields" => %{"excluded_by_user_config" => true}
+    }
+    @severity_rule %{
+      "match" => "all",
+      "conditions" => [
+        %{"path" => "debug_mode", "predicate" => "equals", "value" => "errors_only"},
+        %{"path" => "@severity_text", "predicate" => "not_in", "value" => ["ERROR", "FATAL"]}
+      ],
+      "set_fields" => %{"excluded_by_user_config" => true}
+    }
+
+    test "PUT replaces the rules in order and every read returns them", %{
+      conn: conn,
+      user: user,
+      sources: [source, other]
+    } do
+      insert(:enrichment_rule, source: source)
+      insert(:enrichment_rule, source: other)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> put("/api/sources/#{source.token}", %{
+          enrichment_rules: [@debug_rule, @severity_rule]
+        })
+        |> json_response(200)
+
+      assert response["enrichment_rules"] == [@debug_rule, @severity_rule]
+
+      assert conn
+             |> add_access_token(user, "private")
+             |> get("/api/sources/#{source.token}")
+             |> json_response(200)
+             |> Map.get("enrichment_rules") == [@debug_rule, @severity_rule]
+
+      listed =
+        conn
+        |> add_access_token(user, "private")
+        |> get("/api/sources")
+        |> json_response(200)
+        |> Map.new(&{&1["id"], &1["enrichment_rules"]})
+
+      assert listed[source.id] == [@debug_rule, @severity_rule]
+      assert [%{"set_fields" => %{"enriched" => true}}] = listed[other.id]
+    end
+
+    test "PUT without enrichment_rules leaves them unchanged", %{
+      conn: conn,
+      user: user,
+      sources: [source | _]
+    } do
+      insert(:enrichment_rule, source: source)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> put("/api/sources/#{source.token}", %{description: "changed"})
+        |> json_response(200)
+
+      assert [%{"set_fields" => %{"enriched" => true}}] = response["enrichment_rules"]
+    end
+
+    test "PUT with an empty list removes every rule", %{
+      conn: conn,
+      user: user,
+      sources: [source | _]
+    } do
+      insert(:enrichment_rule, source: source)
+
+      conn
+      |> add_access_token(user, "private")
+      |> put("/api/sources/#{source.token}", %{enrichment_rules: []})
+      |> json_response(200)
+
+      assert EnrichmentRules.list_by_source_id(source.id) == []
+    end
+
+    test "an invalid rule is a 422 and changes neither the source nor its rules", %{
+      conn: conn,
+      user: user,
+      sources: [source | _]
+    } do
+      existing = insert(:enrichment_rule, source: source)
+      invalid = put_in(@debug_rule, ["conditions"], [%{"path" => "a", "predicate" => "nope"}])
+
+      for rules <- [[@debug_rule, invalid], "not a list", ["not a rule"], [nil]] do
+        assert %{"errors" => errors} =
+                 conn
+                 |> add_access_token(user, "private")
+                 |> put("/api/sources/#{source.token}", %{
+                   name: "renamed",
+                   enrichment_rules: rules
+                 })
+                 |> json_response(422)
+
+        assert errors != %{}
+      end
+
+      assert Sources.get(source.id).name == source.name
+      assert [%{id: id}] = EnrichmentRules.list_by_source_id(source.id)
+      assert id == existing.id
+    end
+
+    test "a failed rule write rolls back the source settings written with it", %{
+      conn: conn,
+      user: user,
+      sources: [source | _]
+    } do
+      changeset =
+        Ecto.Changeset.add_error(
+          Ecto.Changeset.change(%EnrichmentRules.EnrichmentRule{}),
+          :conditions,
+          "conflict"
+        )
+
+      stub(EnrichmentRules, :replace_for_source, fn _source, _rules -> {:error, changeset} end)
+
+      conn
+      |> add_access_token(user, "private")
+      |> put("/api/sources/#{source.token}", %{
+        description: "changed",
+        enrichment_rules: [@debug_rule]
+      })
+      |> json_response(422)
+
+      assert Sources.get(source.id).description == source.description
+    end
+
+    test "POST creates a source with its rules", %{conn: conn, user: user} do
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/sources", %{
+          name: TestUtils.random_string(),
+          enrichment_rules: [@debug_rule]
+        })
+        |> json_response(201)
+
+      assert response["enrichment_rules"] == [@debug_rule]
     end
   end
 
@@ -554,6 +711,169 @@ defmodule LogflareWeb.Api.SourceControllerTest do
              |> add_access_token(invalid_user, "private")
              |> delete("/api/sources/#{source.token}", %{name: TestUtils.random_string()})
              |> response(404)
+    end
+  end
+
+  describe "managed_by" do
+    test "is documented on the params and response schemas" do
+      for schema <- [SourceParams, Source] do
+        assert schema.schema().properties.managed_by == ManagedBy
+        assert schema.schema().properties.managed_by_url == ManagedByUrl
+      end
+    end
+
+    test "create sets it and read returns it", %{conn: conn, user: user} do
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/sources", %{name: TestUtils.random_string(), managed_by: "logflare-iac"})
+        |> json_response(201)
+
+      assert response["managed_by"] == "logflare-iac"
+
+      assert %{"managed_by" => "logflare-iac"} =
+               conn
+               |> add_access_token(user, "private")
+               |> get("/api/sources/#{response["token"]}")
+               |> json_response(200)
+    end
+
+    test "update of a managed source succeeds and null clears it", %{conn: conn, user: user} do
+      source = insert(:source, user: user, managed_by: "logflare-iac")
+      name = TestUtils.random_string()
+
+      assert %{"name" => ^name, "managed_by" => "logflare-iac"} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{source.token}", %{name: name})
+               |> json_response(200)
+
+      assert %{"managed_by" => nil} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{source.token}", %{managed_by: nil})
+               |> json_response(200)
+
+      assert Sources.get_by(id: source.id).managed_by == nil
+    end
+
+    test "rejects an invalid value", %{conn: conn, user: user, sources: [source | _]} do
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{source.token}", %{managed_by: "has space"})
+               |> json_response(422)
+    end
+
+    test "managed_by_url is set on create, read, updated and cleared with null", %{
+      conn: conn,
+      user: user
+    } do
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/sources", %{
+          name: TestUtils.random_string(),
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        })
+        |> json_response(201)
+
+      assert response["managed_by_url"] == "https://github.com/acme/infra"
+
+      assert %{"managed_by_url" => "https://github.com/acme/infra"} =
+               conn
+               |> add_access_token(user, "private")
+               |> get("/api/sources/#{response["token"]}")
+               |> json_response(200)
+
+      assert %{"managed_by_url" => "https://github.com/acme/other"} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{response["token"]}", %{
+                 managed_by_url: "https://github.com/acme/other"
+               })
+               |> json_response(200)
+
+      assert %{"managed_by" => "logflare-iac", "managed_by_url" => nil} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{response["token"]}", %{managed_by_url: nil})
+               |> json_response(200)
+    end
+
+    test "an empty string returns 422 and keeps the stored values", %{conn: conn, user: user} do
+      source =
+        insert(:source,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      for field <- [:managed_by, :managed_by_url] do
+        assert %{"errors" => %{} = errors} =
+                 conn
+                 |> add_access_token(user, "private")
+                 |> put("/api/sources/#{source.token}", %{field => ""})
+                 |> json_response(422)
+
+        assert Map.has_key?(errors, Atom.to_string(field))
+      end
+
+      assert %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"} =
+               Sources.get_by(id: source.id)
+    end
+
+    test "managed_by_url without managed_by returns 422", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{source.token}", %{
+                 managed_by_url: "https://github.com/acme/infra"
+               })
+               |> json_response(422)
+
+      assert Sources.get_by(id: source.id).managed_by_url == nil
+    end
+
+    test "rejects a managed_by_url that is too long", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+      too_long = "https://example.com/" <> String.duplicate("a", 2029)
+
+      assert %{"errors" => %{"managed_by_url" => [_ | _]}} =
+               conn
+               |> add_access_token(user, "private")
+               |> put("/api/sources/#{source.token}", %{managed_by_url: too_long})
+               |> json_response(422)
+    end
+
+    test "delete of an unmanaged sink stays allowed when a managed source routes into it", %{
+      conn: conn,
+      user: user
+    } do
+      sink = insert(:source, user: user)
+      managed = insert(:source, user: user, managed_by: "logflare-iac")
+      insert(:rule, source: managed, sink: sink.token, lql_string: "testing")
+
+      assert conn
+             |> add_access_token(user, "private")
+             |> delete("/api/sources/#{sink.token}")
+             |> response(204)
+
+      refute Sources.get_by(id: sink.id)
+    end
+
+    test "delete of a managed source succeeds", %{conn: conn, user: user} do
+      source = insert(:source, user: user, managed_by: "logflare-iac")
+
+      assert conn
+             |> add_access_token(user, "private")
+             |> delete("/api/sources/#{source.token}")
+             |> response(204)
+
+      refute Sources.get_by(id: source.id)
     end
   end
 end
