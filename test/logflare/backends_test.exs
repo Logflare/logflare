@@ -22,9 +22,14 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Backends.SourceRegistry
   alias Logflare.Backends.SourceSup
   alias Logflare.Backends.SourceSupWorker
+  alias Logflare.KeyValues.CacheWarmer
+  alias Logflare.KeyValues.KeyFilter
   alias Logflare.LogEvent
   alias Logflare.LogEvent.PipelineError
+  alias Logflare.Logs.RejectedLogEvents
+  alias Logflare.Logs.Validators.BigQuerySchemaChange
   alias Logflare.Lql
+  alias Logflare.Lql.Rules.FilterRule
   alias Logflare.PubSubRates
   alias Logflare.Repo
   alias Logflare.Rules
@@ -37,6 +42,7 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Sources.Source.RateCounterServer
   alias Logflare.Sources.Source.RateSampler
   alias Logflare.Sources.SourceRouter
+  alias Logflare.SourceSchemas
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.User
 
@@ -1986,6 +1992,139 @@ defmodule Logflare.BackendsTest do
       assert Backends.fetch_latest_timestamp(source) != 0
     end
 
+    test "ingest_logs/2 applies key values and then drop fields before queueing", %{
+      source: source
+    } do
+      source = with_kv_and_drop_fields(source)
+      pid = self()
+      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      assert {:ok, 1} = Backends.ingest_logs([%{"service" => "router", "msg" => "x"}], source)
+
+      assert_receive {:queued, [%LogEvent{body: body}]}
+      assert body["enriched"] == %{"org_id" => "acme"}
+      refute Map.has_key?(body, "service")
+    end
+
+    test "dispatch_from_spool/3 applies key values and then drop fields before queueing", %{
+      source: source
+    } do
+      source = with_kv_and_drop_fields(source)
+      pid = self()
+      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      record = %{
+        "id" => Ecto.UUID.generate(),
+        "body" => %{"service" => "router", "timestamp" => System.system_time(:microsecond)},
+        "event_type" => "log",
+        "ingested_at" => DateTime.to_iso8601(DateTime.utc_now())
+      }
+
+      assert {:ok, 1} = Backends.dispatch_from_spool([record], source)
+
+      assert_receive {:queued, [%LogEvent{body: body}]}
+      assert body["enriched"] == %{"org_id" => "acme"}
+      refute Map.has_key?(body, "service")
+    end
+
+    test "ingest_logs/2 counts and returns only the events a drop LQL on a copied field keeps",
+         %{source: source} do
+      source =
+        %{
+          source
+          | transform_copy_fields: "service:routing.service",
+            drop_lql_string: "routing.service:router",
+            drop_lql_filters: [
+              %FilterRule{path: "routing.service", operator: :=, value: "router", modifiers: %{}}
+            ]
+        }
+        |> Source.parse_copy_fields_config()
+
+      pid = self()
+      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      assert {:ok, 1} =
+               Backends.ingest_logs([%{"service" => "router"}, %{"service" => "other"}], source)
+
+      assert_receive {:queued, [%LogEvent{body: body}]}
+      assert body["service"] == "other"
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+    end
+
+    test "ingest_logs/2 returns validation errors found at dispatch", %{source: source} do
+      enable_schema_validation(source, %{"service" => :string})
+
+      assert {:error, [message]} = Backends.ingest_logs([%{"service" => %{"a" => 1}}], source)
+      assert message =~ "service"
+    end
+
+    test "dispatch_from_spool/3 records events that fail validation as rejected", %{
+      source: source
+    } do
+      enable_schema_validation(source, %{"service" => :string})
+      on_exit(fn -> RejectedLogEvents.delete_by_source(source) end)
+
+      record = %{
+        "id" => Ecto.UUID.generate(),
+        "body" => %{"service" => %{"a" => 1}, "timestamp" => System.system_time(:microsecond)},
+        "event_type" => "log",
+        "ingested_at" => DateTime.to_iso8601(DateTime.utc_now())
+      }
+
+      assert {:ok, 1} = Backends.dispatch_from_spool([record], source)
+
+      assert [%LogEvent{valid: false, id: id}] = RejectedLogEvents.get_by_source(source)
+      assert id == record["id"]
+    end
+
+    test "dispatch_from_spool/3 counts no inserts, the producer counted them when it spooled them",
+         %{source: source} do
+      enable_schema_validation(source, %{"service" => :string})
+      on_exit(fn -> RejectedLogEvents.delete_by_source(source) end)
+
+      records =
+        for service <- [%{"a" => 1}, "router"] do
+          %{
+            "id" => Ecto.UUID.generate(),
+            "body" => %{"service" => service, "timestamp" => System.system_time(:microsecond)},
+            "event_type" => "log",
+            "ingested_at" => DateTime.to_iso8601(DateTime.utc_now())
+          }
+        end
+
+      assert {:ok, 2} = Backends.dispatch_from_spool(records, source)
+      assert {:ok, 0} = Counters.get_inserts(source.token)
+    end
+
+    defp enable_schema_validation(source, schema_flat_map) do
+      config = Application.get_env(:logflare, BigQuerySchemaChange, [])
+      Application.put_env(:logflare, BigQuerySchemaChange, Keyword.put(config, :enabled, true))
+      on_exit(fn -> Application.put_env(:logflare, BigQuerySchemaChange, config) end)
+
+      {:ok, _} =
+        SourceSchemas.create_or_update_source_schema(source, %{
+          bigquery_schema: TestUtils.default_bq_schema(),
+          schema_flat_map: schema_flat_map
+        })
+
+      {:ok, _} = Cachex.clear(SourceSchemas.Cache)
+    end
+
+    defp with_kv_and_drop_fields(source) do
+      insert(:key_value,
+        user: Repo.get!(User, source.user_id),
+        key: "router",
+        value: %{"org_id" => "acme"}
+      )
+
+      {:ok, _} = CacheWarmer.rebuild_filter()
+      on_exit(&KeyFilter.clear/0)
+
+      %{source | transform_key_values: "service:enriched", transform_drop_fields: "service"}
+      |> Source.parse_key_values_config()
+      |> Source.parse_drop_fields_config()
+    end
+
     defp fill_queue_over_limit(table_key) do
       events = build_queue_saturation_events(Backends.max_buffer_queue_len() + 500)
       IngestEventQueue.add_to_table(table_key, events)
@@ -2265,6 +2404,39 @@ defmodule Logflare.BackendsTest do
         assert Backends.list_recent_logs_local(source) |> length() == 2
         # 1 events
         assert Backends.list_recent_logs_local(target) |> length() == 1
+      end)
+    end
+
+    test "routed events get the sink's drop filter and custom event message", %{user: user} do
+      {:ok, drop_filters} = Lql.Parser.parse("secret", TestUtils.default_bq_schema())
+      source = insert(:source, user: user)
+
+      target =
+        insert(:source,
+          user: user,
+          drop_lql_string: "secret",
+          drop_lql_filters: drop_filters,
+          custom_event_message_keys: "metadata.tag"
+        )
+
+      insert(:rule, lql_string: "testing", sink: target.token, source_id: source.id)
+      source = Repo.preload(source, :rules, force: true)
+      start_supervised!({SourceSup, source}, id: :source)
+      start_supervised!({SourceSup, target}, id: :target)
+
+      assert {:ok, 2} =
+               Backends.ingest_logs(
+                 [
+                   %{"message" => "testing secret"},
+                   %{"message" => "testing 123", "metadata" => %{"tag" => "routed"}}
+                 ],
+                 source
+               )
+
+      TestUtils.retry_assert(fn ->
+        assert Backends.list_recent_logs_local(source) |> length() == 2
+        assert [%LogEvent{body: body}] = Backends.list_recent_logs_local(target)
+        assert body["event_message"] =~ "routed"
       end)
     end
 
@@ -3299,6 +3471,40 @@ defmodule Logflare.BackendsTest do
       assert {:ok, 0} = Backends.ingest_client_logs(params, source)
 
       assert pending_entry_count() == 0
+    end
+
+    test "in :producer mode, counts the spooled events at ingest, since the API rate limiter reads this node's counter",
+         %{source: source} do
+      merge_spool_config!(mode: :producer)
+
+      params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
+
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+    end
+
+    test "in :producer mode, does not count or spool an event the drop LQL filter matches", %{
+      source: source
+    } do
+      merge_spool_config!(mode: :producer)
+
+      source = %{
+        source
+        | drop_lql_string: "m.level:error",
+          drop_lql_filters: [
+            %FilterRule{path: "metadata.level", operator: :=, value: "error", modifiers: %{}}
+          ]
+      }
+
+      now = System.system_time(:microsecond)
+
+      params = [
+        %{"message" => "keep", "metadata" => %{"level" => "info"}, "timestamp" => now},
+        %{"message" => "drop", "metadata" => %{"level" => "error"}, "timestamp" => now}
+      ]
+
+      assert {:ok, 1} = Backends.ingest_client_logs(params, source)
+      assert {:ok, 1} = Counters.get_inserts(source.token)
     end
 
     test "in :both mode, does not dispatch to the spool producer once :wal mode's disk health is unhealthy, even if everything else is enabled",

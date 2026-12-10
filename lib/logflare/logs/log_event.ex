@@ -10,6 +10,7 @@ defmodule Logflare.LogEvent do
   alias __MODULE__.DayBucket
   alias __MODULE__.Size
   alias __MODULE__.TypeDetection
+  alias Logflare.EnrichmentRules
   alias Logflare.KeyValues
   alias Logflare.Logs.Ingest.MetadataCleaner
   alias Logflare.Logs.IngestTransformers
@@ -133,13 +134,14 @@ defmodule Logflare.LogEvent do
   end
 
   @doc """
-  Used to make log event from user-provided parameters, for ingestion.
+  Used to make log event from user-provided parameters, for ingestion. Only maps the event; the
+  source's transforms and validation run at dispatch, in `Logflare.Logs.DispatchTransforms`.
   """
   @spec make(%{optional(String.t()) => term}, %{source: Source.t()}) :: LE.t()
   def make(
         params,
         %{
-          source: %Source{id: source_id, token: source_uuid, name: source_name} = source
+          source: %Source{id: source_id, token: source_uuid, name: source_name}
         }
       ) do
     event_type = TypeDetection.detect(params)
@@ -165,8 +167,6 @@ defmodule Logflare.LogEvent do
       timestamp_inferred: timestamp_inferred,
       day_bucket: day_bucket
     }
-    |> transform(source)
-    |> validate(source)
   end
 
   @spec mapper_from_db(map(), TypeDetection.event_type()) :: %{String.t() => term}
@@ -223,8 +223,12 @@ defmodule Logflare.LogEvent do
     }
   end
 
+  @doc """
+  Runs the validators on a valid event, marking it invalid with a pipeline error on the first
+  failure.
+  """
   @spec validate(LE.t(), Source.t()) :: LE.t()
-  defp validate(%LE{valid: true} = le, source) do
+  def validate(%LE{valid: true} = le, source) do
     @validators
     |> Enum.reduce_while(true, fn validator, _acc ->
       case validator.validate(le, source) do
@@ -246,30 +250,40 @@ defmodule Logflare.LogEvent do
     end)
   end
 
+  def validate(%LE{} = le, _source), do: le
+
   @spec clean_ingest_body(map()) :: {map(), non_neg_integer()}
   defp clean_ingest_body(params), do: IngestTransformers.transform_with_byte_size(params)
 
-  @spec transform(LE.t(), Source.t()) :: LE.t()
-  defp transform(%LE{} = le, %Source{} = source) do
-    with {:ok, le} <- copy_fields(le, source),
-         {:ok, le} <- kv_enrich(le, source),
+  @doc """
+  Applies the source's key values, the given compiled enrichment rules and drop fields. Copy
+  fields run earlier, at ingest, in `apply_copy_fields/2`.
+  """
+  @spec transform(LE.t(), Source.t(), EnrichmentRules.compiled() | nil) :: LE.t()
+  def transform(%LE{} = le, %Source{} = source, compiled_rules) do
+    with {:ok, le} <- kv_enrich(le, source),
+         le = EnrichmentRules.apply_compiled(le, compiled_rules),
          {:ok, le} <- drop_fields(le, source) do
       le
     end
   end
 
-  @spec copy_fields(LE.t(), Source.t()) :: {:ok, LE.t()}
-  defp copy_fields(%LE{} = le, %Source{
-         transform_copy_fields_parsed: nil,
-         transform_copy_fields: blank
-       })
-       when blank in [nil, ""],
-       do: {:ok, le}
+  @doc """
+  Applies the source's copy fields. Runs at ingest, so a copied field reaches the spool and is
+  seen by the drop LQL filter.
+  """
+  @spec apply_copy_fields(LE.t(), Source.t()) :: LE.t()
+  def apply_copy_fields(%LE{} = le, %Source{
+        transform_copy_fields_parsed: nil,
+        transform_copy_fields: blank
+      })
+      when blank in [nil, ""],
+      do: le
 
-  defp copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: []}), do: {:ok, le}
+  def apply_copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: []}), do: le
 
-  defp copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: parsed})
-       when is_list(parsed) do
+  def apply_copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: parsed})
+      when is_list(parsed) do
     new_body =
       Enum.reduce(parsed, le.body, fn %{from_path: from_path, to_path: to_path}, acc ->
         case get_in(acc, from_path) do
@@ -278,11 +292,11 @@ defmodule Logflare.LogEvent do
         end
       end)
 
-    {:ok, replace_body(le, new_body)}
+    replace_body(le, new_body)
   end
 
-  defp copy_fields(%LE{} = le, %Source{} = source) do
-    copy_fields(le, Source.parse_copy_fields_config(source))
+  def apply_copy_fields(%LE{} = le, %Source{} = source) do
+    apply_copy_fields(le, Source.parse_copy_fields_config(source))
   end
 
   @spec kv_enrich(LE.t(), Source.t()) :: {:ok, LE.t()}
