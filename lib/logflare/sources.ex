@@ -214,20 +214,15 @@ defmodule Logflare.Sources do
   """
   @spec create_alert_issue_sources(pos_integer()) :: :ok
   def create_alert_issue_sources(user_id) do
-    user = Users.get(user_id)
-
-    for type <- [:alert_issues, :alert_issue_updates] do
-      user
-      |> Ecto.build_assoc(:sources, default_ingest_backend_enabled?: true)
+    Enum.each([:alert_issues, :alert_issue_updates], fn type ->
+      %Source{user_id: user_id, default_ingest_backend_enabled?: true}
       |> Source.changeset(%{
         name: "system.#{type}",
         system_source: true,
         system_source_type: type
       })
       |> Repo.insert(on_conflict: :nothing, conflict_target: [:user_id, :system_source_type])
-    end
-
-    :ok
+    end)
   end
 
   defp warn_missing_system_sources(sources, user_id) do
