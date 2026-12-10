@@ -220,7 +220,7 @@ defmodule Logflare.Mapper.OtelDefaults do
         ]
       ),
       Field.string("metric_name",
-        paths: ["$.metric_name", "$.otel_metric_name", "$.name", "$.event_message"]
+        paths: ["$.metric_name", "$.name", "$.event_message"]
       ),
       Field.string("metric_description",
         paths: ["$.metric_description", "$.description", "$.event_message"]
@@ -306,7 +306,7 @@ defmodule Logflare.Mapper.OtelDefaults do
       ),
       Field.flat_map("attributes",
         path: "$",
-        exclude_keys: @attributes_exclude_keys ++ ["resource", "scope", "otel_metric_name"],
+        exclude_keys: @attributes_exclude_keys ++ ["resource", "scope"],
         elevate_keys: ["metadata", "attributes"]
       ),
       Field.string("aggregation_temporality",

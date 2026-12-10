@@ -223,10 +223,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   defp original_metric_name(%{"metric" => name}) when is_non_empty_binary(name), do: name
   defp original_metric_name(%{"metric_name" => name}) when is_non_empty_binary(name), do: name
-
-  defp original_metric_name(%{"otel_metric_name" => name}) when is_non_empty_binary(name),
-    do: name
-
   defp original_metric_name(body), do: body["event_message"]
 
   defp metric_name(name) when is_non_empty_binary(name), do: {:ok, sanitize_name(name, true)}

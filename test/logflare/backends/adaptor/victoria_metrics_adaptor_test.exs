@@ -9,20 +9,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   alias Logflare.LogEvent
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.Utils.SSRF
-  alias Logflare.Logs.OtelMetric
-  alias Logflare.Mapper
-  alias Logflare.Mapper.OtelDefaults
-  alias Opentelemetry.Proto.Common.V1.{AnyValue, InstrumentationScope, KeyValue}
-
-  alias Opentelemetry.Proto.Metrics.V1.{
-    Gauge,
-    Metric,
-    NumberDataPoint,
-    ResourceMetrics,
-    ScopeMetrics
-  }
-
-  alias Opentelemetry.Proto.Resource.V1.Resource
 
   @subject Logflare.Backends.Adaptor.VictoriaMetricsAdaptor
   @client Logflare.Backends.Adaptor.WebhookAdaptor.Client
@@ -290,56 +276,17 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       assert [%{value: 42.5, timestamp: ^timestamp_ms}] = ts.samples
     end
 
-    test "exports OTLP gauges under the original name after a custom event message",
-         %{source: source} do
-      source = %{source | custom_event_message_keys: "unit"}
-      timestamp_ms = 1_700_000_000_123
-
-      point = %NumberDataPoint{
-        value: {:as_double, 42.5},
-        time_unix_nano: timestamp_ms * 1_000_000,
-        attributes: [
-          %KeyValue{key: "http.route", value: %AnyValue{value: {:string_value, "/"}}},
-          %KeyValue{key: "metric_name", value: %AnyValue{value: {:string_value, "custom"}}}
-        ]
-      }
-
-      metric = %Metric{
-        name: "http.server.duration",
-        unit: "ms",
-        data: {:gauge, %Gauge{data_points: [point]}}
-      }
-
-      resource_metrics = %ResourceMetrics{
-        resource: %Resource{},
-        scope_metrics: [%ScopeMetrics{scope: %InstrumentationScope{}, metrics: [metric]}]
-      }
-
-      assert [params] = OtelMetric.handle_batch([resource_metrics], source)
-      assert params["event_message"] == metric.name
-
+    test "uses metric_name before the display message", %{source: source} do
       le =
-        params |> LogEvent.make(%{source: source}) |> LogEvent.apply_custom_event_message(source)
-
-      assert le.event_type == :metric
-      assert le.body["event_message"] == Jason.encode!("ms")
-
-      compiled = Mapper.compile!(OtelDefaults.for_type(:metric, :map))
-      mapped = Mapper.map(le.body, compiled)
-      assert mapped["metric_name"] == metric.name
-      assert mapped["attributes"]["metric_name"] == "custom"
-      refute Map.has_key?(mapped["attributes"], "otel_metric_name")
+        metric_event(source,
+          metric_name: "queue.depth",
+          event_message: "Current queue depth",
+          metric_type: "gauge",
+          value: 42.5
+        )
 
       assert [ts] = decode([le])
-
-      assert label_map(ts) == %{
-               "__name__" => "http_server_duration",
-               "_http_route" => "/",
-               "metric_name" => "custom",
-               "source" => "myservice"
-             }
-
-      assert [%{value: 42.5, timestamp: ^timestamp_ms}] = ts.samples
+      assert label_map(ts)["__name__"] == "queue_depth"
     end
 
     test "sum samples share a series sorted by timestamp", %{source: source} do
