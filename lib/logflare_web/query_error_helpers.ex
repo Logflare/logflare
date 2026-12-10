@@ -13,6 +13,8 @@ defmodule LogflareWeb.QueryErrorHelpers do
     "Only SELECT queries allowed",
     "Only singular query allowed",
     "Only BigQuery SQL can run on a BigQuery backend",
+    "Only ClickHouse SQL can run on a ClickHouse backend",
+    "Only PostgreSQL SQL can run on a PostgreSQL backend",
     "Restricted function ",
     "Restricted setting ",
     "Unsupported right operand for sandboxed ClickHouse IN",

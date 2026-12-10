@@ -1209,10 +1209,30 @@ defmodule Logflare.Endpoints do
         QueryContext.get_backend_type(id)
 
   @spec validate_backend_language(language(), Backend.t()) :: :ok | {:error, String.t()}
-  defp validate_backend_language(language, %Backend{type: :bigquery}) when language != :bq_sql,
+  defp validate_backend_language(:bq_sql, %Backend{type: :bigquery}), do: :ok
+
+  defp validate_backend_language(_language, %Backend{type: :bigquery}),
     do: {:error, "Only BigQuery SQL can run on a BigQuery backend"}
 
+  defp validate_backend_language(:ch_sql, %Backend{type: :clickhouse}), do: :ok
+
+  defp validate_backend_language(_language, %Backend{type: :clickhouse}),
+    do: {:error, "Only ClickHouse SQL can run on a ClickHouse backend"}
+
+  defp validate_backend_language(:pg_sql, %Backend{type: :postgres}), do: :ok
+
+  defp validate_backend_language(:bq_sql, %Backend{type: :postgres}) do
+    if SingleTenant.postgres_backend?(), do: :ok, else: postgres_language_error()
+  end
+
+  defp validate_backend_language(_language, %Backend{type: :postgres}),
+    do: postgres_language_error()
+
   defp validate_backend_language(_language, %Backend{}), do: :ok
+
+  @spec postgres_language_error() :: {:error, String.t()}
+  defp postgres_language_error,
+    do: {:error, "Only PostgreSQL SQL can run on a PostgreSQL backend"}
 
   @spec validate_override_backend(EndpointQuery.t(), Backend.t(), boolean()) ::
           :ok | {:error, :sandboxing_disabled}

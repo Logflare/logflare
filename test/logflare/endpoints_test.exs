@@ -14,6 +14,7 @@ defmodule Logflare.EndpointsTest do
   alias Logflare.Endpoints.EndpointQuery
   alias Logflare.Endpoints.ResultsCache
   alias Logflare.QueryContext
+  alias Logflare.SingleTenant
   alias Logflare.Sources.Catalog
   alias PaperTrail.Version
 
@@ -1302,6 +1303,32 @@ defmodule Logflare.EndpointsTest do
       assert_received :bigquery_called
     end
 
+    test "a ClickHouse backend refuses queries validated as another language" do
+      reject(ClickHouseAdaptor, :execute_query, 3)
+
+      user = insert(:user)
+      clickhouse_backend = insert(:backend, user: user, type: :clickhouse)
+      query_string = "select 1 as testing"
+      message = "Only ClickHouse SQL can run on a ClickHouse backend"
+
+      for language <- [:bq_sql, :pg_sql] do
+        assert {:error, ^message} =
+                 Endpoints.run_query_string(user, {language, query_string},
+                   backend_id: clickhouse_backend.id
+                 )
+
+        endpoint =
+          insert(:endpoint,
+            user: user,
+            language: language,
+            query: query_string,
+            backend_id: clickhouse_backend.id
+          )
+
+        assert {:error, ^message} = Endpoints.run_query(endpoint)
+      end
+    end
+
     for unavailable <- [nil, {:error, :database_unavailable}] do
       @tag telemetry_backend: unavailable
       test "successful queries survive a telemetry backend lookup returning #{inspect(unavailable)}",
@@ -1665,7 +1692,7 @@ defmodule Logflare.EndpointsTest do
         PostgresAdaptor.destroy_instance({source, backend})
       end)
 
-      %{source: source, user: user}
+      %{backend: backend, source: source, user: user}
     end
 
     test "run an endpoint query without caching", %{source: source, user: user} do
@@ -1683,6 +1710,42 @@ defmodule Logflare.EndpointsTest do
       query = "select body from #{source.name}"
       endpoint = insert(:endpoint, user: user, query: query, language: :pg_sql)
       assert {:ok, %{rows: []}} = Endpoints.run_cached_query(endpoint)
+    end
+
+    test "a PostgreSQL backend refuses BigQuery and ClickHouse SQL", %{
+      backend: backend,
+      user: user
+    } do
+      message = "Only PostgreSQL SQL can run on a PostgreSQL backend"
+
+      for language <- [:bq_sql, :ch_sql] do
+        assert {:error, ^message} =
+                 Endpoints.run_query_string(user, {language, "select 1 as testing"},
+                   backend_id: backend.id
+                 )
+      end
+
+      assert {:ok, %{rows: [%{"testing" => 1}]}} =
+               Endpoints.run_query_string(user, {:pg_sql, "select 1 as testing"},
+                 backend_id: backend.id
+               )
+    end
+
+    test "a single-tenant PostgreSQL deployment still runs BigQuery SQL", %{
+      backend: backend,
+      user: user
+    } do
+      stub(SingleTenant, :postgres_backend?, fn -> true end)
+
+      assert {:ok, %{rows: [%{"testing" => 1}]}} =
+               Endpoints.run_query_string(user, {:bq_sql, "select 1 as testing"},
+                 backend_id: backend.id
+               )
+
+      assert {:error, "Only PostgreSQL SQL can run on a PostgreSQL backend"} =
+               Endpoints.run_query_string(user, {:ch_sql, "select 1 as testing"},
+                 backend_id: backend.id
+               )
     end
   end
 

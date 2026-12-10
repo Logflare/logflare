@@ -356,19 +356,24 @@ defmodule LogflareWeb.Api.QueryControllerTest do
       assert %{"result" => [%{"my_time" => 0}]} = response
     end
 
-    test "bq_sql param with backend_id executes query", %{conn: conn, user: user} do
+    test "?bq_sql= and ?pg_sql= with a ClickHouse backend_id return 400", %{
+      conn: conn,
+      user: user
+    } do
       {_source, clickhouse_backend} = DataCase.setup_clickhouse_test(user: user)
       start_supervised!({ClickHouseAdaptor, clickhouse_backend})
 
       query = ~S|select 1 as my_time|
 
-      response =
-        conn
-        |> add_access_token(user, ~w(private))
-        |> get(~p"/api/query?#{[bq_sql: query, backend_id: clickhouse_backend.id]}")
-        |> json_response(200)
+      for param <- [:bq_sql, :pg_sql] do
+        response =
+          conn
+          |> add_access_token(user, ~w(private))
+          |> get(~p"/api/query?#{[{param, query}, {:backend_id, clickhouse_backend.id}]}")
+          |> json_response(400)
 
-      assert %{"result" => [%{"my_time" => 1}]} = response
+        assert %{"error" => "Only ClickHouse SQL can run on a ClickHouse backend"} = response
+      end
     end
 
     test "?sql= takes precedence over deprecated params", %{conn: conn, user: user} do
