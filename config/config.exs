@@ -31,6 +31,12 @@ config :logflare, Logflare.Google, dataset_id_append: "_default"
 
 config :logflare, Logflare.Backends.Spool.SpoolAck, ack_stale: true
 
+config :logflare, Logflare.Backends.Reconciler,
+  interval_ms: 30_000,
+  window_ms: 300_000,
+  max_backends: 100,
+  max_concurrency: 4
+
 config :logflare, :postgres_backend_adapter, pool_size: 3
 
 config :logflare, :bigquery_backend_adaptor, managed_service_account_pool_size: 0
