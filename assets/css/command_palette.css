@@ -6,36 +6,36 @@
   align-items: flex-start;
   justify-content: center;
   padding-top: 6rem;
-  background-color: rgba(0, 0, 0, 0.5);
+  background-color: theme("colors.black / 50%");
 }
 
 .lf-cmdk-card {
   width: 100%;
   max-width: 36rem;
-  background-color: #161616;
-  color: #9a9a9a;
-  border: 1px solid #1d1d1d;
+  background-color: theme("colors.brand-black");
+  color: theme("colors.brand-gray");
+  border: 1px solid theme("colors.brand-light-black");
   border-radius: 0.25rem;
-  box-shadow: 0 1rem 3rem rgba(0, 0, 0, 0.6);
+  box-shadow: 0 1rem 3rem theme("colors.black / 60%");
   overflow: hidden;
 }
 
 .lf-cmdk-input {
   width: 100%;
   padding: 0.75rem 1rem;
-  background-color: #161616;
-  color: #ffffff;
+  background-color: theme("colors.brand-black");
+  color: theme("colors.white");
   border: 0;
-  border-bottom: 1px solid #1d1d1d;
+  border-bottom: 1px solid theme("colors.brand-light-black");
   font-size: 1rem;
   outline: none;
 }
 .lf-cmdk-input::placeholder {
-  color: #9a9a9a;
+  color: theme("colors.brand-gray");
 }
 .lf-cmdk-input:focus {
   outline: none;
-  border-bottom-color: #5eeb8f;
+  border-bottom-color: theme("colors.brand-green");
 }
 
 .lf-cmdk-list {
@@ -52,16 +52,16 @@
   gap: 0.5rem;
   padding: 0.5rem 1rem;
   cursor: pointer;
-  color: #9a9a9a;
+  color: theme("colors.brand-gray");
 }
 .lf-cmdk-item:hover {
-  background-color: rgba(94, 235, 143, 0.08);
-  color: #ffffff;
+  background-color: theme("colors.brand-green / 8%");
+  color: theme("colors.white");
 }
 .lf-cmdk-item.lf-cmdk-active {
-  background-color: rgba(94, 235, 143, 0.16);
-  color: #ffffff;
-  box-shadow: inset 3px 0 0 0 #5eeb8f;
+  background-color: theme("colors.brand-green / 16%");
+  color: theme("colors.white");
+  box-shadow: inset 3px 0 0 0 theme("colors.brand-green");
 }
 
 .lf-cmdk-name {
@@ -74,11 +74,11 @@
 .lf-cmdk-service,
 .lf-cmdk-team {
   font-size: 0.75rem;
-  color: #9a9a9a;
+  color: theme("colors.brand-gray");
 }
 
 .lf-cmdk-favorite {
-  color: #fff86c;
+  color: theme("colors.brand-yellow");
 }
 
 .lf-cmdk-command-icon {
@@ -88,7 +88,7 @@
 
 .lf-cmdk-hint {
   font-size: 0.75rem;
-  color: #9a9a9a;
+  color: theme("colors.brand-gray");
 }
 
 .lf-cmdk-group-header {
@@ -96,9 +96,9 @@
   font-size: 0.7rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: #9a9a9a;
+  color: theme("colors.brand-gray");
   opacity: 0.7;
-  border-top: 1px solid #1d1d1d;
+  border-top: 1px solid theme("colors.brand-light-black");
   margin-top: 0.25rem;
 }
 
@@ -118,7 +118,7 @@
 
 .lf-cmdk-secondary {
   font-size: 0.8rem;
-  color: #9a9a9a;
+  color: theme("colors.brand-gray");
   white-space: nowrap;
 }
 
@@ -126,7 +126,7 @@
   margin-left: auto;
   padding-left: 0.75rem;
   font-size: 0.8rem;
-  color: #9a9a9a;
+  color: theme("colors.brand-gray");
   font-variant-numeric: tabular-nums;
 }
 
@@ -135,7 +135,7 @@
   align-items: center;
   gap: 0.5rem;
   padding: 0.5rem 1rem;
-  border-bottom: 1px solid #1d1d1d;
+  border-bottom: 1px solid theme("colors.brand-light-black");
   font-size: 0.75rem;
 }
 
@@ -143,20 +143,20 @@
   background: none;
   border: 0;
   padding: 0;
-  color: #5eeb8f;
+  color: theme("colors.brand-green");
   cursor: pointer;
   font-size: 0.75rem;
 }
 .lf-cmdk-back:hover {
-  color: #ffffff;
+  color: theme("colors.white");
 }
 
 .lf-cmdk-breadcrumb-label {
-  color: #9a9a9a;
+  color: theme("colors.brand-gray");
 }
 
 .lf-cmdk-empty {
   padding: 0.75rem 1rem;
-  color: #9a9a9a;
+  color: theme("colors.brand-gray");
   font-style: italic;
 }

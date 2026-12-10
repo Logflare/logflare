@@ -202,4 +202,25 @@ config :explorer, use_legacy_artifacts: true
 
 config :paper_trail, repo: Logflare.Repo
 
+config :esbuild,
+  version: "0.28.2",
+  default: [
+    args: ~w(js/app.js js/source.js --bundle --jsx=automatic --sourcemap
+      --loader:.svg=file --external:*.png --outdir=../priv/static/js),
+    cd: Path.expand("../assets", __DIR__),
+    env: %{
+      "NODE_PATH" => [
+        Path.expand("../assets/node_modules", __DIR__),
+        Path.expand("../deps", __DIR__)
+      ]
+    }
+  ]
+
+config :tailwind,
+  version: "3.4.10",
+  default: [
+    args: ~w(--config=tailwind.config.js --input=css/app.css --output=../priv/static/js/app.css),
+    cd: Path.expand("../assets", __DIR__)
+  ]
+
 import_config "#{Mix.env()}.exs"

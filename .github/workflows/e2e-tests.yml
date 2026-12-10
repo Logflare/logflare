@@ -117,9 +117,6 @@ jobs:
           cache: npm
           cache-dependency-path: assets/package-lock.json
 
-      - run: npm ci --prefix assets
-      - run: npx --prefix assets playwright install --with-deps
-
       - name: Restore Cargo cache
         uses: actions/cache@v5
         with:
@@ -152,7 +149,10 @@ jobs:
         run: mix do deps.get + deps.compile
 
       - name: Build assets
-        run: npm run deploy --prefix assets
+        run: mix assets.setup && mix assets.deploy
+
+      - name: Install Playwright browsers
+        run: npx --prefix assets playwright install --with-deps
 
       - name: Run Tests
         run: mix test.e2e

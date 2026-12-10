@@ -1,8 +1,6 @@
-import "../css/app.css";
 import "phoenix"
 import "phoenix_html"
 import { Socket } from "phoenix";
-import "../css/tailwind.css";
 
 import "bootstrap/js/dist/alert";
 import "bootstrap/js/dist/collapse";
@@ -40,7 +38,6 @@ window.moment = moment;
 
 // import vendor files
 import "./vendor/daterangepicker.min.js";
-import "./vendor/daterangepicker.css";
 
 let csrfToken = document
   .querySelector("meta[name='csrf-token']")

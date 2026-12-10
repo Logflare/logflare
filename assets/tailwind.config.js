@@ -1,4 +1,3 @@
-/** @type {import('tailwindcss').Config} */
 module.exports = {
   content: [
     "./js/**/*.{js,jsx,ts,tsx}",
@@ -8,6 +7,11 @@ module.exports = {
   theme: {
     extend: {
       colors: {
+        "brand-black": "#161616",
+        "brand-gray": "#9a9a9a",
+        "brand-light-black": "#1d1d1d",
+        "brand-green": "#5eeb8f",
+        "brand-yellow": "#fff86c",
         "json-tree-key": "#6286db",
         "json-tree-string": "#63ff99",
         "json-tree-number": "#c7a1ff",
@@ -20,7 +24,7 @@ module.exports = {
   },
   plugins: [],
   prefix: "tw-",
-  // TODO: remove when sass is reduced.
+  // Keep utilities above Bootstrap and the custom application styles.
   important: true,
   // TODO: remove once bootstrap removed (?)
   corePlugins: {
