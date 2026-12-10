@@ -117,6 +117,17 @@ defmodule Logflare.Teams.TeamContext do
     TeamUsers.get_team_user_by(email: email, team_id: team.id)
   end
 
+  @doc """
+  Returns the person resource access is checked for: the signed-in team member, or the user on their
+  own team.
+
+  Access follows that person's own team memberships rather than the team owner's, so a member can use
+  resources from every team they belong to without switching teams.
+  """
+  @spec effective_user(map()) :: User.t() | TeamUser.t()
+  def effective_user(%{team_user: %TeamUser{} = team_user}), do: team_user
+  def effective_user(%{user: %User{} = user}), do: user
+
   def build(assigns) do
     %__MODULE__{user: assigns.user, team: assigns.team, team_user: assigns[:team_user]}
   end
