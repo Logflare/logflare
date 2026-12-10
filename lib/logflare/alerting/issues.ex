@@ -27,7 +27,7 @@ defmodule Logflare.Alerting.Issues do
   """
   @spec run(AlertQuery.t()) :: {:ok, map()} | {:error, term()}
   def run(%AlertQuery{user: %User{} = user} = alert) do
-    with {:ok, store} <- fetch_issue_store(user),
+    with %Backend{} = store <- issue_store(user) || {:error, :no_issue_store},
          {:ok, check_backend} <- fetch_check_backend(alert) do
       :ok = Sources.create_alert_issue_sources(user.id)
       :ok = create_tables(store, user.id)
@@ -35,46 +35,31 @@ defmodule Logflare.Alerting.Issues do
     end
   end
 
-  defp fetch_issue_store(user) do
-    case issue_store(user) do
-      nil -> {:error, :no_issue_store}
-      store -> {:ok, store}
-    end
-  end
-
   defp fetch_check_backend(%AlertQuery{check_backend_id: nil}), do: {:ok, nil}
 
   defp fetch_check_backend(%AlertQuery{check_backend_id: id, user_id: user_id}) do
-    case Backends.fetch_backend_by(id: id, user_id: user_id) do
-      {:ok, backend} -> {:ok, backend}
-      {:error, :not_found} -> {:error, :check_backend_not_found}
-    end
+    with {:error, :not_found} <- Backends.fetch_backend_by(id: id, user_id: user_id),
+         do: {:error, :check_backend_not_found}
   end
 
-  defp create_tables(%Backend{type: :postgres} = store, user_id) do
-    for type <- [:alert_issues, :alert_issue_updates] do
-      source = Sources.get_by(user_id: user_id, system_source_type: type)
-      :ok = PostgresAdaptor.create_events_table({source, store})
-    end
-
-    :ok
-  end
+  defp create_tables(%Backend{type: :postgres} = store, user_id),
+    do:
+      Enum.each(issue_sources(user_id), &(:ok = PostgresAdaptor.create_events_table({&1, store})))
 
   defp create_tables(_store, _user_id), do: :ok
 
-  defp check(store, check_backend, %AlertQuery{language: language} = alert) do
+  defp check(store, check_backend, %AlertQuery{language: language, user: user} = alert) do
     if in_store?(store, check_backend, language) do
-      with {:ok, sql} <- Sql.transform(language, alert.query, alert.user) do
-        transition(store, alert, checked_sql(language, alert, sql))
-      end
+      with {:ok, sql} <- Sql.transform(language, alert.query, user),
+           do: transition(store, alert, checked_sql(language, alert, sql))
     else
       query = {language, checked_sql(language, alert, alert.query)}
-      backend_id = check_backend && check_backend.id
 
       with {:ok, %{rows: rows}} <-
-             Endpoints.run_query_string(alert.user, query, backend_id: backend_id) do
-        transition_rows(store, alert, rows)
-      end
+             Endpoints.run_query_string(user, query,
+               backend_id: check_backend && check_backend.id
+             ),
+           do: transition_rows(store, alert, rows)
     end
   end
 

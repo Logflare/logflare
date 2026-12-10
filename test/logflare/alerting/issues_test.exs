@@ -142,23 +142,15 @@ defmodule Logflare.Alerting.IssuesTest do
   end
 
   describe "run_alert/1 with an issue rule" do
-    setup %{url: url} do
-      single_tenant = Application.get_env(:logflare, :single_tenant)
-      adapter = Application.get_env(:logflare, :postgres_backend_adapter)
-      Application.put_env(:logflare, :single_tenant, true)
-      Application.put_env(:logflare, :postgres_backend_adapter, url: url)
-
-      on_exit(fn ->
-        Application.put_env(:logflare, :single_tenant, single_tenant)
-        Application.put_env(:logflare, :postgres_backend_adapter, adapter)
-      end)
-    end
+    setup %{url: url}, do: single_tenant(url)
 
     test "runs a check on the issue store inside the transition", %{alert: alert} do
-      alert = %{alert | language: :pg_sql, query: check([{"p1", "f1", "Too many"}])}
-
+      alert = %{alert | language: :pg_sql}
       reject(Endpoints, :run_query_string, 3)
 
+      assert {:error, _} = Alerting.run_alert(%{alert | query: "SELECT nope"})
+
+      alert = %{alert | query: check([{"p1", "f1", "Too many"}])}
       assert {:ok, %{"snapshots" => 1, "opened" => 1}} = Alerting.run_alert(alert)
       assert {:ok, %{"snapshots" => 0, "opened" => 0}} = Alerting.run_alert(alert)
     end
@@ -190,13 +182,6 @@ defmodule Logflare.Alerting.IssuesTest do
 
       assert {:error, :check_backend_not_found} =
                Alerting.run_alert(%{alert | language: :bq_sql, check_backend_id: other.id})
-    end
-
-    test "a failed check writes nothing", %{alert: alert} do
-      assert {:error, _} = Alerting.run_alert(%{alert | language: :pg_sql, query: "SELECT nope"})
-
-      alert = %{alert | language: :pg_sql, query: check([{"p1", "f1", "Too many"}])}
-      assert {:ok, %{"opened" => 1}} = Alerting.run_alert(alert)
     end
   end
 
@@ -303,6 +288,8 @@ defmodule Logflare.Alerting.IssuesTest do
       ingest(backend, source, [{"p1", "too many connections"}])
       assert {:ok, _} = Alerting.run_alert(alert)
 
+      events = ch_events(backend)
+
       assert [
                {"system.alert_issue_updates", "p1", "opened"},
                {"system.alert_issue_updates", "p2", "opened"},
@@ -310,18 +297,19 @@ defmodule Logflare.Alerting.IssuesTest do
                {"system.alert_issues", "p1", "Too many connections: 3"},
                {"system.alert_issues", "p2", "Too many connections: 2"}
              ] =
-               for(
-                 %{"source_name" => name, "log_attributes" => a, "event_message" => message} <-
-                   ch_events(backend),
-                 do: {name, a["project"], message}
+               events
+               |> Enum.map(
+                 &{&1["source_name"], &1["log_attributes"]["project"], &1["event_message"]}
                )
                |> Enum.sort()
 
       assert [first_seen] =
                for(
-                 %{"source_name" => "system.alert_issues", "log_attributes" => a} <-
-                   ch_events(backend),
-                 a["project"] == "p1",
+                 %{
+                   "source_name" => "system.alert_issues",
+                   "log_attributes" => %{"project" => "p1"} = a
+                 } <-
+                   events,
                  uniq: true,
                  do: a["first_seen"]
                )
