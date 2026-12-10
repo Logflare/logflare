@@ -257,7 +257,12 @@ defmodule Logflare.User do
     end
   end
 
-  def validate_gcp_project(changeset, field, options \\ []) do
+  def validate_gcp_project(changeset, field, options \\ [])
+
+  def validate_gcp_project(%Ecto.Changeset{valid?: false} = changeset, _field, _options),
+    do: changeset
+
+  def validate_gcp_project(changeset, field, options) do
     validate_change(changeset, field, fn _, bigquery_project_id ->
       dataset_id =
         changeset.changes[:bigquery_dataset_id] ||
