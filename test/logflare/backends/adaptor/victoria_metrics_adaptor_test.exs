@@ -256,11 +256,12 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              } = label_map(ts)
     end
 
-    test "exports native JSON gauges", %{source: source} do
+    test "exports native JSON gauges under the explicit metric name", %{source: source} do
       timestamp_ms = 1_700_000_000_123
 
       params = %{
         "metric" => "queue.depth",
+        "message" => "Current queue depth",
         "gauge" => 42.5,
         "timestamp" => timestamp_ms * 1_000_000
       }
@@ -269,9 +270,23 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         params |> LogEvent.make(%{source: source}) |> LogEvent.apply_custom_event_message(source)
 
       assert le.event_type == :metric
+      assert le.body["event_message"] == "Current queue depth"
       assert [ts] = decode([le])
       assert %{"__name__" => "queue_depth", "source" => "myservice"} = label_map(ts)
       assert [%{value: 42.5, timestamp: ^timestamp_ms}] = ts.samples
+    end
+
+    test "uses metric_name before the display message", %{source: source} do
+      le =
+        metric_event(source,
+          metric_name: "queue.depth",
+          event_message: "Current queue depth",
+          metric_type: "gauge",
+          value: 42.5
+        )
+
+      assert [ts] = decode([le])
+      assert label_map(ts)["__name__"] == "queue_depth"
     end
 
     test "sum samples share a series sorted by timestamp", %{source: source} do
