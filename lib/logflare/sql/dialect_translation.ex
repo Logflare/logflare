@@ -264,31 +264,10 @@ defmodule Logflare.Sql.DialectTranslation do
     {k, %{v | "expr" => AstUtils.build_cast(compound, %{"Text" => nil}, "DoubleColon")}}
   end
 
-  # Handle other CAST expressions
   defp pg_traverse_final_pass({"Cast" = k, %{"expr" => expr, "data_type" => data_type} = v}) do
-    processed_expr =
-      case expr do
-        %{"Nested" => %{"BinaryOp" => %{"op" => "Arrow"} = bin_op}} ->
-          %{"Nested" => %{"BinaryOp" => %{bin_op | "op" => "LongArrow"}}}
+    converted_data_type = convert_cast_data_type(data_type)
+    processed_expr = process_cast_expr(expr, converted_data_type)
 
-        other ->
-          pg_traverse_final_pass(other)
-      end
-
-    # Convert INT64 to BigInt for PostgreSQL
-    converted_data_type =
-      case data_type do
-        "Int64" ->
-          %{"BigInt" => nil}
-
-        %{"Custom" => %{"ObjectName" => [%{"value" => "INT64"}]}} ->
-          %{"BigInt" => nil}
-
-        other ->
-          other
-      end
-
-    # Convert SafeCast to regular Cast (BigQuery SAFE_CAST to PostgreSQL CAST)
     converted_kind =
       case Map.get(v, "kind") do
         "SafeCast" -> "Cast"
@@ -527,6 +506,88 @@ defmodule Logflare.Sql.DialectTranslation do
   end
 
   defp pg_traverse_final_pass(kv), do: kv
+
+  @spec convert_cast_data_type(term()) :: term()
+  defp convert_cast_data_type("Int64"), do: %{"BigInt" => nil}
+
+  defp convert_cast_data_type(%{"Custom" => %{"ObjectName" => [%{"value" => "INT64"}]}}),
+    do: %{"BigInt" => nil}
+
+  defp convert_cast_data_type(%{"Datetime" => precision}),
+    do: %{"Timestamp" => [precision, "None"]}
+
+  defp convert_cast_data_type("Datetime"), do: %{"Timestamp" => [nil, "None"]}
+
+  defp convert_cast_data_type(%{"Custom" => custom} = data_type) do
+    if custom_datetime_type?(custom) do
+      %{"Timestamp" => [nil, "None"]}
+    else
+      data_type
+    end
+  end
+
+  defp convert_cast_data_type(other), do: other
+
+  @spec custom_datetime_type?(term()) :: boolean()
+  defp custom_datetime_type?([[%{"Identifier" => %{"value" => name}}], _modifiers])
+       when is_binary(name),
+       do: String.downcase(name) == "datetime"
+
+  defp custom_datetime_type?([[%{"value" => name}], _modifiers]) when is_binary(name),
+    do: String.downcase(name) == "datetime"
+
+  defp custom_datetime_type?(%{"ObjectName" => [%{"Identifier" => %{"value" => name}}]})
+       when is_binary(name),
+       do: String.downcase(name) == "datetime"
+
+  defp custom_datetime_type?(%{"ObjectName" => [%{"value" => name}]}) when is_binary(name),
+    do: String.downcase(name) == "datetime"
+
+  defp custom_datetime_type?(_), do: false
+
+  @spec process_cast_expr(term(), term()) :: term()
+  defp process_cast_expr(
+         %{
+           "Nested" => %{
+             "BinaryOp" =>
+               %{
+                 "left" => %{"CompoundIdentifier" => [_table, %{"value" => "body"}]},
+                 "op" => op,
+                 "right" => %{"Value" => %{"value" => %{"SingleQuotedString" => "timestamp"}}}
+               } = bin_op
+           }
+         },
+         %{"Timestamp" => _}
+       )
+       when op in ["Arrow", "LongArrow"] do
+    at_time_zone(
+      %{
+        "Nested" => %{
+          "BinaryOp" => %{pg_traverse_final_pass(bin_op) | "op" => "LongArrow"}
+        }
+      },
+      :double_colon
+    )
+  end
+
+  defp process_cast_expr(expr, %{"Timestamp" => _}) do
+    if timestamp_identifier?(expr) do
+      expr
+      |> at_time_zone(:cast)
+      |> pg_traverse_final_pass()
+    else
+      process_cast_expr(expr, nil)
+    end
+  end
+
+  defp process_cast_expr(
+         %{"Nested" => %{"BinaryOp" => %{"op" => "Arrow"} = bin_op}},
+         _data_type
+       ) do
+    %{"Nested" => %{"BinaryOp" => %{bin_op | "op" => "LongArrow"}}}
+  end
+
+  defp process_cast_expr(expr, _data_type), do: pg_traverse_final_pass(expr)
 
   defp dropped_join?(%{"join_operator" => %{"CrossJoin" => _constraint}}), do: true
   defp dropped_join?(%{"relation" => %{"UNNEST" => _unnest}}), do: true
@@ -1265,6 +1326,8 @@ defmodule Logflare.Sql.DialectTranslation do
   # object-name path segments (table and function names) are not column references
   defp traverse_convert_identifiers({"name" = k, [%{"Identifier" => _} | _] = v}, _data),
     do: {k, v}
+
+  defp traverse_convert_identifiers({"data_type" = k, v}, _data), do: {k, v}
 
   # `@name` query parameters are not column references
   defp traverse_convert_identifiers(
