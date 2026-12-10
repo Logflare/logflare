@@ -450,7 +450,7 @@ defmodule Logflare.Endpoints do
   def derive_language_from_backend_id(backend_id) when is_integer(backend_id) do
     case Backends.get_backend(backend_id) do
       %Backend{} = backend ->
-        EndpointQuery.map_backend_to_language(backend, SingleTenant.supabase_mode?())
+        EndpointQuery.map_backend_to_language(backend, SingleTenant.bigquery_sql_on_postgres?())
 
       nil ->
         :bq_sql
@@ -1222,7 +1222,7 @@ defmodule Logflare.Endpoints do
   defp validate_backend_language(:pg_sql, %Backend{type: :postgres}), do: :ok
 
   defp validate_backend_language(:bq_sql, %Backend{type: :postgres}) do
-    if SingleTenant.postgres_backend?(), do: :ok, else: postgres_language_error()
+    if SingleTenant.bigquery_sql_on_postgres?(), do: :ok, else: postgres_language_error()
   end
 
   defp validate_backend_language(_language, %Backend{type: :postgres}),
@@ -1530,10 +1530,9 @@ defmodule Logflare.Endpoints do
          :ok <- validate_backend_language(sql_language, backend),
          :ok <- validate_override_backend(endpoint_query, backend, query_override?(input_params)),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
-         {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params) do
-      # let the adaptor transform the query if needed
-      final_query = maybe_transform_query(backend, adaptor, transformed_query, sql_language)
-
+         {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params),
+         {:ok, final_query} <-
+           maybe_transform_query(backend, adaptor, transformed_query, sql_language) do
       # handle parameter mapping
       query_args =
         if Backends.Adaptor.can_map_query_parameters?(backend) do
@@ -1638,26 +1637,26 @@ defmodule Logflare.Endpoints do
           adaptor :: module(),
           transformed_query :: String.t(),
           sql_language :: atom()
-        ) :: String.t()
+        ) :: {:ok, String.t()} | {:error, String.t()}
   defp maybe_transform_query(backend, adaptor, transformed_query, sql_language) do
     if Backends.Adaptor.can_transform_query?(backend) do
       transformation_context = build_transformation_context(backend)
 
       case adaptor.transform_query(transformed_query, sql_language, transformation_context) do
         {:ok, adapted_query} ->
-          adapted_query
+          {:ok, adapted_query}
 
         {:error, reason} ->
-          Logger.warning("transform_query failed, falling back to pre-transform query",
+          Logger.warning("transform_query failed, query not run",
             reason: inspect(reason),
             language: sql_language,
             backend_id: backend.id
           )
 
-          transformed_query
+          {:error, "The query could not be translated for this backend"}
       end
     else
-      transformed_query
+      {:ok, transformed_query}
     end
   end
 
@@ -1714,7 +1713,7 @@ defmodule Logflare.Endpoints do
     context = %{}
 
     context =
-      if SingleTenant.supabase_mode?() and SingleTenant.postgres_backend?() do
+      if SingleTenant.bigquery_sql_on_postgres?() do
         schema_prefix = Keyword.get(SingleTenant.postgres_backend_adapter_opts(), :schema)
         Map.put(context, :schema_prefix, schema_prefix)
       else

@@ -261,11 +261,20 @@ defmodule Logflare.Endpoints.EndpointQuery do
 
   def update_source_mapping(changeset), do: changeset
 
-  @spec map_backend_to_language(Backend.t() | nil, supabase_mode :: boolean()) ::
+  @spec map_backend_to_language(Backend.t() | nil, bigquery_sql_on_postgres :: boolean()) ::
           :bq_sql | :ch_sql | :pg_sql
-  def map_backend_to_language(%Backend{type: :clickhouse}, _supabase_mode), do: :ch_sql
+  def map_backend_to_language(nil, _bigquery_sql_on_postgres), do: default_language()
+  def map_backend_to_language(%Backend{type: :clickhouse}, _bigquery_sql_on_postgres), do: :ch_sql
   def map_backend_to_language(%Backend{type: :postgres}, false), do: :pg_sql
-  def map_backend_to_language(_backend, _supabase_mode), do: :bq_sql
+  def map_backend_to_language(_backend, _bigquery_sql_on_postgres), do: :bq_sql
+
+  @spec default_language() :: :bq_sql | :pg_sql
+  def default_language do
+    map_backend_to_language(
+      %Backend{type: SingleTenant.backend_type()},
+      SingleTenant.bigquery_sql_on_postgres?()
+    )
+  end
 
   @spec infer_language_from_backend(%Changeset{}) :: %Changeset{}
   defp infer_language_from_backend(%Changeset{} = changeset) do
@@ -273,12 +282,11 @@ defmodule Logflare.Endpoints.EndpointQuery do
       nil ->
         case get_field(changeset, :backend_id) do
           nil ->
-            # Default to BigQuery when no backend is selected
-            put_change(changeset, :language, :bq_sql)
+            put_change(changeset, :language, default_language())
 
           backend_id ->
             backend = Backends.get_backend(backend_id)
-            language = map_backend_to_language(backend, SingleTenant.supabase_mode?())
+            language = map_backend_to_language(backend, SingleTenant.bigquery_sql_on_postgres?())
             put_change(changeset, :language, language)
         end
 

@@ -1731,19 +1731,47 @@ defmodule Logflare.EndpointsTest do
                )
     end
 
-    test "a single-tenant PostgreSQL deployment still runs BigQuery SQL", %{
+    test "single-tenant PostgreSQL without Supabase mode runs only PostgreSQL SQL", %{
       backend: backend,
       user: user
     } do
-      stub(SingleTenant, :postgres_backend?, fn -> true end)
+      stub(SingleTenant, :backend_type, fn -> :postgres end)
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> false end)
 
-      assert {:ok, %{rows: [%{"testing" => 1}]}} =
+      assert EndpointQuery.default_language() == :pg_sql
+      assert EndpointQuery.map_backend_to_language(nil, false) == :pg_sql
+
+      assert {:error, "Only PostgreSQL SQL can run on a PostgreSQL backend"} =
                Endpoints.run_query_string(user, {:bq_sql, "select 1 as testing"},
                  backend_id: backend.id
                )
+    end
 
-      assert {:error, "Only PostgreSQL SQL can run on a PostgreSQL backend"} =
-               Endpoints.run_query_string(user, {:ch_sql, "select 1 as testing"},
+    test "Supabase mode translates BigQuery SQL before it runs on PostgreSQL", %{
+      backend: backend,
+      user: user
+    } do
+      stub_supabase_postgres_mode()
+
+      assert EndpointQuery.default_language() == :bq_sql
+
+      assert {:ok, %{rows: [%{"testing" => 7}]}} =
+               Endpoints.run_query_string(
+                 user,
+                 {:bq_sql, "select safe_cast('7' as INT64) as testing"},
+                 backend_id: backend.id
+               )
+    end
+
+    test "a failed translation is not run untranslated", %{backend: backend, user: user} do
+      stub_supabase_postgres_mode()
+
+      stub(PostgresAdaptor, :transform_query, fn _query, _language, _context -> {:error, "no"} end)
+
+      reject(PostgresAdaptor, :execute_query, 3)
+
+      assert {:error, "The query could not be translated for this backend"} =
+               Endpoints.run_query_string(user, {:bq_sql, "select 1 as testing"},
                  backend_id: backend.id
                )
     end
@@ -1798,6 +1826,13 @@ defmodule Logflare.EndpointsTest do
         )
 
       assert {:ok, %{rows: [%{"testing" => _}]}} = Endpoints.run_query(endpoint)
+    end
+  end
+
+  describe "default_language/0" do
+    test "is BigQuery SQL outside single-tenant PostgreSQL" do
+      assert EndpointQuery.default_language() == :bq_sql
+      assert EndpointQuery.map_backend_to_language(nil, false) == :bq_sql
     end
   end
 
@@ -1927,5 +1962,11 @@ defmodule Logflare.EndpointsTest do
              expected_endpoint_snapshot(endpoint)
 
     version
+  end
+
+  defp stub_supabase_postgres_mode do
+    stub(SingleTenant, :backend_type, fn -> :postgres end)
+    stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> true end)
+    stub(SingleTenant, :postgres_backend_adapter_opts, fn -> [] end)
   end
 end

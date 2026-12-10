@@ -152,7 +152,7 @@ defmodule LogflareWeb.Api.QueryController do
   @spec resolve_language(:infer | :bq_sql | :ch_sql | :pg_sql, Backend.t() | nil) ::
           :bq_sql | :ch_sql | :pg_sql
   defp resolve_language(:infer, backend),
-    do: EndpointQuery.map_backend_to_language(backend, SingleTenant.supabase_mode?())
+    do: EndpointQuery.map_backend_to_language(backend, SingleTenant.bigquery_sql_on_postgres?())
 
   defp resolve_language(language, _backend), do: language
 

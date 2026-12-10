@@ -15,6 +15,7 @@ defmodule LogflareWeb.QueryErrorHelpers do
     "Only BigQuery SQL can run on a BigQuery backend",
     "Only ClickHouse SQL can run on a ClickHouse backend",
     "Only PostgreSQL SQL can run on a PostgreSQL backend",
+    "The query could not be translated for this backend",
     "Restricted function ",
     "Restricted setting ",
     "Unsupported right operand for sandboxed ClickHouse IN",
