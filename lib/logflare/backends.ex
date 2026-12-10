@@ -51,6 +51,11 @@ defmodule Logflare.Backends do
   @max_pipeline_swap_delay_ms 5_000
 
   @type one_or_list_or_nil :: Backend.t() | [Backend.t()] | nil
+  @type change :: %{
+          pipelines: :start | :restart | :replace | :keep,
+          config_changed?: boolean(),
+          cache: [{term(), term()}]
+        }
 
   @doc """
   Retrieves the hardcoded max pending buffer length of an individual queue
@@ -242,16 +247,16 @@ defmodule Logflare.Backends do
       |> Backend.changeset(attrs)
       |> Repo.insert()
 
-    with {:ok, updated} <- backend do
-      QueryContext.invalidate_backend(updated)
-      backend = Repo.preload(updated, :sources)
-      Enum.each(backend.sources, &restart_source_sup(&1))
+    with {:ok, created} <- backend do
+      QueryContext.invalidate_backend(created)
+      if created.default_ingest?, do: default_ingest_flag_changed(created)
 
-      if updated.default_ingest?, do: default_ingest_flag_changed(updated)
+      created
+      |> preload_sources()
+      |> typecast_config_string_map_to_atom_map()
+      |> apply_backend_change(%{pipelines: :start, config_changed?: false, cache: []})
 
-      maybe_start_consolidated_pipeline(updated)
-
-      {:ok, typecast_config_string_map_to_atom_map(updated)}
+      {:ok, typecast_config_string_map_to_atom_map(created)}
     end
   end
 
@@ -638,11 +643,15 @@ defmodule Logflare.Backends do
           default_ingest_flag_changed(updated)
         end
 
-        Enum.each(updated.sources, &restart_source_sup(&1))
-        apply_consolidated_pipeline_change(backend, updated, default_ingest_modified?)
-        notify_backend_config_change(updated, config_modified?)
+        updated = typecast_config_string_map_to_atom_map(updated)
 
-        {:ok, typecast_config_string_map_to_atom_map(updated)}
+        apply_backend_change(updated, %{
+          pipelines: consolidated_pipeline_change(backend, updated, default_ingest_modified?),
+          config_changed?: config_modified?,
+          cache: []
+        })
+
+        {:ok, updated}
 
       error ->
         error
@@ -696,11 +705,24 @@ defmodule Logflare.Backends do
 
   defp maybe_put_backend_alerts(changeset, _attrs, false), do: changeset
 
-  @spec notify_backend_config_change(Backend.t(), boolean()) :: term()
-  defp notify_backend_config_change(_backend, false), do: :ok
+  @spec apply_backend_change(Backend.t(), change()) :: :ok
+  defp apply_backend_change(backend, change) do
+    Repo.after_commit(fn ->
+      change = %{change | cache: saved_cache_entries(backend)}
+      Cluster.Utils.rpc_multicast(__MODULE__, :apply_backend_change_local, [backend, change])
+    end)
+  end
 
-  defp notify_backend_config_change(backend, true),
-    do: Adaptor.on_backend_config_changed(backend)
+  @spec saved_cache_entries(Backend.t()) :: [{term(), term()}]
+  defp saved_cache_entries(%Backend{id: id, sources: sources}) do
+    [{{:get_backend, [id]}, get_backend(id)} | Enum.flat_map(sources, &source_cache_entries/1)]
+  end
+
+  @spec source_cache_entries(Source.t()) :: [{term(), [Backend.t()]}]
+  defp source_cache_entries(%Source{id: source_id}) do
+    for filters <- [[source_id: source_id], [rules_source_id: source_id]],
+        do: {{:list_backends, [filters]}, list_backends(filters)}
+  end
 
   @spec validate_query_policy_backend(Backend.t()) :: :ok | {:error, :not_clickhouse_backend}
   defp validate_query_policy_backend(%Backend{type: :clickhouse}), do: :ok
@@ -708,7 +730,9 @@ defmodule Logflare.Backends do
 
   @spec default_ingest_flag_changed(Backend.t()) :: :ok
   defp default_ingest_flag_changed(%Backend{user_id: user_id}) do
-    Cluster.Utils.rpc_multicast(__MODULE__, :refresh_default_ingest_backends_cache, [user_id])
+    Repo.after_commit(fn ->
+      Cluster.Utils.rpc_multicast(__MODULE__, :refresh_default_ingest_backends_cache, [user_id])
+    end)
   end
 
   @doc """
@@ -905,8 +929,23 @@ defmodule Logflare.Backends do
     QueryContext.invalidate_backend(deleted)
     if deleted.default_ingest?, do: default_ingest_flag_changed(deleted)
 
-    maybe_stop_consolidated_pipeline(deleted)
-    Adaptor.on_backend_deleted(deleted)
+    Repo.after_commit(fn ->
+      args = [deleted.id, deleted.type]
+      Cluster.Utils.rpc_multicast(__MODULE__, :apply_backend_deletion_local, args)
+    end)
+  end
+
+  @doc """
+  Stops a deleted backend's processes on the local node.
+  """
+  @spec apply_backend_deletion_local(pos_integer(), atom()) :: :ok
+  def apply_backend_deletion_local(backend_id, type)
+      when is_pos_integer(backend_id) and is_atom(type) do
+    with :ok <- ConsolidatedSup.stop_pipeline(backend_id) do
+      Logger.info("Stopped consolidated pipeline", backend_id: backend_id)
+    end
+
+    Adaptor.on_backend_deleted(backend_id, type)
   end
 
   @doc """
@@ -919,38 +958,105 @@ defmodule Logflare.Backends do
   end
 
   @doc """
-  Syncs backend across all cluster nodes for v2 pipeline sources explicitly linked to it.
+  Applies a saved backend change to its processes on the local node.
 
-  This ensures that when a backend's configuration changes, the running `SourceSup`
-  instances of its explicitly linked sources are updated immediately without waiting for
-  the periodic `SourceSupWorker` check. Account default ingest dispatch does not use links
-  and is not affected.
+  Restarts the `SourceSup` of each linked source running here, and starts, restarts or
+  replaces the consolidated pipelines as `change` says. A replacement first waits a random delay of up
+  to 5 s, which blocks the caller. Notifies the adaptor when the configuration changed.
+  Expects `backend` with its sources loaded. The saved rows in `change` are cached first, so
+  restarted processes don't read them from a lagging read replica.
   """
-  @spec sync_backend_across_cluster(integer()) :: :ok
-  def sync_backend_across_cluster(backend_id) when is_integer(backend_id) do
-    with %Backend{} = backend <- get_backend(backend_id) do
-      sources = Sources.list_sources(backend_id: backend_id)
+  @spec apply_backend_change_local(Backend.t(), change()) :: :ok
+  def apply_backend_change_local(%Backend{} = backend, change) do
+    Enum.each(change.cache, fn {key, value} -> __MODULE__.Cache.put(key, value) end)
+    Enum.each(backend.sources, &restart_source_sup/1)
+    apply_pipeline_change(backend, change.pipelines)
+    if change.config_changed?, do: Adaptor.on_backend_config_changed(backend)
+    :ok
+  end
 
-      if sources != [] do
-        Cluster.Utils.rpc_multicast(__MODULE__, :sync_backends_local, [backend, sources])
-      end
+  @doc """
+  Brings the backend's processes on the local node in line with its row in the primary
+  database, and caches that row here. Safe to repeat: a node already running the saved
+  backend restarts nothing and keeps its cached entries.
+
+  Replacing outdated consolidated pipelines first waits a random delay of up to 5 s,
+  which blocks the caller. A deleted backend is left to `apply_backend_deletion_local/2`.
+  A failed read logs a warning and changes nothing.
+  """
+  @spec apply_saved_backend_local(pos_integer()) :: :ok
+  def apply_saved_backend_local(backend_id) when is_pos_integer(backend_id) do
+    case read_backend_from_primary(backend_id) do
+      {:ok, nil} ->
+        :ok
+
+      {:ok, backend} ->
+        cache_saved_backend(backend)
+        Adaptor.on_backend_config_changed(backend)
+        apply_saved_ingest_local(backend)
+
+      {:error, error} ->
+        Logger.warning("Applying saved backend failed",
+          backend_id: backend_id,
+          error_string: inspect(error)
+        )
+    end
+  end
+
+  @spec cache_saved_backend(Backend.t()) :: :ok
+  defp cache_saved_backend(%Backend{id: id} = backend) do
+    if __MODULE__.Cache.peek_backend(id) != {:ok, backend} do
+      ContextCache.bust_keys([{__MODULE__, id}])
+      __MODULE__.Cache.put({:get_backend, [id]}, backend)
     end
 
     :ok
   end
 
-  @doc """
-  Syncs a backend for local node for v2 pipeline sources.
-  expects the backend and sources to be loaded from the database.
-  """
-  @spec sync_backends_local(Backend.t(), [Source.t()]) :: :ok
-  def sync_backends_local(%Backend{} = backend, sources) do
-    for source <- sources do
-      SourceSup.start_backend_child(source, backend)
-      clear_list_backends_cache(source.id)
+  @spec apply_saved_ingest_local(Backend.t()) :: :ok
+  defp apply_saved_ingest_local(%Backend{consolidated_ingest?: true} = backend) do
+    for source <- Sources.list_sources(backend_id: backend.id), source_sup_started?(source) do
+      stop_source_backend_child(source, backend.id)
+    end
+
+    cond do
+      not ConsolidatedSup.pipeline_running?(backend) ->
+        if backend.default_ingest?, do: maybe_start_consolidated_pipeline(backend)
+
+      Adaptor.pipelines_current?(backend) ->
+        :ok
+
+      true ->
+        _ = replace_pipelines_after_delay(backend.id)
     end
 
     :ok
+  end
+
+  defp apply_saved_ingest_local(%Backend{} = backend) do
+    [backend_id: backend.id]
+    |> Sources.list_sources()
+    |> Enum.reject(&SourceSup.backend_child_current?(&1, backend))
+    |> Enum.each(fn source ->
+      with :ok <- stop_source_sup(source) do
+        cache_source_backends(source)
+        start_source_sup(source)
+      end
+    end)
+  end
+
+  @spec stop_source_backend_child(Source.t(), pos_integer()) :: :ok | {:error, :not_found}
+  defp stop_source_backend_child(source, backend_id) do
+    SourceSup.stop_backend_child(source, backend_id)
+  catch
+    :exit, _reason -> {:error, :not_found}
+  end
+
+  @spec cache_source_backends(Source.t()) :: :ok
+  defp cache_source_backends(source) do
+    source
+    |> source_cache_entries()
+    |> Enum.each(fn {key, value} -> __MODULE__.Cache.put(key, value) end)
   end
 
   @doc """
@@ -1654,30 +1760,31 @@ defmodule Logflare.Backends do
     :ok
   end
 
-  @spec apply_consolidated_pipeline_change(Backend.t(), Backend.t(), boolean()) :: :ok
-  defp apply_consolidated_pipeline_change(backend, updated, default_ingest_modified?) do
-    updated = typecast_config_string_map_to_atom_map(updated)
+  @spec consolidated_pipeline_change(Backend.t(), Backend.t(), boolean()) ::
+          :restart | :replace | :keep
+  defp consolidated_pipeline_change(backend, updated, default_ingest_modified?) do
     pipeline_keys = Adaptor.pipeline_config_keys(updated)
     runtime_keys = Adaptor.runtime_config_keys(updated)
-
-    changes =
-      backend
-      |> typecast_config_string_map_to_atom_map()
-      |> changed_config_keys(updated)
-
-    pipeline_changes = Enum.filter(changes, &(&1 in pipeline_keys))
+    changes = changed_config_keys(backend, updated)
     other_changes = Enum.reject(changes, &(&1 in pipeline_keys or &1 in runtime_keys))
 
-    if default_ingest_modified? or other_changes != [] or changes == [] do
-      maybe_restart_consolidated_pipeline(updated)
+    cond do
+      default_ingest_modified? or other_changes != [] or changes == [] -> :restart
+      Enum.any?(changes, &(&1 in pipeline_keys)) -> :replace
+      true -> :keep
     end
+  end
 
-    if pipeline_changes != [] do
-      Cluster.Utils.rpc_multicast(__MODULE__, :replace_pipelines_after_delay, [updated.id])
-    end
+  @spec apply_pipeline_change(Backend.t(), :start | :restart | :replace | :keep) :: :ok
+  defp apply_pipeline_change(backend, :start), do: maybe_start_consolidated_pipeline(backend)
+  defp apply_pipeline_change(backend, :restart), do: maybe_restart_consolidated_pipeline(backend)
 
+  defp apply_pipeline_change(backend, :replace) do
+    _ = replace_pipelines_after_delay(backend.id)
     :ok
   end
+
+  defp apply_pipeline_change(_backend, :keep), do: :ok
 
   @doc false
   @spec replace_pipelines_after_delay(pos_integer()) :: :ok | {:error, term()}
@@ -1714,19 +1821,6 @@ defmodule Logflare.Backends do
     if Adaptor.consolidated_ingest?(backend) do
       ConsolidatedSup.stop_pipeline(backend)
       maybe_start_consolidated_pipeline(backend)
-    end
-
-    :ok
-  end
-
-  @doc """
-  Stops a consolidated pipeline for a backend if it supports consolidated ingestion.
-  """
-  @spec maybe_stop_consolidated_pipeline(Backend.t()) :: :ok
-  def maybe_stop_consolidated_pipeline(%Backend{} = backend) do
-    with true <- Adaptor.consolidated_ingest?(backend),
-         :ok <- ConsolidatedSup.stop_pipeline(backend) do
-      Logger.info("Stopped consolidated pipeline", backend_id: backend.id)
     end
 
     :ok

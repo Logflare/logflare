@@ -118,12 +118,12 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @impl Logflare.Backends.Adaptor
   def on_backend_config_changed(%Backend{id: backend_id}) do
     Provisioner.config_changed(backend_id)
-    QueryConnectionSup.refresh_backend(backend_id)
+    QueryConnectionSup.refresh_backend_local(backend_id)
   end
 
   @impl Logflare.Backends.Adaptor
-  def on_backend_deleted(%Backend{id: backend_id}) do
-    QueryConnectionSup.terminate_backend(backend_id)
+  def on_backend_deleted(backend_id) do
+    QueryConnectionSup.terminate_backend_local(backend_id)
   end
 
   @impl Logflare.Backends.Adaptor
@@ -148,13 +148,30 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @spec changed_pipeline_args(GenServer.name(), pos_integer()) :: keyword() | nil
   defp changed_pipeline_args(name, backend_id) do
     with %Backend{} = backend <- Backends.get_backend(backend_id),
-         %{pipeline_args: running_args} <- DynamicPipeline.get_state(name),
-         false <- Pipeline.batch_opts(running_args[:backend]) == Pipeline.batch_opts(backend) do
+         false <- running_config_current?(name, backend) do
       [backend: backend]
     else
       _deleted_or_unchanged -> nil
     end
   end
+
+  @impl Logflare.Backends.Adaptor
+  def pipelines_current?(%Backend{} = backend) do
+    backend
+    |> Backends.via_backend(Pipeline)
+    |> running_config_current?(backend)
+  catch
+    :exit, _not_running -> true
+  end
+
+  @spec running_config_current?(GenServer.name(), Backend.t()) :: boolean()
+  defp running_config_current?(name, backend) do
+    %{pipeline_args: running_args} = DynamicPipeline.get_state(name)
+    startup_config(running_args[:backend]) == startup_config(backend)
+  end
+
+  @spec startup_config(Backend.t()) :: map()
+  defp startup_config(%Backend{config: config}), do: Map.drop(config, @runtime_config_keys)
 
   @doc false
   @impl Logflare.Backends.Adaptor

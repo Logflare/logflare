@@ -127,7 +127,7 @@ defmodule Logflare.UsersTest do
       source: source,
       backend: backend
     } do
-      expect(Adaptor, :on_backend_deleted, fn %{id: id} ->
+      expect(Adaptor, :on_backend_deleted, fn id, _type ->
         assert id == backend.id
         :ok
       end)
@@ -143,7 +143,7 @@ defmodule Logflare.UsersTest do
     test "stops the consolidated pipeline of deleted backends", %{user: user} do
       pid = start_clickhouse_pipeline(user)
       ref = Process.monitor(pid)
-      stub(Adaptor, :on_backend_deleted, fn _ -> :ok end)
+      stub(Adaptor, :on_backend_deleted, fn _id, _type -> :ok end)
 
       assert {:ok, _} = Users.delete_user(user)
 
@@ -161,7 +161,7 @@ defmodule Logflare.UsersTest do
 
       stub(Logflare.Repo, :delete, fn %User{} -> {:error, changeset} end)
       reject(&BigQueryAdaptor.update_iam_policy/0)
-      reject(&Adaptor.on_backend_deleted/1)
+      reject(&Adaptor.on_backend_deleted/2)
 
       assert {:error, ^changeset} = Users.delete_user(user)
 
