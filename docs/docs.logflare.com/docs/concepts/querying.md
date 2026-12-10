@@ -26,7 +26,9 @@ The following query parameters are available:
 - `?backend_id=` (integer): optional backend to execute against. When provided, the backend type determines the SQL language.
 - `?bq_sql=`, `?ch_sql=`, `?pg_sql=` (string): deprecated language-specific SQL parameters. They remain supported for backwards compatibility, but new integrations should use `?sql=`. Takes precedence over SQL language determined from `backend_id`.
 
-If `backend_id` is omitted, the query runs against the default BigQuery backend using BigQuery SQL. Deprecated `ch_sql` and `pg_sql` requests retain their legacy backend selection behavior for backwards compatibility. For new PostgreSQL or ClickHouse queries, pass the SQL string using `sql` and include the `backend_id`.
+If `backend_id` is omitted, `?sql=` and `?bq_sql=` run against the default BigQuery backend using BigQuery SQL. Deprecated `?ch_sql=` and `?pg_sql=` requests without `backend_id` run on the account's first ClickHouse or PostgreSQL backend. For new PostgreSQL or ClickHouse queries, pass the SQL string using `sql` and include the `backend_id`.
+
+Each backend runs only its own SQL language: BigQuery SQL on BigQuery, ClickHouse SQL on ClickHouse, and PostgreSQL SQL on PostgreSQL. A query in any other language returns a `400` error, for example `?bq_sql=` with a ClickHouse `backend_id`, or `?ch_sql=` on an account without a ClickHouse backend. Self-hosted Supabase deployments that store logs in PostgreSQL also accept BigQuery SQL on that backend and translate it to PostgreSQL before it runs. Saved endpoints follow the same rule.
 
 ```
 # Endpoint
