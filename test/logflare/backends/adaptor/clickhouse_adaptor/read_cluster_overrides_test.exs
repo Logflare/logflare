@@ -309,14 +309,15 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
     assert_received {:queried, ^target}
     refute_received {:queried, _other_pool}
 
-    stub(Ch, :query, fn
-      ^target, _sql, _params, _opts ->
-        send(test_pid, :target_failed)
-        {:error, %DBConnection.ConnectionError{message: "unreachable"}}
+    backend_id = backend.id
 
-      pool, sql, params, opts ->
-        send(test_pid, {:queried, pool})
-        Mimic.call_original(Ch, :query, [pool, sql, params, opts])
+    stub(ConnectionManager, :fetch_pool, fn
+      %{id: ^backend_id}, "quarantine" ->
+        send(test_pid, :target_failed)
+        {:error, :pool_start_failed}
+
+      backend, label ->
+        Mimic.call_original(ConnectionManager, :fetch_pool, [backend, label])
     end)
 
     assert {:ok, %{rows: [%{"priority" => 20}]}} =
