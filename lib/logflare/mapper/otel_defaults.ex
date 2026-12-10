@@ -103,6 +103,7 @@ defmodule Logflare.Mapper.OtelDefaults do
           "$.project_id",
           "$.metadata.project",
           "$.metadata.project_ref",
+          "$.metadata.projectRef",
           "$.metadata.tenant",
           "$.metadata.tenantId",
           "$.metadata.tenant_id"
@@ -231,6 +232,7 @@ defmodule Logflare.Mapper.OtelDefaults do
           "$.project_id",
           "$.metadata.project",
           "$.metadata.project_ref",
+          "$.metadata.projectRef",
           "$.metadata.tenant",
           "$.metadata.tenantId",
           "$.metadata.tenant_id"
@@ -459,6 +461,7 @@ defmodule Logflare.Mapper.OtelDefaults do
           "$.project_id",
           "$.metadata.project",
           "$.metadata.project_ref",
+          "$.metadata.projectRef",
           "$.metadata.tenant",
           "$.metadata.tenantId",
           "$.metadata.tenant_id"
@@ -652,6 +655,7 @@ defmodule Logflare.Mapper.OtelDefaults do
          "$.project_id",
          "$.metadata.project",
          "$.metadata.project_ref",
+         "$.metadata.projectRef",
          "$.metadata.tenant",
          "$.metadata.tenantId",
          "$.metadata.tenant_id"

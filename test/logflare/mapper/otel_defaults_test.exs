@@ -89,8 +89,8 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
 
       result = Mapper.map(payload, compiled)
 
-      assert result["trace_id"] == "01a242e4a2c47e0cb8f64e0b6a1a22a6"
-      assert result["span_id"] == "871fc6072c5b6002"
+      assert result["trace_id"] == payload["metadata"]["trace_id"]
+      assert result["span_id"] == payload["metadata"]["span_id"]
     end
 
     test "prefers top-level and metadata.otel_* trace ids over metadata.trace_id", %{
@@ -98,14 +98,20 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
     } do
       metadata = %{"trace_id" => "meta-trace", "span_id" => "meta-span"}
 
-      top_level =
-        Mapper.map(
-          %{"trace_id" => "top-trace", "span_id" => "top-span", "metadata" => metadata},
-          compiled
-        )
+      for {trace_key, span_key} <- [
+            {"trace_id", "span_id"},
+            {"traceId", "spanId"},
+            {"otel_trace_id", "otel_span_id"}
+          ] do
+        top_level =
+          Mapper.map(
+            %{trace_key => "top-trace", span_key => "top-span", "metadata" => metadata},
+            compiled
+          )
 
-      assert top_level["trace_id"] == "top-trace"
-      assert top_level["span_id"] == "top-span"
+        assert top_level["trace_id"] == "top-trace"
+        assert top_level["span_id"] == "top-span"
+      end
 
       otel =
         Mapper.map(
@@ -577,8 +583,10 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
       for compiled <- [log, metric, trace] do
         result = Mapper.map(payload, compiled)
 
-        assert result["service_name"] == "auth"
-        assert result["resource_attributes"]["service_name"] == "auth"
+        assert result["service_name"] == payload["metadata"]["service_name"]
+
+        assert result["resource_attributes"]["service_name"] ==
+                 payload["metadata"]["service_name"]
       end
     end
 
@@ -609,8 +617,8 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
       for compiled <- [log, metric, trace] do
         res_attrs = Mapper.map(payload, compiled)["resource_attributes"]
 
-        assert res_attrs["cluster"] == "auth-amer-use1"
-        assert res_attrs["environment"] == "staging"
+        assert res_attrs["cluster"] == payload["metadata"]["kubernetes_cluster_name"]
+        assert res_attrs["environment"] == payload["metadata"]["env"]
       end
     end
 
@@ -781,11 +789,12 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
       end
     end
 
-    test "metadata.service_name wins over journald identifiers but not metadata.context", %{
-      log: log,
-      metric: metric,
-      trace: trace
-    } do
+    test "metadata.service_name wins over journald identifiers but not resource.name or metadata.context",
+         %{
+           log: log,
+           metric: metric,
+           trace: trace
+         } do
       journald = %{
         "SYSLOG_IDENTIFIER" => "postgres",
         "_SYSTEMD_UNIT" => "pgbouncer.service",
@@ -795,9 +804,12 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
       context =
         put_in(journald, ["metadata", "context"], %{"service" => "ctx-service"})
 
+      resource_name = Map.put(journald, "resource", %{"name" => "res-name"})
+
       for compiled <- [log, metric, trace] do
         assert Mapper.map(journald, compiled)["service_name"] == "auth"
         assert Mapper.map(context, compiled)["service_name"] == "ctx-service"
+        assert Mapper.map(resource_name, compiled)["service_name"] == "res-name"
       end
     end
   end
@@ -903,13 +915,17 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
       end
     end
 
-    test "project resolves from metadata.project_ref and metadata.tenant_id in every type", %{
+    test "project resolves from metadata.project_ref, projectRef and tenant_id in every type", %{
       log: log,
       metric: metric,
       trace: trace
     } do
       for compiled <- [log, metric, trace],
-          {key, value} <- [{"project_ref", "ref-1"}, {"tenant_id", "tenant-2"}] do
+          {key, value} <- [
+            {"project_ref", "ref-1"},
+            {"projectRef", "ref-2"},
+            {"tenant_id", "tenant-2"}
+          ] do
         result = Mapper.map(%{"metadata" => %{key => value}}, compiled)
 
         assert result["project"] == value
@@ -922,7 +938,7 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
       metric: metric,
       trace: trace
     } do
-      metadata = %{"project_ref" => "ref-1", "tenant_id" => "tenant-2"}
+      metadata = %{"project_ref" => "ref-1", "projectRef" => "ref-2", "tenant_id" => "tenant-2"}
 
       for compiled <- [log, metric, trace] do
         top_level = Mapper.map(%{"project" => "top", "metadata" => metadata}, compiled)
@@ -944,6 +960,7 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
     } do
       ordered = [
         {"project_ref", "ref-1"},
+        {"projectRef", "ref-2"},
         {"tenant", "tenant-1"},
         {"tenantId", "tenant-2"},
         {"tenant_id", "tenant-3"}
@@ -1208,17 +1225,23 @@ defmodule Logflare.Mapper.OtelDefaultsTest do
 
       nested = Mapper.map(%{"metadata" => metadata}, compiled)
 
-      assert nested["trace_id"] == "meta-trace"
-      assert nested["span_id"] == "meta-span"
+      assert nested["trace_id"] == metadata["trace_id"]
+      assert nested["span_id"] == metadata["span_id"]
 
-      top_level =
-        Mapper.map(
-          %{"trace_id" => "top-trace", "span_id" => "top-span", "metadata" => metadata},
-          compiled
-        )
+      for {trace_key, span_key} <- [
+            {"trace_id", "span_id"},
+            {"traceId", "spanId"},
+            {"otel_trace_id", "otel_span_id"}
+          ] do
+        top_level =
+          Mapper.map(
+            %{trace_key => "top-trace", span_key => "top-span", "metadata" => metadata},
+            compiled
+          )
 
-      assert top_level["trace_id"] == "top-trace"
-      assert top_level["span_id"] == "top-span"
+        assert top_level["trace_id"] == "top-trace"
+        assert top_level["span_id"] == "top-span"
+      end
     end
 
     test "defaults string fields to empty string", %{trace: compiled} do
