@@ -13,22 +13,19 @@ defmodule Logflare.Alerting.FingerprintTest do
     assert Fingerprint.compute("db.conns", %{"project" => "p1", "function" => "f1"}) == expected
   end
 
-  test "sql/3 for Postgres matches compute/2" do
+  test "sql/3 for Postgres matches compute/2, hashing NULL as an empty string" do
     sql = Fingerprint.sql(:pg_sql, "db.conns", ["project", "function"])
 
-    %{rows: [[fingerprint]]} =
-      Repo.query!("SELECT #{sql} FROM (SELECT 'p1' AS project, 'f1' AS function) c")
+    for {project, function} <- [{"p1", "f1"}, {nil, nil}] do
+      %{rows: [[fingerprint]]} =
+        Repo.query!("SELECT #{sql} FROM (SELECT $1::text AS project, $2::text AS function) c", [
+          project,
+          function
+        ])
 
-    assert fingerprint ==
-             Fingerprint.compute("db.conns", %{"project" => "p1", "function" => "f1"})
-  end
-
-  test "sql/3 for Postgres hashes NULL as an empty string" do
-    sql = Fingerprint.sql(:pg_sql, "r", ["project"])
-
-    %{rows: [[fingerprint]]} = Repo.query!("SELECT #{sql} FROM (SELECT NULL AS project) c")
-
-    assert fingerprint == Fingerprint.compute("r", %{"project" => nil})
+      assert fingerprint ==
+               Fingerprint.compute("db.conns", %{"project" => project, "function" => function})
+    end
   end
 
   test "sql/3 for ClickHouse" do
