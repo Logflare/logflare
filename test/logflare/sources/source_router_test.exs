@@ -812,7 +812,7 @@ defmodule Logflare.Sources.SourceRouterTest do
     end
   end
 
-  describe "__LF_EXCLUDE_BACKENDS directive" do
+  describe "__LF_ONLY_DEFAULT_BACKENDS directive" do
     setup %{user: user, backend: backend} do
       sink = insert(:source, user: user)
 
@@ -824,7 +824,7 @@ defmodule Logflare.Sources.SourceRouterTest do
       source =
         insert(:source,
           user: user,
-          labels: "__LF_EXCLUDE_BACKENDS=excluded_by_user_config,lvl=m.level",
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config,lvl=m.level",
           rules: rules
         )
 
@@ -877,6 +877,26 @@ defmodule Logflare.Sources.SourceRouterTest do
       backend_id = backend.id
       assert_received {:backend_ingest, ^backend_id, "testing unflagged"}
       assert_received {:backend_ingest, ^backend_id, "testing string"}
+    end
+
+    test "routes flagged events to a default ingest backend rule", %{user: user} do
+      default = insert(:backend, user: user, default_ingest?: true)
+      rule = build(:rule, backend: default, lql_string: "testing")
+
+      source =
+        insert(:source,
+          user: user,
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config",
+          rules: [rule]
+        )
+
+      start_supervised!({SourceSup, source}, id: :default_rule_source)
+
+      le = build(:log_event, source: source, message: "testing", excluded_by_user_config: true)
+      SourceRouter.route_to_sinks_and_ingest([le], source)
+
+      default_id = default.id
+      assert_received {:backend_ingest, ^default_id, "testing"}
     end
 
     test "routes flagged events to backend rules when the source has no directive", %{

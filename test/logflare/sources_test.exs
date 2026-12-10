@@ -1113,7 +1113,7 @@ defmodule Logflare.SourcesTest do
       source =
         build(:source,
           labels:
-            "__LF_EXCLUDE_BACKENDS=excluded_by_user_config,__LF_MONITORING_EXCLUDE_BYTES=m.skip,lvl=m.level,project"
+            "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config,__LF_MONITORING_EXCLUDE_BYTES=m.skip,lvl=m.level,project"
         )
 
       assert Sources.get_labels_mapping(source) == %{
@@ -1128,14 +1128,14 @@ defmodule Logflare.SourcesTest do
     end
 
     test "get_directive_path/2 returns the directive's field path" do
-      source = build(:source, labels: "__LF_EXCLUDE_BACKENDS=m.flags.excluded,lvl=m.level")
+      source = build(:source, labels: "__LF_ONLY_DEFAULT_BACKENDS=m.flags.excluded,lvl=m.level")
 
-      assert Sources.get_directive_path(source, "__LF_EXCLUDE_BACKENDS") ==
+      assert Sources.get_directive_path(source, "__LF_ONLY_DEFAULT_BACKENDS") ==
                ["metadata", "flags", "excluded"]
 
       assert Sources.get_directive_path(source, "__LF_MONITORING_EXCLUDE_BYTES") == nil
 
-      assert Sources.get_directive_path(build(:source, labels: nil), "__LF_EXCLUDE_BACKENDS") ==
+      assert Sources.get_directive_path(build(:source, labels: nil), "__LF_ONLY_DEFAULT_BACKENDS") ==
                nil
     end
 

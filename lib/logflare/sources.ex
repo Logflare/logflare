@@ -32,6 +32,7 @@ defmodule Logflare.Sources do
 
   @default_bucket_width 60
   @directive_prefix "__LF_"
+  @only_default_backends_directive "__LF_ONLY_DEFAULT_BACKENDS"
 
   @spec count_sources_by_user(User.t() | pos_integer()) :: non_neg_integer()
   def count_sources_by_user(%User{id: user_id}), do: count_sources_by_user(user_id)
@@ -760,6 +761,9 @@ defmodule Logflare.Sources do
         into: %{},
         do: {label, path}
   end
+
+  @spec only_default_backends_directive() :: String.t()
+  def only_default_backends_directive, do: @only_default_backends_directive
 
   @doc """
   Returns the field path of a `__LF_` directive label, or `nil` when unset.

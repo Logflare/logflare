@@ -1064,6 +1064,73 @@ defmodule Logflare.BackendsTest do
     end
   end
 
+  describe "__LF_ONLY_DEFAULT_BACKENDS dispatch" do
+    setup do
+      stub(ClusterUtils, :rpc_multicast, fn mod, fun, args ->
+        apply(mod, fun, args)
+        :ok
+      end)
+
+      insert(:plan)
+      user = insert(:user)
+      config = %{url: "http://localhost", database: "test", port: 8123}
+
+      default =
+        insert(:backend, user: user, type: :clickhouse, config: config, default_ingest?: true)
+
+      linked = insert(:backend, user: user, type: :clickhouse, config: config)
+
+      source =
+        insert(:source,
+          user: user,
+          default_ingest_backend_enabled?: true,
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config"
+        )
+
+      {:ok, _} = Backends.update_source_backends(source, [linked])
+
+      pid = self()
+
+      stub(IngestEventQueue, :add_to_table, fn key, events ->
+        send(pid, {:queued, key, Enum.map(events, & &1.body["event_message"])})
+        {:ok, length(events)}
+      end)
+
+      {:ok, source: source, default: default, linked: linked}
+    end
+
+    test "flagged events skip linked backends that are not default", %{
+      source: source,
+      default: default,
+      linked: linked
+    } do
+      le = build(:log_event, source: source, message: "flagged", excluded_by_user_config: true)
+
+      Backends.ingest_logs([le], source)
+
+      default_key = {:consolidated, default.id}
+      assert_received {:queued, {_, nil}, ["flagged"]}
+      assert_received {:queued, ^default_key, ["flagged"]}
+      linked_id = linked.id
+      refute_received {:queued, {:consolidated, ^linked_id}, _}
+    end
+
+    test "unflagged and string flagged events still reach linked backends", %{
+      source: source,
+      linked: linked
+    } do
+      unflagged = build(:log_event, source: source, message: "plain")
+
+      string_flag =
+        build(:log_event, source: source, message: "string", excluded_by_user_config: "true")
+
+      Backends.ingest_logs([unflagged, string_flag], source)
+
+      linked_id = linked.id
+      assert_received {:queued, {:consolidated, ^linked_id}, ["string", "plain"]}
+    end
+  end
+
   describe "list_default_ingest_backends/1 and list_dispatch_backends/1" do
     setup do
       stub(ClusterUtils, :rpc_multicast, fn mod, fun, args ->

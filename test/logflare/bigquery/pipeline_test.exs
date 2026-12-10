@@ -623,7 +623,7 @@ defmodule Logflare.BigQuery.PipelineTest do
       source =
         insert(:source,
           user_id: source.user_id,
-          labels: "__LF_EXCLUDE_BACKENDS=excluded_by_user_config,lvl=m.level"
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config,lvl=m.level"
         )
 
       context = bq_context(source)
@@ -649,7 +649,7 @@ defmodule Logflare.BigQuery.PipelineTest do
       bytes = LogEvent.accounted_byte_size(le)
       assert_receive {:ingest, %{ingested_bytes: ^bytes, excluded_bytes: 0}, metadata}
       assert metadata["lvl"] == "info"
-      refute Map.has_key?(metadata, "__LF_EXCLUDE_BACKENDS")
+      refute Map.has_key?(metadata, "__LF_ONLY_DEFAULT_BACKENDS")
     end
 
     test "le_to_bq_row/1 generates TableDataInsertAllRequestRows struct correctly", %{

@@ -391,7 +391,7 @@
         Directive label <code>__LF_MONITORING_EXCLUDE_BYTES=field.path</code>: events where the field is <code>true</code> count as <code>excluded_bytes</code> instead of <code>ingested_bytes</code>. Directive labels are not added to metric attributes.
       </small>
       <small class="form-text text-muted">
-        Directive label <code>__LF_EXCLUDE_BACKENDS=field.path</code>: events where the field is <code>true</code> are not routed to backends by source rules.
+        Directive label <code>__LF_ONLY_DEFAULT_BACKENDS=field.path</code>: events where the field is <code>true</code> are sent only to default backends.
       </small>
       </div>
       <%= submit "Save", class: "btn btn-primary form-button" %>
