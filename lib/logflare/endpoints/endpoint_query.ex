@@ -19,6 +19,8 @@ defmodule Logflare.Endpoints.EndpointQuery do
   alias Logflare.User
   alias Logflare.Utils.LoggerMetadata
 
+  @sql_languages [:bq_sql, :ch_sql, :pg_sql]
+
   @version_snapshot_fields [
     :name,
     :query,
@@ -178,6 +180,9 @@ defmodule Logflare.Endpoints.EndpointQuery do
     ])
     |> ManagedBy.cast_and_validate(attrs)
     |> infer_language_from_backend()
+    |> validate_inclusion(:language, @sql_languages,
+      message: "must be BigQuery SQL, ClickHouse SQL or PostgreSQL SQL"
+    )
     |> validate_language_runs_on_backend()
     |> revalidate_query_on_language_change()
     |> validate_query(:query)
@@ -215,11 +220,13 @@ defmodule Logflare.Endpoints.EndpointQuery do
       end
 
     validate_change(changeset, field, fn field, value ->
-      with {:ok, expanded_query} <- Sql.expand_subqueries(language, value, queries),
+      with true <- language in @sql_languages,
+           {:ok, expanded_query} <- Sql.expand_subqueries(language, value, queries),
            {:ok, _} <-
              Sql.transform(language, expanded_query, user, allow_clickhouse_sql_settings: true) do
         []
       else
+        false -> []
         {:error, :database_unavailable} -> [{field, "source catalog is temporarily unavailable"}]
         {:error, error} -> [{field, error}]
       end
@@ -341,7 +348,7 @@ defmodule Logflare.Endpoints.EndpointQuery do
   @spec validate_language_runs_on_backend(Changeset.t()) :: Changeset.t()
   defp validate_language_runs_on_backend(%Changeset{valid?: true, changes: changes} = changeset)
        when is_map_key(changes, :language) or is_map_key(changes, :backend_id) do
-    with language when language in [:bq_sql, :ch_sql, :pg_sql] <- get_field(changeset, :language),
+    with language when language in @sql_languages <- get_field(changeset, :language),
          backend_id when is_integer(backend_id) <- get_field(changeset, :backend_id),
          %Backend{} = backend <- Backends.get_backend(backend_id),
          {:error, message} <- validate_backend_language(language, backend) do

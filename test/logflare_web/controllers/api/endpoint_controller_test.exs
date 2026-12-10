@@ -352,6 +352,36 @@ defmodule LogflareWeb.Api.EndpointControllerTest do
                       2
     end
 
+    test "returns 422 for a language endpoints cannot run", %{
+      conn: conn,
+      user: user,
+      endpoints: [endpoint | _]
+    } do
+      for params <- [%{language: "lql"}, %{language: "lql", query: "select 2 as b"}] do
+        response =
+          conn
+          |> add_access_token(user, ~w(private))
+          |> patch(~p"/api/endpoints/#{endpoint.token}", params)
+          |> json_response(422)
+
+        assert %{"errors" => %{"language" => [_message]}} = response
+      end
+
+      assert %{language: :bq_sql} = Endpoints.get_endpoint_query(endpoint.id)
+
+      response =
+        conn
+        |> add_access_token(user, ~w(private))
+        |> post(~p"/api/endpoints", %{
+          name: TestUtils.random_string(),
+          language: "lql",
+          query: "select 1 as a"
+        })
+        |> json_response(422)
+
+      assert %{"errors" => %{"language" => [_message]}} = response
+    end
+
     test "returns not found if doesn't own the endpoint query", %{
       conn: conn,
       endpoints: [endpoint | _]
