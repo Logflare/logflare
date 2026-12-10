@@ -206,6 +206,12 @@ defmodule Logflare.SingleTenantTest do
     assert Backends.bigquery_default_backend?()
   end
 
+  test "does not look up the default user outside single-tenant mode" do
+    stub(Users, :get_by, fn _ -> flunk("unexpected default user lookup") end)
+
+    assert SingleTenant.get_default_clickhouse_backend() == nil
+  end
+
   test "backend_type/0 requires runtime configuration" do
     previous_backend = Application.fetch_env(:logflare, :single_tenant_backend)
     Application.delete_env(:logflare, :single_tenant_backend)
@@ -273,6 +279,7 @@ defmodule Logflare.SingleTenantTest do
       assert {:ok, _plan} = SingleTenant.create_default_plan()
       assert {:ok, _user} = SingleTenant.create_default_user()
 
+      stub(Users, :get_by, fn _ -> flunk("unexpected default user lookup") end)
       assert SingleTenant.get_default_clickhouse_backend() == nil
     end
 

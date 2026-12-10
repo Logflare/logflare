@@ -124,7 +124,9 @@ defmodule Logflare.SingleTenant do
   """
   @spec get_default_clickhouse_backend(User.t() | nil) :: Backend.t() | nil
   @spec get_default_clickhouse_backend() :: Backend.t() | nil
-  def get_default_clickhouse_backend(user \\ get_default_user())
+  def get_default_clickhouse_backend do
+    if clickhouse_backend?(), do: get_default_clickhouse_backend(get_default_user())
+  end
 
   def get_default_clickhouse_backend(nil), do: nil
 
