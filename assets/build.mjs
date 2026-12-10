@@ -1,11 +1,10 @@
 import * as esbuild from "esbuild";
-import { sassPlugin } from "esbuild-sass-plugin";
+import { readFile } from "node:fs/promises";
 import * as path from "path";
 import { copy } from "esbuild-plugin-copy";
 import postcss from "postcss";
 import autoprefixer from "autoprefixer";
 import tailwindcss from "tailwindcss";
-import tailwindConfig from "./tailwind.config.js";
 import { globSync } from "glob";
 const watch = process.argv[2] ? true : false;
 
@@ -41,19 +40,31 @@ let copyStatic = copy({
   ],
 });
 
-// needed because we want to run the sass-plugin for tailwind content files
-const watchPaths = tailwindConfig.content.flatMap((pattern) => {
-  return globSync(pattern, { ignore: "node_modules/**" });
-});
+const cssProcessor = postcss([autoprefixer, tailwindcss]);
+const postcssPlugin = {
+  name: "postcss",
+  setup(build) {
+    build.onLoad({ filter: /\.css$/ }, async ({ path: file }) => {
+      const source = await readFile(file, "utf8");
+      const { css, messages } = await cssProcessor.process(source, {
+        from: file,
+        map: { inline: true },
+      });
+      const directories = messages.filter(({ type }) => type === "dir-dependency");
 
-let sassPostcssPlugin = sassPlugin({
-  async transform(source, resolveDir) {
-    const { css } = await postcss([autoprefixer, tailwindcss]).process(source);
-    // specify the loader, otherwise plugin tries to resolve the files as js
-    // https://github.com/glromeo/esbuild-sass-plugin/blob/main/src/plugin.ts#L86
-    return { loader: "css", contents: css, watchFiles: watchPaths };
+      return {
+        loader: "css",
+        contents: css,
+        resolveDir: path.dirname(file),
+        watchFiles: [
+          ...messages.filter(({ type }) => type === "dependency").map(({ file }) => file),
+          ...directories.flatMap(({ dir, glob }) => globSync(glob, { cwd: dir, absolute: true })),
+        ],
+        watchDirs: directories.flatMap(({ dir }) => globSync("**/", { cwd: dir, absolute: true })),
+      };
+    });
   },
-});
+};
 
 const options = {
   logLevel: "info",
@@ -63,7 +74,7 @@ const options = {
   sourcemap: true,
   loader: { ".svg": "file", ".png": "file" },
   outdir: "../priv/static/js",
-  plugins: [sassPostcssPlugin, externalizeCssImages, copyStatic],
+  plugins: [postcssPlugin, externalizeCssImages, copyStatic],
   jsx: "automatic",
   treeShaking: watch ? false : true,
   nodePaths: ["node_modules"],

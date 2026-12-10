@@ -12,9 +12,9 @@
 .lf-cmdk-card {
   width: 100%;
   max-width: 36rem;
-  background-color: $brand-black;
-  color: $brand-gray;
-  border: 1px solid $brand-light-black;
+  background-color: #161616;
+  color: #9a9a9a;
+  border: 1px solid #1d1d1d;
   border-radius: 0.25rem;
   box-shadow: 0 1rem 3rem rgba(0, 0, 0, 0.6);
   overflow: hidden;
@@ -23,21 +23,19 @@
 .lf-cmdk-input {
   width: 100%;
   padding: 0.75rem 1rem;
-  background-color: $brand-black;
-  color: $whitecolor;
+  background-color: #161616;
+  color: #ffffff;
   border: 0;
-  border-bottom: 1px solid $brand-light-black;
+  border-bottom: 1px solid #1d1d1d;
   font-size: 1rem;
   outline: none;
-
-  &::placeholder {
-    color: $brand-gray;
-  }
-
-  &:focus {
-    outline: none;
-    border-bottom-color: $brand-green;
-  }
+}
+.lf-cmdk-input::placeholder {
+  color: #9a9a9a;
+}
+.lf-cmdk-input:focus {
+  outline: none;
+  border-bottom-color: #5eeb8f;
 }
 
 .lf-cmdk-list {
@@ -54,18 +52,16 @@
   gap: 0.5rem;
   padding: 0.5rem 1rem;
   cursor: pointer;
-  color: $brand-gray;
-
-  &:hover {
-    background-color: rgba($brand-green, 0.08);
-    color: $whitecolor;
-  }
-
-  &.lf-cmdk-active {
-    background-color: rgba($brand-green, 0.16);
-    color: $whitecolor;
-    box-shadow: inset 3px 0 0 0 $brand-green;
-  }
+  color: #9a9a9a;
+}
+.lf-cmdk-item:hover {
+  background-color: rgba(94, 235, 143, 0.08);
+  color: #ffffff;
+}
+.lf-cmdk-item.lf-cmdk-active {
+  background-color: rgba(94, 235, 143, 0.16);
+  color: #ffffff;
+  box-shadow: inset 3px 0 0 0 #5eeb8f;
 }
 
 .lf-cmdk-name {
@@ -78,11 +74,11 @@
 .lf-cmdk-service,
 .lf-cmdk-team {
   font-size: 0.75rem;
-  color: $brand-gray;
+  color: #9a9a9a;
 }
 
 .lf-cmdk-favorite {
-  color: $brand-yellow;
+  color: #fff86c;
 }
 
 .lf-cmdk-command-icon {
@@ -92,7 +88,7 @@
 
 .lf-cmdk-hint {
   font-size: 0.75rem;
-  color: $brand-gray;
+  color: #9a9a9a;
 }
 
 .lf-cmdk-group-header {
@@ -100,9 +96,9 @@
   font-size: 0.7rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: $brand-gray;
+  color: #9a9a9a;
   opacity: 0.7;
-  border-top: 1px solid $brand-light-black;
+  border-top: 1px solid #1d1d1d;
   margin-top: 0.25rem;
 }
 
@@ -122,7 +118,7 @@
 
 .lf-cmdk-secondary {
   font-size: 0.8rem;
-  color: $brand-gray;
+  color: #9a9a9a;
   white-space: nowrap;
 }
 
@@ -130,7 +126,7 @@
   margin-left: auto;
   padding-left: 0.75rem;
   font-size: 0.8rem;
-  color: $brand-gray;
+  color: #9a9a9a;
   font-variant-numeric: tabular-nums;
 }
 
@@ -139,7 +135,7 @@
   align-items: center;
   gap: 0.5rem;
   padding: 0.5rem 1rem;
-  border-bottom: 1px solid $brand-light-black;
+  border-bottom: 1px solid #1d1d1d;
   font-size: 0.75rem;
 }
 
@@ -147,21 +143,20 @@
   background: none;
   border: 0;
   padding: 0;
-  color: $brand-green;
+  color: #5eeb8f;
   cursor: pointer;
   font-size: 0.75rem;
-
-  &:hover {
-    color: $whitecolor;
-  }
+}
+.lf-cmdk-back:hover {
+  color: #ffffff;
 }
 
 .lf-cmdk-breadcrumb-label {
-  color: $brand-gray;
+  color: #9a9a9a;
 }
 
 .lf-cmdk-empty {
   padding: 0.75rem 1rem;
-  color: $brand-gray;
+  color: #9a9a9a;
   font-style: italic;
 }

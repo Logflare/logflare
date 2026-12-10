@@ -1,0 +1,816 @@
+.heropricing {
+  min-height: 1697px;
+  background: url("/images/marketing/pricing/pricingDesktopBackground.png") no-repeat top center;
+  -webkit-background-size: cover;
+  -moz-background-size: cover;
+  -o-background-size: cover;
+  background-size: cover;
+  padding-bottom: 20px;
+  margin-top: -155px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.heropricing .heropr h1 {
+  min-height: 80px;
+  margin-top: 206px;
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 44px;
+  font-weight: bold;
+  line-height: 52px;
+  text-align: center;
+}
+.heropricing .heropr .paragraph {
+  min-height: 72px;
+  max-width: 600px;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-size: 18px;
+  line-height: 26px;
+  text-align: center;
+  margin: auto;
+  margin-bottom: 13px;
+}
+.heropricing .heropr .sign-up {
+  text-align: center;
+  margin-bottom: 8px;
+}
+.heropricing .heropr .sign-up a {
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 13px;
+  font-weight: bold;
+  letter-spacing: 1.5px;
+  line-height: 26px;
+  text-align: center;
+  background: #e35b8d;
+  display: inline-block;
+  min-width: 171px;
+  border-radius: 5px;
+  padding: 7px 15px;
+}
+.heropricing .heropr .sign-up a:hover {
+  opacity: 0.8;
+}
+.heropricing .heropr p {
+  text-align: center;
+}
+.heropricing .heropr p span {
+  color: #e35b8d;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 26px;
+  text-align: center;
+}
+.heropricing .pricingtable {
+  margin-top: 83px;
+}
+.heropricing .pricingtable .tablecol1 {
+  min-height: 702px;
+  padding-top: 40px;
+  padding-bottom: 25px;
+}
+.heropricing .pricingtable .tablecol1 h2 {
+  height: 26px;
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 21px;
+  font-weight: bold;
+  line-height: 26px;
+  text-align: center;
+  margin-bottom: 35px;
+}
+.heropricing .pricingtable .tablecol1 p {
+  margin: 0;
+  margin-top: 0px;
+  margin-bottom: 0px;
+  height: 37px;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-size: 16px;
+  line-height: 39px;
+}
+.heropricing .pricingtable .tablecol1 p i {
+  color: #474747;
+  font-size: 15px;
+  position: absolute;
+  right: 15px;
+  margin-top: 12px;
+}
+.heropricing .pricingtable .tablecol1 .line {
+  height: 1px;
+  width: 100%;
+  background-color: rgba(255, 255, 255, 0.07);
+  margin-top: 5px;
+  margin-bottom: 5px;
+}
+.heropricing .pricingtable .tablecol {
+  min-height: 675px;
+  border-radius: 12px;
+  background-color: #1d1d1d;
+  padding-top: 40px;
+  padding-bottom: 0px;
+}
+.heropricing .pricingtable .tablecol h2 {
+  height: 26px;
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 21px;
+  font-weight: bold;
+  line-height: 26px;
+  text-align: center;
+  margin-bottom: 35px;
+}
+.heropricing .pricingtable .tablecol p {
+  margin: 0;
+  margin-top: 0px;
+  margin-bottom: 0px;
+  height: 37px;
+  color: #b7b7b7;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 16px;
+  line-height: 39px;
+  text-align: center;
+}
+.heropricing .pricingtable .tablecol p g i {
+  color: #474747;
+  font-size: 21px;
+  line-height: 39px;
+}
+.heropricing .pricingtable .tablecol .line {
+  height: 1px;
+  width: 100%;
+  background-color: rgba(255, 255, 255, 0.07);
+  margin-top: 5px;
+  margin-bottom: 5px;
+}
+.heropricing .pricingtable .tablecol .custom {
+  height: 39px;
+  color: #b7b7b7;
+  font-family: "Rubik", sans-serif;
+  font-size: 21px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+  margin-top: 37px;
+  margin-bottom: 0;
+}
+.heropricing .pricingtable .tablecol .price {
+  height: 39px;
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 26px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+  margin-top: 37px;
+  margin-bottom: 0;
+}
+.heropricing .pricingtable .tablecol .pm {
+  height: 26px;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 26px;
+  text-align: center;
+  margin: 0;
+}
+.heropricing .pricingtable .tablecol .free30 {
+  height: 26px;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 26px;
+  text-align: center;
+  margin-top: 20px;
+  padding-bottom: 40px;
+}
+.heropricing .pricingtable .tablecol .btn {
+  text-align: center;
+  width: 100%;
+  margin-top: 30px;
+}
+.heropricing .pricingtable .tablecol .btn a {
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 13px;
+  font-weight: bold;
+  letter-spacing: 1.5px;
+  line-height: 26px;
+  text-align: center;
+  background: #474747;
+  display: inline-block;
+  min-width: 171px;
+  border-radius: 5px;
+  padding: 7px 15px;
+  text-transform: uppercase;
+}
+.heropricing .pricingtable .oneactive {
+  background: linear-gradient(0deg, #2a1057 0%, #9c59ff 100%);
+}
+.heropricing .pricingtable .oneactive .btn a {
+  background-color: #9667e6;
+}
+.heropricing .pricingtable .oneactive p {
+  color: #fff;
+}
+.heropricing .pricingtable .oneactive .pm {
+  color: #9667e6;
+}
+.heropricing .pricingtable .oneactive .free30 {
+  color: #9667e6;
+}
+.heropricing .pricingtable .oneactive .btn a:hover {
+  opacity: 0.5;
+}
+.heropricing .pricingtable .tablecol:hover {
+  background: linear-gradient(0deg, #2a1057 0%, #9c59ff 100%);
+}
+.heropricing .pricingtable .tablecol:hover .btn a {
+  background-color: #9667e6;
+}
+.heropricing .pricingtable .tablecol:hover p {
+  color: #fff;
+}
+.heropricing .pricingtable .tablecol:hover p i {
+  color: #fff;
+}
+.heropricing .pricingtable .tablecol:hover .pm {
+  color: #9667e6;
+}
+.heropricing .pricingtable .tablecol:hover .free30 {
+  color: #9667e6;
+}
+.heropricing .pricingtable .tablecol:hover .btn a:hover {
+  opacity: 0.5;
+}
+.heropricing .tablescalerowpricing h1 {
+  height: 39px;
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 32px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+  margin-top: 105px;
+}
+.heropricing .tablescalerowpricing h2 {
+  height: 26px;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-size: 21px;
+  font-weight: bold;
+  line-height: 26px;
+  text-align: center;
+  margin-top: 35px;
+  position: relative;
+  z-index: 1;
+}
+.heropricing .tablescalerowpricing h2 span {
+  color: #fff;
+}
+.heropricing .tablescalerowpricing h2 .openpopup {
+  cursor: pointer;
+  color: #fff;
+  padding-right: 39px;
+  position: relative;
+}
+.heropricing .tablescalerowpricing h2 .openpopup span {
+  border-bottom-style: dashed;
+}
+.heropricing .tablescalerowpricing h2 .openpopup i {
+  color: #969696;
+  position: absolute;
+  top: 3px;
+  font-size: 25px;
+  right: 5px;
+}
+.heropricing .tablescalerowpricing .custompopup {
+  display: none;
+  opacity: 0;
+  visibility: hidden;
+  z-index: 99;
+  max-width: 350px;
+  position: absolute;
+  left: 0;
+  right: 0;
+  margin: auto;
+  border-radius: 12px;
+  background-color: #1c1c1c;
+  box-shadow: 0 3px 39px 0 rgba(0, 0, 0, 0.15);
+}
+.heropricing .tablescalerowpricing .custompopup h3 {
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 16px;
+  line-height: 26px;
+  padding: 15px;
+  position: relative;
+  margin: 0;
+}
+.heropricing .tablescalerowpricing .custompopup h3 .xpopup {
+  position: absolute;
+  right: 15px;
+  top: 15px;
+  cursor: pointer;
+}
+.heropricing .tablescalerowpricing .custompopup h3 .xpopup i {
+  color: #474747;
+  font-size: 21px;
+  line-height: 25px;
+}
+.heropricing .tablescalerowpricing .custompopup .line {
+  height: 1px;
+  width: 100%;
+  background-color: rgba(255, 255, 255, 0.07);
+}
+.heropricing .tablescalerowpricing .custompopup p {
+  margin: auto;
+  color: #474747;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 26px;
+  padding: 7px 15px;
+}
+.heropricing .tablescalerowpricing .custompopup a {
+  padding: 7px 15px;
+  width: 100%;
+  display: block;
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 13px;
+  font-weight: bold;
+  letter-spacing: 1.5px;
+  line-height: 26px;
+  text-transform: uppercase;
+}
+.heropricing .tablescalerowpricing .custompopup a:hover {
+  opacity: 0.7;
+}
+.heropricing .tablescalerowpricing .bgoftable {
+  position: absolute;
+  top: -140px;
+  left: -150px;
+  z-index: 0;
+  opacity: 0.4;
+}
+.heropricing .tablescalerowpricing .tablescale {
+  margin-top: 50px;
+  width: 100%;
+  position: relative;
+  z-index: 1;
+}
+.heropricing .tablescalerowpricing .tablescale .col1,
+.heropricing .tablescalerowpricing .tablescale .col2,
+.heropricing .tablescalerowpricing .tablescale .col3 {
+  display: inline-block;
+  background: yellow;
+  background: rgba(22, 22, 22, 0.5);
+  padding-top: 30px;
+  padding-bottom: 30px;
+}
+.heropricing .tablescalerowpricing .tablescale .col1 h2,
+.heropricing .tablescalerowpricing .tablescale .col2 h2,
+.heropricing .tablescalerowpricing .tablescale .col3 h2 {
+  padding: 0;
+  margin: 0;
+  font-family: "Rubik", sans-serif;
+  color: #b7b7b7;
+  font-weight: 600;
+  line-height: 26px;
+  font-size: 16px;
+  padding-bottom: 30px;
+  padding-left: 30px;
+  padding-right: 30px;
+  margin-bottom: 20px;
+}
+.heropricing .tablescalerowpricing .tablescale .col1 h3,
+.heropricing .tablescalerowpricing .tablescale .col2 h3,
+.heropricing .tablescalerowpricing .tablescale .col3 h3 {
+  padding: 0;
+  margin: 0;
+  font-family: "Rubik", sans-serif;
+  color: #b7b7b7;
+  font-weight: 500;
+  line-height: 26px;
+  font-size: 14px;
+  padding-left: 30px;
+  padding-right: 30px;
+  margin-bottom: 15px;
+}
+.heropricing .tablescalerowpricing .tablescale .col1 h3 i,
+.heropricing .tablescalerowpricing .tablescale .col2 h3 i,
+.heropricing .tablescalerowpricing .tablescale .col3 h3 i {
+  font-size: 21px;
+  color: #474747;
+}
+.heropricing .tablescalerowpricing .tablescale .col1 .lastone,
+.heropricing .tablescalerowpricing .tablescale .col2 .lastone,
+.heropricing .tablescalerowpricing .tablescale .col3 .lastone {
+  border-bottom: 1px solid #202020;
+  padding-bottom: 15px;
+  margin-bottom: 15px;
+}
+.heropricing .tablescalerowpricing .tablescale .col1 .nothing,
+.heropricing .tablescalerowpricing .tablescale .col2 .nothing,
+.heropricing .tablescalerowpricing .tablescale .col3 .nothing {
+  font-size: 0;
+}
+.heropricing .tablescalerowpricing .tablescale .col1 .money,
+.heropricing .tablescalerowpricing .tablescale .col2 .money,
+.heropricing .tablescalerowpricing .tablescale .col3 .money {
+  font-size: 16px;
+  font-weight: 600;
+}
+.heropricing .tablescalerowpricing .tablescale .col1 {
+  width: 39%;
+  overflow: hidden;
+}
+.heropricing .tablescalerowpricing .tablescale .col1 h2 {
+  text-align: left;
+  margin-bottom: 20px;
+}
+.heropricing .tablescalerowpricing .tablescale .col2 {
+  width: 29%;
+  overflow: hidden;
+  margin-left: -5px;
+}
+.heropricing .tablescalerowpricing .tablescale .col2 h2,
+.heropricing .tablescalerowpricing .tablescale .col2 h3 {
+  text-align: center;
+}
+.heropricing .tablescalerowpricing .tablescale .col3 {
+  width: 29%;
+  overflow: hidden;
+  margin-left: -5px;
+}
+.heropricing .tablescalerowpricing .tablescale .col3 h2,
+.heropricing .tablescalerowpricing .tablescale .col3 h3 {
+  text-align: center;
+}
+.heropricing .tablescalerowpricing .tablescale .col2:hover,
+.heropricing .tablescalerowpricing .tablescale .col3:hover {
+  background: #1f1c24;
+}
+.heropricing .tablescalerowpricing .tablescale .col2:hover h3,
+.heropricing .tablescalerowpricing .tablescale .col3:hover h3 {
+  color: #fff;
+}
+.heropricing .tablescalerowpricing .tablescale .col2:hover h3 i,
+.heropricing .tablescalerowpricing .tablescale .col3:hover h3 i {
+  color: #64debf;
+}
+.heropricing .tablescalerowpricing .tablescale .col2:hover .money,
+.heropricing .tablescalerowpricing .tablescale .col3:hover .money {
+  color: #64debf;
+}
+.heropricing .nam-consectetur-an {
+  max-width: 627px;
+  margin: auto;
+  margin-top: 40px;
+  color: #474747;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 26px;
+  text-align: center;
+}
+.heropricing .trialwork h1 {
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 32px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+  margin-top: 106px;
+  margin-bottom: 40px;
+}
+.heropricing .trialwork p {
+  max-width: 627px;
+  margin: auto;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-size: 18px;
+  line-height: 26px;
+  text-align: center;
+  margin-bottom: 50px;
+}
+
+.footerpricing {
+  background: #111010;
+}
+
+.footerguide {
+  background: #0f0f0f;
+}
+
+.footerguidepage {
+  background: #181818;
+}
+
+.footercon {
+  background: rgb(24, 24, 24);
+}
+
+@media screen and (min-width: 768px) {
+  .col-md-2-5 {
+    -ms-flex: 0 0 20%;
+    flex: 0 0 20%;
+    max-width: 20%;
+    position: relative;
+    width: 100%;
+    padding-right: 15px;
+    padding-left: 15px;
+  }
+}
+@media screen and (min-width: 1024px) {
+  .scale .tablescale .col1 h2,
+  .scale .tablescale .col2 h2,
+  .scale .tablescale .col3 h2 {
+    font-size: 13px;
+  }
+  .scale .tablescale .col1 h3,
+  .scale .tablescale .col2 h3,
+  .scale .tablescale .col3 h3 {
+    font-size: 13px;
+  }
+}
+@media screen and (min-width: 1024px) {
+  .scale .tablescale .col1 h3,
+  .scale .tablescale .col2 h3,
+  .scale .tablescale .col3 h3,
+  .scale .tablescale .col1 h2,
+  .scale .tablescale .col2 h2,
+  .scale .tablescale .col3 h2 {
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+}
+@media screen and (min-width: 1024px) {
+  .heropricing .pricingtable .tablecol .btn a {
+    min-width: 100%;
+  }
+  .getstartguide .bigbox p {
+    padding-right: 180px;
+  }
+  .getstartguide .miniboxguid h2 {
+    padding-top: 10px;
+    font-size: 17px;
+  }
+  .getstartguide .miniboxguid p {
+    padding-top: 20px;
+    font-size: 15px;
+  }
+  .heropricing .tablescalerowpricing .bgoftable {
+    display: none;
+  }
+  .heropricing .tablescalerowpricing .tablescale .col1 h3,
+  .heropricing .tablescalerowpricing .tablescale .col2 h3,
+  .heropricing .tablescalerowpricing .tablescale .col3 h3,
+  .scale .tablescale .col1 h3,
+  .scale .tablescale .col2 h3,
+  .scale .tablescale .col3 h3,
+  .scale .tablescale .col1 h2,
+  .scale .tablescale .col2 h2,
+  .scale .tablescale .col3 h2 {
+    padding-left: 15px;
+    padding-right: 15px;
+  }
+  .heropricing .tablescalerowpricing .tablescale .col1 h2,
+  .heropricing .tablescalerowpricing .tablescale .col2 h2,
+  .heropricing .tablescalerowpricing .tablescale .col3 h2 {
+    padding: 0;
+    margin: 0;
+    font-family: "Rubik", sans-serif;
+    color: #b7b7b7;
+    font-weight: 600;
+    line-height: 24px;
+    font-size: 15px;
+    padding-bottom: 30px;
+    padding-left: 15px;
+    padding-right: 10px;
+  }
+  .heropricing .tablescalerowpricing .tablescale .col1 h2 {
+    text-align: left;
+  }
+  .navbar-expand-lg .navbar-nav > li > a {
+    margin-left: 0;
+  }
+  .hero {
+    padding-top: 160px;
+  }
+  .hero h1 {
+    text-align: center;
+    margin: auto;
+  }
+  .hero p,
+  .hero h2 {
+    text-align: center;
+    margin-left: auto;
+    margin-right: auto;
+  }
+}
+.formobilepricingplan {
+  display: none;
+  margin-top: 50px;
+}
+.formobilepricingplan .plansforslider {
+  position: absolute;
+  right: 0px;
+  top: -45px;
+  width: 47%;
+}
+.formobilepricingplan .maxwidthplan {
+  position: relative;
+  max-width: 550px;
+  width: 100%;
+  margin: auto;
+}
+.formobilepricingplan .maxwidthplan .carousel-indicators li {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: transparent;
+  border: 2px solid #474747;
+}
+.formobilepricingplan .maxwidthplan .carousel-indicators .active {
+  background: #474747;
+  border: 2px solid #474747;
+}
+.formobilepricingplan .maxwidthplan .carousel-indicators {
+  bottom: 60px;
+}
+.formobilepricingplan .maxwidthplan .nom {
+  width: 100%;
+  text-align: center;
+  margin-top: 40px;
+  color: #474747;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 26px;
+}
+.formobilepricingplan .maxwidthplan .tablecol1 {
+  min-height: 702px;
+  padding-top: 40px;
+  padding-bottom: 25px;
+}
+.formobilepricingplan .maxwidthplan .tablecol1 h2 {
+  height: 26px;
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 21px;
+  font-weight: bold;
+  line-height: 26px;
+  text-align: center;
+  margin-bottom: 41px;
+}
+.formobilepricingplan .maxwidthplan .tablecol1 p {
+  margin: 0;
+  margin-top: 9px;
+  margin-bottom: 9px;
+  height: 39px;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-size: 16px;
+  line-height: 39px;
+}
+.formobilepricingplan .maxwidthplan .tablecol1 p i {
+  color: #474747;
+  font-size: 15px;
+  position: absolute;
+  right: 15px;
+  margin-top: 5px;
+}
+.formobilepricingplan .maxwidthplan .tablecol1 .line {
+  height: 1px;
+  width: 100%;
+  background-color: rgba(255, 255, 255, 0.07);
+}
+.formobilepricingplan .maxwidthplan .tablecol {
+  min-height: 702px;
+  border-radius: 12px;
+  background-color: #1d1d1d;
+  padding-top: 40px;
+  padding-bottom: 25px;
+}
+.formobilepricingplan .maxwidthplan .tablecol h2 {
+  height: 26px;
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 21px;
+  font-weight: bold;
+  line-height: 26px;
+  text-align: center;
+  margin-bottom: 41px;
+}
+.formobilepricingplan .maxwidthplan .tablecol p {
+  margin: 0;
+  margin-top: 9px;
+  margin-bottom: 9px;
+  height: 39px;
+  color: #b7b7b7;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 16px;
+  line-height: 39px;
+  text-align: center;
+}
+.formobilepricingplan .maxwidthplan .tablecol p i {
+  color: #474747;
+  font-size: 21px;
+  line-height: 39px;
+}
+.formobilepricingplan .maxwidthplan .tablecol .line {
+  height: 1px;
+  width: 100%;
+  background-color: rgba(255, 255, 255, 0.07);
+}
+.formobilepricingplan .maxwidthplan .tablecol .custom {
+  height: 39px;
+  color: #b7b7b7;
+  font-family: "Rubik", sans-serif;
+  font-size: 21px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+  margin-top: 37px;
+  margin-bottom: 0;
+}
+.formobilepricingplan .maxwidthplan .tablecol .price {
+  height: 39px;
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 26px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+  margin-top: 37px;
+  margin-bottom: 0;
+}
+.formobilepricingplan .maxwidthplan .tablecol .pm {
+  height: 26px;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 26px;
+  text-align: center;
+  margin: 0;
+}
+.formobilepricingplan .maxwidthplan .tablecol .free30 {
+  height: 26px;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 26px;
+  text-align: center;
+}
+.formobilepricingplan .maxwidthplan .tablecol .btn {
+  text-align: center;
+  width: 100%;
+  margin-top: 30px;
+}
+.formobilepricingplan .maxwidthplan .tablecol .btn a {
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 13px;
+  font-weight: bold;
+  letter-spacing: 1.5px;
+  line-height: 26px;
+  text-align: center;
+  background: #474747;
+  display: inline-block;
+  min-width: 171px;
+  border-radius: 5px;
+  padding: 7px 15px;
+  text-transform: uppercase;
+}
+.formobilepricingplan .maxwidthplan .oneactive {
+  background: linear-gradient(0deg, #2a1057 0%, #9c59ff 100%);
+}
+.formobilepricingplan .maxwidthplan .oneactive .btn a {
+  background-color: #9667e6;
+}
+.formobilepricingplan .maxwidthplan .oneactive .btn p {
+  color: #fff;
+}
+.formobilepricingplan .maxwidthplan .oneactive .btn p i {
+  color: #fff;
+}
+.formobilepricingplan .maxwidthplan .oneactive .btn .pm {
+  color: #9667e6;
+}
+.formobilepricingplan .maxwidthplan .oneactive .btn .free30 {
+  color: #9667e6;
+}
+.formobilepricingplan .maxwidthplan .oneactive .btn .btn a:hover {
+  opacity: 0.5;
+}
