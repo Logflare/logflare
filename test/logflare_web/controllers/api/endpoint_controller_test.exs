@@ -238,6 +238,33 @@ defmodule LogflareWeb.Api.EndpointControllerTest do
       assert %{"errors" => %{"name" => _, "query" => _}} = response
     end
 
+    test "returns 422 when the language cannot run on the backend", %{conn: conn, user: user} do
+      backend = insert(:backend, user: user, type: :clickhouse)
+
+      response =
+        conn
+        |> add_access_token(user, ~w(private))
+        |> post(~p"/api/endpoints", %{
+          name: TestUtils.random_string(),
+          language: "bq_sql",
+          query: "select 1 as a",
+          backend_id: backend.id
+        })
+        |> json_response(422)
+
+      assert %{
+               "errors" => %{
+                 "language" => ["Only ClickHouse SQL can run on a ClickHouse backend"]
+               }
+             } =
+               response
+
+      refute Enum.any?(
+               Endpoints.list_endpoints_by(user_id: user.id),
+               &(&1.backend_id == backend.id)
+             )
+    end
+
     test "attacker cannot create an endpoint with another user's backend", %{conn: conn} do
       attacker = insert(:user, endpoints_beta: true)
       victim = insert(:user)

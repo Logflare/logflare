@@ -178,6 +178,7 @@ defmodule Logflare.Endpoints.EndpointQuery do
     ])
     |> ManagedBy.cast_and_validate(attrs)
     |> infer_language_from_backend()
+    |> validate_language_runs_on_backend()
     |> revalidate_query_on_language_change()
     |> validate_query(:query)
     |> validate_sandboxable_clickhouse_query()
@@ -269,6 +270,33 @@ defmodule Logflare.Endpoints.EndpointQuery do
   def map_backend_to_language(%Backend{type: :postgres}, false), do: :pg_sql
   def map_backend_to_language(_backend, _bigquery_sql_on_postgres), do: :bq_sql
 
+  @spec validate_backend_language(:bq_sql | :ch_sql | :pg_sql | :lql, Backend.t()) ::
+          :ok | {:error, String.t()}
+  def validate_backend_language(:bq_sql, %Backend{type: :bigquery}), do: :ok
+
+  def validate_backend_language(_language, %Backend{type: :bigquery}),
+    do: {:error, "Only BigQuery SQL can run on a BigQuery backend"}
+
+  def validate_backend_language(:ch_sql, %Backend{type: :clickhouse}), do: :ok
+
+  def validate_backend_language(_language, %Backend{type: :clickhouse}),
+    do: {:error, "Only ClickHouse SQL can run on a ClickHouse backend"}
+
+  def validate_backend_language(:pg_sql, %Backend{type: :postgres}), do: :ok
+
+  def validate_backend_language(:bq_sql, %Backend{type: :postgres}) do
+    if SingleTenant.bigquery_sql_on_postgres?(), do: :ok, else: postgres_language_error()
+  end
+
+  def validate_backend_language(_language, %Backend{type: :postgres}),
+    do: postgres_language_error()
+
+  def validate_backend_language(_language, %Backend{}), do: :ok
+
+  @spec postgres_language_error() :: {:error, String.t()}
+  defp postgres_language_error,
+    do: {:error, "Only PostgreSQL SQL can run on a PostgreSQL backend"}
+
   @spec default_language() :: :bq_sql | :pg_sql
   def default_language do
     map_backend_to_language(
@@ -309,6 +337,21 @@ defmodule Logflare.Endpoints.EndpointQuery do
         |> map_backend_to_language(SingleTenant.bigquery_sql_on_postgres?())
     end
   end
+
+  @spec validate_language_runs_on_backend(Changeset.t()) :: Changeset.t()
+  defp validate_language_runs_on_backend(%Changeset{valid?: true, changes: changes} = changeset)
+       when is_map_key(changes, :language) or is_map_key(changes, :backend_id) do
+    with language when language in [:bq_sql, :ch_sql, :pg_sql] <- get_field(changeset, :language),
+         backend_id when is_integer(backend_id) <- get_field(changeset, :backend_id),
+         %Backend{} = backend <- Backends.get_backend(backend_id),
+         {:error, message} <- validate_backend_language(language, backend) do
+      add_error(changeset, :language, message)
+    else
+      _matching_or_unassigned -> changeset
+    end
+  end
+
+  defp validate_language_runs_on_backend(changeset), do: changeset
 
   @spec revalidate_query_on_language_change(Changeset.t()) :: Changeset.t()
   defp revalidate_query_on_language_change(%Changeset{changes: %{language: _}} = changeset),

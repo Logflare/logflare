@@ -31,6 +31,8 @@ OpenAPI documentation for querying Logflare Endpoints can be found [here](https:
 
 Queries will be passed to the underlying backend to perform the querying.
 
+An endpoint's query language must be one its backend can run: BigQuery SQL on BigQuery, ClickHouse SQL on ClickHouse, and PostgreSQL SQL on PostgreSQL. Self-hosted Supabase deployments that store logs in PostgreSQL also accept BigQuery SQL there. Creating or updating an endpoint with a `language` its `backend_id` cannot run returns a validation error. When `language` is omitted, it is set from the selected backend.
+
 ### SQL parsing limits
 
 SQL parsed by Logflare, including sandbox queries and internally converted ClickHouse SQL,

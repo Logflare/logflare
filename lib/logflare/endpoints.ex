@@ -1219,7 +1219,7 @@ defmodule Logflare.Endpoints do
 
   @spec check_backend_language(EndpointQuery.t(), Backend.t()) :: :ok | {:error, String.t()}
   defp check_backend_language(%EndpointQuery{id: endpoint_id, language: language}, backend) do
-    with {:error, reason} = error <- validate_backend_language(language, backend) do
+    with {:error, reason} = error <- EndpointQuery.validate_backend_language(language, backend) do
       log_language_refusal(endpoint_id, language, backend, reason)
       error
     end
@@ -1237,32 +1237,6 @@ defmodule Logflare.Endpoints do
       reason: reason
     )
   end
-
-  @spec validate_backend_language(language(), Backend.t()) :: :ok | {:error, String.t()}
-  defp validate_backend_language(:bq_sql, %Backend{type: :bigquery}), do: :ok
-
-  defp validate_backend_language(_language, %Backend{type: :bigquery}),
-    do: {:error, "Only BigQuery SQL can run on a BigQuery backend"}
-
-  defp validate_backend_language(:ch_sql, %Backend{type: :clickhouse}), do: :ok
-
-  defp validate_backend_language(_language, %Backend{type: :clickhouse}),
-    do: {:error, "Only ClickHouse SQL can run on a ClickHouse backend"}
-
-  defp validate_backend_language(:pg_sql, %Backend{type: :postgres}), do: :ok
-
-  defp validate_backend_language(:bq_sql, %Backend{type: :postgres}) do
-    if SingleTenant.bigquery_sql_on_postgres?(), do: :ok, else: postgres_language_error()
-  end
-
-  defp validate_backend_language(_language, %Backend{type: :postgres}),
-    do: postgres_language_error()
-
-  defp validate_backend_language(_language, %Backend{}), do: :ok
-
-  @spec postgres_language_error() :: {:error, String.t()}
-  defp postgres_language_error,
-    do: {:error, "Only PostgreSQL SQL can run on a PostgreSQL backend"}
 
   @doc """
   Calculates and sets the `:metrics` key with `EndpointQuery.Metrics`, which contains info and stats relating to the endpoint

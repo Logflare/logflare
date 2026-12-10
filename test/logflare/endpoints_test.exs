@@ -1084,11 +1084,11 @@ defmodule Logflare.EndpointsTest do
       assert endpoint.backend_id == backend.id
     end
 
-    test "backend does not overwrite explicit language definition" do
+    test "an explicit language the backend cannot run is refused on save" do
       user = insert(:user)
       backend = insert(:backend, user: user, type: :bigquery)
 
-      assert {:ok, endpoint} =
+      assert {:error, %Ecto.Changeset{} = changeset} =
                Endpoints.create_query(
                  user,
                  %{
@@ -1100,8 +1100,40 @@ defmodule Logflare.EndpointsTest do
                  user
                )
 
-      assert endpoint.language == :pg_sql
-      assert endpoint.backend_id == backend.id
+      assert %{language: ["Only BigQuery SQL can run on a BigQuery backend"]} =
+               errors_on(changeset)
+
+      endpoint = insert(:endpoint, user: user, language: :bq_sql, query: "select 1 as a")
+      clickhouse = insert(:backend, user: user, type: :clickhouse)
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Endpoints.update_query(
+                 user,
+                 endpoint,
+                 %{backend_id: clickhouse.id, language: "bq_sql"},
+                 user
+               )
+
+      assert %{language: ["Only ClickHouse SQL can run on a ClickHouse backend"]} =
+               errors_on(changeset)
+    end
+
+    test "an endpoint saved before the language check can still be edited" do
+      user = insert(:user)
+      backend = insert(:backend, user: user, type: :clickhouse)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :bq_sql,
+          query: "select 1 as a"
+        )
+
+      assert {:ok, updated} =
+               Endpoints.update_query(user, endpoint, %{description: "edited"}, user)
+
+      assert %{language: :bq_sql, description: "edited"} = updated
     end
 
     test "an update that leaves the backend alone keeps the stored language" do
@@ -1163,6 +1195,7 @@ defmodule Logflare.EndpointsTest do
     end
 
     test "an explicit language is kept when the backend changes" do
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> true end)
       user = insert(:user)
       endpoint = insert(:endpoint, user: user, language: :bq_sql, query: "select 1 as a")
       backend = insert(:backend, user: user, type: :postgres)
@@ -1171,11 +1204,11 @@ defmodule Logflare.EndpointsTest do
                Endpoints.update_query(
                  user,
                  endpoint,
-                 %{backend_id: backend.id, language: "bq_sql"},
+                 %{backend_id: backend.id, language: "pg_sql"},
                  user
                )
 
-      assert updated.language == :bq_sql
+      assert updated.language == :pg_sql
       assert updated.backend_id == backend.id
     end
   end
