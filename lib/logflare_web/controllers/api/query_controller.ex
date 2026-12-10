@@ -55,7 +55,7 @@ defmodule LogflareWeb.Api.QueryController do
       backend_id: [
         in: :query,
         description:
-          "Optional backend ID used to infer SQL language for parsing. If omitted, BigQuery SQL is used.",
+          "Optional backend ID used to infer SQL language for parsing. If omitted, BigQuery SQL is used, or PostgreSQL SQL on self-hosted PostgreSQL deployments without Supabase mode.",
         type: :integer,
         required: false
       ]
