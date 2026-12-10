@@ -70,6 +70,19 @@ defmodule Logflare.RuntimeConfigurationTest do
     end
   end
 
+  test "scale-to-zero idle timeout accepts positive milliseconds" do
+    assert Env.parse_scale_to_zero_idle_ms!("1") == 1
+    assert Env.parse_scale_to_zero_idle_ms!(" 600000 ") == 600_000
+  end
+
+  test "scale-to-zero idle timeout rejects zero and other invalid values" do
+    for value <- ["0", "-1", "1.5", "100ms", ""] do
+      assert_raise ArgumentError, ~r/LOGFLARE_SCALE_TO_ZERO_IDLE_MS.*positive integer/, fn ->
+        Env.parse_scale_to_zero_idle_ms!(value)
+      end
+    end
+  end
+
   defp put_env(value) do
     env = "LOGFLARE_TEST_GET_INTEGER_#{System.unique_integer([:positive])}"
     System.put_env(env, value)
