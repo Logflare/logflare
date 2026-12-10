@@ -470,6 +470,8 @@ defmodule LogflareWeb.Router do
     pipe_through([:api, :require_mgmt_api_auth])
 
     get("/account", UserController, :api_show)
+    put("/account", UserController, :api_update)
+    patch("/account", UserController, :api_update)
     get("/query", Api.QueryController, :query)
     get("/query/parse", Api.QueryController, :parse)
 

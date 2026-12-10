@@ -15,7 +15,11 @@ defmodule LogflareWeb.UserController do
   alias Logflare.TeamUsers
   alias Logflare.User
   alias Logflare.Users
+  alias LogflareWeb.OpenApi.NoContent
   alias LogflareWeb.OpenApi.One
+  alias LogflareWeb.OpenApi.Unauthorized
+  alias LogflareWeb.OpenApi.UnprocessableEntity
+  alias LogflareWeb.OpenApiSchemas.AccountParams
   alias LogflareWeb.OpenApiSchemas.User, as: UserSchema
 
   @bq_fields ~w(
@@ -29,11 +33,35 @@ defmodule LogflareWeb.UserController do
     bigquery_additional_projects
   )a
 
+  action_fallback(LogflareWeb.Api.FallbackController)
+
   tags(["management"])
 
   operation(:api_show,
     summary: "Fetch account",
     responses: %{200 => One.response(UserSchema)}
+  )
+
+  operation(:api_update,
+    summary: "Update account",
+    description: """
+    Sets the account settings, the team name (`"team": {"name": "..."}`), `managed_by` and
+    `managed_by_url`. Send only these writable fields: any other field, such as a read-only
+    field of the `GET` response, returns a 422. The writable fields of a `GET` response, sent
+    back unchanged, change nothing.
+
+    `null` for a BigQuery setting means the Logflare default. `null` for
+    `bigquery_processed_bytes_limit` resets it to the default. A boolean setting cannot be
+    `null`. A Free plan cannot change a `bigquery_*` setting. `PATCH` returns 204, `PUT` returns
+    the account.
+    """,
+    request_body: AccountParams.params(),
+    responses: %{
+      200 => One.response(UserSchema),
+      204 => NoContent.response(),
+      401 => Unauthorized.response(),
+      422 => UnprocessableEntity.response()
+    }
   )
 
   operation(:new_api_key, false)
@@ -42,9 +70,70 @@ defmodule LogflareWeb.UserController do
   operation(:change_owner, false)
   operation(:delete, false)
 
-  def api_show(%{assigns: %{user: user}} = conn, _params) do
-    conn
-    |> json(user)
+  @spec api_show(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def api_show(%{assigns: %{user: %User{id: id}}} = conn, _params) do
+    json(conn, Users.get_api_view(id))
+  end
+
+  @spec api_update(Plug.Conn.t(), map()) :: Plug.Conn.t() | {:error, Ecto.Changeset.t()}
+  def api_update(%{body_params: params} = conn, _params) do
+    case unknown_fields(params) do
+      errors when map_size(errors) == 0 ->
+        update_account_by_api(conn, params)
+
+      errors ->
+        conn
+        |> put_status(422)
+        |> json(%{errors: errors})
+    end
+  end
+
+  @spec update_account_by_api(Plug.Conn.t(), map()) ::
+          Plug.Conn.t() | {:error, Ecto.Changeset.t()}
+  defp update_account_by_api(%{assigns: %{user: user}} = conn, params) do
+    with {:ok, _updated} <- Users.update_account_by_api(user, params) do
+      Logger.info("user audit: user account updated through the API",
+        action: "user.api_update",
+        user_id: user.id,
+        user_email: user.email,
+        params: inspect(params)
+      )
+
+      case conn.method do
+        "PATCH" -> send_resp(conn, 204, "")
+        "PUT" -> json(conn, Users.get_api_view(user.id))
+      end
+    end
+  end
+
+  @spec unknown_fields(map()) :: map()
+  defp unknown_fields(params) do
+    params
+    |> Map.keys()
+    |> Kernel.--(api_fields())
+    |> Map.new(&{&1, ["is not allowed"]})
+    |> put_unknown_team_fields(params)
+  end
+
+  @spec put_unknown_team_fields(map(), map()) :: map()
+  defp put_unknown_team_fields(errors, %{"team" => team_params}) when is_map(team_params) do
+    case Map.keys(team_params) -- ["name"] do
+      [] -> errors
+      unknown -> Map.put(errors, "team", Map.new(unknown, &{&1, ["is not allowed"]}))
+    end
+  end
+
+  defp put_unknown_team_fields(errors, %{"team" => _team_params}),
+    do: Map.put(errors, "team", ["must be an object"])
+
+  defp put_unknown_team_fields(errors, _params), do: errors
+
+  @spec api_fields() :: [String.t()]
+  defp api_fields do
+    Enum.map(
+      User.account_settings_fields() ++ [:managed_by, :managed_by_url, :team],
+      &Atom.to_string/1
+    )
   end
 
   def edit(%{assigns: %{user: user}} = conn, _params) do
