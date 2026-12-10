@@ -58,6 +58,7 @@ defmodule Logflare.Sql.DialectTranslation do
   @spec convert_bq_statement(map()) :: map()
   defp convert_bq_statement(ast) do
     ast
+    |> bq_to_pg_convert_string_literals()
     |> bq_to_pg_convert_tables()
     |> bq_to_pg_convert_functions()
     |> bq_to_pg_field_references()
@@ -97,6 +98,17 @@ defmodule Logflare.Sql.DialectTranslation do
     end)
   end
 
+  @spec bq_to_pg_convert_string_literals(ast :: any()) :: any()
+  defp bq_to_pg_convert_string_literals(ast) do
+    AstUtils.transform_recursive(ast, nil, &do_bq_to_pg_convert_string_literals/2)
+  end
+
+  defp do_bq_to_pg_convert_string_literals({literal, value}, _data)
+       when literal in @bq_string_literals,
+       do: {"SingleQuotedString", value}
+
+  defp do_bq_to_pg_convert_string_literals(ast_node, _data), do: {:recurse, ast_node}
+
   @spec bq_to_pg_convert_tables(ast :: any()) :: any()
   defp bq_to_pg_convert_tables(ast) do
     AstUtils.transform_recursive(ast, nil, &do_bq_to_pg_convert_tables/2)
@@ -132,7 +144,7 @@ defmodule Logflare.Sql.DialectTranslation do
             %{"Identifier" => _arr} = identifier ->
               identifier
 
-            %{"Value" => %{"value" => %{"DoubleQuotedString" => value}}}
+            %{"Value" => %{"value" => %{"SingleQuotedString" => value}}}
             when is_non_empty_binary(value) ->
               AstUtils.build_value(%{"SingleQuotedString" => value})
 
@@ -143,10 +155,6 @@ defmodule Logflare.Sql.DialectTranslation do
         pattern =
           get_function_arg(v, 1)
           |> case do
-            %{"Value" => %{"value" => %{"DoubleQuotedString" => value}}}
-            when is_non_empty_binary(value) ->
-              AstUtils.build_value(%{"SingleQuotedString" => value})
-
             %{"Value" => %{"value" => %{"SingleQuotedString" => value}}}
             when is_non_empty_binary(value) ->
               AstUtils.build_value(%{"SingleQuotedString" => value})
@@ -483,9 +491,6 @@ defmodule Logflare.Sql.DialectTranslation do
   defp pg_traverse_final_pass({"SingleQuotedString" = k, v}) when not is_binary(v) do
     {k, ""}
   end
-
-  defp pg_traverse_final_pass({literal, v}) when literal in @bq_string_literals,
-    do: pg_traverse_final_pass({"SingleQuotedString", v})
 
   # Clean up CompoundIdentifier by filtering out null/empty values
   # This prevents Rust NIF panics while preserving semantic meaning

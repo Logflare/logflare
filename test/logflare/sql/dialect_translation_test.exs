@@ -444,6 +444,28 @@ defmodule Logflare.Sql.DialectTranslationTest do
     refute pg_query =~ ~s|"hello"|
   end
 
+  test "translates double-quoted strings in IN lists, BETWEEN bounds and join constraints" do
+    bq_query = """
+    SELECT a.x FROM t a JOIN u b ON b.z = "k"
+    WHERE a.x IN ("a", "b") AND a.y NOT IN ("c") AND a.w BETWEEN "1" AND "5"
+    """
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+    assert pg_query =~ "= 'k'"
+    assert pg_query =~ "IN ('a', 'b')"
+    assert pg_query =~ "NOT IN ('c')"
+    assert pg_query =~ "BETWEEN '1' AND '5'"
+    refute pg_query =~ ~s|"|
+  end
+
+  test "keeps regexp_contains string and raw pattern arguments" do
+    bq_query = ~S|SELECT regexp_contains('abc', r"\d+") AS a, regexp_contains("abc", 'b') AS b|
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+    assert pg_query =~ ~S|'abc' ~ '\d+' AS a|
+    assert pg_query =~ "'abc' ~ 'b' AS b"
+  end
+
   test "returns an error instead of raising when the query cannot be parsed" do
     assert {:error, "sql parser error: " <> _} =
              DialectTranslation.translate_bq_to_pg("SELEC broken")
