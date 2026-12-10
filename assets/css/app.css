@@ -25,3 +25,5 @@
 @import "./live_view.css";
 @import "./command_palette.css";
 @import "./global.css";
+@import "./tailwind.css";
+@import "../js/vendor/daterangepicker.css";
