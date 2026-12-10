@@ -279,6 +279,23 @@ defmodule Logflare.Sql.ParserTest do
     end
   end
 
+  describe "to_string/2 with sandboxed ClickHouse SQL" do
+    test "refuses an AST that prints as a different query" do
+      {:ok, ast} = Parser.parse("clickhouse", "SELECT a AS n FROM t")
+      ast = rename_identifier(ast, "n", "n FROM other --")
+
+      assert {:error, "Unsupported query syntax in sandboxed SQL"} =
+               Parser.to_string(ast, sandboxed_clickhouse_sql: true)
+    end
+
+    test "keeps an AST that prints as the same query" do
+      {:ok, ast} = Parser.parse("clickhouse", "SELECT a AS n FROM t")
+
+      assert {:ok, "SELECT a AS n FROM t"} =
+               Parser.to_string(ast, sandboxed_clickhouse_sql: true)
+    end
+  end
+
   describe "to_string/1" do
     test "Converts a parsed query AST back to a string" do
       bq_query = "SELECT * FROM `foo`.`bar`.`baz`"
