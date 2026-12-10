@@ -10,9 +10,8 @@ defmodule Logflare.Utils.Debugging do
   end
 
   def list_counts_callback(source_id) do
-    source = Sources.Cache.get_by_id(source_id)
-    queue_key = Backends.system_default_ingest_queue_key(source)
-    {Node.self(), IngestEventQueue.list_counts(queue_key)}
+    key = queue_key(source_id)
+    {Node.self(), IngestEventQueue.list_counts(key)}
   end
 
   def list_pending_counts(source_id) do
@@ -20,9 +19,16 @@ defmodule Logflare.Utils.Debugging do
   end
 
   def list_pending_counts_callback(source_id) do
-    source = Sources.Cache.get_by_id(source_id)
-    queue_key = Backends.system_default_ingest_queue_key(source)
-    {Node.self(), IngestEventQueue.list_pending_counts(queue_key)}
+    key = queue_key(source_id)
+    {Node.self(), IngestEventQueue.list_pending_counts(key)}
+  end
+
+  @spec queue_key(pos_integer()) :: Backends.ingest_queue_key()
+  defp queue_key(source_id) do
+    case Sources.Cache.get_by_id(source_id) do
+      nil -> {source_id, nil}
+      source -> Backends.system_default_ingest_queue_key(source)
+    end
   end
 
   defp all_nodes, do: [Node.self() | Node.list()]
