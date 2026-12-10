@@ -10,6 +10,40 @@ defmodule Env do
     if value, do: value |> String.downcase() |> String.to_existing_atom(), else: default
   end
 
+  @doc """
+  Returns the integer value of an env var, or `default` when it is unset or empty.
+
+  Raises `ArgumentError` naming the env var when its value is not an integer.
+  """
+  @spec get_integer(String.t(), integer() | nil) :: integer() | nil
+  def get_integer(env, default \\ nil) when is_integer(default) or is_nil(default) do
+    case System.get_env(env) do
+      value when value in [nil, ""] ->
+        default
+
+      value ->
+        case Integer.parse(value) do
+          {integer, ""} ->
+            integer
+
+          _ ->
+            raise ArgumentError, "Invalid #{env}=#{inspect(value)}. Must be an integer."
+        end
+    end
+  end
+
+  @spec parse_scale_to_zero_idle_ms!(String.t()) :: pos_integer()
+  def parse_scale_to_zero_idle_ms!(value) do
+    case value |> String.trim() |> Integer.parse() do
+      {idle_ms, ""} when idle_ms > 0 ->
+        idle_ms
+
+      _ ->
+        raise ArgumentError,
+              "Invalid LOGFLARE_SCALE_TO_ZERO_IDLE_MS=#{inspect(value)}. Must be a positive integer."
+    end
+  end
+
   @spec parse_broadway_message_sample_denominator(String.t() | nil) ::
           :default | :disabled | pos_integer()
   def parse_broadway_message_sample_denominator(nil), do: :default
@@ -107,11 +141,7 @@ db_schema = System.get_env("DB_SCHEMA")
 config :logflare,
        Logflare.PubSub,
        [
-         pool_size:
-           if(System.get_env("LOGFLARE_PUBSUB_POOL_SIZE") != nil,
-             do: String.to_integer(System.get_env("LOGFLARE_PUBSUB_POOL_SIZE")),
-             else: 56
-           )
+         pool_size: Env.get_integer("LOGFLARE_PUBSUB_POOL_SIZE", 56)
        ]
        |> filter_nil_kv_pairs.()
 
@@ -147,8 +177,8 @@ config :logflare,
          metadata: logflare_metadata,
          health: logflare_health,
          http_connection_pools: http_connection_pools,
-         bq_write_api_pool_size:
-           System.get_env("LOGFLARE_BQ_WRITE_API_POOL_SIZE", "10") |> String.to_integer()
+         bq_write_api_pool_size: Env.get_integer("LOGFLARE_BQ_WRITE_API_POOL_SIZE", 10),
+         grpc_max_body_size: Env.get_integer("LOGFLARE_GRPC_MAX_BODY_SIZE", 12_000_000)
        ]
        |> filter_nil_kv_pairs.()
 
@@ -161,8 +191,7 @@ config :logflare,
        :bigquery_backend_adaptor,
        [
          managed_service_account_pool_size:
-           System.get_env("LOGFLARE_BIGQUERY_MANAGED_SA_POOL", "0")
-           |> String.to_integer()
+           Env.get_integer("LOGFLARE_BIGQUERY_MANAGED_SA_POOL", 0)
        ]
        |> filter_nil_kv_pairs.()
 
@@ -224,11 +253,7 @@ config :logflare,
        Logflare.Repo,
        Keyword.merge(
          filter_nil_kv_pairs.(
-           pool_size:
-             if(System.get_env("DB_POOL_SIZE") != nil,
-               do: String.to_integer(System.get_env("DB_POOL_SIZE")),
-               else: nil
-             ),
+           pool_size: Env.get_integer("DB_POOL_SIZE"),
            database: System.get_env("DB_DATABASE"),
            url: System.get_env("DB_URL"),
            hostname: System.get_env("DB_HOSTNAME"),
@@ -246,19 +271,13 @@ config :logflare,
                do: {Postgrex, :query!, ["set search_path=#{db_schema}", []]},
                else: nil
              ),
-           port:
-             if(System.get_env("DB_PORT") != nil,
-               do: String.to_integer(System.get_env("DB_PORT")),
-               else: nil
-             )
+           port: Env.get_integer("DB_PORT")
          ),
          filter_nil_kv_pairs.(db_auth_options)
        )
 
-if System.get_env("LOGFLARE_MIN_CLUSTER_SIZE") do
-  config :logflare,
-         Logflare.Cluster.Utils,
-         min_cluster_size: System.get_env("LOGFLARE_MIN_CLUSTER_SIZE") |> String.to_integer()
+if min_cluster_size = Env.get_integer("LOGFLARE_MIN_CLUSTER_SIZE") do
+  config :logflare, Logflare.Cluster.Utils, min_cluster_size: min_cluster_size
 end
 
 config :logflare_logger_backend,
@@ -274,10 +293,11 @@ config :logflare,
          if(System.get_env("LOGFLARE_LOGGER_BACKEND_URL") != nil,
            do: LogflareLogger.HttpBackend,
            else: nil
-         ),
-         if(Env.get_boolean("LOGFLARE_LOGGER_JSON"), do: LoggerJSON, else: nil)
+         )
        ]
        |> Enum.filter(&(&1 != nil))
+
+config :logflare, :logger_json?, Env.get_boolean("LOGFLARE_LOGGER_JSON")
 
 log_level =
   case String.downcase(System.get_env("LOGFLARE_LOG_LEVEL") || "") do
@@ -369,7 +389,7 @@ if config_env() != :test do
 end
 
 if config_env() != :test do
-  config :grpc, port: System.get_env("LOGFLARE_GRPC_PORT", "50051") |> String.to_integer()
+  config :grpc, port: Env.get_integer("LOGFLARE_GRPC_PORT", 50_051)
 end
 
 socket_options_for_url = fn
@@ -568,7 +588,7 @@ syn_endpoints_partitions =
   for n <- 0..System.schedulers_online(), do: "endpoints_#{n}" |> String.to_atom()
 
 config :syn,
-  scopes: [:core, :ui] ++ syn_endpoints_partitions,
+  scopes: [:core, :ui, :endpoint_isolated_results] ++ syn_endpoints_partitions,
   event_handler: Logflare.SynEventHandler
 
 enable_alerting? = Env.get_boolean("LOGFLARE_ALERTS_ENABLED", true)
@@ -577,18 +597,23 @@ config :logflare, Oban,
   prefix: db_schema || "public",
   queues: [default: 10] ++ if(enable_alerting?, do: [alerts: 5], else: []),
   plugins: [
-    {Oban.Plugins.Pruner, max_age: 86_400},
+    {Oban.Pruner, max_age: 86_400},
     # crontab must be shared across all nodes, in case leader is set on a node/cluster where alerting is disabled
     # oban internal cron scheduler performs scheduling only if is leader and if crontab configuration is present
     # https://github.com/oban-bg/oban/blob/584e86a8515b7cb8d6eff2f148fb880529fc68f8/lib/oban/plugins/cron.ex#L198
-    {Oban.Plugins.Cron,
+    {Oban.Cron,
      crontab: [
        {"* * * * *", Logflare.Alerting.AlertSchedulerWorker},
-       {"*/15 * * * *", Logflare.Sources.RecentEventsTouchWorker}
+       {"*/15 * * * *", Logflare.Sources.RecentEventsTouchWorker},
+       {"*/15 * * * *", Logflare.KeyValues.UsageTouchWorker}
      ]}
   ]
 
 config :logflare, Logflare.Alerting, enabled: enable_alerting?
+
+config :logflare,
+  clickhouse_read_routing_writes_enabled:
+    Env.get_boolean("LOGFLARE_CLICKHOUSE_READ_ROUTING_WRITES_ENABLED", config_env() == :test)
 
 # LOGFLARE_CACHE_GOSSIP_ENABLED: Enable or disable cache gossip
 default_cache_gossip_enabled = if config_env() == :test, do: "true", else: "false"
@@ -610,8 +635,7 @@ cache_gossip_ratio =
   end
 
 # LOGFLARE_CACHE_GOSSIP_MAX_NODES: Maximum number of nodes to gossip cache updates to
-cache_gossip_max_nodes =
-  "LOGFLARE_CACHE_GOSSIP_MAX_NODES" |> System.get_env("3") |> String.to_integer()
+cache_gossip_max_nodes = Env.get_integer("LOGFLARE_CACHE_GOSSIP_MAX_NODES", 3)
 
 if cache_gossip_max_nodes <= 0 do
   raise ArgumentError,
@@ -638,6 +662,14 @@ read_replicas =
   |> Enum.map(&Logflare.Repo.Replicas.parse!/1)
 
 config :logflare, :read_replicas, read_replicas
+
+cache_buster_db_url_options =
+  case "LOGFLARE_CACHE_BUSTER_DB_URL" |> System.get_env("") |> String.trim() do
+    "" -> nil
+    url -> Logflare.Repo.ConnectionOptions.parse_replication_url!(url)
+  end
+
+config :logflare, Logflare.ContextCache.CacheBuster, db_url_options: cache_buster_db_url_options
 
 # LOGFLARE_PGLOGICAL_REPLICATE_DDL_COMMANDS_SETS: Comma-separated list of pglogical
 # replication set names. When set to a non-empty value, Ecto migrations are routed
@@ -734,25 +766,61 @@ spool_blocking_override =
     v -> [blocking: v == "true"]
   end
 
+# In :both mode, spools every event regardless of source.enable_spooling.
+# Off by default.
+spool_force_spooling_override =
+  case System.get_env("SPOOL_BOTH_MODE_FORCE_SPOOLING") do
+    v when v in [nil, ""] -> []
+    v -> [force_spooling: v == "true"]
+  end
+
+# Deletes each spool object from storage once its queue message is acked.
+# On by default; set to "false" to leave cleanup to the bucket lifecycle rule.
+spool_delete_on_ack_override =
+  case System.get_env("SPOOL_DELETE_ON_ACK") do
+    v when v in [nil, ""] ->
+      []
+
+    v when v in ["true", "false"] ->
+      [delete_on_ack: v == "true"]
+
+    other ->
+      raise ArgumentError, "Invalid SPOOL_DELETE_ON_ACK=#{other}. Must be true or false."
+  end
+
+# Bounds for the background spool object deleter (see
+# Logflare.Backends.Spool.ObjectDeleter): how many pending deletes are buffered
+# before new ones are dropped, how many storage requests run at once, and how
+# long each may take. Dropped deletes are left to the bucket lifecycle rule.
+spool_delete_tuning_overrides =
+  for {env, key} <- [
+        {"SPOOL_DELETE_BUFFER_MAX", :delete_buffer_max},
+        {"SPOOL_DELETE_CONCURRENCY", :delete_concurrency},
+        {"SPOOL_DELETE_TIMEOUT_MS", :delete_timeout_ms}
+      ],
+      value = Env.get_integer(env),
+      value != nil do
+    if value <= 0,
+      do: raise(ArgumentError, "Invalid #{env}=#{value}. Must be a positive integer.")
+
+    {key, value}
+  end
+
 # How much accumulates before the spool's local commit tier flushes (see
 # Logflare.Backends.Spool.DurableBuffer.Supervisor's max_batch_bytes,
 # default 64KiB) — applies in both :wal and :mem buffer mode, since it
 # governs DurableBuffer.Partition's own group-commit trigger rather than
 # anything backend-specific.
 spool_max_batch_bytes_override =
-  case System.get_env("SPOOL_MAX_BATCH_BYTES") do
-    v when v in [nil, ""] ->
+  case Env.get_integer("SPOOL_MAX_BATCH_BYTES") do
+    nil ->
       []
 
-    v ->
-      case Integer.parse(v) do
-        {bytes, ""} when bytes > 0 ->
-          [max_batch_bytes: bytes]
+    bytes when bytes > 0 ->
+      [max_batch_bytes: bytes]
 
-        _ ->
-          raise ArgumentError,
-                "Invalid SPOOL_MAX_BATCH_BYTES=#{v}. Must be a positive integer."
-      end
+    bytes ->
+      raise ArgumentError, "Invalid SPOOL_MAX_BATCH_BYTES=#{bytes}. Must be a positive integer."
   end
 
 # Local disk directory for the producer's durable WAL segments (see
@@ -760,13 +828,15 @@ spool_max_batch_bytes_override =
 # when SPOOL_BUFFER is :wal. Falls back to a tmp dir so a plain
 # `mix phx.server` still boots with spool mode on, but that fallback is
 # not durable across a real restart — set this explicitly wherever the
-# WAL is meant to survive one (see cloudbuild/gce-startup.sh's
-# prepare_wal_dir for how the dev/staging producer instances provide it).
+# WAL is meant to survive one.
 spool_overrides =
   spool_mode_override ++
     spool_provider_override ++
     spool_buffer_override ++
     spool_blocking_override ++
+    spool_force_spooling_override ++
+    spool_delete_on_ack_override ++
+    spool_delete_tuning_overrides ++
     spool_max_batch_bytes_override ++
     if((q = System.get_env("SPOOL_QUEUE_NAME")) && q != "", do: [queue_name: q], else: []) ++
     if((t = System.get_env("SPOOL_PUBSUB_TOPIC")) && t != "", do: [pubsub_topic: t], else: []) ++
@@ -777,6 +847,36 @@ if spool_overrides != [] do
   config :logflare,
          :spool,
          Keyword.merge(Application.get_env(:logflare, :spool, []), spool_overrides)
+end
+
+for {env, key} <- [
+      {"LOGFLARE_SHUTDOWN_DRAIN_TIMEOUT_MS", :shutdown_drain_timeout_ms},
+      {"LOGFLARE_SHUTDOWN_WITHDRAWAL_TIMEOUT_MS", :sigterm_shutdown_grace_period_ms},
+      {"LOGFLARE_SHUTDOWN_REQUEST_TIMEOUT_MS", :shutdown_request_timeout_ms},
+      {"LOGFLARE_SHUTDOWN_TIMEOUT_MS", :shutdown_timeout_ms}
+    ],
+    value = System.get_env(env),
+    value not in [nil, ""] do
+  config :logflare, [{key, Utils.parse_non_neg_integer!(value)}]
+end
+
+if groups = System.get_env("LOGFLARE_SCALE_TO_ZERO_ADAPTORS") do
+  allowed = %{"webhook" => :webhook, "http_based" => :http_based}
+
+  adaptors =
+    groups
+    |> String.split(",")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.map(fn group ->
+      Map.get(allowed, group) || raise "unknown LOGFLARE_SCALE_TO_ZERO_ADAPTORS value: #{group}"
+    end)
+
+  config :logflare, :scale_to_zero_adaptors, adaptors
+end
+
+if idle_ms = System.get_env("LOGFLARE_SCALE_TO_ZERO_IDLE_MS") do
+  config :logflare, :scale_to_zero_idle_ms, Env.parse_scale_to_zero_idle_ms!(idle_ms)
 end
 
 spool_ack_stale? =

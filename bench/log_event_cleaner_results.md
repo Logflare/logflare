@@ -1,8 +1,34 @@
-# Payload cleaner change-tracking benchmark follow-up
+# Payload cleaner benchmark results
 
-## Revisions and methodology
+## Refresh against main with ingestion byte accounting
 
-- Current-main baseline: `001d1ef2289e`.
+Baseline: `9e851fe25432`. The refreshed cleaner returns the same `{body, bytes}` as main on all inputs below. It adds byte totals while traversing and retains unchanged maps. Renames insert before deleting on maps above 32 entries, and delete first on smaller maps, to avoid temporarily crossing the BEAM's flat-map/HAMT boundary.
+
+Same-VM comparison of `transform_with_byte_size/1` with Benchee, using the versioned synthetic inputs. macOS arm64, Elixir 1.19.5, OTP 27, six schedulers; one paired sample per input (1s throughput, 0.5s allocation, 0.3s warmup). Positive throughput is better; negative allocation is better. Short timings are directional, especially for small differences. This is not an end-to-end ingestion benchmark.
+
+| Input | Throughput vs main | Allocation vs main |
+|---|---:|---:|
+| Clean map, 4 keys | +56% | -26% |
+| Clean map, 33 keys | +560% | -68% |
+| Sparse dirty map, 66 keys | +296% | -57% |
+| Clean list of 64 maps | +25% | -19% |
+| All-unsafe map, 32 keys | -29% | +122% |
+| All-unsafe map, 33 keys | +43% | -1% |
+| All-unsafe map, 64 keys | +14% | +17% |
+| All-empty map, 33 keys | +9% | +2% |
+| Tiny mixed dirty map, 4 keys | -14% | +46% |
+| Collision, 66 keys | +14% | -6% |
+| Dirty map chain, depth 512 | -15% | +12% |
+
+On the same baseline, the pre-adjustment 33-key rename path measured -91% throughput and +168% allocation. The rename order removes that cliff, but densely changed small maps still carry costs; this is not a universal speedup.
+
+## Historical change-tracking comparison
+
+The measurements below predate the merge with the fused byte-accounting baseline and the rename-order adjustment. They describe only the revisions listed here.
+
+### Revisions and methodology
+
+- Main baseline at measurement time: `001d1ef2289e`.
 - Pre-fix PR: `1493849f2afa` (same cleaner as `b116704d62d6`).
 - Explicit change-tracking fix: `f92a6421`; benchmark/report-only follow-up does not change runtime code.
 - Linux, Elixir 1.19.5, OTP 27, 6 online schedulers; Benchee parallelism 1.

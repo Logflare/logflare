@@ -444,7 +444,7 @@ defmodule Logflare.Logs.IngestTransformerTest do
 
     test "removes large maps containing only empty values" do
       input = Map.new(1..16, &{"empty_#{&1}", nil})
-      assert transform(input, :clean_to_bigquery_column_spec) == %{}
+      assert {%{}, 0} = transform_with_byte_size(input)
     end
 
     test "normalizes every key in large unsafe-key maps" do
@@ -478,7 +478,7 @@ defmodule Logflare.Logs.IngestTransformerTest do
 
         expected = Enum.reduce(1..depth, %{"keep" => false}, fn _, acc -> wrap.(acc) end)
 
-        assert transform(input, :clean_to_bigquery_column_spec) === expected
+        assert {^expected, 1} = transform_with_byte_size(input)
       end
     end
 
@@ -486,11 +486,13 @@ defmodule Logflare.Logs.IngestTransformerTest do
       shared = Map.new(1..64, &{"field_#{&1}", &1})
       input = %{"shared" => shared, "items" => [%{"id" => 1}, false]}
 
-      assert :erts_debug.same(input, transform(input, :clean_to_bigquery_column_spec))
+      expected_bytes = Logflare.LogEvent.body_byte_size(input)
+      assert {result, ^expected_bytes} = transform_with_byte_size(input)
+      assert :erts_debug.same(input, result)
 
-      result = transform(Map.put(input, "drop", nil), :clean_to_bigquery_column_spec)
-      assert result === input
-      assert :erts_debug.same(shared, result["shared"])
+      assert {cleaned, ^expected_bytes} = transform_with_byte_size(Map.put(input, "drop", nil))
+      assert cleaned === input
+      assert :erts_debug.same(shared, cleaned["shared"])
     end
 
     test "propagates list removals, key renames and struct rebuilds" do
@@ -532,18 +534,44 @@ defmodule Logflare.Logs.IngestTransformerTest do
             |> MetadataCleaner.deep_reject_nil_and_empty()
             |> transform(:to_bigquery_column_spec)
 
-          assert transform(input, :clean_to_bigquery_column_spec) === expected
+          expected_bytes = Logflare.LogEvent.body_byte_size(expected)
+          assert {^expected, ^expected_bytes} = transform_with_byte_size(input)
         end
       end
     end
 
     property "matches sequential cleaning and key normalization" do
-      check all input <- log_params_generator() do
+      check all(input <- log_params_generator()) do
         assert transform(input, :clean_to_bigquery_column_spec) ==
                  input
                  |> MetadataCleaner.deep_reject_nil_and_empty()
                  |> transform(:to_bigquery_column_spec)
       end
+    end
+
+    property "counts exactly the retained values during transformation" do
+      check all(input <- log_params_generator()) do
+        {body, bytes} = transform_with_byte_size(input)
+        assert body == transform(input, :clean_to_bigquery_column_spec)
+        assert bytes == Logflare.LogEvent.body_byte_size(body)
+      end
+    end
+
+    test "counts nested arrays and removes empty values without counting keys" do
+      input = %{
+        "ignored-long-key" => nil,
+        "nested" => [%{"bad-key" => "hé", "empty" => []}, [1, -12, true, false, nil]]
+      }
+
+      assert {%{"nested" => [%{"_bad_key" => "hé"}, [1, -12, true, false]]}, 9} =
+               transform_with_byte_size(input)
+    end
+
+    test "counts the surviving values after normalized keys collide" do
+      input = %{"a!b" => "short", "a?b" => "a much longer value"}
+      expected = transform(input, :to_bigquery_column_spec)
+      assert {^expected, bytes} = transform_with_byte_size(input)
+      assert bytes == Logflare.LogEvent.body_byte_size(expected)
     end
 
     test "preserves sequential behavior when cleaned keys collide" do
@@ -595,3 +623,4 @@ defmodule Logflare.Logs.IngestTransformerTest do
     StreamData.map_of(key, value, max_length: 12)
   end
 end
+

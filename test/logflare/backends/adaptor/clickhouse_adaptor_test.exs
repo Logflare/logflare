@@ -701,6 +701,117 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       assert Keyword.has_key?(changeset.errors, :async_insert_max_rows)
     end
 
+    test "async flush metadata defines the supported defaults and bounds" do
+      assert ClickHouseAdaptor.default_async_insert_busy_timeout_max_ms() == 3_000
+
+      assert ClickHouseAdaptor.async_insert_flush_bounds() == %{
+               async_insert_busy_timeout_max_ms: %{min: 200, max: 4_000},
+               async_insert_max_data_size: %{min: 52_428_800, max: 268_435_456}
+             }
+    end
+
+    test "async_insert_busy_timeout_max_ms stays unset when not provided" do
+      changeset = cast_and_validate_config()
+
+      assert changeset.valid?
+      assert Ecto.Changeset.get_field(changeset, :async_insert_busy_timeout_max_ms) == nil
+    end
+
+    test "partial updates preserve explicit async flush overrides, including the default" do
+      for timeout_ms <- [3_000, 4_000] do
+        existing_config = %{
+          url: "http://localhost",
+          database: "logflare_test",
+          port: 8123,
+          async_insert_busy_timeout_max_ms: timeout_ms,
+          async_insert_max_data_size: 209_715_200
+        }
+
+        changeset =
+          Adaptor.cast_and_validate_config(
+            ClickHouseAdaptor,
+            %{use_async_inserts_only: true},
+            existing_config
+          )
+
+        assert changeset.valid?
+
+        assert Ecto.Changeset.get_field(changeset, :async_insert_busy_timeout_max_ms) ==
+                 timeout_ms
+
+        assert Ecto.Changeset.get_field(changeset, :async_insert_max_data_size) == 209_715_200
+      end
+    end
+
+    test "casts both inclusive async_insert_busy_timeout_max_ms boundaries" do
+      for timeout_ms <- [200, 4_000] do
+        changeset =
+          cast_and_validate_config(async_insert_busy_timeout_max_ms: to_string(timeout_ms))
+
+        assert changeset.valid?
+
+        assert Ecto.Changeset.get_field(changeset, :async_insert_busy_timeout_max_ms) ==
+                 timeout_ms
+      end
+    end
+
+    test "rejects an async_insert_busy_timeout_max_ms outside 200–4,000 ms" do
+      for timeout_ms <- [-1, 0, 1, 199, 4_001, 5_000, 9_999, 10_000, "invalid", "200.5"] do
+        changeset = cast_and_validate_config(async_insert_busy_timeout_max_ms: timeout_ms)
+
+        refute changeset.valid?
+        assert Keyword.has_key?(changeset.errors, :async_insert_busy_timeout_max_ms)
+      end
+    end
+
+    test "async_insert_max_data_size is unset when not provided" do
+      changeset = cast_and_validate_config()
+
+      assert changeset.valid?
+      assert Ecto.Changeset.get_field(changeset, :async_insert_max_data_size) == nil
+    end
+
+    test "casts both inclusive async_insert_max_data_size boundaries" do
+      for max_bytes <- [52_428_800, 268_435_456] do
+        changeset = cast_and_validate_config(async_insert_max_data_size: to_string(max_bytes))
+
+        assert changeset.valid?
+        assert Ecto.Changeset.get_field(changeset, :async_insert_max_data_size) == max_bytes
+      end
+    end
+
+    test "rejects an async_insert_max_data_size outside 50–256 MiB" do
+      for max_bytes <- [-1, 0, 1, 52_428_799, 268_435_457, 1_073_741_824, "invalid", "52428800.5"] do
+        changeset = cast_and_validate_config(async_insert_max_data_size: max_bytes)
+
+        refute changeset.valid?
+        assert Keyword.has_key?(changeset.errors, :async_insert_max_data_size)
+      end
+    end
+
+    test "clearing async flush settings removes stored overrides" do
+      existing_config = %{
+        url: "http://localhost",
+        database: "logflare_test",
+        port: 8123,
+        async_insert_busy_timeout_max_ms: 4_000,
+        async_insert_max_data_size: 209_715_200
+      }
+
+      for blank <- [nil, ""] do
+        changeset =
+          Adaptor.cast_and_validate_config(
+            ClickHouseAdaptor,
+            %{async_insert_busy_timeout_max_ms: blank, async_insert_max_data_size: blank},
+            existing_config
+          )
+
+        assert changeset.valid?
+        assert Ecto.Changeset.get_field(changeset, :async_insert_busy_timeout_max_ms) == nil
+        assert Ecto.Changeset.get_field(changeset, :async_insert_max_data_size) == nil
+      end
+    end
+
     test "use_async_inserts_only defaults to false" do
       changeset = cast_and_validate_config()
 
@@ -1787,35 +1898,48 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       assert log =~ "ch_reader: Authentication failed"
     end
 
-    test "fails when the ingest grant check fails" do
-      {_source, backend} = setup_clickhouse_test(cleanup?: false)
-
+    test "a failing ingest grant check query" do
       grant_check_statement = QueryTemplates.grant_check_statement()
 
-      stub(Ch, :query, fn
-        _pool, ^grant_check_statement, _params, _opts ->
-          {:error, %DBConnection.ConnectionError{message: "unreachable"}}
+      for grant_check <- [
+            fn _pool, _statement, _params, _opts ->
+              {:error, %DBConnection.ConnectionError{message: "unreachable"}}
+            end,
+            fn pool, statement, params, opts ->
+              Process.unlink(pool)
+              ref = Process.monitor(pool)
+              Process.exit(pool, :kill)
+              assert_receive {:DOWN, ^ref, :process, ^pool, :killed}
+              Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+            end
+          ] do
+        {_source, backend} = setup_clickhouse_test(cleanup?: false)
 
-        pool, statement, params, opts ->
-          Mimic.call_original(Ch, :query, [pool, statement, params, opts])
-      end)
+        stub(Ch, :query, fn
+          pool, ^grant_check_statement, params, opts ->
+            grant_check.(pool, grant_check_statement, params, opts)
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          assert {:error, :grant_check_unknown_failure} =
-                   ClickHouseAdaptor.test_ingest_connection(backend)
+          pool, statement, params, opts ->
+            Mimic.call_original(Ch, :query, [pool, statement, params, opts])
         end)
 
-      assert log =~ "ingest cluster"
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert {:error, :grant_check_unknown_failure} =
+                     ClickHouseAdaptor.test_ingest_connection(backend)
+          end)
+
+        assert log =~ "ingest cluster"
+      end
     end
   end
 
   describe "insert settings" do
     setup do
       insert(:plan, name: "Free")
-      {_source, backend} = setup_clickhouse_test()
+      {source, backend} = setup_clickhouse_test()
 
-      [backend: backend]
+      [source: source, backend: backend]
     end
 
     test "sync inserts set max_execution_time and no async settings", %{backend: backend} do
@@ -1850,6 +1974,127 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
                  :zlib.gzip(""),
                  async: true
                )
+    end
+
+    for mode <- [:compressed, :uncompressed], config_state <- [:missing, :cleared, :invalid] do
+      test "#{mode} async inserts use default flush settings when #{config_state}",
+           %{backend: backend, source: source} do
+        config =
+          case unquote(config_state) do
+            :missing ->
+              Map.drop(backend.config, [
+                :async_insert_busy_timeout_max_ms,
+                :async_insert_max_data_size
+              ])
+
+            :cleared ->
+              backend.config
+              |> Map.merge(%{
+                async_insert_busy_timeout_max_ms: 4_000,
+                async_insert_max_data_size: 209_715_200
+              })
+              |> then(fn existing_config ->
+                ClickHouseAdaptor
+                |> Adaptor.cast_and_validate_config(
+                  %{async_insert_busy_timeout_max_ms: nil, async_insert_max_data_size: nil},
+                  existing_config
+                )
+                |> Ecto.Changeset.apply_changes()
+              end)
+
+            :invalid ->
+              Map.merge(backend.config, %{
+                async_insert_busy_timeout_max_ms: "invalid",
+                async_insert_max_data_size: "invalid"
+              })
+          end
+
+        backend = %{backend | config: config}
+
+        Mimic.expect(Finch, :request, fn request, _pool, _opts ->
+          params = URI.decode_query(request.query)
+
+          assert params["async_insert_busy_timeout_max_ms"] == "3000"
+          refute Map.has_key?(params, "async_insert_max_data_size")
+
+          {:ok, %Finch.Response{status: 200, body: ""}}
+        end)
+
+        result =
+          case unquote(mode) do
+            :compressed ->
+              ClickHouseAdaptor.insert_log_events_compressed(
+                backend,
+                :log,
+                :zlib.gzip(""),
+                async: true
+              )
+
+            :uncompressed ->
+              event = build_mapped_log_event(source: source, message: "default flush settings")
+              ClickHouseAdaptor.insert_log_events(backend, [event], :log, async: true)
+          end
+
+        assert :ok = result
+      end
+    end
+
+    for mode <- [:compressed, :uncompressed],
+        async? <- [true, false],
+        {timeout_ms, max_bytes, expected_timeout_ms, expected_max_bytes} <- [
+          {200, 52_428_800, 200, 52_428_800},
+          {3_500, 209_715_200, 3_500, 209_715_200},
+          {4_000, 268_435_456, 4_000, 268_435_456},
+          {199, 52_428_799, 200, 52_428_800},
+          {4_001, 268_435_457, 4_000, 268_435_456},
+          {5_000, 1_073_741_824, 4_000, 268_435_456},
+          {0, 0, 200, 52_428_800},
+          {-1, -1, 200, 52_428_800}
+        ] do
+      test "#{mode} inserts clamp stored flush settings #{timeout_ms}/#{max_bytes} only when async=#{async?}",
+           %{backend: backend, source: source} do
+        backend = %{
+          backend
+          | config:
+              Map.merge(backend.config, %{
+                async_insert_busy_timeout_max_ms: unquote(timeout_ms),
+                async_insert_max_data_size: unquote(max_bytes)
+              })
+        }
+
+        Mimic.expect(Finch, :request, fn request, _pool, _opts ->
+          params = URI.decode_query(request.query)
+
+          assert params["max_execution_time"] == "10"
+
+          if unquote(async?) do
+            assert params["async_insert_busy_timeout_max_ms"] ==
+                     to_string(unquote(expected_timeout_ms))
+
+            assert params["async_insert_max_data_size"] == to_string(unquote(expected_max_bytes))
+            assert params["wait_for_async_insert_timeout"] == "10"
+          else
+            refute Map.has_key?(params, "async_insert_busy_timeout_max_ms")
+            refute Map.has_key?(params, "async_insert_max_data_size")
+          end
+
+          {:ok, %Finch.Response{status: 200, body: ""}}
+        end)
+
+        result =
+          case unquote(mode) do
+            :compressed ->
+              ClickHouseAdaptor.insert_log_events_compressed(backend, :log, :zlib.gzip(""),
+                async: unquote(async?)
+              )
+
+            :uncompressed ->
+              event = build_mapped_log_event(source: source, message: "configured flush settings")
+              ClickHouseAdaptor.insert_log_events(backend, [event], :log, async: unquote(async?))
+          end
+
+        assert :ok = result
+      end
     end
   end
 
@@ -2362,6 +2607,117 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       assert {:ok, %QueryResult{rows: [%{"param_result" => "hello"}]}} = result
     end
 
+    test "binds `@param` outside quotes and leaves quoted text containing it unchanged", %{
+      backend: backend
+    } do
+      query = """
+      SELECT @email AS bound, 'team@email.org' AS plain, 'it''s @email' AS doubled,
+        'a\\'@email' AS escaped, 1 AS "col@email", 2 AS `tick@email` -- @email
+      """
+
+      assert {:ok, %QueryResult{rows: [row]}} =
+               ClickHouseAdaptor.execute_query(
+                 backend,
+                 {query, ["email"], %{"email" => "ops@example.org"}},
+                 []
+               )
+
+      assert row == %{
+               "bound" => "ops@example.org",
+               "plain" => "team@email.org",
+               "doubled" => "it's @email",
+               "escaped" => "a'@email",
+               "col@email" => 1,
+               "tick@email" => 2
+             }
+    end
+
+    test "binds `@param` after a heredoc and leaves heredoc text containing it unchanged", %{
+      backend: backend
+    } do
+      query = "SELECT $$it's$$ AS quoted, @email AS bound, $t$team@email$t$ AS heredoc"
+
+      assert {:ok, %QueryResult{rows: [row]}} =
+               ClickHouseAdaptor.execute_query(
+                 backend,
+                 {query, ["email"], %{"email" => "ops@example.org"}},
+                 []
+               )
+
+      assert row == %{
+               "quoted" => "it's",
+               "bound" => "ops@example.org",
+               "heredoc" => "team@email"
+             }
+    end
+
+    test "binds `@param` after each ClickHouse line comment form containing an apostrophe", %{
+      backend: backend
+    } do
+      for comment <- ["-- it's @email", "# it's @email", "// it's @email"] do
+        query = "SELECT 1 AS one #{comment}\n, @email AS bound, 'x' AS literal"
+
+        assert {:ok, %QueryResult{rows: [row]}} =
+                 ClickHouseAdaptor.execute_query(
+                   backend,
+                   {query, ["email"], %{"email" => "ops@example.org"}},
+                   []
+                 )
+
+        assert row == %{"one" => 1, "bound" => "ops@example.org", "literal" => "x"}
+      end
+    end
+
+    test "binds `@param` after nested and adjacent block comments containing an apostrophe", %{
+      backend: backend
+    } do
+      for comments <- [
+            "/* outer /* inner */ it's @email */",
+            "/* it's @email */",
+            "/* it's */ /* @email */"
+          ] do
+        query = "SELECT 1 AS one #{comments}\n, @email AS bound, 'x' AS literal"
+
+        assert {:ok, %QueryResult{rows: [row]}} =
+                 ClickHouseAdaptor.execute_query(
+                   backend,
+                   {query, ["email"], %{"email" => "ops@example.org"}},
+                   []
+                 )
+
+        assert row == %{"one" => 1, "bound" => "ops@example.org", "literal" => "x"}
+      end
+
+      assert {:ok, %QueryResult{rows: [%{"a" => "ops@example.org", "b" => "ops@example.org"}]}} =
+               ClickHouseAdaptor.execute_query(
+                 backend,
+                 {"SELECT /* x */ @email AS a, /* y */ @email AS b", ["email"],
+                  %{"email" => "ops@example.org"}},
+                 []
+               )
+    end
+
+    test "binds every occurrence of a declared `@param`", %{
+      backend: backend
+    } do
+      parent = self()
+
+      expect(Ch, :query, fn pool, statement, params, opts ->
+        send(parent, {:ch_statement, statement})
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      end)
+
+      assert {:ok, %QueryResult{rows: [%{"a" => "x", "b" => "x"}]}} =
+               ClickHouseAdaptor.execute_query(
+                 backend,
+                 {"SELECT @v AS a, @v AS b", ["v"], %{"v" => "x"}},
+                 []
+               )
+
+      assert_received {:ch_statement, statement}
+      assert statement =~ "{v:String} AS a, {v:String} AS b"
+    end
+
     test "sends the configured routing param as the replica tag header" do
       backend = start_replica_routing_backend("project")
       parent = self()
@@ -2567,7 +2923,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       backend_id = backend.id
 
       stub(Ch, :query, fn pool, statement, params, opts ->
-        {:via, Registry, {_registry, {_mod, ^backend_id, label}}} = pool
+        {:ok, label} = read_pool_label(backend_id, pool)
         send(parent, {:ch_query, label, Keyword.get(opts, :headers, [])})
 
         case label do
@@ -3244,9 +3600,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       Process.exit(original_pid, :kill)
 
       TestUtils.retry_assert(fn ->
-        assert {:ok, {[%{"result" => 2}], _bytes}} =
-                 ClickHouseAdaptor.execute_ch_query(backend, "SELECT 2 as result")
+        result =
+          try do
+            ClickHouseAdaptor.execute_ch_query(backend, "SELECT 2 as result")
+          catch
+            :exit, reason -> flunk("pool still restarting: #{inspect(reason)}")
+          end
 
+        assert {:ok, {[%{"result" => 2}], _bytes}} = result
         assert new_pid = GenServer.whereis(via)
         assert new_pid != original_pid
         assert ConnectionManager.pool_active?(backend)
@@ -3271,6 +3632,69 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
     end
   end
 
+  describe "read pool refresh during a query" do
+    setup do
+      config = Application.get_env(:logflare, ConnectionManager)
+      Application.put_env(:logflare, ConnectionManager, drain_check_interval: 10)
+      on_exit(fn -> Application.put_env(:logflare, ConnectionManager, config) end)
+
+      insert(:plan, name: "Free")
+      {_source, backend} = setup_clickhouse_test(config: %{read_pool_size: 1})
+
+      start_supervised!({ClickHouseAdaptor, backend})
+      [backend: backend]
+    end
+
+    test "query running on the pool when its options change", %{backend: backend} do
+      {:ok, _} = ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1")
+      pool = ConnectionManager.get_pool_pid(backend)
+
+      query =
+        Task.async(fn ->
+          ClickHouseAdaptor.execute_ch_query(backend, "SELECT sleep(0.5), 3 AS result")
+        end)
+
+      await_pool_queue(backend, 0, 0)
+
+      backend = save_backend_config!(backend, %{read_pool_size: 2})
+      assert :ok == ConnectionManager.refresh_pool(backend)
+      assert {:ok, {[%{"result" => 3}], _bytes}} = Task.await(query)
+      TestUtils.retry_assert(fn -> refute Process.alive?(pool) end)
+    end
+
+    test "query waiting for a connection when the pool is refreshed", %{backend: backend} do
+      task_sup = start_supervised!(Task.Supervisor)
+      {:ok, _} = ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1")
+
+      {:ok, _blocker} =
+        Task.Supervisor.start_child(task_sup, fn ->
+          ClickHouseAdaptor.execute_ch_query(backend, "SELECT sleep(0.5)")
+        end)
+
+      await_pool_queue(backend, 0, 0)
+
+      waiter =
+        Task.Supervisor.async(task_sup, fn ->
+          ClickHouseAdaptor.execute_ch_query(backend, "SELECT 2 AS result")
+        end)
+
+      await_pool_queue(backend, 0, 1)
+
+      backend = save_backend_config!(backend, %{read_pool_size: 2})
+      assert :ok == ConnectionManager.refresh_pool(backend)
+      assert {:ok, {[%{"result" => 2}], _bytes}} = Task.await(waiter)
+    end
+
+    test "pool that stops on every checkout", %{backend: backend} do
+      stub(Ch, :query, fn pool, _statement, _params, opts ->
+        exit({:normal, {DBConnection.Holder, :checkout, [pool, opts]}})
+      end)
+
+      assert {:error, %QueryError{kind: :connection_error}} =
+               ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1")
+    end
+  end
+
   describe "ConnectionManager process reuse" do
     setup do
       insert(:plan, name: "Free")
@@ -3289,8 +3713,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       {:ok, _} = ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 as result")
 
       manager_pid = GenServer.whereis(via)
-      pool_via = ConnectionManager.connection_pool_via(backend)
-      pool_pid = GenServer.whereis(pool_via)
+      pool_pid = ConnectionManager.get_pool_pid(backend)
 
       assert is_pid(manager_pid)
       assert is_pid(pool_pid)
@@ -3304,7 +3727,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
         assert GenServer.whereis(via) == manager_pid,
                "ConnectionManager PID should be reused across queries"
 
-        assert GenServer.whereis(pool_via) == pool_pid,
+        assert ConnectionManager.get_pool_pid(backend) == pool_pid,
                "Connection pool PID should be reused across queries"
       end
 
@@ -3316,8 +3739,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
 
       {:ok, _} = ClickHouseAdaptor.execute_ch_query(backend, "SELECT 0 as result")
       manager_pid = GenServer.whereis(via)
-      pool_via = ConnectionManager.connection_pool_via(backend)
-      pool_pid = GenServer.whereis(pool_via)
+      pool_pid = ConnectionManager.get_pool_pid(backend)
 
       assert is_pid(manager_pid)
       assert is_pid(pool_pid)
@@ -3336,7 +3758,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       assert GenServer.whereis(via) == manager_pid,
              "ConnectionManager PID should be reused across concurrent queries"
 
-      assert GenServer.whereis(pool_via) == pool_pid,
+      assert ConnectionManager.get_pool_pid(backend) == pool_pid,
              "Connection pool PID should be reused across concurrent queries"
 
       assert ConnectionManager.pool_active?(backend)
@@ -3500,11 +3922,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
         send(notify, {:ch_query, pool, IO.iodata_to_binary(statement)})
       end
 
-      case pool do
-        {:via, Registry, {_registry, {_mod, ^backend_id, label}}} ->
+      case read_pool_label(backend_id, pool) do
+        {:ok, label} ->
           stubbed_read_cluster_response(label in labels, pool, statement, params, opts)
 
-        _ ->
+        :error ->
           Mimic.call_original(Ch, :query, [pool, statement, params, opts])
       end
     end)
@@ -3523,19 +3945,19 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
   end
 
   defp stub_read_cluster_pool_start_error(%Backend{id: backend_id}, label) do
-    stub(ConnectionManager, :ensure_pool_started, fn
+    stub(ConnectionManager, :fetch_pool, fn
       %Backend{id: ^backend_id}, ^label ->
         {:error, :pool_start_failed}
 
       backend, other_label ->
-        Mimic.call_original(ConnectionManager, :ensure_pool_started, [backend, other_label])
+        Mimic.call_original(ConnectionManager, :fetch_pool, [backend, other_label])
     end)
   end
 
   defp stub_read_cluster_queue_timeout(%Backend{id: backend_id}, label) do
     stub(Ch, :query, fn pool, statement, params, opts ->
-      case pool do
-        {:via, Registry, {_registry, {_mod, ^backend_id, ^label}}} ->
+      case read_pool_label(backend_id, pool) do
+        {:ok, ^label} ->
           {:error,
            %DBConnection.ConnectionError{
              message: "connection not available and request was dropped from queue",
@@ -3545,6 +3967,13 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
         _ ->
           Mimic.call_original(Ch, :query, [pool, statement, params, opts])
       end
+    end)
+  end
+
+  defp read_pool_label(backend_id, pool) do
+    Enum.find_value(QueryConnectionSup.list_read_pools(), :error, fn
+      {^backend_id, label, ^pool, _pool_size} -> {:ok, label}
+      _read_pool -> nil
     end)
   end
 
@@ -3590,6 +4019,15 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
         0 -> {:ok, false}
       end
     end
+  end
+
+  defp await_pool_queue(backend, ready, queued) do
+    TestUtils.retry_assert(fn ->
+      assert [%{ready_conn_count: ^ready, checkout_queue_length: ^queued}] =
+               backend
+               |> ConnectionManager.get_pool_pid()
+               |> DBConnection.get_connection_metrics()
+    end)
   end
 
   defp random_string(length) do

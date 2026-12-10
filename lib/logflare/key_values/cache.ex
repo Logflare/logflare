@@ -1,46 +1,26 @@
 defmodule Logflare.KeyValues.Cache do
   @moduledoc false
 
+  use Logflare.ContextCache
+
+  alias Logflare.Cache.CachexOps
   alias Logflare.ContextCache
   alias Logflare.KeyValues
+  alias Logflare.KeyValues.CacheWarmer
+  alias Logflare.KeyValues.KeyFilter
   alias Logflare.Repo
-  alias Logflare.Utils
 
-  import Cachex.Spec
-
-  @behaviour ContextCache
+  @usage_touch_window :timer.minutes(20)
+  @usage_touch_chunk 1_000
 
   def child_spec(_) do
-    stats = Application.get_env(:logflare, :cache_stats, false)
-
-    %{
-      id: __MODULE__,
-      start: {
-        Cachex,
-        :start_link,
-        [
-          __MODULE__,
-          [
-            compressed: true,
-            warmers: [
-              warmer(
-                required: false,
-                module: KeyValues.CacheWarmer,
-                name: KeyValues.CacheWarmer,
-                interval: :timer.hours(1)
-              )
-            ],
-            hooks:
-              [
-                if(stats, do: Utils.cache_stats()),
-                Utils.cache_limit(10_000_000)
-              ]
-              |> Enum.filter(& &1),
-            expiration: Utils.cache_expiration_min(1440, 60)
-          ]
-        ]
-      }
-    }
+    CachexOps.child_spec(__MODULE__,
+      limit: 10_000_000,
+      ttl: to_timeout(day: 1),
+      purge_interval: to_timeout(hour: 1),
+      compressed: true,
+      warmer: {KeyValues.CacheWarmer, interval: :timer.hours(1)}
+    )
   end
 
   @spec count(integer()) :: non_neg_integer()
@@ -56,6 +36,12 @@ defmodule Logflare.KeyValues.Cache do
     end
   end
 
+  @doc """
+  Returns the value for a key, or `nil` when it has none.
+
+  Only keys the `KeyFilter` reports may exist reach the database on a miss; other misses return
+  `nil` without a query or a cache entry.
+  """
   @spec lookup(integer(), String.t()) :: map() | nil
   def lookup(user_id, key) do
     lookup(user_id, key, nil)
@@ -66,12 +52,18 @@ defmodule Logflare.KeyValues.Cache do
     key_args = [user_id, key, accessor_path]
     cache_key = {:lookup, key_args}
 
-    Cachex.execute!(__MODULE__, fn worker ->
-      Cachex.fetch(worker, cache_key, fn _key -> lookup_fallback(worker, key_args) end)
-    end)
+    Cachex.execute!(__MODULE__, &get_or_fetch(&1, cache_key, key_args))
     |> case do
       {:commit, {:cached, v}} -> v
       {:ok, {:cached, v}} -> v
+      false -> nil
+    end
+  end
+
+  defp get_or_fetch(worker, cache_key, [user_id, key, _accessor_path] = key_args) do
+    with {:ok, nil} <- Cachex.get(worker, cache_key),
+         true <- KeyFilter.maybe_exists?(user_id, key) do
+      Cachex.fetch(worker, cache_key, fn _key -> lookup_fallback(worker, key_args) end)
     end
   end
 
@@ -81,22 +73,66 @@ defmodule Logflare.KeyValues.Cache do
         {:commit, {:cached, KeyValues.extract_value(full_value, accessor_path)}}
 
       {:ok, nil} ->
+        :telemetry.execute([:logflare, :key_values, :cache, :db_lookup], %{count: 1}, %{})
         {:commit, {:cached, Repo.apply_with_replica(KeyValues, :lookup, key_args)}}
     end
   end
 
-  @impl ContextCache
-  def bust_by(kw) do
-    entries = bust_entries(kw)
+  @doc """
+  Records which key-values were recently in use so the next full warm can
+  prioritise them.
 
-    Cachex.execute(__MODULE__, fn worker ->
-      Enum.reduce(entries, 0, fn k, acc ->
-        acc + delete_and_count(worker, k)
-      end)
+  Usage is inferred from entries that entered this node's cache since the last
+  run, excluding those loaded by the warmer itself. The signal is approximate:
+  it captures that a key was needed, not how often it was read.
+
+  Returns the number of `{user_id, key}` pairs whose usage was recorded.
+  """
+  @spec touch_recent_usages(DateTime.t()) :: {:ok, non_neg_integer()}
+  def touch_recent_usages(now \\ DateTime.utc_now()) do
+    query = Cachex.Query.build(where: {:>=, :modified, touch_cutoff(now)}, output: :key)
+
+    __MODULE__
+    |> Cachex.stream!(query)
+    |> Stream.flat_map(fn
+      {:lookup, [user_id, key, _accessor]} -> [{user_id, key}]
+      _ -> []
     end)
+    |> Stream.uniq()
+    |> Stream.chunk_every(@usage_touch_chunk)
+    |> Enum.reduce(0, fn pairs, acc ->
+      KeyValues.bump_usages(pairs, now)
+      acc + length(pairs)
+    end)
+    |> then(&{:ok, &1})
   end
 
-  defp bust_entries(kw) do
+  defp touch_cutoff(now) do
+    window_start = DateTime.to_unix(now, :millisecond) - @usage_touch_window
+
+    case CacheWarmer.warmed_at() do
+      nil -> window_start
+      warmed_at -> max(window_start, DateTime.to_unix(warmed_at, :millisecond) + 1)
+    end
+  end
+
+  @doc """
+  Deletes the cached entries for a key. With `exists: true`, from a WAL insert or update, it first
+  adds the key to the `KeyFilter`.
+  """
+  @impl ContextCache
+  def bust_by(kw) do
+    maybe_add_to_filter(kw[:user_id], kw[:key], kw[:exists])
+    delete_keys(keys_to_bust(kw))
+  end
+
+  defp maybe_add_to_filter(user_id, key, true) when is_integer(user_id) and is_binary(key),
+    do: KeyFilter.add(user_id, key)
+
+  defp maybe_add_to_filter(_user_id, _key, _exists), do: :ok
+
+  @impl ContextCache
+  def keys_to_bust(kw) do
     user_id = Keyword.get(kw, :user_id)
     key = Keyword.get(kw, :key)
 
@@ -117,12 +153,5 @@ defmodule Logflare.KeyValues.Cache do
       {:lookup, [^user_id, ^key | _]} -> true
       _ -> false
     end)
-  end
-
-  defp delete_and_count(cache, key) do
-    case Cachex.take(cache, key) do
-      {:ok, nil} -> 0
-      {:ok, _value} -> 1
-    end
   end
 end

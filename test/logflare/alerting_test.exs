@@ -337,6 +337,19 @@ defmodule Logflare.AlertingTest do
       assert log =~ "error_kind=connection_error"
     end
 
+    test "execute_alert_query refuses alerts that are not BigQuery SQL", %{user: user} do
+      reject(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, 3)
+
+      for language <- [:pg_sql, :lql] do
+        alert_query =
+          insert(:alert, user: user, language: language, query: "select 1 as testing")
+          |> Logflare.Repo.preload([:user])
+
+        assert {:error, "Only BigQuery SQL alerts can run"} =
+                 Alerting.execute_alert_query(alert_query)
+      end
+    end
+
     test "execute_alert_query returns an error for empty queries", %{user: user} do
       insert(:endpoint, user: user)
 
@@ -482,6 +495,37 @@ defmodule Logflare.AlertingTest do
     end
   end
 
+  test "upcoming jobs default to primary while history and explicit opt-in use replicas", %{
+    user: user
+  } do
+    alert = insert(:alert, user: user)
+    observer = self()
+    telemetry_ref = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        telemetry_ref,
+        [:logflare, :repo, :replica_route],
+        fn _event, _measurements, _metadata, _config ->
+          send(observer, {telemetry_ref, self()})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(telemetry_ref) end)
+
+    assert [] = Alerting.list_future_jobs(alert.id)
+    assert [] = Alerting.list_future_jobs(alert.id, replica?: false)
+    refute_received {^telemetry_ref, ^observer}
+
+    assert [] = Alerting.list_future_jobs(alert.id, replica?: true)
+    assert_received {^telemetry_ref, ^observer}
+
+    assert [] = Alerting.list_execution_history(alert.id)
+    assert_received {^telemetry_ref, ^observer}
+    refute_received {^telemetry_ref, ^observer}
+  end
+
   describe "list_execution_history/1" do
     test "returns empty list when no jobs exist", %{user: user} do
       alert = insert(:alert, user: user)
@@ -570,6 +614,28 @@ defmodule Logflare.AlertingTest do
 
       old_ids = MapSet.new(old_jobs, & &1.id)
       assert Enum.all?(new_jobs, fn job -> job.id not in old_ids end)
+    end
+
+    test "schedule_alert/1 does not schedule runs for a disabled alert", %{user: user} do
+      alert = insert(:alert, user: user, cron: "0 0 * * *", enabled: false)
+      assert :ok = Alerting.schedule_alert(alert)
+      assert Alerting.list_future_jobs(alert.id) == []
+    end
+
+    test "schedule_alert/1 schedules runs once a disabled alert is enabled", %{user: user} do
+      alert = insert(:alert, user: user, cron: "0 0 * * *", enabled: false)
+      assert :ok = Alerting.schedule_alert(alert)
+      assert Alerting.list_future_jobs(alert.id) == []
+
+      assert :ok = Alerting.schedule_alert(%{alert | enabled: true})
+      assert length(Alerting.list_future_jobs(alert.id)) == 5
+    end
+
+    test "changing cron on disabled alert does not schedule runs", %{user: user} do
+      alert = insert(:alert, user: user, cron: "0 0 * * *", enabled: false)
+
+      {:ok, %{enabled: false}} = Alerting.update_alert_query(alert, %{cron: "7 */6 * * *"})
+      assert Alerting.list_future_jobs(alert.id) == []
     end
 
     test "schedule_alert/1 handles invalid cron gracefully", %{user: user} do

@@ -1,3 +1,30 @@
+defmodule Logflare.BigQuery.PipelineTelemetryTest do
+  use ExUnit.Case, async: true
+
+  import Mimic
+
+  alias Logflare.Backends.Backend
+  alias Logflare.Sources.Source
+  alias Logflare.Sources.Source.BigQuery.Pipeline
+  alias Logflare.TestUtils
+
+  setup :verify_on_exit!
+
+  test "configures BigQuery telemetry tags" do
+    source = %Source{id: 101}
+    backend = %Backend{id: 301, type: :bigquery}
+
+    TestUtils.assert_broadway_telemetry_tags(%{backend_type: :bigquery}, fn ->
+      Pipeline.start_link(
+        name: :bigquery_telemetry_tags_test,
+        source: source,
+        backend: backend,
+        pipeline_ref: make_ref()
+      )
+    end)
+  end
+end
+
 defmodule Logflare.BigQuery.PipelineTest do
   @moduledoc false
   use Logflare.DataCase
@@ -19,6 +46,7 @@ defmodule Logflare.BigQuery.PipelineTest do
   alias Logflare.Repo
   alias Logflare.Sources.Source.BigQuery.Pipeline
   alias Logflare.Sources.Source.BigQuery.Schema
+  alias Logflare.Sources.Source.BigQuery.SchemaMetrics
   alias Logflare.Sources.Source.RateSampler
   alias Logflare.User
 
@@ -69,7 +97,7 @@ defmodule Logflare.BigQuery.PipelineTest do
 
       {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(sid_bid_pid, 1)
 
-      assert [{^handle, count_before, _, _, _}] = :ets.lookup(:spool_ack, handle)
+      assert {:ok, %{count: count_before}} = SpoolAck.lookup(handle)
 
       ref = {sid_bid_pid, %{max_retries: 1}}
       message = Pipeline.transform(pointer, ref: ref)
@@ -79,7 +107,7 @@ defmodule Logflare.BigQuery.PipelineTest do
 
       # the old pointer's unit is acked, and the requeued replacement bumps a
       # fresh one of its own -- net count is unchanged, not leaked upward
-      assert [{^handle, count_after, _, _, _}] = :ets.lookup(:spool_ack, handle)
+      assert {:ok, %{count: count_after}} = SpoolAck.lookup(handle)
       assert count_after == count_before
     end
 
@@ -112,7 +140,10 @@ defmodule Logflare.BigQuery.PipelineTest do
         end)
 
       assert log =~ "Dropped 1 BigQuery event(s) during retry requeue"
-      assert_receive {^event, ^ref, %{count: 1}, %{source_id: sid, backend_id: nil}}
+
+      assert_receive {^event, ^ref, %{count: 1},
+                      %{source_id: sid, backend_id: nil, backend_type: :bigquery}}
+
       assert sid == source.id
 
       # nothing left to requeue — the event was already gone at lookup time
@@ -148,8 +179,8 @@ defmodule Logflare.BigQuery.PipelineTest do
 
       refute_receive {:acked, "queue-url", ^handle}
 
-      assert [{^handle, 1, QueueMod, "queue-url", _registered_at}] =
-               :ets.lookup(:spool_ack, handle)
+      assert {:ok, %{count: 1, queue_mod: QueueMod, queue_url: "queue-url"}} =
+               SpoolAck.lookup(handle)
     end
 
     test "ack will not requeue failed events that have exhausted retries", %{source: source} do
@@ -196,7 +227,7 @@ defmodule Logflare.BigQuery.PipelineTest do
       mod.ack(ref, [message], [])
 
       assert_receive {:acked, "queue-url", ^handle}
-      assert :ets.lookup(:spool_ack, handle) == []
+      assert SpoolAck.lookup(handle) == :error
     end
 
     test "ack acks the pointer's spool handle when dropped after exhausting retries", %{
@@ -224,7 +255,7 @@ defmodule Logflare.BigQuery.PipelineTest do
       capture_log(fn -> mod.ack(ref, [], [message]) end)
 
       assert_receive {:acked, "queue-url", ^handle}
-      assert :ets.lookup(:spool_ack, handle) == []
+      assert SpoolAck.lookup(handle) == :error
     end
 
     test "a nil spool handle (an event that never came from the spool) is untouched by ack", %{
@@ -385,8 +416,12 @@ defmodule Logflare.BigQuery.PipelineTest do
         {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
       end)
 
-      le = build(:log_event, source: source, metadata: %{"level" => "error"})
+      le =
+        build(:log_event, source: source, metadata: %{"level" => "error"})
+        |> LogEvent.cache_sizes()
+
       {messages, _tid} = setup_queue(source, [le])
+      assert hd(messages).data.size == :erlang.external_size(le.body)
 
       test_pid = self()
       handler = "test-ingest-labels-#{inspect(make_ref())}"
@@ -405,7 +440,9 @@ defmodule Logflare.BigQuery.PipelineTest do
       Pipeline.handle_batch(:bq, messages, batch_info, context)
 
       assert_receive {:ingest, %{ingested_bytes: bytes}, metadata}
-      assert bytes > 0
+      assert bytes == le.accounted_bytes
+      assert bytes == LogEvent.body_byte_size(le.body)
+      assert bytes < hd(messages).data.size
       # labels resolved from the event body, no per-event ETS lookup in ack
       assert metadata["lvl"] == "error"
     end
@@ -420,7 +457,7 @@ defmodule Logflare.BigQuery.PipelineTest do
         {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
       end)
 
-      le = build(:log_event, source: source)
+      le = %{build(:log_event, source: source) | accounted_bytes: nil, batch_bytes: nil}
       {messages, _tid} = setup_queue(source, [le])
 
       test_pid = self()
@@ -441,7 +478,178 @@ defmodule Logflare.BigQuery.PipelineTest do
 
       source_id = source.id
       assert_receive {:ingest, %{ingested_bytes: bytes}, %{"source_id" => ^source_id}}
-      assert bytes > 0
+      assert bytes == LogEvent.body_byte_size(le.body)
+      assert bytes < hd(messages).data.size
+    end
+
+    test "handle_batch counts events flagged by the exclude bytes directive as excluded_bytes", %{
+      source: source
+    } do
+      source =
+        insert(:source,
+          user_id: source.user_id,
+          labels: "__LF_MONITORING_EXCLUDE_BYTES=excluded_by_user_config,lvl=m.level"
+        )
+
+      context = bq_context(source)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 3, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      flagged =
+        build(:log_event,
+          source: source,
+          message: "flagged",
+          excluded_by_user_config: true,
+          metadata: %{"level" => "info"}
+        )
+
+      unflagged =
+        build(:log_event, source: source, message: "unflagged", metadata: %{"level" => "info"})
+
+      string_flag =
+        build(:log_event,
+          source: source,
+          message: "string flag",
+          excluded_by_user_config: "true",
+          metadata: %{"level" => "info"}
+        )
+
+      events = Enum.map([flagged, unflagged, string_flag], &LogEvent.cache_sizes/1)
+      {messages, _tid} = setup_queue(source, events)
+      attach_ingest_handler()
+
+      Pipeline.handle_batch(:bq, messages, batch_info, context)
+
+      [flagged_bytes, unflagged_bytes, string_bytes] =
+        Enum.map(events, &LogEvent.accounted_byte_size/1)
+
+      received =
+        for _ <- events do
+          assert_receive {:ingest, measurements, metadata}
+          {measurements, metadata}
+        end
+
+      assert Enum.sort(Enum.map(received, &elem(&1, 0))) ==
+               Enum.sort([
+                 %{ingested_bytes: 0, excluded_bytes: flagged_bytes},
+                 %{ingested_bytes: unflagged_bytes, excluded_bytes: 0},
+                 %{ingested_bytes: string_bytes, excluded_bytes: 0}
+               ])
+
+      assert [metadata] = received |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+      assert metadata["lvl"] == "info"
+      refute Map.has_key?(metadata, "__LF_MONITORING_EXCLUDE_BYTES")
+    end
+
+    test "handle_batch treats nested label paths through non-map values as missing", %{
+      source: source
+    } do
+      source =
+        insert(:source,
+          user_id: source.user_id,
+          labels: "__LF_MONITORING_EXCLUDE_BYTES=m.flags.excluded,lvl=m.level"
+        )
+
+      context = bq_context(source)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 4, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      events =
+        [
+          %{"flags" => %{"excluded" => true}, "level" => "info"},
+          %{"flags" => "excluded", "level" => "info"},
+          %{"flags" => [1, 2], "level" => "info"},
+          %{"flags" => 3, "level" => "info"}
+        ]
+        |> Enum.map(&build(:log_event, source: source, metadata: &1))
+        |> Enum.map(&LogEvent.cache_sizes/1)
+
+      {messages, _tid} = setup_queue(source, events)
+      attach_ingest_handler()
+
+      assert [_ | _] = acked = Pipeline.handle_batch(:bq, messages, batch_info, context)
+      assert Enum.all?(acked, &(&1.status == :ok))
+
+      [flagged_bytes | ingested] = Enum.map(events, &LogEvent.accounted_byte_size/1)
+
+      received =
+        for _ <- events do
+          assert_receive {:ingest, measurements, metadata}
+          {measurements, metadata}
+        end
+
+      assert Enum.sort(Enum.map(received, &elem(&1, 0))) ==
+               Enum.sort([
+                 %{ingested_bytes: 0, excluded_bytes: flagged_bytes}
+                 | Enum.map(ingested, &%{ingested_bytes: &1, excluded_bytes: 0})
+               ])
+
+      assert [%{"lvl" => "info"}] = received |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+    end
+
+    test "handle_batch counts every event as ingested_bytes without the exclude bytes directive",
+         %{source: source} do
+      source = insert(:source, user_id: source.user_id, labels: "flag=excluded_by_user_config")
+      context = bq_context(source)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 1, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      le =
+        build(:log_event, source: source, excluded_by_user_config: true)
+        |> LogEvent.cache_sizes()
+
+      {messages, _tid} = setup_queue(source, [le])
+      attach_ingest_handler()
+
+      Pipeline.handle_batch(:bq, messages, batch_info, context)
+
+      bytes = LogEvent.accounted_byte_size(le)
+      assert_receive {:ingest, %{ingested_bytes: ^bytes, excluded_bytes: 0}, metadata}
+      assert metadata["flag"] == true
+    end
+
+    test "handle_batch leaves every __LF_ directive label out of the ingest metadata", %{
+      source: source
+    } do
+      source =
+        insert(:source,
+          user_id: source.user_id,
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config,lvl=m.level"
+        )
+
+      context = bq_context(source)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 1, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      le =
+        build(:log_event,
+          source: source,
+          excluded_by_user_config: true,
+          metadata: %{"level" => "info"}
+        )
+        |> LogEvent.cache_sizes()
+
+      {messages, _tid} = setup_queue(source, [le])
+      attach_ingest_handler()
+
+      Pipeline.handle_batch(:bq, messages, batch_info, context)
+
+      bytes = LogEvent.accounted_byte_size(le)
+      assert_receive {:ingest, %{ingested_bytes: ^bytes, excluded_bytes: 0}, metadata}
+      assert metadata["lvl"] == "info"
+      refute Map.has_key?(metadata, "__LF_ONLY_DEFAULT_BACKENDS")
     end
 
     test "le_to_bq_row/1 generates TableDataInsertAllRequestRows struct correctly", %{
@@ -786,6 +994,22 @@ defmodule Logflare.BigQuery.PipelineTest do
       {messages, tid}
     end
 
+    defp attach_ingest_handler do
+      test_pid = self()
+      handler = "test-ingest-#{inspect(make_ref())}"
+
+      :telemetry.attach(
+        handler,
+        [:logflare, :backends, :ingest],
+        fn _event, measurements, metadata, _ ->
+          send(test_pid, {:ingest, measurements, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+    end
+
     defp bq_context(source) do
       %{
         source_id: source.id,
@@ -968,8 +1192,61 @@ defmodule Logflare.BigQuery.PipelineTest do
         :ok
       end)
 
+      SchemaMetrics.reset()
+      handler_id = "pipeline-schema-sample-#{System.unique_integer()}"
+
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :bigquery, :schema, :report],
+        fn _, counts, _, pid ->
+          send(pid, {:sample_counts, counts})
+        end,
+        self()
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
       assert ^le = Pipeline.process_data(le, context, source)
       assert_received :schema_updated
+      assert :ok = SchemaMetrics.report()
+      assert_receive {:sample_counts, %{samples_selected: 1, samples_selected_zero_rate: 1}}
+    end
+
+    test "caps pending sampled updates across processor calls", %{
+      user: user,
+      context: context
+    } do
+      source = insert(:source, user_id: user.id, lock_schema: false)
+      schema_name = Backends.via_source(source, {Schema, nil})
+
+      schema_pid =
+        start_supervised!(
+          {Schema,
+           [
+             source: source,
+             max_pending_samples: 1,
+             plan: %{limit_source_fields_limit: 500},
+             bigquery_project_id: "some-id",
+             bigquery_dataset_id: "some-id",
+             name: schema_name
+           ]}
+        )
+
+      :ok = :sys.suspend(schema_pid)
+      on_exit(fn -> if Process.alive?(schema_pid), do: :sys.resume(schema_pid) end)
+
+      le = build(:log_event, source: source)
+
+      le =
+        %{le | body: %{"event_message" => "test", "id" => le.id, "timestamp" => 0}}
+
+      assert ^le = Pipeline.process_data(le, context, source)
+      assert ^le = Pipeline.process_data(le, context, source)
+
+      {:via, Registry, {registry, key}} = schema_name
+      assert [{^schema_pid, {:schema_admission, counter, 1}}] = Registry.lookup(registry, key)
+      assert Schema.pending_update_slots(counter) == 1
+      assert {:message_queue_len, 1} = Process.info(schema_pid, :message_queue_len)
     end
 
     test "does not crash when the passed source is nil", %{context: context} do

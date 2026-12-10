@@ -427,6 +427,157 @@ defmodule Logflare.Logs.SearchOperationsTest do
       assert corrected.lql_ts_filters == so.lql_ts_filters
     end
 
+    test "applies the daylight saving offset that is in effect on the filter's date" do
+      summer = ~N[2026-07-01 12:00:00]
+      winter = ~N[2026-01-15 12:00:00]
+
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{path: "timestamp", operator: :>, value: summer, modifiers: %{}},
+            %FilterRule{path: "timestamp", operator: :>, value: winter, modifiers: %{}}
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [summer_rule, winter_rule]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert summer_rule.value == ~U[2026-07-01 16:00:00Z]
+      assert winter_rule.value == ~U[2026-01-15 17:00:00Z]
+    end
+
+    test "shifts a time inside a daylight saving gap forward by the gap length" do
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{
+              path: "timestamp",
+              operator: :>,
+              value: ~N[2026-03-08 02:30:00],
+              modifiers: %{}
+            }
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [%FilterRule{value: value}]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert value == ~U[2026-03-08 07:30:00Z]
+    end
+
+    test "uses the first occurrence of a time inside a daylight saving overlap" do
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{
+              path: "timestamp",
+              operator: :>,
+              value: ~N[2026-11-01 01:30:00],
+              modifiers: %{}
+            }
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [%FilterRule{value: value}]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert value == ~U[2026-11-01 05:30:00Z]
+    end
+
+    test "converts range bounds that fall in a gap or an overlap" do
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{
+              path: "timestamp",
+              operator: :range,
+              value: nil,
+              values: [~N[2026-03-08 02:15:00], ~N[2026-03-08 03:15:00]],
+              modifiers: %{timestamp_origin: :local}
+            }
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [%FilterRule{values: values}]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert values == [~U[2026-03-08 07:15:00Z], ~U[2026-03-08 07:15:00Z]]
+    end
+
+    test "keeps the times on both sides of a daylight saving gap unchanged in meaning" do
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{
+              path: "timestamp",
+              operator: :>,
+              value: ~N[2026-03-08 01:59:59],
+              modifiers: %{}
+            },
+            %FilterRule{
+              path: "timestamp",
+              operator: :>,
+              value: ~N[2026-03-08 03:00:00],
+              modifiers: %{}
+            }
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [before_gap, after_gap]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert before_gap.value == ~U[2026-03-08 06:59:59Z]
+      assert after_gap.value == ~U[2026-03-08 07:00:00Z]
+    end
+
+    test "raises a descriptive error for an unknown search timezone" do
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{
+              path: "timestamp",
+              operator: :>,
+              value: ~N[2026-03-08 02:30:00],
+              modifiers: %{}
+            }
+          ],
+          search_timezone: "Not/AZone"
+        }
+
+      assert_raise ArgumentError, ~r/cannot convert/, fn ->
+        SearchOperations.apply_local_timestamp_correction(so)
+      end
+    end
+
     test "shifts local timestamp filters using the search timezone" do
       range_start = ~N[2026-03-17 14:47:02]
       range_end = ~N[2026-03-17 15:47:02]
@@ -936,6 +1087,75 @@ defmodule Logflare.Logs.SearchOperationsTest do
         SearchOperations.Helpers.get_min_max_filter_timestamps(filters, :hour)
 
       assert message =~ "number of chart ticks is limited"
+    end
+  end
+
+  describe "intersperse_missing_range_timestamps/4" do
+    test "fills the empty buckets between min and max" do
+      populated_ts =
+        ~N[2026-09-17 12:02:00]
+        |> DateTime.from_naive!("Etc/UTC")
+        |> DateTime.to_unix(:microsecond)
+
+      aggs = [%{"timestamp" => populated_ts, "datetime" => ~N[2026-09-17 12:02:00], "value" => 7}]
+
+      rows =
+        SearchOperations.intersperse_missing_range_timestamps(
+          aggs,
+          ~N[2026-09-17 12:00:00],
+          ~N[2026-09-17 12:04:00],
+          :minute
+        )
+
+      timestamps = Enum.map(rows, & &1["timestamp"])
+
+      assert length(rows) == 5
+      assert timestamps == Enum.sort(timestamps, :desc)
+      assert Enum.find(rows, &(&1["timestamp"] == populated_ts))["value"] == 7
+      assert Enum.count(rows, &(&1["value"] == 0)) == 4
+    end
+
+    test "returns the aggregates when the range is narrower than one chart period" do
+      aggs = [%{"timestamp" => 123, "value" => 7}]
+
+      assert SearchOperations.intersperse_missing_range_timestamps(
+               aggs,
+               ~N[2026-09-17 12:00:10],
+               ~N[2026-09-17 12:00:40],
+               :minute
+             ) == aggs
+    end
+
+    test "returns the aggregates when the range is inverted" do
+      aggs = [%{"timestamp" => 123, "value" => 7}]
+
+      assert SearchOperations.intersperse_missing_range_timestamps(
+               aggs,
+               ~N[2026-09-17 13:00:00],
+               ~N[2026-09-17 12:00:00],
+               :minute
+             ) == aggs
+    end
+
+    test "returns an empty list when there are no aggregates and the range is invalid" do
+      assert SearchOperations.intersperse_missing_range_timestamps(
+               [],
+               ~N[2026-09-17 12:00:10],
+               ~N[2026-09-17 12:00:40],
+               :minute
+             ) == []
+    end
+
+    test "still fills a single second bucket when min and max collapse" do
+      rows =
+        SearchOperations.intersperse_missing_range_timestamps(
+          [],
+          ~N[2026-09-17 12:00:10],
+          ~N[2026-09-17 12:00:10],
+          :second
+        )
+
+      refute rows == []
     end
   end
 

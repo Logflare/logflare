@@ -8,6 +8,7 @@ System Monitoring collects metrics and logs about your sources, backends, and en
 
 - **`system.metrics`** - OpenTelemetry metrics for ingestion, queries, and egress
 - **`system.logs`** - Application logs for your sources and backends
+- **`system.traces`** - Queries executed by Logflare on your behalf
 
 System sources behave like regular sources. Query, search, and monitor them with standard Logflare tools. They appear as favorites by default.
 
@@ -37,6 +38,10 @@ Metrics are collected every 60 seconds.
 ### system.logs
 
 Contains application logs related to your sources, backends, and endpoints.
+
+### system.traces
+
+Reserved for traces of queries that Logflare executes on your behalf. The source is created with the other system sources, and query tracing will be added in upcoming releases.
 
 ## Metrics Collected
 
@@ -77,3 +82,25 @@ Examples:
 - `region=region` extracts top-level `region`
 
 Only string values are extracted. Nested maps and lists are excluded.
+
+### Excluded Bytes
+
+The directive label `__LF_MONITORING_EXCLUDE_BYTES` names a field that marks an event as excluded:
+
+```
+__LF_MONITORING_EXCLUDE_BYTES=excluded_by_user_config
+```
+
+When that field is the boolean `true`, the default BigQuery backend counts the event's bytes as `excluded_bytes` instead of `ingested_bytes`. Any other value, including the string `"true"`, counts as ingested. Directive labels are not added to metrics, so it never appears in the `attributes` field.
+
+`excluded_bytes` is exported on the `logflare.backends.ingest.ingested_bytes` event, under `metadata`, and is left out when it is zero. Excluded events still count towards `logflare.backends.ingest.ingested_count`.
+
+### Only Default Backends
+
+The directive label `__LF_ONLY_DEFAULT_BACKENDS` names a field that restricts an event to default backends:
+
+```
+__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config
+```
+
+When that field is the boolean `true`, the event is sent only to the source's default backends: the default BigQuery backend and any backend marked as a default ingest backend. Backends linked to the source that are not default ingest backends, and rules that route to a non-default backend, skip the event. Rules that route to another source still apply. Any other value, including the string `"true"`, routes as normal.

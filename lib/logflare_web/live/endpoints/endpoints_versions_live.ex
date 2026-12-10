@@ -8,12 +8,14 @@ defmodule LogflareWeb.EndpointsVersionsLive do
 
   alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
+  alias Logflare.ManagedBy
   alias Logflare.Repo
   alias LogflareWeb.Endpoints.Components
   alias LogflareWeb.Endpoints.SnapshotModalComponent
 
   alias PaperTrail.Version
   alias Phoenix.LiveView.AsyncResult
+  alias LogflareWeb.ManagedByHelpers
 
   @page_size 25
 
@@ -27,6 +29,9 @@ defmodule LogflareWeb.EndpointsVersionsLive do
         </.subheader_path_link>/versions
       </:path>
     </.subheader>
+    <section :if={ManagedBy.managed?(@endpoint)} class="mx-auto container pt-3">
+      <.managed_notice resource={@endpoint} />
+    </section>
     <.versions versions={@streams.versions} current_version_id={@current_version_id} load_more?={not is_nil(@next_cursor_id)} loading?={@load_more_versions.loading} animate?={@animate?}>
       <:col :let={version} class="lg:tw-col-span-1" label="Version">
         <div class="tw-flex tw-w-full tw-flex-col tw-items-start tw-gap-2 lg:tw-items-end">
@@ -49,7 +54,7 @@ defmodule LogflareWeb.EndpointsVersionsLive do
         <span class="tw-text-sm tw-font-medium tw-text-zinc-300 lg:tw-whitespace-nowrap">{version.origin || "unknown"}</span>
       </:col>
       <:col :let={version} class="lg:tw-col-span-2" label="Updated">
-        <.version_updated version={version} current_version_id={@current_version_id} />
+        <.version_updated version={version} current_version_id={@current_version_id} restorable?={!ManagedBy.managed?(@endpoint)} />
       </:col>
     </.versions>
 
@@ -132,6 +137,7 @@ defmodule LogflareWeb.EndpointsVersionsLive do
 
   attr :version, Version, required: true
   attr :current_version_id, :integer, default: nil
+  attr :restorable?, :boolean, default: true
 
   def version_updated(assigns) do
     ~H"""
@@ -143,7 +149,7 @@ defmodule LogflareWeb.EndpointsVersionsLive do
         <span :if={relative_time_ago(@version.inserted_at)} class="tw-text-xs tw-text-zinc-500 ">
           {relative_time_ago(@version.inserted_at)}
         </span>
-        <div :if={@version.id != @current_version_id} class="tw-pointer-events-auto tw-ml-auto tw-shrink-0 -tw-mr-6">
+        <div :if={@restorable? and @version.id != @current_version_id} class="tw-pointer-events-auto tw-ml-auto tw-shrink-0 -tw-mr-6">
           <.version_actions version={@version} />
         </div>
       </div>
@@ -195,18 +201,20 @@ defmodule LogflareWeb.EndpointsVersionsLive do
     endpoint = socket.assigns.endpoint
 
     socket =
-      with {version_number, ""} <- Integer.parse(version_number),
-           selected_version when is_struct(selected_version) <-
-             Endpoints.get_endpoint_query_version(endpoint.id, version_number),
-           {:ok, endpoint_snapshot} <-
-             Endpoints.get_endpoint_query_at_version(endpoint, version_number) do
-        socket
-        |> assign(:selected_version, selected_version)
-        |> assign(:endpoint_snapshot, endpoint_snapshot)
-      else
-        _ ->
+      Repo.with_replica(fn ->
+        with {version_number, ""} <- Integer.parse(version_number),
+             selected_version when is_struct(selected_version) <-
+               Endpoints.get_endpoint_query_version(endpoint.id, version_number),
+             {:ok, endpoint_snapshot} <-
+               Endpoints.get_endpoint_query_at_version(endpoint, version_number) do
           socket
-      end
+          |> assign(:selected_version, selected_version)
+          |> assign(:endpoint_snapshot, endpoint_snapshot)
+        else
+          {:error, message} when is_binary(message) -> put_flash(socket, :error, message)
+          _ -> socket
+        end
+      end)
 
     {:noreply, socket}
   end
@@ -257,15 +265,20 @@ defmodule LogflareWeb.EndpointsVersionsLive do
     endpoint = socket.assigns.endpoint
     user = socket.assigns.team_user || socket.assigns.user
 
-    case Integer.parse(version_number) do
-      {version_number, ""} ->
-        socket =
-          socket
-          |> start_async(:version_restored, fn ->
-            Endpoints.restore_query_version(user, endpoint, version_number, user)
-          end)
+    with :ok <- ManagedBy.check_unmanaged(endpoint),
+         {version_number, ""} <- Integer.parse(version_number) do
+      socket =
+        socket
+        |> start_async(:version_restored, fn ->
+          Endpoints.restore_query_version(user, endpoint, version_number, user,
+            guard_managed: true
+          )
+        end)
 
-        {:noreply, socket}
+      {:noreply, socket}
+    else
+      {:error, {:managed, lock}} ->
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
 
       _ ->
         handle_async(:version_restored, {:error, :invalid_version_number}, socket)
@@ -278,7 +291,7 @@ defmodule LogflareWeb.EndpointsVersionsLive do
       socket
       |> assign(:endpoint, endpoint)
       |> assign(:animate?, true)
-      |> assign_versions(endpoint)
+      |> assign_versions(endpoint, replica?: false)
 
     {:noreply,
      put_flash(
@@ -286,6 +299,25 @@ defmodule LogflareWeb.EndpointsVersionsLive do
        :info,
        "Restored endpoint version #{original_version_number} as new version #{socket.assigns.current_version_number}."
      )}
+  end
+
+  def handle_async(
+        :version_restored,
+        {:ok, {:error, {:saved, endpoint, :cache_invalidation_failed}}},
+        socket
+      ) do
+    {:noreply,
+     socket
+     |> assign(:endpoint, endpoint)
+     |> assign_versions(endpoint, replica?: false)
+     |> put_flash(:error, "Version restored, but cached results could not be invalidated.")}
+  end
+
+  def handle_async(:version_restored, {:ok, {:error, {:managed, lock}}}, socket) do
+    {:noreply,
+     socket
+     |> assign(:endpoint, Map.merge(socket.assigns.endpoint, lock))
+     |> ManagedByHelpers.put_managed_flash(lock)}
   end
 
   def handle_async(:version_restored, _, socket) do
@@ -312,27 +344,35 @@ defmodule LogflareWeb.EndpointsVersionsLive do
      |> put_flash(:error, "Unable to load more versions.")}
   end
 
-  @spec fetch_page(integer(), integer() | nil) :: {[Version.t()], integer() | nil}
-  defp fetch_page(endpoint_id, after_version_id \\ nil) do
-    fetched_versions = fetch_versions(endpoint_id, after_version_id)
+  @spec fetch_page(integer(), integer() | nil, keyword()) :: {[Version.t()], integer() | nil}
+  defp fetch_page(endpoint_id, after_version_id, opts \\ []) do
+    fetched_versions = fetch_versions(endpoint_id, after_version_id, opts)
 
     {Enum.take(fetched_versions, @page_size), next_cursor_id(fetched_versions)}
   end
 
-  @spec fetch_versions(integer(), integer() | nil) :: [Version.t()]
-  defp fetch_versions(endpoint_id, after_version_id) do
-    Version
-    |> where([version], version.item_type == "EndpointQuery" and version.item_id == ^endpoint_id)
-    |> maybe_filter_after_version(after_version_id)
-    |> order_by([version], desc: version.id)
-    |> limit(^(@page_size + 1))
-    |> Repo.all()
+  @spec fetch_versions(integer(), integer() | nil, keyword()) :: [Version.t()]
+  defp fetch_versions(endpoint_id, after_version_id, opts) do
+    query = fn ->
+      Version
+      |> where(
+        [version],
+        version.item_type == "EndpointQuery" and version.item_id == ^endpoint_id
+      )
+      |> where([version], fragment("COALESCE(?->>'kind', '')", version.meta) != "endpoint_policy")
+      |> maybe_filter_after_version(after_version_id)
+      |> order_by([version], desc: version.id)
+      |> limit(^(@page_size + 1))
+      |> Repo.all()
+    end
+
+    Repo.with_read(query, Keyword.get(opts, :replica?, true))
   end
 
-  @spec assign_versions(Phoenix.LiveView.Socket.t(), EndpointQuery.t()) ::
+  @spec assign_versions(Phoenix.LiveView.Socket.t(), EndpointQuery.t(), keyword()) ::
           Phoenix.LiveView.Socket.t()
-  defp assign_versions(socket, %EndpointQuery{id: endpoint_id}) do
-    {versions, next_cursor_id} = fetch_page(endpoint_id)
+  defp assign_versions(socket, %EndpointQuery{id: endpoint_id}, opts \\ []) do
+    {versions, next_cursor_id} = fetch_page(endpoint_id, nil, opts)
 
     socket
     |> assign(:current_version_id, current_version_id(versions))

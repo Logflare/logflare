@@ -10,27 +10,26 @@ defmodule Logflare.Sql.DialectTranslation do
   alias Logflare.Sql.Parser
   alias Logflare.Sql.AstUtils
 
+  @bq_string_literals ~w(
+    DoubleQuotedString
+    TripleSingleQuotedString
+    TripleDoubleQuotedString
+    SingleQuotedRawStringLiteral
+    DoubleQuotedRawStringLiteral
+    TripleSingleQuotedRawStringLiteral
+    TripleDoubleQuotedRawStringLiteral
+  )
+
   @doc """
   Translates BigQuery SQL to PostgreSQL SQL.
   """
   @spec translate_bq_to_pg(query :: String.t(), schema_prefix :: String.t() | nil) ::
           {:ok, String.t()} | {:error, String.t()}
   def translate_bq_to_pg(query, schema_prefix \\ nil) when is_non_empty_binary(query) do
-    {:ok, stmts} = Parser.parse("bigquery", query)
-
-    for ast <- stmts do
-      ast
-      |> bq_to_pg_convert_tables()
-      |> bq_to_pg_convert_functions()
-      |> bq_to_pg_field_references()
-      |> pg_traverse_final_pass()
-    end
-    |> then(fn ast ->
+    with {:ok, stmts} <- Parser.parse("bigquery", query),
+         ast = Enum.map(stmts, &convert_bq_statement/1),
+         {:ok, query_string} <- Parser.to_string(ast) do
       params = AstUtils.extract_parameters(ast)
-
-      {:ok, query_string} =
-        ast
-        |> Parser.to_string()
 
       # explicitly set the schema prefix of the table
       replacement_pattern =
@@ -53,7 +52,17 @@ defmodule Logflare.Sql.DialectTranslation do
       )
 
       {:ok, converted}
-    end)
+    end
+  end
+
+  @spec convert_bq_statement(map()) :: map()
+  defp convert_bq_statement(ast) do
+    ast
+    |> bq_to_pg_convert_string_literals()
+    |> bq_to_pg_convert_tables()
+    |> bq_to_pg_convert_functions()
+    |> bq_to_pg_field_references()
+    |> pg_traverse_final_pass()
   end
 
   @spec bq_to_pg_convert_parameters(string :: String.t(), params :: [String.t()]) :: String.t()
@@ -64,7 +73,7 @@ defmodule Logflare.Sql.DialectTranslation do
     |> Map.to_list()
     |> Enum.sort_by(fn {i, _v} -> i end, :asc)
     |> Enum.reduce(string, fn {index, param}, acc ->
-      Regex.replace(~r/@#{param}(?!:\s|$)/, acc, "$#{index}::text", global: false)
+      Regex.replace(~r/@#{param}(?!:\s)/, acc, "$#{index}::text", global: false)
     end)
   end
 
@@ -88,6 +97,17 @@ defmodule Logflare.Sql.DialectTranslation do
       Map.put(acc, index, String.trim(param))
     end)
   end
+
+  @spec bq_to_pg_convert_string_literals(ast :: any()) :: any()
+  defp bq_to_pg_convert_string_literals(ast) do
+    AstUtils.transform_recursive(ast, nil, &do_bq_to_pg_convert_string_literals/2)
+  end
+
+  defp do_bq_to_pg_convert_string_literals({literal, value}, _data)
+       when literal in @bq_string_literals,
+       do: {"SingleQuotedString", value}
+
+  defp do_bq_to_pg_convert_string_literals(ast_node, _data), do: {:recurse, ast_node}
 
   @spec bq_to_pg_convert_tables(ast :: any()) :: any()
   defp bq_to_pg_convert_tables(ast) do
@@ -124,7 +144,7 @@ defmodule Logflare.Sql.DialectTranslation do
             %{"Identifier" => _arr} = identifier ->
               identifier
 
-            %{"Value" => %{"value" => %{"DoubleQuotedString" => value}}}
+            %{"Value" => %{"value" => %{"SingleQuotedString" => value}}}
             when is_non_empty_binary(value) ->
               AstUtils.build_value(%{"SingleQuotedString" => value})
 
@@ -135,10 +155,6 @@ defmodule Logflare.Sql.DialectTranslation do
         pattern =
           get_function_arg(v, 1)
           |> case do
-            %{"Value" => %{"value" => %{"DoubleQuotedString" => value}}}
-            when is_non_empty_binary(value) ->
-              AstUtils.build_value(%{"SingleQuotedString" => value})
-
             %{"Value" => %{"value" => %{"SingleQuotedString" => value}}}
             when is_non_empty_binary(value) ->
               AstUtils.build_value(%{"SingleQuotedString" => value})
@@ -223,6 +239,9 @@ defmodule Logflare.Sql.DialectTranslation do
              },
              "name" => [AstUtils.build_object_name_part("date_trunc")]
          }}
+
+      "ifnull" ->
+        {:recurse, {k, %{v | "name" => [AstUtils.build_object_name_part("coalesce")]}}}
 
       _ ->
         kv
@@ -334,6 +353,26 @@ defmodule Logflare.Sql.DialectTranslation do
     {k, processed_args}
   end
 
+  defp pg_traverse_final_pass(
+         {"Function" = k,
+          %{
+            "name" => [%{"Identifier" => %{"value" => function_name}}],
+            "args" => %{"List" => %{"args" => args} = list_args} = args_wrapper
+          } = v}
+       )
+       when function_name in ["COALESCE", "coalesce"] do
+    processed_args = pg_traverse_final_pass(args)
+
+    converted_args =
+      if Enum.any?(processed_args, &string_literal_arg?/1) do
+        Enum.map(processed_args, &json_access_arg_to_text/1)
+      else
+        processed_args
+      end
+
+    {k, %{v | "args" => %{args_wrapper | "List" => %{list_args | "args" => converted_args}}}}
+  end
+
   # between operator should have values cast to numeric
   defp pg_traverse_final_pass({"Between" = k, %{"expr" => expr} = v}) do
     processed_expr =
@@ -395,7 +434,7 @@ defmodule Logflare.Sql.DialectTranslation do
         timestamp_identifier?(left) ->
           at_time_zone(left, :cast)
 
-        identifier?(left) and operator == "Eq" ->
+        identifier?(left) and not placeholder?(left) and operator == "Eq" ->
           left
           |> choose_cast_style()
           |> jsonb_to_text()
@@ -419,7 +458,7 @@ defmodule Logflare.Sql.DialectTranslation do
         timestamp_identifier?(right) ->
           at_time_zone(right, :cast)
 
-        identifier?(right) and operator == "Eq" ->
+        identifier?(right) and not placeholder?(right) and operator == "Eq" ->
           right
           |> choose_cast_style()
           |> jsonb_to_text()
@@ -432,7 +471,7 @@ defmodule Logflare.Sql.DialectTranslation do
   end
 
   # handle InList expressions - convert Arrow to LongArrow for text comparison
-  defp pg_traverse_final_pass({"InList" = k, %{"expr" => expr} = v}) do
+  defp pg_traverse_final_pass({"In" = k, %{"expr" => expr, "target" => %{"List" => _}} = v}) do
     processed_expr =
       case expr do
         %{"Nested" => %{"BinaryOp" => %{"op" => "Arrow"} = bin_op}} ->
@@ -450,11 +489,6 @@ defmodule Logflare.Sql.DialectTranslation do
 
   # ensure SingleQuotedString always has a string value, never null
   defp pg_traverse_final_pass({"SingleQuotedString" = k, v}) when not is_binary(v) do
-    {k, ""}
-  end
-
-  # ensure DoubleQuotedString always has a string value, never null
-  defp pg_traverse_final_pass({"DoubleQuotedString" = k, v}) when not is_binary(v) do
     {k, ""}
   end
 
@@ -508,6 +542,29 @@ defmodule Logflare.Sql.DialectTranslation do
   defp dropped_join?(%{"join_operator" => %{"CrossJoin" => _constraint}}), do: true
   defp dropped_join?(%{"relation" => %{"UNNEST" => _unnest}}), do: true
   defp dropped_join?(_join), do: false
+
+  defp string_literal_arg?(%{
+         "Unnamed" => %{"Expr" => %{"Value" => %{"value" => %{"SingleQuotedString" => _}}}}
+       }),
+       do: true
+
+  defp string_literal_arg?(_arg), do: false
+
+  defp json_access_arg_to_text(%{
+         "Unnamed" => %{"Expr" => %{"Nested" => %{"BinaryOp" => %{"op" => op} = bin_op}}}
+       })
+       when op in ["Arrow", "HashArrow"] do
+    %{
+      "Unnamed" => %{
+        "Expr" => %{"Nested" => %{"BinaryOp" => %{bin_op | "op" => json_text_operator(op)}}}
+      }
+    }
+  end
+
+  defp json_access_arg_to_text(arg), do: arg
+
+  defp json_text_operator("Arrow"), do: "LongArrow"
+  defp json_text_operator("HashArrow"), do: "HashLongArrow"
 
   @spec bq_to_pg_field_references(ast :: any()) :: any()
   defp bq_to_pg_field_references(ast) do
@@ -890,7 +947,7 @@ defmodule Logflare.Sql.DialectTranslation do
 
   defp process_array_expression(_, _acc, _table_aliases), do: []
 
-  defp traverse_convert_identifiers({"InList" = k, v}, data) do
+  defp traverse_convert_identifiers({"In" = k, %{"target" => %{"List" => _}} = v}, data) do
     {k, traverse_convert_identifiers(v, Map.put(data, :in_inlist, true))}
   end
 
@@ -1255,6 +1312,9 @@ defmodule Logflare.Sql.DialectTranslation do
 
   defp identifier?(identifier),
     do: is_map_key(identifier, "CompoundIdentifier") or is_map_key(identifier, "Identifier")
+
+  defp placeholder?(%{"Identifier" => %{"value" => "@" <> _, "quote_style" => nil}}), do: true
+  defp placeholder?(_), do: false
 
   defp numeric_value?(%{"Value" => %{"value" => %{"Number" => _}}}), do: true
   defp numeric_value?(_), do: false

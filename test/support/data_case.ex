@@ -15,8 +15,12 @@ defmodule Logflare.DataCase do
   use ExUnit.CaseTemplate
 
   alias Ecto.Adapters.SQL
+  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
+  alias Logflare.Backends.Backend
   alias Logflare.Backends.ConsolidatedSup
+  alias Logflare.ContextCache
+  alias Logflare.Repo
 
   using do
     quote do
@@ -45,7 +49,8 @@ defmodule Logflare.DataCase do
         end)
 
         caches = Logflare.ContextCache.Supervisor.list_caches()
-        Enum.each(caches, &Cachex.reset(&1, hooks: [Cachex.Stats]))
+        Enum.each(caches, & &1.reset())
+        Logflare.RecordUsages.Cache.reset()
 
         on_exit(fn ->
           # Deterministic, not timer-based: IngestEventQueue's generation-store
@@ -171,6 +176,21 @@ defmodule Logflare.DataCase do
     {source, backend}
   end
 
+  @doc """
+  Merges `changes` into the saved config of `backend` and evicts its cached entry,
+  without the side effects of `Logflare.Backends.update_backend/2`. Returns the saved
+  backend.
+  """
+  @spec save_backend_config!(Backend.t(), map()) :: Backend.t()
+  def save_backend_config!(%Backend{} = backend, changes) do
+    backend
+    |> Backend.changeset(%{config: Map.merge(backend.config, changes)})
+    |> Repo.update!()
+
+    {:ok, _busted} = ContextCache.bust_keys([{Backends, backend.id}])
+    Backends.get_backend(backend.id)
+  end
+
   @spec ensure_clickhouse_reachable!() :: :ok
   defp ensure_clickhouse_reachable! do
     case :gen_tcp.connect(~c"localhost", 8123, [:binary, active: false], 500) do
@@ -186,7 +206,7 @@ defmodule Logflare.DataCase do
   @doc """
   Builds ClickHouse connection options for testing.
   """
-  def build_clickhouse_connection_opts(source, backend, type) when type in [:ingest, :query] do
+  def build_clickhouse_connection_opts(_source, _backend, type) when type in [:ingest, :query] do
     base_opts = [
       scheme: "http",
       hostname: "localhost",
@@ -202,45 +222,61 @@ defmodule Logflare.DataCase do
         :query -> [pool_size: 3, timeout: 60_000]
       end
 
-    connection_name =
-      case type do
-        :ingest -> ClickHouseAdaptor.connection_pool_via({source, backend})
-        :query -> ClickHouseAdaptor.connection_pool_via(backend)
-      end
-
-    base_opts
-    |> Keyword.merge(type_specific_opts)
-    |> Keyword.put(:name, connection_name)
+    Keyword.merge(base_opts, type_specific_opts)
   end
 
   @doc """
   Cleanup ClickHouse tables for a given `Backend`.
 
-  Drops all type-specific tables (`_logs`, `_metrics`, `_traces`).
+  Stops ingestion before dropping each type table on the shared test instance.
+  A dedicated connection bypasses per-test read routes, credentials and query mocks.
   """
+  @spec cleanup_clickhouse_tables(Logflare.Backends.Backend.t()) :: :ok
   def cleanup_clickhouse_tables(backend) do
-    tables =
-      Enum.map([:log, :metric, :trace], fn type ->
-        ClickHouseAdaptor.clickhouse_ingest_table_name(backend, type)
-      end)
+    case ConsolidatedSup.stop_pipeline(backend.id) do
+      :ok -> :ok
+      {:error, :not_found} -> :ok
+    end
 
-    drop_query =
-      tables
-      |> Enum.map_join("; ", fn table_name -> "DROP TABLE IF EXISTS #{table_name}" end)
+    opts =
+      build_clickhouse_connection_opts(nil, backend, :query)
+      |> Keyword.merge(pool_size: 1, name: Backends.via_backend(backend, __MODULE__))
+
+    driver = if Mimic.Module.copied?(Ch), do: Mimic.Module.original(Ch), else: Ch
+    {:ok, conn} = driver.start_link(opts)
 
     try do
-      ClickHouseAdaptor.execute_ch_query(
-        backend,
-        drop_query,
-        [],
-        pool_timeout: 1_000
-      )
+      failures =
+        [:log, :metric, :trace]
+        |> Enum.map(fn type ->
+          table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, type)
 
-      ConsolidatedSup.stop_pipeline(backend.id)
-    rescue
-      _ -> :ok
-    catch
-      :exit, _ -> :ok
+          {table, drop_clickhouse_table(driver, conn, table, 3)}
+        end)
+        |> Enum.reject(&match?({_table, {:ok, _result}}, &1))
+
+      case failures do
+        [] -> :ok
+        failures -> raise "ClickHouse fixture cleanup failed: #{inspect(failures)}"
+      end
+    after
+      GenServer.stop(conn)
+    end
+  end
+
+  @spec drop_clickhouse_table(module(), pid(), String.t(), pos_integer()) ::
+          {:ok, term()} | {:error, term()}
+  defp drop_clickhouse_table(driver, conn, table, attempts) do
+    case driver.query(conn, "DROP TABLE IF EXISTS #{table} SYNC", [],
+           decode: false,
+           timeout: 5_000
+         ) do
+      {:error, %DBConnection.ConnectionError{}} when attempts > 1 ->
+        Process.sleep(500)
+        drop_clickhouse_table(driver, conn, table, attempts - 1)
+
+      result ->
+        result
     end
   end
 

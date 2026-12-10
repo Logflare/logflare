@@ -105,15 +105,52 @@ defmodule Logflare.Backends.Backend do
     |> Enum.sort()
   end
 
-  def changeset(backend, attrs) do
+  def changeset(backend, attrs, opts \\ []) do
     backend
     |> cast(attrs, [:type, :config, :name, :description, :metadata, :default_ingest?])
     |> validate_required([:user_id, :type, :config, :name])
     |> validate_inclusion(:type, Map.keys(@adaptor_mapping))
     |> validate_config()
+    |> protect_admin_config(:query_class_settings, %{}, opts)
+    |> protect_admin_config(:read_cluster_overrides, [], opts)
     |> validate_default_ingest()
+    |> unique_constraint(:default_ingest?,
+      name: :idx_backends_default_ingest_per_user_type,
+      message:
+        "another backend of this type is already the default ingest backend for this account"
+    )
     |> do_config_change()
   end
+
+  @spec protect_admin_config(Changeset.t(), atom(), map() | list(), keyword()) :: Changeset.t()
+  defp protect_admin_config(%Changeset{valid?: false} = changeset, _key, _empty, _opts),
+    do: changeset
+
+  defp protect_admin_config(changeset, key, empty, opts) do
+    existing = changeset.data.config_encrypted
+    current = admin_config_value(existing, key, empty)
+    proposed = admin_config_value(get_field(changeset, :config) || existing, key, empty)
+    changing_type? = get_field(changeset, :type) != changeset.data.type
+    changing_config? = current != proposed or (current != empty and changing_type?)
+
+    if changing_config? and opts[:allow_read_policy] != key do
+      {field, editor} =
+        case key do
+          :query_class_settings -> {:"config.query_class_settings", "query-class settings"}
+          :read_cluster_overrides -> {:"config.read_cluster_overrides", "read routing rules"}
+        end
+
+      add_error(changeset, field, "must be configured through the #{editor} editor")
+    else
+      changeset
+    end
+  end
+
+  @spec admin_config_value(map() | nil, atom(), map() | list()) :: term()
+  defp admin_config_value(config, key, empty) when is_map(config),
+    do: Map.get(config, key) || Map.get(config, Atom.to_string(key)) || empty
+
+  defp admin_config_value(_config, _key, empty), do: empty
 
   # temp function
   defp do_config_change(%Changeset{changes: %{config: config}} = changeset) do
@@ -151,7 +188,7 @@ defmodule Logflare.Backends.Backend do
     type = get_field(changeset, :type)
     backend = %Backend{type: type}
 
-    if Adaptor.supports_default_ingest?(backend) do
+    if Adaptor.default_ingest_capable?(backend) do
       changeset
     else
       add_error(
