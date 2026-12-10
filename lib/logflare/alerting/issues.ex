@@ -11,6 +11,7 @@ defmodule Logflare.Alerting.Issues do
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Alerting.Fingerprint
   alias Logflare.Backends
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.Backend
@@ -54,13 +55,15 @@ defmodule Logflare.Alerting.Issues do
   @doc """
   Runs the transition statement for the checked rows of the alert in the issue store.
   """
-  @spec transition(Backend.t(), AlertQuery.t(), String.t(), list()) ::
+  @spec transition(Backend.t(), AlertQuery.t(), String.t(), list() | map()) ::
           {:ok, %{String.t() => non_neg_integer()}} | {:error, term()}
+  def transition(backend, alert, checked_sql, checked_params \\ [])
+
   def transition(
         %Backend{type: :postgres} = backend,
         %AlertQuery{} = alert,
         checked_sql,
-        checked_params \\ []
+        checked_params
       ) do
     now = DateTime.utc_now()
 
@@ -81,6 +84,82 @@ defmodule Logflare.Alerting.Issues do
            PostgresAdaptor.execute_query(backend, {sql, params}, []) do
       {:ok, counts}
     end
+  end
+
+  def transition(
+        %Backend{type: :clickhouse} = backend,
+        %AlertQuery{} = alert,
+        checked_sql,
+        params
+      ) do
+    [issues, updates] =
+      for source <- issue_sources(alert.user_id), do: Atom.to_string(source.token)
+
+    table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
+
+    params =
+      Map.merge(Map.new(params), %{
+        "issues" => issues,
+        "updates" => updates,
+        "rule_key" => alert.rule_key,
+        "severity" => to_string(alert.severity),
+        "category" => to_string(alert.category),
+        "run_id" => Ecto.UUID.generate(),
+        "now" => DateTime.to_iso8601(DateTime.utc_now())
+      })
+
+    with {:ok, _} <-
+           ClickHouseAdaptor.execute_ch_query(
+             backend,
+             ch_transition(table, checked_sql),
+             params,
+             []
+           ),
+         do: {:ok, %{}}
+  end
+
+  defp ch_transition(table, checked_sql) do
+    """
+    INSERT INTO #{table} (id, source_uuid, source_name, project, event_message, log_attributes, timestamp)
+    WITH checked AS (
+      SELECT fingerprint, any(ifNull(project, '')) AS project, any(ifNull(title, '')) AS title,
+        any(ifNull(description, '')) AS description
+      FROM (#{checked_sql}) c GROUP BY fingerprint
+    ),
+    latest AS (
+      SELECT log_attributes['fingerprint'] AS fingerprint,
+        argMax(log_attributes['title'], timestamp) AS title,
+        argMax(log_attributes['description'], timestamp) AS description,
+        argMax(log_attributes['severity'], timestamp) AS severity,
+        argMax(log_attributes['category'], timestamp) AS category,
+        argMax(log_attributes['first_seen'], timestamp) AS first_seen
+      FROM #{table}
+      WHERE source_uuid = {issues:String} AND log_attributes['rule_key'] = {rule_key:String}
+      GROUP BY fingerprint
+    ),
+    changed AS (
+      SELECT c.fingerprint AS fingerprint, c.project AS project, c.title AS title,
+        c.description AS description, l.fingerprint = '' AS opened,
+        if(opened, {now:String}, l.first_seen) AS first_seen
+      FROM checked c LEFT JOIN latest l ON c.fingerprint = l.fingerprint
+      WHERE opened OR (l.title, l.description, l.severity, l.category)
+        != (c.title, c.description, {severity:String}, {category:String})
+    )
+    SELECT * FROM (
+      SELECT generateUUIDv4(), {issues:String}, 'system.alert_issues', project, title,
+        map('project', project, 'fingerprint', fingerprint, 'rule_key', {rule_key:String},
+          'title', title, 'description', description, 'severity', {severity:String},
+          'category', {category:String}, 'first_seen', first_seen, 'last_seen', {now:String}),
+        parseDateTime64BestEffort({now:String}, 6)
+      FROM changed
+      UNION ALL
+      SELECT generateUUIDv4(), {updates:String}, 'system.alert_issue_updates', project, 'opened',
+        map('project', project, 'fingerprint', fingerprint, 'rule_key', {rule_key:String},
+          'change_type', 'opened', 'status', 'open', 'run_id', {run_id:String}),
+        parseDateTime64BestEffort({now:String}, 6)
+      FROM changed WHERE opened
+    )
+    """
   end
 
   defp pg_table(%Backend{config: %{schema: schema}}, source) when is_binary(schema),
