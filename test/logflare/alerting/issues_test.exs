@@ -35,7 +35,22 @@ defmodule Logflare.Alerting.IssuesTest do
         description_column: "body"
       )
 
-    %{user: user, backend: backend, alert: alert}
+    %{user: user, backend: backend, alert: alert, url: url}
+  end
+
+  defp single_tenant(url) do
+    env =
+      Map.new(
+        [:single_tenant, :postgres_backend_adapter],
+        &{&1, Application.get_env(:logflare, &1)}
+      )
+
+    Application.put_env(:logflare, :single_tenant, true)
+    Application.put_env(:logflare, :postgres_backend_adapter, url: url)
+
+    on_exit(fn ->
+      Enum.each(env, fn {key, value} -> Application.put_env(:logflare, key, value) end)
+    end)
   end
 
   defp check(rows) do
@@ -92,25 +107,17 @@ defmodule Logflare.Alerting.IssuesTest do
            ] = bodies(user, backend, :alert_issue_updates)
   end
 
-  test "transition/4 writes nothing when issues are unchanged", %{backend: backend, alert: alert} do
-    rows = [{"p1", "f1", "Too many"}]
-
-    assert {:ok, %{"snapshots" => 1, "opened" => 1}} = run(backend, alert, rows)
-    assert {:ok, %{"snapshots" => 0, "opened" => 0}} = run(backend, alert, rows)
-  end
-
-  test "transition/4 writes a snapshot when content changes", %{
+  test "transition/4 writes a snapshot only when content changes", %{
     user: user,
     backend: backend,
     alert: alert
   } do
-    {:ok, _} = run(backend, alert, [{"p1", "f1", "Too many"}])
-
-    assert {:ok, %{"snapshots" => 1, "opened" => 0}} =
-             run(backend, alert, [{"p1", "f1", "Way too many"}])
+    assert {:ok, %{"snapshots" => 1, "opened" => 1}} = run(backend, alert, [{"p1", "f1", "A"}])
+    assert {:ok, %{"snapshots" => 0, "opened" => 0}} = run(backend, alert, [{"p1", "f1", "A"}])
+    assert {:ok, %{"snapshots" => 1, "opened" => 0}} = run(backend, alert, [{"p1", "f1", "B"}])
 
     assert [first, second] = bodies(user, backend, :alert_issues)
-    assert second["title"] == "Way too many"
+    assert second["title"] == "B"
     assert second["first_seen"] == first["first_seen"]
   end
 
@@ -124,17 +131,8 @@ defmodule Logflare.Alerting.IssuesTest do
     assert %{id: ^id} = Issues.issue_store(user)
   end
 
-  test "issue_store/1 returns the single-tenant Postgres backend", %{user: user} do
-    single_tenant = Application.get_env(:logflare, :single_tenant)
-    adapter = Application.get_env(:logflare, :postgres_backend_adapter)
-    Application.put_env(:logflare, :single_tenant, true)
-    Application.put_env(:logflare, :postgres_backend_adapter, url: "postgresql://localhost/db")
-
-    on_exit(fn ->
-      Application.put_env(:logflare, :single_tenant, single_tenant)
-      Application.put_env(:logflare, :postgres_backend_adapter, adapter)
-    end)
-
+  test "issue_store/1 returns the single-tenant Postgres backend", %{user: user, url: url} do
+    single_tenant(url)
     assert %{type: :postgres} = Issues.issue_store(user)
   end
 end

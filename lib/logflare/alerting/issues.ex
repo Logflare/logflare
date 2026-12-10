@@ -22,15 +22,17 @@ defmodule Logflare.Alerting.Issues do
   Postgres backend, or the single-tenant Postgres backend.
   """
   @spec issue_store(User.t()) :: Backend.t() | nil
-  def issue_store(%User{id: user_id} = user) do
-    user_id
-    |> Backends.Cache.list_default_ingest_backends()
-    |> Enum.find(&(&1.type in [:clickhouse, :postgres])) ||
-      single_tenant_store(Backends.get_default_backend(user))
+  def issue_store(%User{} = user) do
+    Enum.find(
+      Backends.Cache.list_default_ingest_backends(user.id) ++ [Backends.get_default_backend(user)],
+      &(&1.type in [:clickhouse, :postgres])
+    )
   end
 
-  defp single_tenant_store(%Backend{type: :postgres} = backend), do: backend
-  defp single_tenant_store(_backend), do: nil
+  defp issue_sources(user_id) do
+    for type <- [:alert_issues, :alert_issue_updates],
+        do: Sources.get_by(user_id: user_id, system_source_type: type)
+  end
 
   @doc """
   Wraps a check query so that it returns `fingerprint`, `project`, `title` and `description`.
@@ -72,12 +74,8 @@ defmodule Logflare.Alerting.Issues do
       DateTime.to_unix(now, :microsecond) | checked_params
     ]
 
-    sql =
-      pg_transition(
-        pg_table(backend, alert.user_id, :alert_issues),
-        pg_table(backend, alert.user_id, :alert_issue_updates),
-        checked_sql
-      )
+    [issues, updates] = for source <- issue_sources(alert.user_id), do: pg_table(backend, source)
+    sql = pg_transition(issues, updates, checked_sql)
 
     with {:ok, %QueryResult{rows: [counts]}} <-
            PostgresAdaptor.execute_query(backend, {sql, params}, []) do
@@ -85,17 +83,10 @@ defmodule Logflare.Alerting.Issues do
     end
   end
 
-  defp pg_table(backend, user_id, type) do
-    table =
-      [user_id: user_id, system_source_type: type]
-      |> Sources.get_by()
-      |> PostgresAdaptor.table_name()
+  defp pg_table(%Backend{config: %{schema: schema}}, source) when is_binary(schema),
+    do: "#{schema}.#{PostgresAdaptor.table_name(source)}"
 
-    case backend.config[:schema] || backend.config["schema"] do
-      nil -> table
-      schema -> "#{schema}.#{table}"
-    end
-  end
+  defp pg_table(_backend, source), do: PostgresAdaptor.table_name(source)
 
   defp pg_transition(issues, updates, checked_sql) do
     """
