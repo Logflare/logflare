@@ -28,7 +28,7 @@ The following query parameters are available:
 
 If `backend_id` is omitted, `?sql=` and `?bq_sql=` run against the default backend using BigQuery SQL. On self-hosted deployments that store logs in PostgreSQL without Supabase mode, `?sql=` runs as PostgreSQL SQL instead. Deprecated `?ch_sql=` and `?pg_sql=` requests without `backend_id` run on the account's first ClickHouse or PostgreSQL backend. For new PostgreSQL or ClickHouse queries, pass the SQL string using `sql` and include the `backend_id`.
 
-Each backend runs only its own SQL language: BigQuery SQL on BigQuery, ClickHouse SQL on ClickHouse, and PostgreSQL SQL on PostgreSQL. An ad hoc query through this API in any other language returns a `400` error, for example `?bq_sql=` with a ClickHouse `backend_id`, or `?ch_sql=` on an account without a ClickHouse backend. Self-hosted Supabase deployments that store logs in PostgreSQL also accept BigQuery SQL on that backend and translate it to PostgreSQL before it runs. Saved endpoints follow the same rule and return the error message in the `error` field of the response.
+Each backend runs only its own SQL language: BigQuery SQL on BigQuery, ClickHouse SQL on ClickHouse, and PostgreSQL SQL on PostgreSQL. An ad hoc query through this API in any other language returns a `400` error, for example `?bq_sql=` with a ClickHouse `backend_id`, or `?ch_sql=` on an account without a ClickHouse backend. Self-hosted Supabase deployments that store logs in PostgreSQL also accept BigQuery SQL on that backend and translate it to PostgreSQL before it runs. Saved endpoints follow the same rule, but respond with HTTP `200` and put the error message in the `error` field of the response body.
 
 ```
 # Endpoint
