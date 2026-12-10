@@ -108,9 +108,9 @@ The local URL is typically:
 http://logflare:logflare@localhost:8123/logflare_test
 ```
 
-If both `POSTGRES_BACKEND_URL` and `CLICKHOUSE_BACKEND_URL` are present in the effective
-environment, PostgreSQL takes precedence. Unset `POSTGRES_BACKEND_URL` when using
-`make start.st.ch`.
+Logflare raises at startup if more than one of `GOOGLE_SERVICE_ACCOUNT`,
+`POSTGRES_BACKEND_URL`, or `CLICKHOUSE_BACKEND_URL` is set to a non-blank value.
+Unset `GOOGLE_SERVICE_ACCOUNT` and `POSTGRES_BACKEND_URL` when using `make start.st.ch`.
 
 To develop with Supabase mode:
 
