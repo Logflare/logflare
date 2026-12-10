@@ -356,4 +356,3 @@ defmodule Logflare.Logs.IngestTransformers do
     end)
   end
 end
-

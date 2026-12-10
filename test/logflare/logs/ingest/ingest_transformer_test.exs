@@ -623,4 +623,3 @@ defmodule Logflare.Logs.IngestTransformerTest do
     StreamData.map_of(key, value, max_length: 12)
   end
 end
-
