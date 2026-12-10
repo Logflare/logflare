@@ -40,6 +40,9 @@ defmodule Logflare.Backends.Supervisor do
         do: [Backends.Spool.MemoryMonitor],
         else: []
 
+    reconciler_children =
+      if Application.get_env(:logflare, :env) != :test, do: [Backends.Reconciler], else: []
+
     children =
       [
         {Registry,
@@ -68,7 +71,8 @@ defmodule Logflare.Backends.Supervisor do
         Backends.UserMonitoring.SystemSourceStarter
       ] ++
         spool_goth_children ++
-        spool_memory_monitor_children ++ producer_children ++ consumer_children
+        spool_memory_monitor_children ++
+        producer_children ++ consumer_children ++ reconciler_children
 
     opts = [strategy: :one_for_one]
 

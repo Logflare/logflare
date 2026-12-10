@@ -14,17 +14,26 @@ defmodule Logflare.ContextCache.CacheBusterWorker do
 
   @supervisor_name __MODULE__.Supervisor
 
+  @typedoc """
+  - `:backend_owner_ids` - users whose cached default ingest lookups to refresh.
+  - `:deleted_backends` - `{id, type}` of deleted backends to stop on this node.
+  """
+  @type bust_opts :: [
+          backend_owner_ids: [pos_integer()],
+          deleted_backends: [{pos_integer(), atom()}]
+        ]
+
   @spec supervisor_spec() :: Supervisor.module_spec()
   def supervisor_spec do
     {PartitionSupervisor, child_spec: __MODULE__, name: @supervisor_name}
   end
 
-  @spec cast_to_bust([{context, args}], [pos_integer()]) :: :ok
+  @spec cast_to_bust([{context, args}], bust_opts()) :: :ok
         when context: module(), args: term()
-  def cast_to_bust(records, backend_owner_ids \\ []) do
+  def cast_to_bust(records, opts \\ []) do
     GenServer.cast(
       {:via, PartitionSupervisor, {@supervisor_name, records}},
-      {:to_bust, records, backend_owner_ids}
+      {:to_bust, records, opts}
     )
   end
 
@@ -38,7 +47,9 @@ defmodule Logflare.ContextCache.CacheBusterWorker do
   end
 
   @impl true
-  def handle_cast({:to_bust, context_pkeys, backend_owner_ids}, state) do
+  def handle_cast({:to_bust, context_pkeys, opts}, state) do
+    backend_owner_ids = Keyword.get(opts, :backend_owner_ids, [])
+    deleted_backends = Keyword.get(opts, :deleted_backends, [])
     ContextCache.Gossip.record_tombstones(context_pkeys)
 
     default_ingest_user_ids =
@@ -51,8 +62,17 @@ defmodule Logflare.ContextCache.CacheBusterWorker do
     ContextCache.bust_keys(context_pkeys)
     refresh_default_ingest_caches(default_ingest_user_ids)
 
-    for record <- context_pkeys do
-      maybe_do_cross_cluster_syncing(record)
+    deleted_ids = for {backend_id, _type} <- deleted_backends, do: backend_id
+
+    context_pkeys
+    |> Enum.reject(fn
+      {Backends, backend_id} -> backend_id in deleted_ids
+      _record -> false
+    end)
+    |> Enum.each(&apply_change/1)
+
+    for {backend_id, type} <- deleted_backends do
+      Utils.Tasks.start_child(fn -> Backends.apply_backend_deletion_local(backend_id, type) end)
     end
 
     {:noreply, state}
@@ -79,20 +99,13 @@ defmodule Logflare.ContextCache.CacheBusterWorker do
     for {Backends, backend_id} when is_integer(backend_id) <- context_pkeys, do: backend_id
   end
 
-  defp maybe_do_cross_cluster_syncing({Backends, backend_id})
-       when is_integer(backend_id) do
-    # sync backend across cluster for v2 sources
-    Utils.Tasks.start_child(fn ->
-      Backends.sync_backend_across_cluster(backend_id)
-    end)
+  defp apply_change({Backends, backend_id}) when is_integer(backend_id) do
+    Utils.Tasks.start_child(fn -> Backends.apply_saved_backend_local(backend_id) end)
   end
 
-  defp maybe_do_cross_cluster_syncing({Rules, rule_id}) when is_integer(rule_id) do
-    # sync rule
-    Utils.Tasks.start_child(fn ->
-      Rules.sync_rule(rule_id)
-    end)
+  defp apply_change({Rules, rule_id}) when is_integer(rule_id) do
+    Utils.Tasks.start_child(fn -> Rules.sync_rule(rule_id) end)
   end
 
-  defp maybe_do_cross_cluster_syncing(_), do: :noop
+  defp apply_change(_record), do: :noop
 end
