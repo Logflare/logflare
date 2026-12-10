@@ -1234,18 +1234,6 @@ defmodule Logflare.Endpoints do
   defp postgres_language_error,
     do: {:error, "Only PostgreSQL SQL can run on a PostgreSQL backend"}
 
-  @spec validate_override_backend(EndpointQuery.t(), Backend.t(), boolean()) ::
-          :ok | {:error, :sandboxing_disabled}
-  defp validate_override_backend(
-         %EndpointQuery{language: language},
-         %Backend{type: :clickhouse},
-         true
-       )
-       when language != :ch_sql,
-       do: {:error, :sandboxing_disabled}
-
-  defp validate_override_backend(%EndpointQuery{}, %Backend{}, _override?), do: :ok
-
   @doc """
   Calculates and sets the `:metrics` key with `EndpointQuery.Metrics`, which contains info and stats relating to the endpoint
   """
@@ -1528,7 +1516,6 @@ defmodule Logflare.Endpoints do
     with {:ok, %{backend: backend} = route} <- query_route(endpoint_query, opts),
          :ok <- allow_cache_execution(cache_execution_route, route, endpoint_query, opts),
          :ok <- validate_backend_language(sql_language, backend),
-         :ok <- validate_override_backend(endpoint_query, backend, query_override?(input_params)),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
          {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params),
          {:ok, final_query} <-
