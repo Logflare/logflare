@@ -36,8 +36,6 @@ defmodule LogflareWeb.QueryErrorHelpers do
     "JSONExtract requires a literal supported return type",
     "Table functions and other non-CTE relations are not allowed in sandboxed ClickHouse SQL",
     "Unsupported ARRAY JOIN clause in sandboxed ClickHouse SQL",
-    "Quoted identifiers in sandboxed ClickHouse SQL",
-    "String literals in sandboxed ClickHouse SQL",
     "Query is too large to parse",
     "Query is too complex to parse",
     "restricted wildcard (*) in a result column",
