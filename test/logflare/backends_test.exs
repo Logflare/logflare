@@ -22,6 +22,7 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Backends.SourceRegistry
   alias Logflare.Backends.SourceSup
   alias Logflare.Backends.SourceSupWorker
+  alias Logflare.ContextCache
   alias Logflare.LogEvent
   alias Logflare.LogEvent.PipelineError
   alias Logflare.Lql
@@ -85,7 +86,7 @@ defmodule Logflare.BackendsTest do
   describe "Adaptor lifecycle notifications" do
     test "are no-ops for adaptors without the callbacks" do
       assert :ok == Adaptor.on_backend_config_changed(%Backend{type: :webhook})
-      assert :ok == Adaptor.on_backend_deleted(%Backend{type: :webhook})
+      assert :ok == Adaptor.on_backend_deleted(1, :webhook)
     end
   end
 
@@ -114,6 +115,33 @@ defmodule Logflare.BackendsTest do
       assert Backends.ConsolidatedSup.pipeline_running?(backend)
 
       Backends.ConsolidatedSup.stop_pipeline(backend)
+    end
+
+    test "create_backend/2 with other nodes in the cluster", %{user: user} do
+      test_pid = self()
+
+      stub(ClusterUtils, :rpc_multicast, fn mod, fun, args ->
+        send(test_pid, {:multicast, {mod, fun, args}})
+        :ok
+      end)
+
+      assert {:ok, %Backend{id: backend_id}} =
+               Backends.create_backend(user, clickhouse_backend_attrs())
+
+      assert_received {:multicast,
+                       {Backends, :apply_backend_change_local,
+                        [%Backend{id: ^backend_id}, %{pipelines: :start}]}}
+    end
+
+    test "create_backend/2 while the read replica lags", %{user: user} do
+      stub_lagging_replica(:get_backend, fn [_backend_id] -> {:ok, nil} end)
+
+      assert {:ok, %Backend{id: backend_id} = backend} =
+               Backends.create_backend(user, clickhouse_backend_attrs())
+
+      on_exit(fn -> Backends.ConsolidatedSup.stop_pipeline(backend_id) end)
+      assert %Backend{id: ^backend_id} = Backends.Cache.get_backend(backend_id)
+      assert Backends.ConsolidatedSup.pipeline_running?(backend)
     end
 
     test "create_backend/2 does not start pipeline for non-consolidated backend", %{user: user} do
@@ -181,13 +209,29 @@ defmodule Logflare.BackendsTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
     end
 
+    test "delete_backend/1 with other nodes in the cluster", %{user: user} do
+      backend = insert(:backend, user: user, type: :webhook, config: %{url: "http://test.com"})
+      backend_id = backend.id
+      test_pid = self()
+
+      stub(ClusterUtils, :rpc_multicast, fn mod, fun, args ->
+        send(test_pid, {:multicast, {mod, fun, args}})
+        :ok
+      end)
+
+      assert {:ok, _deleted} = Backends.delete_backend(backend)
+
+      assert_received {:multicast,
+                       {Backends, :apply_backend_deletion_local, [^backend_id, :webhook]}}
+    end
+
     test "delete_user_backends/1 runs every backend's hooks when one raises", %{user: user} do
       [first, second] = insert_pair(:backend, user: user)
       test_pid = self()
 
       stub(Adaptor, :on_backend_deleted, fn
-        %{id: id} when id == first.id -> raise "boom"
-        %{id: id} -> send(test_pid, {:deleted, id})
+        id, _type when id == first.id -> raise "boom"
+        id, _type -> send(test_pid, {:deleted, id})
       end)
 
       assert {2, _} = Backends.delete_user_backends(user)
@@ -484,6 +528,104 @@ defmodule Logflare.BackendsTest do
       TestUtils.retry_assert(fn ->
         refute Process.alive?(manager_pid)
       end)
+    end
+  end
+
+  describe "apply_backend_change_local/2" do
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      source = insert(:source, user: user)
+      backend = insert_webhook_backend(user, source)
+      :ok = Backends.start_source_sup(source)
+      on_exit(fn -> Backends.stop_source_sup(source) end)
+
+      [user: user, source: source, backend: backend]
+    end
+
+    test "update_backend/2 with other nodes in the cluster", %{backend: backend, source: source} do
+      test_pid = self()
+      source_id = source.id
+
+      stub(ClusterUtils, :rpc_multicast, fn mod, fun, args ->
+        send(test_pid, {:multicast, {mod, fun, args}})
+        :ok
+      end)
+
+      assert {:ok, _updated} =
+               Backends.update_backend(backend, %{config: %{url: "http://other.com"}})
+
+      assert_received {:multicast,
+                       {Backends, :apply_backend_change_local,
+                        [
+                          %Backend{
+                            config: %{url: "http://other.com"},
+                            sources: [%Source{id: ^source_id}]
+                          },
+                          %{config_changed?: true}
+                        ]}}
+    end
+
+    test "backend saved with a new config", %{backend: backend, source: source} do
+      source_sup = source_sup_pid(source)
+
+      saved =
+        backend
+        |> save_backend_config!(%{url: "http://other.com"})
+        |> Backends.preload_sources()
+
+      assert :ok =
+               Backends.apply_backend_change_local(saved, %{
+                 pipelines: :keep,
+                 config_changed?: true,
+                 cache: []
+               })
+
+      refute source_sup_pid(source) == source_sup
+      assert {_pid, %Backend{config: %{url: "http://other.com"}}} = webhook_child(source)
+    end
+
+    test "linked source without a running source sup", %{user: user, backend: backend} do
+      idle_source = insert(:source, user: user)
+      {:ok, _source} = Backends.update_source_backends(idle_source, [backend])
+      saved = Backends.preload_sources(backend)
+
+      assert :ok =
+               Backends.apply_backend_change_local(saved, %{
+                 pipelines: :keep,
+                 config_changed?: false,
+                 cache: []
+               })
+
+      assert [] = Registry.lookup(SourceRegistry, {idle_source.id, SourceSup})
+    end
+
+    test "update_backend/2 while the read replica lags", %{backend: backend, source: source} do
+      source_id = source.id
+      stale_backends = Backends.list_backends(source_id: source_id)
+
+      stub_lagging_replica(:list_backends, fn
+        [[source_id: ^source_id]] -> {:ok, stale_backends}
+        _args -> :error
+      end)
+
+      assert {:ok, _updated} =
+               Backends.update_backend(backend, %{config: %{url: "http://other.com"}})
+
+      assert {_pid, %Backend{config: %{url: "http://other.com"}}} = webhook_child(source)
+    end
+
+    test "update_backend/2 switching the type to a consolidated one", %{
+      backend: backend,
+      source: source
+    } do
+      %{config: config} = clickhouse_backend_attrs()
+
+      assert {:ok, _updated} =
+               Backends.update_backend(backend, %{type: :clickhouse, config: config})
+
+      assert [] = backend_child_ids(Backends.via_source(source, SourceSup))
+      Backends.ConsolidatedSup.stop_pipeline(backend.id)
     end
   end
 
@@ -1005,6 +1147,16 @@ defmodule Logflare.BackendsTest do
 
       assert {:ok, _} = Backends.update_backend(backend, %{default_ingest?: false})
       assert [] = Backends.Cache.list_default_ingest_backends(user.id)
+    end
+
+    test "default flag change in a rolled-back transaction", %{backend: backend} do
+      reject(&ClusterUtils.rpc_multicast/3)
+
+      assert {:error, :cancelled} =
+               Repo.transact(fn ->
+                 assert {:ok, _} = Backends.update_backend(backend, %{default_ingest?: true})
+                 Repo.rollback(:cancelled)
+               end)
     end
 
     test "a consolidated default flag change refreshes the account lookup without per-source work",
@@ -1664,6 +1816,28 @@ defmodule Logflare.BackendsTest do
       # removal
       TestUtils.retry_assert(fn ->
         assert Supervisor.which_children(via) |> length() == prev_length
+      end)
+    end
+
+    test "attached backend switched to a consolidated type", %{source: source} do
+      [switched, kept] = insert_pair(:backend, sources: [source])
+      start_supervised!({SourceSup, source})
+      via = Backends.via_source(source, SourceSup)
+      assert MapSet.new(backend_child_ids(via)) == MapSet.new([switched.id, kept.id])
+
+      switched
+      |> Ecto.Changeset.change(
+        type: :clickhouse,
+        config_encrypted: clickhouse_backend_attrs().config
+      )
+      |> Repo.update!()
+
+      Backends.clear_list_backends_cache(source.id)
+      start_supervised!({SourceSupWorker, [source: source, interval: 100]})
+      kept_id = kept.id
+
+      TestUtils.retry_assert(fn ->
+        assert [^kept_id] = backend_child_ids(via)
       end)
     end
 
@@ -3638,6 +3812,57 @@ defmodule Logflare.BackendsTest do
         | start: {Function, :identity, [{:error, :boom}]}
       }
     end)
+  end
+
+  defp insert_webhook_backend(user, source) do
+    insert(:backend,
+      user: user,
+      sources: [source],
+      type: :webhook,
+      config: %{url: "http://test.com"}
+    )
+  end
+
+  defp source_sup_pid(source) do
+    TestUtils.retry_assert(fn ->
+      assert [{pid, _}] = Registry.lookup(SourceRegistry, {source.id, SourceSup})
+      pid
+    end)
+  end
+
+  defp webhook_child(source) do
+    source_sup = source_sup_pid(source)
+
+    [{child_id, pid}] =
+      for {{Backends.Adaptor.WebhookAdaptor, _, _} = child_id, pid, _type, _mods} <-
+            Supervisor.which_children(source_sup),
+          do: {child_id, pid}
+
+    {:ok, %{start: {_mod, _fun, [{_source, backend}]}}} =
+      :supervisor.get_childspec(source_sup, child_id)
+
+    {pid, backend}
+  end
+
+  defp backend_child_ids(source_sup) do
+    for {{_mod, _source_id, backend_id}, _pid, _type, _mods} <-
+          Supervisor.which_children(source_sup),
+        is_integer(backend_id),
+        do: backend_id
+  end
+
+  defp stub_lagging_replica(fun, stale_result) do
+    stub(ContextCache, :apply_fun, &apply_fun_lagging(fun, stale_result, &1, &2, &3))
+  end
+
+  defp apply_fun_lagging(fun, stale_result, context, cache_fun, args) do
+    with Backends <- context,
+         {^fun, _arity} <- cache_fun,
+         {:ok, stale} <- stale_result.(args) do
+      ContextCache.cache_name(Backends).fetch({fun, args}, fn -> stale end)
+    else
+      _fresh -> Mimic.call_original(ContextCache, :apply_fun, [context, cache_fun, args])
+    end
   end
 
   defp clickhouse_backend_attrs do
