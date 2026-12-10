@@ -25,46 +25,48 @@ defmodule Logflare.Sql.DialectTransformer.ClickHouse do
   Applies an exact upper bound to the top-level result while preserving any
   existing, stricter limit and offset.
   """
-  @spec apply_limit(String.t(), pos_integer()) :: {:ok, String.t()} | {:error, String.t()}
-  def apply_limit(query, max_rows)
+  @spec apply_limit(String.t(), pos_integer(), keyword()) ::
+          {:ok, String.t()} | {:error, String.t()}
+  def apply_limit(query, max_rows, opts \\ [])
       when is_non_empty_binary(query) and is_pos_integer(max_rows) do
     with {:ok, statements} <- Parser.parse(dialect(), query) do
-      apply_limit_to_statements(statements, query, max_rows)
+      apply_limit_to_statements(statements, query, max_rows, opts)
     end
   end
 
   defp apply_limit_to_statements(
          [%{"Query" => query_ast} = statement],
          _query,
-         max_rows
+         max_rows,
+         opts
        ) do
     case set_operation_query(query_ast) do
       nil ->
-        apply_limit_to_query(statement, max_rows)
+        apply_limit_to_query(statement, max_rows, opts)
 
       query_ast ->
         statement
         |> put_in(["Query"], query_ast)
-        |> wrap_with_limit(max_rows)
+        |> wrap_with_limit(max_rows, opts)
     end
   end
 
   # Endpoint validation admits EXPLAIN in addition to Query statements. Preserve
   # it and let the adaptor's decoded-row cap provide the fallback bound.
-  defp apply_limit_to_statements([%{"Explain" => _explain}], query, _max_rows),
+  defp apply_limit_to_statements([%{"Explain" => _explain}], query, _max_rows, _opts),
     do: {:ok, query}
 
-  defp apply_limit_to_statements(_statements, _query, _max_rows),
+  defp apply_limit_to_statements(_statements, _query, _max_rows, _opts),
     do: {:error, "Expected one ClickHouse query"}
 
-  defp apply_limit_to_query(%{"Query" => query_ast} = statement, max_rows) do
+  defp apply_limit_to_query(%{"Query" => query_ast} = statement, max_rows, opts) do
     if requires_outer_limit?(query_ast) do
-      wrap_with_limit(statement, max_rows)
+      wrap_with_limit(statement, max_rows, opts)
     else
       with {:ok, limit_clause} <- build_limit_clause(query_ast["limit_clause"], max_rows) do
         statement
         |> put_in(["Query", "limit_clause"], limit_clause)
-        |> Parser.to_string()
+        |> Parser.to_string(opts)
       end
     end
   end
@@ -148,7 +150,7 @@ defmodule Logflare.Sql.DialectTransformer.ClickHouse do
 
   defp requires_outer_limit_offset?(_limit_offset), do: true
 
-  defp wrap_with_limit(%{"Query" => query_ast} = statement, max_rows) do
+  defp wrap_with_limit(%{"Query" => query_ast} = statement, max_rows, opts) do
     terminal_modifiers = Map.take(query_ast, @terminal_modifiers)
 
     statement =
@@ -156,12 +158,12 @@ defmodule Logflare.Sql.DialectTransformer.ClickHouse do
         put_in(statement, ["Query", key], nil)
       end)
 
-    with {:ok, inner_query} <- Parser.to_string(statement),
+    with {:ok, inner_query} <- Parser.to_string(statement, opts),
          {:ok, [%{"Query" => outer_query} = outer_statement]} <-
            Parser.parse(dialect(), "SELECT * FROM (#{inner_query}) LIMIT #{max_rows}") do
       outer_statement
       |> put_in(["Query"], Map.merge(outer_query, terminal_modifiers))
-      |> Parser.to_string()
+      |> Parser.to_string(opts)
     end
   end
 

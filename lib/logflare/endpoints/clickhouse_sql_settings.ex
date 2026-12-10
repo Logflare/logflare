@@ -75,7 +75,7 @@ defmodule Logflare.Endpoints.ClickHouseSqlSettings do
          {:ok, effective} <- ClickHouseSettings.normalize(merge_requests(inherited, requests)),
          effective_requests = Map.take(effective, Map.keys(requests)),
          :ok <- validate_timeout(effective_requests),
-         {:ok, query} <- Parser.to_string([statement]),
+         {:ok, query} <- Parser.to_string([statement], opts),
          {:ok, query} <- enforce_policy(query, effective, opts) do
       Logger.debug("Applied lower-only ClickHouse SQL settings",
         clickhouse_requested_settings: inspect(requests),
@@ -89,8 +89,8 @@ defmodule Logflare.Endpoints.ClickHouseSqlSettings do
   @spec enforce_policy(String.t(), map(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
   defp enforce_policy(query, settings, opts) do
     if Keyword.get(opts, :validated_clickhouse_sql, false),
-      do: ClickHouseSettings.enforce_validated(query, settings),
-      else: ClickHouseSettings.enforce(query, settings)
+      do: ClickHouseSettings.enforce_validated(query, settings, opts),
+      else: ClickHouseSettings.enforce(query, settings, opts)
   end
 
   @spec require_baselines(map(), map()) :: :ok | {:error, missing_baseline_error()}

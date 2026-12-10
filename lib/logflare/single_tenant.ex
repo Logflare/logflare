@@ -391,6 +391,12 @@ defmodule Logflare.SingleTenant do
   end
 
   @doc """
+  Whether PostgreSQL backends accept BigQuery SQL, translated before it runs.
+  """
+  @spec bigquery_sql_on_postgres?() :: boolean()
+  def bigquery_sql_on_postgres?, do: supabase_mode?() and postgres_backend?()
+
+  @doc """
   Returns the type of the default backend
   """
   @spec backend_type :: :postgres | :bigquery

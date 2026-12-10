@@ -3,7 +3,9 @@ defmodule LogflareWeb.Api.QueryControllerTest do
 
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
+  alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.DataCase
+  alias Logflare.SingleTenant
 
   setup do
     insert(:plan)
@@ -156,6 +158,24 @@ defmodule LogflareWeb.Api.QueryControllerTest do
       refute inspect(response) =~ "some error"
     end
 
+    test "?ch_sql= and ?pg_sql= on an account whose queries run on BigQuery return 400", %{
+      conn: conn,
+      user: user
+    } do
+      reject(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, 3)
+
+      for param <- [:ch_sql, :pg_sql] do
+        response =
+          conn
+          |> recycle()
+          |> add_access_token(user, ~w(private))
+          |> get(~p"/api/query?#{[{param, "select 1 as value"}]}")
+          |> json_response(400)
+
+        assert %{"error" => "Only BigQuery SQL can run on a BigQuery backend"} = response
+      end
+    end
+
     test "deprecated param bq_sql has precedence over others", %{
       conn: conn,
       user: user
@@ -235,6 +255,43 @@ defmodule LogflareWeb.Api.QueryControllerTest do
 
       assert %{"result" => [%{"my_time" => _}]} = response
     end
+
+    test "single-tenant PostgreSQL runs ?sql= without backend_id on the configured default backend",
+         %{conn: conn, user: user} do
+      stub(SingleTenant, :single_tenant?, fn -> true end)
+      stub(SingleTenant, :postgres_backend?, fn -> true end)
+      stub(SingleTenant, :supabase_mode?, fn -> false end)
+      stub(SingleTenant, :backend_type, fn -> :postgres end)
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> false end)
+
+      stub(SingleTenant, :postgres_backend_adapter_opts, fn ->
+        [url: "postgresql://default/db"]
+      end)
+
+      [persisted] = Logflare.Backends.list_backends_by_user_id(user.id)
+      test_pid = self()
+
+      stub(PostgresAdaptor, :execute_query, fn backend, _query, _opts ->
+        send(test_pid, {:executed_on, backend})
+        {:ok, QueryResult.new([%{"a" => 1}], %{})}
+      end)
+
+      conn
+      |> add_access_token(user, ~w(private))
+      |> get(~p"/api/query?#{[sql: "select 1 as a"]}")
+      |> json_response(200)
+
+      assert_received {:executed_on, %{id: nil, name: "Default PostgreSQL backend"}}
+
+      conn
+      |> recycle()
+      |> add_access_token(user, ~w(private))
+      |> get(~p"/api/query?#{[pg_sql: "select 1 as a"]}")
+      |> json_response(200)
+
+      persisted_id = persisted.id
+      assert_received {:executed_on, %{id: ^persisted_id}}
+    end
   end
 
   describe "backend_id parameter" do
@@ -288,7 +345,7 @@ defmodule LogflareWeb.Api.QueryControllerTest do
 
       params = [
         backend_id: backend.id,
-        sql: "SELECT toInt64(getSetting('priority')) AS priority SETTINGS priority = 10"
+        sql: "SELECT 1 AS one SETTINGS priority = 10"
       ]
 
       for route <- [~p"/api/query?#{params}", ~p"/api/query/parse?#{params}"] do
@@ -302,6 +359,12 @@ defmodule LogflareWeb.Api.QueryControllerTest do
       end
 
       params = Keyword.update!(params, :sql, &String.replace(&1, " SETTINGS priority = 10", ""))
+      test_pid = self()
+
+      stub(Ch, :query, fn pool, statement, params, opts ->
+        send(test_pid, {:clickhouse_statement, statement})
+        Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+      end)
 
       response =
         conn
@@ -309,7 +372,9 @@ defmodule LogflareWeb.Api.QueryControllerTest do
         |> get(~p"/api/query?#{params}")
         |> json_response(200)
 
-      assert %{"result" => [%{"priority" => 5}]} = response
+      assert %{"result" => [%{"one" => 1}]} = response
+      assert_received {:clickhouse_statement, statement}
+      assert statement =~ ~r/\bpriority = 5\b/
     end
 
     test "?ch_sql= without backend_id uses ClickHouse backend", %{
@@ -330,19 +395,24 @@ defmodule LogflareWeb.Api.QueryControllerTest do
       assert %{"result" => [%{"my_time" => 0}]} = response
     end
 
-    test "bq_sql param with backend_id executes query", %{conn: conn, user: user} do
+    test "?bq_sql= and ?pg_sql= with a ClickHouse backend_id return 400", %{
+      conn: conn,
+      user: user
+    } do
       {_source, clickhouse_backend} = DataCase.setup_clickhouse_test(user: user)
       start_supervised!({ClickHouseAdaptor, clickhouse_backend})
 
       query = ~S|select 1 as my_time|
 
-      response =
-        conn
-        |> add_access_token(user, ~w(private))
-        |> get(~p"/api/query?#{[bq_sql: query, backend_id: clickhouse_backend.id]}")
-        |> json_response(200)
+      for param <- [:bq_sql, :pg_sql] do
+        response =
+          conn
+          |> add_access_token(user, ~w(private))
+          |> get(~p"/api/query?#{[{param, query}, {:backend_id, clickhouse_backend.id}]}")
+          |> json_response(400)
 
-      assert %{"result" => [%{"my_time" => 1}]} = response
+        assert %{"error" => "Only ClickHouse SQL can run on a ClickHouse backend"} = response
+      end
     end
 
     test "?sql= takes precedence over deprecated params", %{conn: conn, user: user} do

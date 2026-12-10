@@ -1212,6 +1212,38 @@ defmodule LogflareWeb.EndpointsLiveTest do
 
       assert has_element?(view, "#query-language", "ClickHouse SQL")
     end
+
+    test "switching backends twice saves the language of the last backend", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      postgres = insert(:postgres_backend, user: user)
+      endpoint = insert(:endpoint, user: user, language: :bq_sql, query: "select 1 as a")
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      view |> element("form#endpoint") |> render_change(%{endpoint: %{backend_id: backend.id}})
+      view |> element("form#endpoint") |> render_change(%{endpoint: %{backend_id: postgres.id}})
+      view |> element("form#endpoint") |> render_submit(%{})
+
+      assert %{backend_id: backend_id, language: :pg_sql} = Repo.reload!(endpoint)
+      assert backend_id == postgres.id
+    end
+
+    test "switching back to the default backend saves the default language", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      endpoint = insert(:endpoint, user: user, language: :bq_sql, query: "select 1 as a")
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/endpoints/#{endpoint.id}/edit")
+
+      view |> element("form#endpoint") |> render_change(%{endpoint: %{backend_id: backend.id}})
+      view |> element("form#endpoint") |> render_change(%{endpoint: %{backend_id: ""}})
+      view |> element("form#endpoint") |> render_submit(%{})
+
+      assert %{backend_id: nil, language: :bq_sql} = Repo.reload!(endpoint)
+    end
   end
 
   describe "backend selection in supabase mode with postgres default backend" do
@@ -1222,12 +1254,17 @@ defmodule LogflareWeb.EndpointsLiveTest do
       {:ok, backend: backend}
     end
 
-    test "keeps the default backend language as BigQuery SQL", %{conn: conn} do
+    test "keeps the default backend language as BigQuery SQL", %{conn: conn, user: user} do
       {:ok, view, _html} = live_with_redirect(conn, "/endpoints/new")
 
-      html = render(view)
-      assert html =~ "Default PostgreSQL backend"
-      assert html =~ ~s(name="endpoint[language]" type="hidden" value="bq_sql")
+      assert render(view) =~ "Default PostgreSQL backend"
+
+      view
+      |> element("form#endpoint")
+      |> render_submit(%{endpoint: %{name: "default-backend", query: "select 1 as a"}})
+
+      assert [%{backend_id: nil, language: :bq_sql}] =
+               Endpoints.list_endpoints_by(user_id: user.id)
     end
   end
 

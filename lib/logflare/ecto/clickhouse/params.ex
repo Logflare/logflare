@@ -12,10 +12,18 @@ defmodule Logflare.Ecto.ClickHouse.Params do
   @doc """
   Builds a parameter placeholder with type information.
   """
-  @spec build_param(non_neg_integer(), term()) :: iolist()
+  @spec build_param(non_neg_integer(), term()) :: iolist() | String.t()
+  def build_param(_ix, {:inline_param, value}), do: inline_param(value)
+
   def build_param(ix, param) do
     ["{$", Integer.to_string(ix), ?:, param_type(param), ?}]
   end
+
+  @doc """
+  Marks parameter values so `build_param/2` writes them inline instead of as placeholders.
+  """
+  @spec inline_values(list()) :: [{:inline_param, term()}]
+  def inline_values(values) when is_list(values), do: Enum.map(values, &{:inline_param, &1})
 
   @doc """
   Builds multiple parameter placeholders.
