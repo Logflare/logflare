@@ -131,78 +131,51 @@ defmodule Logflare.AlertingTest do
     test "create_alert_query/2 stores issue rule fields", %{user: user} do
       backend = insert(:backend, user: user)
 
-      attrs =
-        Map.merge(@valid_attrs, %{
-          language: :ch_sql,
-          rule_key: "db.connections",
-          group_by_keys: ["project", "function"],
-          severity: :critical,
-          category: "database",
-          title_column: "title",
-          description_column: "body",
-          check_backend_id: backend.id
-        })
+      rule = %{
+        language: :ch_sql,
+        rule_key: "db.connections",
+        group_by_keys: ["project", "function"],
+        severity: :critical,
+        category: "database",
+        title_column: "title",
+        description_column: "body",
+        check_backend_id: backend.id
+      }
 
-      assert {:ok, alert} = Alerting.create_alert_query(user, attrs)
-
-      assert %AlertQuery{
-               language: :ch_sql,
-               rule_key: "db.connections",
-               group_by_keys: ["project", "function"],
-               severity: :critical,
-               category: "database",
-               title_column: "title",
-               description_column: "body"
-             } = alert
-
-      assert alert.check_backend_id == backend.id
+      assert {:ok, alert} = Alerting.create_alert_query(user, Map.merge(@valid_attrs, rule))
+      assert Map.take(alert, Map.keys(rule)) == rule
     end
 
-    test "create_alert_query/2 rejects rule fields that are not identifiers", %{user: user} do
+    test "create_alert_query/2 rejects invalid issue rule fields", %{user: user} do
+      other = insert(:backend, user: insert(:user))
+
       attrs =
         Map.merge(@valid_attrs, %{
+          language: :lql,
           rule_key: "a\n",
           group_by_keys: ["project", "x; drop"],
           title_column: "title\n",
-          description_column: "d\""
+          description_column: "d\"",
+          check_backend_id: other.id
         })
 
       assert {:error, changeset} = Alerting.create_alert_query(user, attrs)
 
       assert %{
+               language: [_],
                rule_key: [_],
                group_by_keys: [_],
                title_column: [_],
-               description_column: [_]
+               description_column: [_],
+               check_backend_id: ["not found"]
              } = errors_on(changeset)
-    end
 
-    test "create_alert_query/2 rejects a check backend the user does not own", %{user: user} do
-      other = insert(:backend, user: insert(:user))
+      alert = insert(:alert, user: user)
 
       for id <- [other.id, other.id + 1_000_000] do
-        assert {:error, changeset} =
-                 Alerting.create_alert_query(user, Map.put(@valid_attrs, :check_backend_id, id))
-
+        assert {:error, changeset} = Alerting.update_alert_query(alert, %{check_backend_id: id})
         assert %{check_backend_id: ["not found"]} = errors_on(changeset)
       end
-    end
-
-    test "update_alert_query/2 rejects a check backend the user does not own", %{user: user} do
-      alert = insert(:alert, user: user)
-      other = insert(:backend, user: insert(:user))
-
-      assert {:error, changeset} =
-               Alerting.update_alert_query(alert, %{check_backend_id: other.id})
-
-      assert %{check_backend_id: ["not found"]} = errors_on(changeset)
-    end
-
-    test "create_alert_query/2 rejects an LQL issue rule", %{user: user} do
-      attrs = Map.merge(@valid_attrs, %{language: :lql, rule_key: "db.connections"})
-
-      assert {:error, changeset} = Alerting.create_alert_query(user, attrs)
-      assert %{language: [_]} = errors_on(changeset)
     end
 
     test "create_alert_query/2 provisions the alert issue sources", %{user: user} do
