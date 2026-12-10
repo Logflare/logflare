@@ -150,7 +150,7 @@ defmodule Logflare.Mixfile do
       {:timber_logfmt, "~> 2.0"},
 
       # in-app docs
-      {:mdex, "~> 0.14.9"},
+      {:mdex, "~> 0.15.1"},
 
       # Outbound Requests
       {:inet_cidr, "~> 1.0"},
