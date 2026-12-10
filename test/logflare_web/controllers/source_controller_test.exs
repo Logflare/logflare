@@ -1489,6 +1489,76 @@ defmodule LogflareWeb.SourceControllerTest do
     |> HTML.safe_to_string()
   end
 
+  describe "managed account" do
+    setup [:create_plan]
+
+    setup %{conn: conn} do
+      user =
+        insert(:user, managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra")
+
+      team = insert(:team, user: user)
+      user = %{user | team: team}
+      [conn: login_user(conn, user), user: user, team: team]
+    end
+
+    test "new and create are refused with the notice", %{conn: conn, user: user, team: team} do
+      conn = get(conn, ~p"/sources/new")
+
+      assert redirected_to(conn, 302) == ~p"/dashboard?t=#{team.id}"
+
+      assert conn.assigns.flash
+             |> Phoenix.Flash.get(:error)
+             |> HTML.safe_to_string() =~
+               ~s(This account is managed by logflare-iac. Create sources, endpoints and alerts and change the account settings in code: <a href="https://github.com/acme/infra")
+
+      conn =
+        conn
+        |> recycle()
+        |> login_user(user)
+        |> post(~p"/sources", %{"source" => %{"name" => "refused"}})
+
+      assert redirected_to(conn, 302) == ~p"/dashboard?t=#{team.id}"
+      refute Sources.get_by(name: "refused")
+    end
+
+    test "a form loaded before the lock cannot create", %{conn: conn, user: user, team: team} do
+      user = Repo.update!(Ecto.Changeset.change(user, managed_by: nil))
+      assert conn |> get(~p"/sources/new") |> html_response(200) =~ "~/logs/new"
+
+      Repo.update!(Ecto.Changeset.change(user, managed_by: "logflare-iac"))
+
+      conn =
+        conn
+        |> recycle()
+        |> login_user(user)
+        |> post(~p"/sources", %{"source" => %{"name" => "stale"}})
+
+      assert redirected_to(conn, 302) == ~p"/dashboard?t=#{team.id}"
+      refute Sources.get_by(name: "stale")
+    end
+
+    test "a team member cannot create", %{user: user, team: team} do
+      team_user = insert(:team_user, team: team)
+
+      conn =
+        build_conn()
+        |> login_user(user, team_user)
+        |> post(~p"/sources?t=#{team.id}", %{"source" => %{"name" => "member"}})
+
+      assert redirected_to(conn, 302) == ~p"/dashboard?t=#{team.id}"
+      refute Sources.get_by(name: "member")
+    end
+
+    test "an existing unmanaged source stays editable", %{conn: conn, user: user} do
+      source = insert(:source, user: user)
+
+      conn = patch(conn, ~p"/sources/#{source}", %{"source" => %{"description" => "editable"}})
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Source updated!"
+      assert Sources.get_by(token: source.token).description == "editable"
+    end
+  end
+
   defp create_plan(_) do
     insert(:plan, name: "Free")
 

@@ -45,6 +45,19 @@ defmodule LogflareWeb.ManagedByHelpersTest do
     end
   end
 
+  describe "account_notice/1" do
+    test "links managed_by_url and escapes it" do
+      html =
+        %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra?a=1&b=2"}
+        |> ManagedByHelpers.account_notice()
+        |> Phoenix.HTML.safe_to_string()
+
+      assert html =~ "This account is managed by logflare-iac."
+      assert html =~ ~s(href="https://github.com/acme/infra?a=1&amp;b=2")
+      assert html =~ ~s(rel="noopener noreferrer")
+    end
+  end
+
   describe "dependents_notice/2" do
     test "links each dependent that has a managed_by_url" do
       html =

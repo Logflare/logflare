@@ -8,30 +8,22 @@ defmodule LogflareWeb.UserController do
 
   plug LogflareWeb.Plugs.AuthMustBeOwner
 
-  alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  plug :refuse_managed_settings when action in [:update]
+  plug :refuse_managed_account when action in [:delete]
+
   alias Logflare.Billing.Stripe
   alias Logflare.Google.BigQuery.GCPConfig
-  alias Logflare.Sources.Source.Supervisor
+  alias Logflare.ManagedBy
   alias Logflare.TeamUsers
   alias Logflare.User
   alias Logflare.Users
+  alias LogflareWeb.ManagedByHelpers
   alias LogflareWeb.OpenApi.NoContent
   alias LogflareWeb.OpenApi.One
   alias LogflareWeb.OpenApi.Unauthorized
   alias LogflareWeb.OpenApi.UnprocessableEntity
   alias LogflareWeb.OpenApiSchemas.AccountParams
   alias LogflareWeb.OpenApiSchemas.User, as: UserSchema
-
-  @bq_fields ~w(
-    bigquery_project_id
-    bigquery_dataset_location
-    bigquery_dataset_id
-    bigquery_reservation_alerts
-    bigquery_reservation_search
-    bigquery_processed_bytes_limit
-    bigquery_enable_managed_service_accounts
-    bigquery_additional_projects
-  )a
 
   action_fallback(LogflareWeb.Api.FallbackController)
 
@@ -67,6 +59,7 @@ defmodule LogflareWeb.UserController do
   operation(:new_api_key, false)
   operation(:edit, false)
   operation(:update, false)
+  operation(:unlock, false)
   operation(:change_owner, false)
   operation(:delete, false)
 
@@ -169,36 +162,14 @@ defmodule LogflareWeb.UserController do
   end
 
   def update(%{assigns: %{user: user}} = conn, %{"user" => params}) do
-    case Users.update_user_allowed(user, params) do
-      {:ok, updated_user} ->
+    case Users.update_account(user, params) do
+      {:ok, _updated_user} ->
         Logger.info("user audit: user account updated",
           action: "user.update",
           user_id: user.id,
           user_email: user.email,
           params: inspect(params)
         )
-
-        bq_changes = bq_field_changes(user, updated_user)
-
-        if bq_changes != %{} do
-          Logger.info("user audit: BigQuery backend settings changed",
-            action: "user.bq_settings_updated",
-            user_id: user.id,
-            user_email: user.email,
-            changes: inspect(bq_changes)
-          )
-        end
-
-        if updated_user.bigquery_project_id != user.bigquery_project_id,
-          do: Supervisor.reset_all_user_sources(user)
-
-        iam_projects_changed =
-          updated_user.bigquery_additional_projects != user.bigquery_additional_projects
-
-        if updated_user.bigquery_enable_managed_service_accounts or iam_projects_changed do
-          # update iam policy for primary and additional projects
-          BigQueryAdaptor.update_iam_policy(updated_user)
-        end
 
         conn
         |> put_flash(:info, "Account updated!")
@@ -434,16 +405,55 @@ defmodule LogflareWeb.UserController do
     end
   end
 
-  defp bq_field_changes(old_user, new_user) do
-    Enum.reduce(@bq_fields, %{}, fn field, acc ->
-      old_val = Map.get(old_user, field)
-      new_val = Map.get(new_user, field)
+  @spec unlock(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def unlock(%{assigns: %{user: user}} = conn, _params) do
+    case ManagedBy.unlock(user) do
+      {:ok, _user} ->
+        Logger.info("user audit: account unlocked",
+          action: "user.unlock",
+          user_id: user.id,
+          user_email: user.email
+        )
 
-      if old_val != new_val do
-        Map.put(acc, field, %{from: old_val, to: new_val})
-      else
-        acc
-      end
-    end)
+        conn
+        |> put_flash(:info, "Account unlocked. You can change it here now.")
+        |> redirect(to: ~p"/account/edit")
+
+      {:error, _changeset} ->
+        conn
+        |> put_flash(:error, "Could not unlock the account.")
+        |> redirect(to: ~p"/account/edit")
+    end
+  end
+
+  @spec refuse_managed_settings(Plug.Conn.t(), term()) :: Plug.Conn.t()
+  defp refuse_managed_settings(
+         %{assigns: %{user: user}, params: %{"user" => params}} = conn,
+         _opts
+       )
+       when is_map(params) do
+    user
+    |> ManagedBy.check_account_settings(params)
+    |> refuse_when_managed(conn)
+  end
+
+  defp refuse_managed_settings(conn, _opts), do: conn
+
+  @spec refuse_managed_account(Plug.Conn.t(), term()) :: Plug.Conn.t()
+  defp refuse_managed_account(%{assigns: %{user: user}} = conn, _opts) do
+    user
+    |> ManagedBy.check_account_unmanaged()
+    |> refuse_when_managed(conn)
+  end
+
+  @spec refuse_when_managed(:ok | {:error, {:managed_account, ManagedBy.lock()}}, Plug.Conn.t()) ::
+          Plug.Conn.t()
+  defp refuse_when_managed(:ok, conn), do: conn
+
+  defp refuse_when_managed({:error, {:managed_account, lock}}, conn) do
+    conn
+    |> ManagedByHelpers.put_managed_account_flash(lock)
+    |> redirect(to: ~p"/account/edit")
+    |> halt()
   end
 end

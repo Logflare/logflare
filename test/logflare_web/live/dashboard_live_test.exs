@@ -735,4 +735,28 @@ defmodule LogflareWeb.DashboardLiveTest do
       refute render(view) =~ "owner_invited_query"
     end
   end
+
+  describe "managed account" do
+    test "hides New source and shows the notice", %{conn: conn, user: user} do
+      Repo.update!(Ecto.Changeset.change(user, managed_by: "logflare-iac"))
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      assert has_element?(
+               view,
+               "#managed-account-notice",
+               "This account is managed by logflare-iac."
+             )
+
+      refute has_element?(view, "a", "New source")
+      assert has_element?(view, "a", "Run a query")
+    end
+
+    test "shows New source when the account is not managed", %{conn: conn} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      assert has_element?(view, "a", "New source")
+      refute has_element?(view, "#managed-account-notice")
+    end
+  end
 end

@@ -14,9 +14,10 @@
     With Endpoints you can integrated queries over your ingested events and integrate your data into an end-user facing application.
   </p>
 
+  <.managed_account_notice account={@user} />
   <div class="tw-flex tw-gap-4 tw-items-center">
     <a href="https://docs.logflare.app/concepts/endpoints" target="_blank">Documentation</a>
-    <.team_link team={@team} patch={~p"/endpoints/new"}>
+    <.team_link :if={not ManagedBy.managed?(@user)} team={@team} patch={~p"/endpoints/new"}>
       <.button variant="primary">
         New endpoint
       </.button>

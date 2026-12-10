@@ -375,6 +375,7 @@ defmodule LogflareWeb.Router do
     put("/edit", UserController, :update)
     delete("/", UserController, :delete)
     get("/edit/api-key", UserController, :new_api_key)
+    post("/unlock", UserController, :unlock)
     put("/edit/owner", UserController, :change_owner)
   end
 
