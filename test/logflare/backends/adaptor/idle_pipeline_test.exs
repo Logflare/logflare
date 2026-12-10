@@ -26,11 +26,11 @@ defmodule Logflare.Backends.Adaptor.IdlePipelineTest do
   end
 
   describe "enabled adaptors" do
-    setup %{group: group} do
+    setup %{group: group} = tags do
       previous = Application.fetch_env!(:logflare, :scale_to_zero_adaptors)
       previous_idle_ms = Application.fetch_env!(:logflare, :scale_to_zero_idle_ms)
       Application.put_env(:logflare, :scale_to_zero_adaptors, [group])
-      Application.put_env(:logflare, :scale_to_zero_idle_ms, 200)
+      Application.put_env(:logflare, :scale_to_zero_idle_ms, Map.get(tags, :idle_ms, 200))
 
       on_exit(fn ->
         Application.put_env(:logflare, :scale_to_zero_adaptors, previous)
@@ -111,6 +111,38 @@ defmodule Logflare.Backends.Adaptor.IdlePipelineTest do
 
       assert_receive {:delivered, ^id}, 2_500
       assert IngestEventQueue.total_pending(startup_key) == 0
+    end
+
+    @tag group: :webhook, idle_ms: 60_000
+    test "delivery between checks keeps the same shard past its initial idle window", %{
+      name: name,
+      source: source,
+      backend: backend,
+      idle_ms: idle_ms
+    } do
+      assert [shard] = DynamicPipeline.list_pipelines(name)
+      key = {source.id, backend.id}
+      coordinator = DynamicPipeline.find_coordinator_name(name)
+      stub_delivery(:webhook, self())
+      %{id: id} = event = build(:log_event, source: source)
+
+      :ok = :sys.suspend(coordinator)
+
+      try do
+        expired_at = System.monotonic_time(:millisecond) - idle_ms
+        assert :ets.update_element(:ingest_event_queue_last_active, key, {3, expired_at})
+
+        assert {:ok, _} = Backends.ingest_logs([event], source)
+        assert_receive {:delivered, ^id}, 2_500
+        assert IngestEventQueue.total_pending(key) == 0
+      after
+        :ok = :sys.resume(coordinator)
+      end
+
+      TestUtils.send_and_wait_for_handling(coordinator, :check)
+
+      assert [^shard] = DynamicPipeline.list_pipelines(name)
+      assert DynamicPipeline.effective_pipeline_count(name, DynamicPipeline.get_state(name)) == 1
     end
   end
 
