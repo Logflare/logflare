@@ -45,7 +45,11 @@ defmodule Logflare.Ecto.ClickHouse.Params do
   def inline_param(false), do: "false"
 
   def inline_param(s) when is_binary(s) do
-    [?', escape_string(s), ?']
+    if String.contains?(s, "\\") do
+      ["unhex('", Base.encode16(s), "')"]
+    else
+      [?', escape_string(s), ?']
+    end
   end
 
   def inline_param(i) when is_integer(i) and (i > @max_uint64 or i < @min_int64) do

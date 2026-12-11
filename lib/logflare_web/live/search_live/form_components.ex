@@ -17,37 +17,30 @@ defmodule LogflareWeb.SearchLive.FormComponents do
   attr :chart_aggregate_enabled?, :boolean, required: true
 
   def chart_controls(assigns) do
+    assigns =
+      assign(assigns, :chart_aggregate, Rules.get_chart_aggregate(assigns.lql_rules, :count))
+
     ~H"""
     <div class="d-flex flex-wrap align-items-center form-text pt-2">
       <div class="pr-3 pt-1 pb-1  hide-on-mobile">
         Chart period:
       </div>
       <div class="pr-3 pt-1 pb-1">
-        <select id="search_chart_period" name="chart_period" class="form-control form-control-sm">
-          {Phoenix.HTML.Form.options_for_select(
-            ["day", "hour", "minute", "second"],
-            Rules.get_chart_period(@lql_rules, "minute")
-          )}
-        </select>
+        <.select id="search_chart_period" name="chart_period" class="form-control form-control-sm" options={["day", "hour", "minute", "second"]} value={Rules.get_chart_period(@lql_rules, "minute")} />
       </div>
       <div class="pr-3 pt-1 pb-1 hide-on-mobile">
         Aggregate:
       </div>
       <div class="pr-3 pt-1 pb-1">
-        <%= if @chart_aggregate_enabled? do %>
-          <select id="search_chart_aggregate" name="chart_aggregate" class="form-control form-control-sm">
-            {Phoenix.HTML.Form.options_for_select(
-              ["sum", "avg", "max", "p50", "p95", "p99", "count"],
-              Rules.get_chart_aggregate(@lql_rules, "count")
-            )}
-          </select>
-        <% else %>
-          <span class="d-inline-block" tabindex="0" data-toggle="tooltip" title="Chart aggregate setting requires usage of chart: operator" trigger="hover click" delay="0">
-            <select id="search_chart_aggregate" name="chart_aggregate" class="form-control form-control-sm" style="pointer-events: none;">
-              {Phoenix.HTML.Form.options_for_select(["count"], "count")}
-            </select>
-          </span>
-        <% end %>
+        <.select
+          id="search_chart_aggregate"
+          name="chart_aggregate"
+          class="form-control form-control-sm"
+          options={if @chart_aggregate_enabled?, do: ["sum", "avg", "max", "p50", "p95", "p99", "count"], else: [@chart_aggregate]}
+          value={@chart_aggregate}
+          data-toggle={if !@chart_aggregate_enabled?, do: "tooltip"}
+          title={if !@chart_aggregate_enabled?, do: "Chart aggregate setting requires usage of chart: operator"}
+        />
       </div>
     </div>
     """

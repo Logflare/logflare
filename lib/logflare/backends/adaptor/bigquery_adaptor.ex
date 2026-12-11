@@ -35,6 +35,8 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   alias Logflare.Sources
   alias Logflare.Sources.Source.BigQuery.Pipeline
   alias Logflare.Sources.Source.BigQuery.Schema
+  alias Logflare.Sql.AstUtils
+  alias Logflare.Sql.Parser
   alias Logflare.User
   alias Logflare.Users
   alias Model.QueryParameter, as: Param
@@ -166,11 +168,23 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   def test_connection(_), do: {:error, :not_implemented}
 
   @impl Logflare.Backends.Adaptor
-  def ecto_to_sql(%Ecto.Query{} = query, _opts) do
+  @spec ecto_to_sql(Ecto.Query.t(), inline_params: boolean()) ::
+          {:ok, {String.t(), [Param.t()]}} | {:error, String.t()}
+  def ecto_to_sql(%Ecto.Query{} = query, opts) do
     with {:ok, {pg_sql, pg_params}} <- SqlUtils.ecto_to_pg_sql(query) do
       bq_sql = pg_sql_to_bq_sql(pg_sql)
-      bq_params = Enum.map(pg_params, &pg_param_to_bq_param/1)
-      {:ok, {bq_sql, bq_params}}
+
+      cond do
+        pg_params == [] ->
+          {:ok, {bq_sql, []}}
+
+        Keyword.get(opts, :inline_params, false) ->
+          inline_bq_params(bq_sql, pg_params)
+
+        true ->
+          bq_params = Enum.map(pg_params, &pg_param_to_bq_param/1)
+          {:ok, {SqlUtils.pg_params_to_question_marks(bq_sql), bq_params}}
+      end
     end
   end
 
@@ -837,11 +851,91 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   @spec pg_sql_to_bq_sql(sql :: String.t()) :: String.t()
   defp pg_sql_to_bq_sql(sql) when is_non_empty_binary(sql) do
     sql
-    |> SqlUtils.pg_params_to_question_marks()
     |> String.replace(~r/\."([\w\.]+)"/, ".\\1")
     |> String.replace(~r/FROM\s+"(.+?)"/, "FROM \\1")
     |> String.replace(~r/AS\s+"(\w+)"/, "AS \\1")
   end
+
+  @spec inline_bq_params(String.t(), [term()]) ::
+          {:ok, {String.t(), []}} | {:error, String.t()}
+  defp inline_bq_params(sql, params) do
+    params = List.to_tuple(params)
+
+    with {:ok, ast} <- Parser.parse("bigquery", sql),
+         ast =
+           AstUtils.transform_recursive(ast, params, fn
+             %{"Value" => %{"value" => %{"Placeholder" => "$" <> index}}}, params ->
+               params |> elem(String.to_integer(index) - 1) |> bq_param_expr()
+
+             node, _params ->
+               {:recurse, node}
+           end),
+         {:ok, sql} <- Parser.to_string(ast) do
+      {:ok, {sql, []}}
+    end
+  end
+
+  @spec bq_param_expr(term()) :: map()
+  defp bq_param_expr(value) when is_binary(value) do
+    if String.match?(value, ~r/['\\\\\x00-\x1f]/) do
+      %{
+        "Function" => %{
+          "name" => [AstUtils.build_object_name_part("FROM_BASE64")],
+          "args" => %{
+            "List" => %{
+              "args" => [
+                %{
+                  "Unnamed" => %{
+                    "Expr" =>
+                      AstUtils.build_value(%{"SingleQuotedString" => Base.encode64(value)})
+                  }
+                }
+              ],
+              "clauses" => [],
+              "duplicate_treatment" => nil
+            }
+          },
+          "parameters" => "None",
+          "filter" => nil,
+          "uses_odbc_syntax" => false,
+          "null_treatment" => nil,
+          "over" => nil,
+          "within_group" => []
+        }
+      }
+      |> AstUtils.build_cast(%{"String" => nil})
+    else
+      AstUtils.build_value(%{"SingleQuotedString" => value})
+    end
+  end
+
+  defp bq_param_expr(value) when is_boolean(value),
+    do: AstUtils.build_value(%{"Boolean" => value})
+
+  defp bq_param_expr(value) when is_number(value) do
+    case to_string(value) do
+      "-" <> magnitude ->
+        %{
+          "Nested" => %{
+            "UnaryOp" => %{
+              "op" => "Minus",
+              "expr" => AstUtils.build_value(%{"Number" => [magnitude, false]})
+            }
+          }
+        }
+
+      number ->
+        AstUtils.build_value(%{"Number" => [number, false]})
+    end
+  end
+
+  defp bq_param_expr(value) when is_list(value),
+    do: %{"Array" => %{"elem" => Enum.map(value, &bq_param_expr/1), "named" => false}}
+
+  defp bq_param_expr(%type{} = value) when type in [Date, DateTime, NaiveDateTime],
+    do: value |> SqlUtils.normalize_datetime_param() |> bq_param_expr()
+
+  defp bq_param_expr(nil), do: AstUtils.build_value("Null")
 
   @spec escape_bq_identifier(String.t()) :: String.t()
   def escape_bq_identifier(identifier), do: String.replace(identifier, "`", "\\`")

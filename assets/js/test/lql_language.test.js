@@ -159,6 +159,12 @@ describe("getLqlCompletionItems", () => {
     const labels = suggestions.map((suggestion) => suggestion.label);
     expect(labels).toContain("c:count()");
     expect(labels).toContain("c:countd()");
+    expect(suggestions).toContainEqual(
+      expect.objectContaining({
+        label: "c:countif()",
+        insertText: "c:countif($0)",
+      }),
+    );
     expect(labels).not.toContain("c:group_by");
   });
 
@@ -329,6 +335,7 @@ describe("registerLqlLanguage", () => {
       "lql",
       expect.objectContaining({
         ignoreCase: true,
+        functions: expect.arrayContaining(["countd", "countif"]),
         tokenizer: expect.any(Object),
       }),
     );

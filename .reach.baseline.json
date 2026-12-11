@@ -645,42 +645,42 @@
     {
       "source": "smells",
       "kind": "redundant_computation",
-      "fingerprint": "sha256:572d5860a31804e4f3f9db802760eeacf6f960b9562bfa3e00e5d1a5fae43592",
-      "message": "NimbleParsec.string called twice with same args (line 467 and 472)",
+      "fingerprint": "sha256:12a6c966a746d7bf2171c75019a3f3b81f4865701cac4c7e3466c4520e26bd0c",
+      "message": "NimbleParsec.string called twice with same args (line 508 and 513)",
       "file": "lib/logflare/lql/parser/combinators.ex",
-      "line": 472
+      "line": 513
     },
     {
       "source": "smells",
       "kind": "redundant_computation",
-      "fingerprint": "sha256:94b31d1fd8656b77b2aa288c6605f80d2c9ae2328a4c801a66cecb515eedda98",
-      "message": "integer_with_range called twice with same args (line 469 and 474)",
+      "fingerprint": "sha256:b7eef44d1d9d3f5993f515dd0f30ba80a785bf7875e2f5d4bcf329bfd8c16f15",
+      "message": "integer_with_range called twice with same args (line 510 and 515)",
       "file": "lib/logflare/lql/parser/combinators.ex",
-      "line": 474
+      "line": 515
     },
     {
       "source": "smells",
       "kind": "redundant_computation",
-      "fingerprint": "sha256:4215eefa30f737836e5c63ac65833b92dab78550c5ab4ca3c483ceaf42107d83",
-      "message": "integer_with_range called twice with same args (line 487 and 492)",
+      "fingerprint": "sha256:fb45526df4cb22f296c9d2a7f4beb3148baad61314d8a8bc56bd105a081347a6",
+      "message": "integer_with_range called twice with same args (line 528 and 533)",
       "file": "lib/logflare/lql/parser/combinators.ex",
-      "line": 492
+      "line": 533
     },
     {
       "source": "smells",
       "kind": "redundant_computation",
-      "fingerprint": "sha256:79b3f122394f6e7ea069d7bce9ba5d7e589445df4abec4fe3143b7266f60ae17",
-      "message": "NimbleParsec.string called twice with same args (line 490 and 495)",
+      "fingerprint": "sha256:b32912c9e248c95b428e25ff3d7fd1a9697ddad940055aaea6d470b08ff0dae9",
+      "message": "NimbleParsec.string called twice with same args (line 531 and 536)",
       "file": "lib/logflare/lql/parser/combinators.ex",
-      "line": 495
+      "line": 536
     },
     {
       "source": "smells",
       "kind": "redundant_computation",
-      "fingerprint": "sha256:6a3ecdb7580f4f266612094d88707962286413fff29972c3030c8d0a408a7bbf",
-      "message": "integer_with_range called twice with same args (line 492 and 497)",
+      "fingerprint": "sha256:393a66eb01d2ef35e8e9e2638ed35456a9b5cd65c79b2f74e579777db4badac4",
+      "message": "integer_with_range called twice with same args (line 533 and 538)",
       "file": "lib/logflare/lql/parser/combinators.ex",
-      "line": 497
+      "line": 538
     },
     {
       "source": "smells",
