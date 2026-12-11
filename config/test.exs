@@ -6,7 +6,15 @@ config :logflare,
   sql_sandbox: true,
   static_gzip: false,
   sigterm_shutdown_grace_period_ms: 0,
-  encryption_key_default: "Q+IS7ogkzRxsj+zAIB1u6jNFquxkFzSrBZXItN27K/Q="
+  encryption_key_default: "Q+IS7ogkzRxsj+zAIB1u6jNFquxkFzSrBZXItN27K/Q=",
+  feature_flag_override: %{
+    "alerts" => "true",
+    "endpointBackendSelection" => "true",
+    "endpointsOpenBeta" => "true",
+    "key_values" => "true",
+    "multibackend" => "true",
+    "BigqueryStorageWriteApi" => "false"
+  }
 
 config :logflare, LogflareWeb.Endpoint,
   url: [host: "localhost", scheme: "http", port: 4001],
