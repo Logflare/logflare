@@ -166,6 +166,8 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
   end
 
   test "isolated caches share workers across scheduler counts and retry with each caller's label" do
+    marker = "run_#{System.unique_integer([:positive])}"
+
     {:ok, {plan, owner, backend, endpoint}} =
       Repo.transaction(fn ->
         plan = insert(:plan)
@@ -190,7 +192,7 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
             user: owner,
             backend: backend,
             language: :ch_sql,
-            query: "SELECT toUInt64(getSetting('max_threads')) AS threads",
+            query: "SELECT 0 AS threads, '#{marker}' AS run",
             cache_duration_seconds: 60,
             proactive_requerying_seconds: 0
           )
@@ -287,9 +289,13 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
 
     assert_receive {:DOWN, ^monitor, :process, ^cache, :normal}, 5_000
 
-    for {threads, caller} <- callers do
-      assert {:ok, %{rows: [%{"threads" => ^threads}]}} = Task.await(caller, 10_000)
+    for {_threads, caller} <- callers do
+      assert {:ok, %{rows: [%{"run" => ^marker}]}} = Task.await(caller, 10_000)
     end
+
+    applied = applied_max_threads(marker)
+    assert "3" in applied
+    assert "4" in applied
   end
 
   test "retries locally when the remote node has no cache retry entry point" do
@@ -364,6 +370,33 @@ defmodule Logflare.Endpoints.EndpointPolicyDistributedTest do
              end)
 
     params
+  end
+
+  defp applied_max_threads(marker) do
+    {:ok, conn} =
+      Ch.start_link(
+        scheme: "http",
+        hostname: "localhost",
+        port: 8123,
+        database: "logflare_test",
+        username: "logflare",
+        password: "logflare"
+      )
+
+    Ch.query!(conn, "SYSTEM FLUSH LOGS")
+
+    %{rows: rows} =
+      Ch.query!(
+        conn,
+        """
+        SELECT DISTINCT Settings['max_threads'] FROM system.query_log
+        WHERE type = 'QueryFinish' AND position(query, {marker:String}) > 0
+        """,
+        %{"marker" => marker}
+      )
+
+    GenServer.stop(conn)
+    List.flatten(rows)
   end
 
   defp start_peer do

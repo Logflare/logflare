@@ -284,14 +284,6 @@
     },
     {
       "source": "smells",
-      "kind": "redundant_computation",
-      "fingerprint": "sha256:620d65ee0bd0c3ef927c09c8c7471ee14aa4190e518f91c88b96710a1f60ed0f",
-      "message": "Exception.message called twice with same args (line 101 and 104)",
-      "file": "lib/logflare/ecto/clickhouse.ex",
-      "line": 104
-    },
-    {
-      "source": "smells",
       "kind": "suboptimal",
       "fingerprint": "sha256:b3025f24cb933e321186afb31047f13bb61d1e2004504c304f7faec7db85f6d3",
       "message": "guard compares parameter to literal with ==; use pattern matching in the function head",
