@@ -11,6 +11,8 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   require OpenTelemetry.Tracer
 
   alias Ecto.Changeset
+  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest.ArrowData
+  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse
   alias GoogleApi.IAM.V1.Api.Projects, as: IAMProjects
   alias GoogleApi.IAM.V1.Model.CreateServiceAccountRequest
   alias GoogleApi.BigQuery.V2.Model
@@ -32,11 +34,14 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.Google.CloudResourceManager
+  alias Logflare.LogEvent
   alias Logflare.Sources
+  alias Logflare.Sources.Source
   alias Logflare.Sources.Source.BigQuery.Pipeline
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.User
   alias Logflare.Users
+  alias Logflare.Utils.Tasks
   alias Model.QueryParameter, as: Param
   alias Model.QueryParameterType, as: Type
   alias Model.QueryParameterValue, as: Value
@@ -127,12 +132,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
       } do
         OpenTelemetry.Tracer.set_attribute(:input_bytes, :erlang.external_size(log_events))
 
-        arrow_data =
-          log_events
-          |> Enum.map(&log_event_to_df_struct(&1))
-          |> normalize_df_struct_fields()
-          |> GoogleApiClient.encode_ndjson()
-          |> GoogleApiClient.encode_arrow_data()
+        arrow_data = encode_storage_write_rows(log_events)
 
         OpenTelemetry.Tracer.set_attribute(
           :serialized_bytes,
@@ -156,6 +156,15 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
     end
   end
 
+  @spec encode_storage_write_rows([LogEvent.t()]) :: [ArrowData.t()]
+  defp encode_storage_write_rows(log_events) do
+    log_events
+    |> Enum.map(&log_event_to_df_struct/1)
+    |> normalize_df_struct_fields()
+    |> GoogleApiClient.encode_ndjson()
+    |> GoogleApiClient.encode_arrow_data()
+  end
+
   @spec format_table_name(atom) :: String.t()
   def format_table_name(source_token) when is_atom(source_token) do
     Atom.to_string(source_token)
@@ -163,7 +172,116 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   end
 
   @impl Logflare.Backends.Adaptor
-  def test_connection(_), do: {:error, :not_implemented}
+  @spec test_connection(Backend.t()) :: :ok | {:error, atom}
+  def test_connection(%Backend{id: id, user_id: user_id, config: config} = backend)
+      when is_integer(id) and is_integer(user_id) do
+    with {:ok, write_config} <- validate_test_config(config),
+         {:ok, source} <- Sources.fetch_first_source_for_backend(backend) do
+      append_test_row(write_config, source)
+    end
+  end
+
+  # The built-in backend has no database ID to scope the probe's source lookup.
+  def test_connection(%Backend{id: nil}), do: {:error, :not_implemented}
+
+  defp append_test_row(config, source) do
+    %Source{token: source_token, bq_storage_write_api: storage_write_api?} = source
+    id = Ecto.UUID.generate()
+
+    event = %LogEvent{
+      id: id,
+      body: %{
+        "event_message" => "Logflare BigQuery connection test. No action required.",
+        "id" => id,
+        "timestamp" => System.system_time(:microsecond)
+      }
+    }
+
+    if storage_write_api? do
+      append_storage_write_test_row(config, event, source_token)
+    else
+      append_rest_test_row(config, event, source_token)
+    end
+  end
+
+  defp append_rest_test_row(config, event, source_token) do
+    %{project_id: project_id, dataset_id: dataset_id} = config
+    rows = [Pipeline.le_to_bq_row(event)]
+
+    context = %{
+      bigquery_project_id: project_id,
+      bigquery_dataset_id: dataset_id,
+      source_token: source_token
+    }
+
+    case Google.BigQuery.stream_batch!(context, rows) do
+      {:ok, %Model.TableDataInsertAllResponse{insertErrors: errors}} when errors in [nil, []] ->
+        :ok
+
+      {:error, reason} = error when is_atom(reason) ->
+        error
+
+      _ ->
+        {:error, :bigquery_write_failed}
+    end
+  end
+
+  defp append_storage_write_test_row(config, event, source_token) do
+    %{project_id: project_id, dataset_id: dataset_id} = config
+    rows = {:arrow, encode_storage_write_rows([event])}
+    opts = [project_id: project_id, dataset_id: dataset_id]
+    table = format_table_name(source_token)
+
+    append_fun = fn ->
+      with {:ok, responses} <- GoogleApiClient.append_rows_no_retry(rows, opts, table),
+           [reply] <- Enum.to_list(responses) do
+        reply
+      else
+        {:error, _reason} = error -> error
+        _ -> {:error, :bigquery_write_failed}
+      end
+    end
+
+    # Reading Mint's bidirectional response stream can wait indefinitely.
+    # Terminating the task at the deadline cancels the stream.
+    case Tasks.run_within(append_fun, to_timeout(second: 5)) do
+      {:ok, {:ok, %AppendRowsResponse{response: {:append_result, _}, row_errors: []}}} ->
+        :ok
+
+      {:ok, {:error, %GRPC.RPCError{status: status}}} ->
+        cond do
+          status == GRPC.Status.deadline_exceeded() -> {:error, :timeout}
+          status == GRPC.Status.unavailable() -> {:error, :connection_error}
+          status == GRPC.Status.permission_denied() -> {:error, :permission_denied}
+          true -> {:error, :bigquery_write_failed}
+        end
+
+      {:ok, {:error, reason} = error} when is_atom(reason) ->
+        error
+
+      :timeout ->
+        {:error, :timeout}
+
+      _ ->
+        {:error, :bigquery_write_failed}
+    end
+  end
+
+  defp validate_test_config(config) do
+    cond do
+      not is_map(config) ->
+        {:error, :invalid_config}
+
+      not is_non_empty_binary(Map.get(config, :project_id)) ->
+        {:error, :invalid_project_id}
+
+      not is_non_empty_binary(Map.get(config, :dataset_id)) ->
+        {:error, :invalid_dataset_id}
+
+      true ->
+        {:ok, Map.take(config, [:project_id, :dataset_id])}
+    end
+  end
 
   @impl Logflare.Backends.Adaptor
   def ecto_to_sql(%Ecto.Query{} = query, _opts) do

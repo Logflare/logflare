@@ -4,10 +4,15 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
 
   import Ecto.Query
 
+  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse
   alias GoogleApi.BigQuery.V2.Api.Jobs, as: BqJobs
-  alias Logflare.Backends.Backend
+  alias GoogleApi.BigQuery.V2.Api.Tabledata, as: BqTabledata
+  alias GoogleApi.BigQuery.V2.Model
+  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient
   alias Logflare.Backends.Adaptor.QueryResult
+  alias Logflare.Backends.Backend
   alias Logflare.Backends.QueryError
 
   # Characters illegal in a BigQuery dataset identifier: SQL delimiters,
@@ -57,6 +62,134 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
     test "allows nil dataset_id and project_id" do
       changeset = BigQueryAdaptor.cast_config(%{})
       assert BigQueryAdaptor.validate_config(changeset).valid?
+    end
+  end
+
+  describe "test_connection/1" do
+    setup do
+      [user: insert(:user), config: %{project_id: "test-project", dataset_id: "test_dataset"}]
+    end
+
+    test "returns :not_implemented for the built-in BigQuery backend", %{user: user} do
+      backend = Backends.get_default_backend(user)
+
+      assert {:error, :not_implemented} = Backends.test_connection(backend)
+    end
+
+    test "writes one row to the lowest-ID attached source even with an older rule source", %{
+      user: user,
+      config: config
+    } do
+      rule_source = insert(:source, user: user)
+      source = insert(:source, user: user, bq_storage_write_api: false)
+      newer_source = insert(:source, user: user)
+
+      backend =
+        insert(:backend,
+          type: :bigquery,
+          user: user,
+          config: config,
+          sources: [newer_source, source]
+        )
+
+      insert(:rule, backend: backend, source: rule_source)
+      table = source.token |> Atom.to_string() |> String.replace("-", "_")
+
+      expect(
+        BqTabledata,
+        :bigquery_tabledata_insert_all,
+        fn _conn, project_id, dataset_id, ^table, opts ->
+          assert project_id == config.project_id
+          assert dataset_id == config.dataset_id
+          assert %Model.TableDataInsertAllRequest{rows: [_row]} = opts[:body]
+
+          {:ok, %Model.TableDataInsertAllResponse{}}
+        end
+      )
+
+      assert :ok = BigQueryAdaptor.test_connection(backend)
+    end
+
+    test "can write after a source is connected through a drain rule", %{
+      user: user,
+      config: config
+    } do
+      backend = insert(:backend, type: :bigquery, user: user, config: config)
+      source = insert(:source, user: user, bq_storage_write_api: false)
+      newer_source = insert(:source, user: user)
+      table = source.token |> Atom.to_string() |> String.replace("-", "_")
+
+      expect(BqTabledata, :bigquery_tabledata_insert_all, fn _conn,
+                                                             _project,
+                                                             _dataset,
+                                                             ^table,
+                                                             _opts ->
+        {:ok, %Model.TableDataInsertAllResponse{}}
+      end)
+
+      assert {:error, :source_missing} = BigQueryAdaptor.test_connection(backend)
+
+      insert(:rule, backend: backend, source: newer_source)
+      insert(:rule, backend: backend, source: source)
+
+      assert :ok = BigQueryAdaptor.test_connection(backend)
+    end
+
+    test "reports a write failure when BigQuery rejects the REST row", %{
+      user: user,
+      config: config
+    } do
+      source = insert(:source, user: user, bq_storage_write_api: false)
+      backend = insert(:backend, type: :bigquery, user: user, config: config, sources: [source])
+
+      expect(BqTabledata, :bigquery_tabledata_insert_all, fn _conn,
+                                                             _project,
+                                                             _dataset,
+                                                             _table,
+                                                             _opts ->
+        {:ok,
+         %Model.TableDataInsertAllResponse{
+           insertErrors: [%Model.TableDataInsertAllResponseInsertErrors{index: 0}]
+         }}
+      end)
+
+      assert {:error, :bigquery_write_failed} = BigQueryAdaptor.test_connection(backend)
+    end
+
+    test "accepts an acknowledged Storage Write append", %{user: user, config: config} do
+      source = insert(:source, user: user, bq_storage_write_api: true)
+      backend = insert(:backend, type: :bigquery, user: user, config: config, sources: [source])
+
+      expect(GoogleApiClient, :append_rows_no_retry, fn _rows, _opts, _table ->
+        response = %AppendRowsResponse{
+          response: {:append_result, %AppendRowsResponse.AppendResult{}}
+        }
+
+        {:ok, Stream.map([response], &{:ok, &1})}
+      end)
+
+      assert :ok = BigQueryAdaptor.test_connection(backend)
+    end
+
+    test "maps Storage Write RPC errors to connection test results", %{
+      user: user,
+      config: config
+    } do
+      source = insert(:source, user: user, bq_storage_write_api: true)
+      backend = insert(:backend, type: :bigquery, user: user, config: config, sources: [source])
+
+      for {status, reason} <- [
+            deadline_exceeded: :timeout,
+            unavailable: :connection_error,
+            permission_denied: :permission_denied,
+            internal: :bigquery_write_failed
+          ] do
+        expect(GoogleApiClient, :append_rows_no_retry, fn _rows, _opts, _table ->
+          {:error, GRPC.RPCError.exception(status: status)}
+        end)
+
+        assert {:error, ^reason} = BigQueryAdaptor.test_connection(backend)
+      end
     end
   end
 
