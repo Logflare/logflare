@@ -1,4 +1,4 @@
-defmodule Logflare.DbOutageToxiproxyTest do
+defmodule Logflare.DBOutageToxiproxyTest do
   use ExUnit.Case, async: false
 
   alias Ecto.Adapters.SQL.Sandbox
@@ -11,6 +11,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
   alias Logflare.Factory
   alias Logflare.JSON
   alias Logflare.Repo
+  alias Logflare.Sources.Source
   alias Logflare.Sources.Source.RateCounterServer
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.TestUtils
@@ -23,12 +24,14 @@ defmodule Logflare.DbOutageToxiproxyTest do
   @moduletag :toxiproxy
   @moduletag timeout: 90_000
 
-  setup do
+  setup context do
     user = Sandbox.unboxed_run(Repo, fn -> Factory.insert(:user, billing_enabled: false) end)
 
     on_exit(fn ->
       Sandbox.unboxed_run(Repo, fn -> Repo.delete!(user) end)
     end)
+
+    clickhouse = if context[:clickhouse_fixture], do: clickhouse_fixture!(user)
 
     upstream = System.get_env("TOXIPROXY_UPSTREAM", "db:5432")
     db_proxy = Toxiproxy.create!(upstream)
@@ -46,7 +49,8 @@ defmodule Logflare.DbOutageToxiproxyTest do
         {name, pid}
       end
 
-    {:ok, peer: peer, db_proxy: db_proxy, user: user, processes: processes}
+    {:ok,
+     peer: peer, db_proxy: db_proxy, user: user, processes: processes, clickhouse: clickhouse}
   end
 
   test "cached reads survive resets and an uncached read recovers without caching the failure", %{
@@ -128,12 +132,13 @@ defmodule Logflare.DbOutageToxiproxyTest do
     assert_processes_unchanged(peer, processes)
   end
 
+  @tag clickhouse_fixture: true
   test "a warm peer delivers an HTTP log to ClickHouse while PostgreSQL is disconnected", %{
     peer: peer,
     db_proxy: db_proxy,
-    user: user
+    user: user,
+    clickhouse: {source, backend}
   } do
-    {source, backend} = clickhouse_fixture!(user)
     ch = start_supervised!({Ch, clickhouse_opts(backend)})
 
     assert {:ok, _} =
@@ -164,7 +169,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
     assert :peer.call(peer, GenServer, :whereis, [rate_counter]) == rate_counter_pid
   end
 
-  @spec clickhouse_fixture!(User.t()) :: {Logflare.Sources.Source.t(), Backend.t()}
+  @spec clickhouse_fixture!(User.t()) :: {Source.t(), Backend.t()}
   defp clickhouse_fixture!(user) do
     config = %{ingest_pool_size: 1, query_pool_size: 1}
 
@@ -174,38 +179,58 @@ defmodule Logflare.DbOutageToxiproxyTest do
         url -> Map.put(config, :url, url)
       end
 
-    {source, backend} =
+    {:ok, {source, backend}} =
       Sandbox.unboxed_run(Repo, fn ->
-        source = Factory.insert(:source, user: user, lock_schema: true)
+        Repo.transact(fn ->
+          source = Factory.insert(:source, user: user, lock_schema: true)
 
-        DataCase.setup_clickhouse_test(
-          user: user,
-          source: source,
-          config: config,
-          cleanup?: false
-        )
+          {:ok,
+           DataCase.setup_clickhouse_test(
+             user: user,
+             source: source,
+             config: config,
+             cleanup?: false
+           )}
+        end)
       end)
 
-    on_exit(fn ->
-      Sandbox.unboxed_run(Repo, fn ->
-        Repo.query!("DELETE FROM sources_backends WHERE backend_id = $1", [backend.id])
-        Repo.delete!(backend)
-        Repo.delete!(source)
-      end)
-
-      {:ok, ch} = Ch.start_link(clickhouse_opts(backend))
-
-      try do
-        for type <- [:log, :metric, :trace] do
-          table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, type)
-          assert {:ok, _} = Ch.query(ch, "DROP TABLE IF EXISTS #{table}")
-        end
-      after
-        GenServer.stop(ch)
-      end
-    end)
+    on_exit(fn -> delete_postgres_fixture!(source, backend) end)
+    on_exit(fn -> drop_clickhouse_tables!(backend) end)
 
     {source, backend}
+  end
+
+  @spec delete_postgres_fixture!(Source.t(), Backend.t()) :: :ok
+  defp delete_postgres_fixture!(source, backend) do
+    assert {:ok, _} =
+             Sandbox.unboxed_run(Repo, fn ->
+               Repo.transact(fn ->
+                 Repo.delete!(source)
+                 {:ok, Repo.delete!(backend)}
+               end)
+             end)
+
+    :ok
+  end
+
+  @spec drop_clickhouse_tables!(Backend.t()) :: :ok
+  defp drop_clickhouse_tables!(backend) do
+    {:ok, ch} = Ch.start_link(clickhouse_opts(backend))
+
+    try do
+      results =
+        for type <- [:log, :metric, :trace] do
+          table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, type)
+          {table, Ch.query(ch, "DROP TABLE IF EXISTS #{table} SYNC")}
+        end
+
+      assert Enum.all?(results, &match?({_table, {:ok, _}}, &1)),
+             "ClickHouse fixture cleanup failed: #{inspect(results)}"
+
+      :ok
+    after
+      GenServer.stop(ch)
+    end
   end
 
   @spec clickhouse_opts(Backend.t()) :: keyword
