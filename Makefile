@@ -96,7 +96,7 @@ else
 	@echo ""
 endif
 
-setup: check-tools check-version-manager setup.node
+setup: check-tools check-version-manager
 	@echo -e "$(BOLD)$(BLUE)🚀 Installing language dependencies...$(NC)"
 	@echo ""
 	$(VERSION_MANAGER_INSTALL)
@@ -117,9 +117,10 @@ setup: check-tools check-version-manager setup.node
 	@echo ""
 
 setup.node:
-	@echo -e "$(BOLD)$(BLUE)📦 Installing Node.js dependencies...$(NC)"
+	@echo -e "$(BOLD)$(BLUE)📦 Installing frontend dependencies...$(NC)"
 	@echo ""
-	npm --prefix ./assets ci 
+	mix deps.get
+	mix assets.setup
 	@echo ""
 
 reset:

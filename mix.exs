@@ -224,6 +224,8 @@ defmodule Logflare.Mixfile do
       {:rustler, "~> 0.38.0", runtime: false},
 
       # Frontend
+      {:esbuild, "~> 0.10", runtime: Mix.env() in [:dev, :docker]},
+      {:tailwind, "~> 0.5", runtime: Mix.env() in [:dev, :docker]},
       {:phoenix_live_react, "~> 0.6"},
       {:sql_fmt, "~> 0.5.0"},
 
@@ -285,7 +287,14 @@ defmodule Logflare.Mixfile do
 
   defp aliases do
     [
-      setup: ["deps.get", "ecto.setup", "ecto.seed"],
+      setup: ["deps.get", "assets.setup", "assets.build", "ecto.setup", "ecto.seed"],
+      "assets.setup": [
+        "cmd --cd assets npm ci",
+        "esbuild.install --if-missing",
+        "tailwind.install --if-missing"
+      ],
+      "assets.build": ["tailwind default", "esbuild default"],
+      "assets.deploy": ["tailwind default --minify", "esbuild default --minify", "phx.digest"],
       # coveralls will trigger unit tests as well
       test: ["ecto.create --quiet", &migrate_quiet/1, "test --no-start"],
       "test.only": ["test --no-start"],

@@ -30,7 +30,7 @@ COPY config/runtime.exs config/
 RUN mix do local.rebar --force + local.hex --force + deps.get + deps.compile
 
 COPY assets/package.json assets/package-lock.json assets/
-RUN npm --prefix assets ci
+RUN mix assets.setup
 
 # rust bin path and release optimizations
 ENV PATH="/root/.cargo/bin:${PATH}"

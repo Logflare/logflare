@@ -1,0 +1,55 @@
+#log-events-chart-container .recharts-surface {
+  outline: none;
+}
+
+#logs-list-container {
+  min-height: 47.75vh;
+}
+
+#logs-list-stream-container {
+  min-height: 63vh;
+}
+
+.source-logs-search-container .alert {
+  margin: 10px 10px 0 0;
+}
+.source-logs-search-container #logs-list {
+  display: flex;
+  flex-direction: column-reverse;
+  flex-grow: 1;
+  will-change: all;
+  transform: translateZ(0);
+  transition: 0.2s filter linear;
+}
+.source-logs-search-container .blurred {
+  will-change: all;
+  transform: translateZ(0);
+  transition: 0.2s filter linear;
+  filter: blur(2px) contrast(0.8);
+}
+
+.source-logs-search-modals {
+  font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica Neue, Arial, Noto Sans, sans-serif, Apple Color Emoji, Segoe UI Emoji, Segoe UI Symbol, Noto Color Emoji;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+.source-logs-search-modals kbd {
+  white-space: nowrap;
+}
+.source-logs-search-modals .show-source-schema .fas.fa-copy {
+  color: #63ff99;
+}
+
+.lql-editor-wrapper [phx-hook=CodeEditorHook] {
+  height: 32px !important;
+  min-height: 32px !important;
+  max-height: 32px !important;
+}
+
+.message {
+  font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica Neue, Arial, Noto Sans, sans-serif, Apple Color Emoji, Segoe UI Emoji, Segoe UI Symbol, Noto Color Emoji;
+}
+
+.source-logs-search-modals .modal {
+  overflow-y: scroll;
+}
