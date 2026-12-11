@@ -74,13 +74,18 @@ defmodule Logflare.Sources.SourceRouter do
        when backend_id != nil do
     backend = Backends.Cache.get_backend(backend_id)
 
-    if only_default? and not backend.default_ingest? do
-      {:error, :excluded_by_directive}
-    else
-      le = %{le | via_rule_id: rule.id}
-      if SourceSup.rule_child_started?(rule) == false, do: SourceSup.start_rule_child(rule)
+    cond do
+      is_nil(backend) or backend.enabled != true ->
+        :ok
 
-      Backends.ingest_logs([le], source, backend)
+      only_default? and backend.default_ingest? != true ->
+        {:error, :excluded_by_directive}
+
+      true ->
+        le = %{le | via_rule_id: rule.id}
+        if not SourceSup.rule_child_started?(rule), do: SourceSup.start_rule_child(rule)
+
+        Backends.ingest_logs([le], source, backend)
     end
   end
 
