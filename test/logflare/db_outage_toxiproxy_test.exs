@@ -2,6 +2,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
   use ExUnit.Case, async: false
 
   alias Ecto.Adapters.SQL.Sandbox
+  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.EndpointUtils
   alias Logflare.Backends.Backend
@@ -10,6 +11,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
   alias Logflare.Factory
   alias Logflare.JSON
   alias Logflare.Repo
+  alias Logflare.Sources.Source.RateCounterServer
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.TestUtils
   alias Logflare.TestUtils.Peer
@@ -32,7 +34,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
     db_proxy = Toxiproxy.create!(upstream)
     peer = start_peer(db_proxy, Repo.config())
 
-    assert %User{id: id} = Peer.call(peer, Users.Cache, :get, [user.id])
+    assert %User{id: id, bigquery_project_id: nil} = Peer.call(peer, Users.Cache, :get, [user.id])
     assert id == user.id
 
     processes =
@@ -100,14 +102,16 @@ defmodule Logflare.DbOutageToxiproxyTest do
 
     assert Task.yield(task, 100) == nil
     assert %User{id: ^id} = Peer.call(peer, Users.Cache, :get, [id])
-    result = Task.yield(task, 600)
+
+    assert {:ok, {:error, %DBConnection.ConnectionError{}}} =
+             Task.yield(task, to_timeout(second: 5))
+
     assert_processes_unchanged(peer, processes)
 
     Toxiproxy.remove_toxic!(db_proxy, "stall")
     Toxiproxy.enable!(db_proxy, false)
     Toxiproxy.enable!(db_proxy, true)
 
-    assert {:ok, {:error, %DBConnection.ConnectionError{}}} = result || Task.yield(task, 10_000)
     assert {:ok, true} = Peer.call(peer, Cachex, :del, [Users.Cache, {:get, [id]}])
     assert_user_recovers(peer, id, System.monotonic_time(:millisecond) + 20_000)
     assert_processes_unchanged(peer, processes)
@@ -120,9 +124,6 @@ defmodule Logflare.DbOutageToxiproxyTest do
   } do
     {source, backend} = clickhouse_fixture!(user)
     ch = start_supervised!({Ch, clickhouse_opts(backend)})
-
-    google = Application.fetch_env!(:logflare, Logflare.Google) |> Keyword.put(:project_id, nil)
-    assert :ok = Peer.call(peer, Application, :put_env, [:logflare, Logflare.Google, google])
 
     assert {:ok, _} =
              Peer.call(peer, Agent, :start, [
@@ -139,6 +140,9 @@ defmodule Logflare.DbOutageToxiproxyTest do
     table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
 
     assert_ingested(url, user.api_key, ch, table, "before outage")
+    rate_counter = Backends.via_source(source, RateCounterServer)
+    rate_counter_pid = Peer.call(peer, GenServer, :whereis, [rate_counter])
+    assert is_pid(rate_counter_pid)
 
     Toxiproxy.enable!(db_proxy, false)
 
@@ -146,6 +150,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
              Peer.call(peer, Repo, :query, ["SELECT 1", [], [timeout: 1_000, queue: false]])
 
     assert_ingested(url, user.api_key, ch, table, "during outage")
+    assert Peer.call(peer, GenServer, :whereis, [rate_counter]) == rate_counter_pid
   end
 
   @spec clickhouse_fixture!(User.t()) :: {Logflare.Sources.Source.t(), Backend.t()}
@@ -160,7 +165,14 @@ defmodule Logflare.DbOutageToxiproxyTest do
 
     {source, backend} =
       Sandbox.unboxed_run(Repo, fn ->
-        DataCase.setup_clickhouse_test(user: user, config: config, cleanup?: false)
+        source = Factory.insert(:source, user: user, lock_schema: true)
+
+        DataCase.setup_clickhouse_test(
+          user: user,
+          source: source,
+          config: config,
+          cleanup?: false
+        )
       end)
 
     on_exit(fn ->
@@ -236,9 +248,13 @@ defmodule Logflare.DbOutageToxiproxyTest do
       Application.fetch_env!(:logflare, Endpoint)
       |> Keyword.merge(server: true, http: [ip: {127, 0, 0, 1}, port: 0])
 
+    google_opts =
+      Application.fetch_env!(:logflare, Logflare.Google) |> Keyword.put(:project_id, nil)
+
     Peer.start!(%{}, [
       {Repo, repo_config},
       {Endpoint, endpoint_opts},
+      {Logflare.Google, google_opts},
       env: :test,
       read_replicas: [],
       single_tenant: false,
