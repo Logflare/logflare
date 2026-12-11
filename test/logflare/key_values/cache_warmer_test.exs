@@ -34,8 +34,8 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
 
       CacheWarmer.execute(nil)
 
-      assert {:cached, kv1.value} == Cachex.get!(Cache, {:lookup, [user.id, "k1", nil]})
-      assert {:cached, kv2.value} == Cachex.get!(Cache, {:lookup, [user.id, "k2", nil]})
+      assert {:cached, kv1.value} == Cachex.get!(Cache, {:lookup, [user.id, "k1"]})
+      assert {:cached, kv2.value} == Cachex.get!(Cache, {:lookup, [user.id, "k2"]})
     end
 
     for {context, keys, limit, warmed} <- [
@@ -123,25 +123,21 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
     test "sweep deletes cached lookups for keys missing from the filter only", %{user: user} do
       insert(:key_value, user: user, key: "kept")
       CacheWarmer.rebuild_filter()
-      Cachex.put!(Cache, {:lookup, [user.id, "kept", nil]}, {:cached, %{}})
-      Cachex.put!(Cache, {:lookup, [user.id, "kept", "a"]}, {:cached, 1})
-      Cachex.put!(Cache, {:lookup, [user.id, "gone", nil]}, {:cached, %{}})
-      Cachex.put!(Cache, {:lookup, [user.id, "gone", "a"]}, {:cached, 1})
+      Cachex.put!(Cache, {:lookup, [user.id, "kept"]}, {:cached, %{}})
+      Cachex.put!(Cache, {:lookup, [user.id, "gone"]}, {:cached, %{}})
       Cachex.put!(Cache, {:count, user.id}, {:cached, 1})
 
-      assert CacheWarmer.sweep() >= 2
+      assert CacheWarmer.sweep() >= 1
 
-      assert {:cached, %{}} == Cachex.get!(Cache, {:lookup, [user.id, "kept", nil]})
-      assert {:cached, 1} == Cachex.get!(Cache, {:lookup, [user.id, "kept", "a"]})
-      assert Cachex.get!(Cache, {:lookup, [user.id, "gone", nil]}) == nil
-      assert Cachex.get!(Cache, {:lookup, [user.id, "gone", "a"]}) == nil
+      assert {:cached, %{}} == Cachex.get!(Cache, {:lookup, [user.id, "kept"]})
+      assert Cachex.get!(Cache, {:lookup, [user.id, "gone"]}) == nil
       assert {:cached, 1} == Cachex.get!(Cache, {:count, user.id})
     end
 
     test "the filter is rebuilt every 12 hours without rewriting cached values", %{user: user} do
       CacheWarmer.execute(nil)
       kv = insert(:key_value, user: user, key: "late", updated_at: minutes_ago(120))
-      Cachex.put!(Cache, {:lookup, [user.id, "gone", nil]}, {:cached, %{}})
+      Cachex.put!(Cache, {:lookup, [user.id, "gone"]}, {:cached, %{}})
 
       CacheWarmer.execute(nil)
       refute KeyFilter.maybe_exists?(user.id, "late")
@@ -151,8 +147,8 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       CacheWarmer.execute(nil)
 
       assert KeyFilter.maybe_exists?(user.id, "late")
-      assert Cachex.get!(Cache, {:lookup, [user.id, "late", nil]}) == nil
-      assert Cachex.get!(Cache, {:lookup, [user.id, "gone", nil]}) == nil
+      assert Cachex.get!(Cache, {:lookup, [user.id, "late"]}) == nil
+      assert Cachex.get!(Cache, {:lookup, [user.id, "gone"]}) == nil
       assert KeyValues.Cache.lookup(user.id, "late") == kv.value
     end
 
@@ -240,9 +236,9 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       CacheWarmer.execute(nil)
 
       assert {:cached, %{"v" => "new"}} ==
-               Cachex.get!(Cache, {:lookup, [user.id, "new_key", nil]})
+               Cachex.get!(Cache, {:lookup, [user.id, "new_key"]})
 
-      assert is_nil(Cachex.get!(Cache, {:lookup, [user.id, "old_key", nil]}))
+      assert is_nil(Cachex.get!(Cache, {:lookup, [user.id, "old_key"]}))
       assert KeyFilter.maybe_exists?(user.id, "new_key")
       refute KeyFilter.maybe_exists?(user.id, "old_key")
     end
@@ -270,7 +266,7 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       CacheWarmer.execute(nil)
 
       assert KeyFilter.maybe_exists?(user.id, "gap")
-      assert {:cached, %{"v" => "1"}} == Cachex.get!(Cache, {:lookup, [user.id, "gap", nil]})
+      assert {:cached, %{"v" => "1"}} == Cachex.get!(Cache, {:lookup, [user.id, "gap"]})
       assert DateTime.compare(:persistent_term.get(@pt_recent_since), before_run) != :lt
     end
 
@@ -309,6 +305,6 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
   defp minutes_ago(minutes), do: DateTime.add(DateTime.utc_now(), -minutes, :minute)
 
   defp cached_keys(user, keys) do
-    for {key, _} <- keys, Cachex.get!(Cache, {:lookup, [user.id, key, nil]}), do: key
+    for {key, _} <- keys, Cachex.get!(Cache, {:lookup, [user.id, key]}), do: key
   end
 end

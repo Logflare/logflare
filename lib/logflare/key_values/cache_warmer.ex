@@ -135,7 +135,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
     Cache
     |> Cachex.stream!(Cachex.Query.build(output: :key))
     |> Stream.filter(fn
-      {:lookup, [user_id, key, _accessor_path]} -> not KeyFilter.maybe_exists?(user_id, key)
+      {:lookup, [user_id, key]} -> not KeyFilter.maybe_exists?(user_id, key)
       _key -> false
     end)
     |> Enum.reduce(0, fn key, count ->
@@ -205,8 +205,8 @@ defmodule Logflare.KeyValues.CacheWarmer do
     :persistent_term.put(@pt_recent_since, started_at)
   end
 
-  defp to_cache_entry(%KeyValue{} = kv) do
-    {{:lookup, [kv.user_id, kv.key, nil]}, {:cached, kv.value}}
+  defp to_cache_entry(%KeyValue{user_id: user_id, key: key, value: value}) do
+    {{:lookup, [user_id, key]}, {:cached, value}}
   end
 
   @doc """
