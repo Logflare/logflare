@@ -88,8 +88,10 @@ The database outage tests start a separate BEAM instance with Logflare's test
 supervision tree and a normal connection pool routed through the proxy. The
 parent test runner keeps its direct database connections for fixture setup and
 cleanup. The fixtures are committed so a connection reset cannot roll them back.
-The tests cover context cache recovery and HTTP ingestion into ClickHouse during
-an outage.
+Teardown stops the peer, drops the ClickHouse tables, and deletes the PostgreSQL
+fixtures. Use disposable test database storage if the runner might be killed
+before teardown can run. The tests cover context cache recovery and HTTP
+ingestion into ClickHouse during an outage.
 
 ### Developing for Single Tenant
 
