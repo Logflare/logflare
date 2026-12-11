@@ -19,6 +19,7 @@ defmodule Logflare.Logs.IngestTransformers do
            | :strip_bq_prefixes
            | {:field_length, max: pos_integer()}
   @typep clean_result(container) :: {container, non_neg_integer(), boolean()}
+  @typep cow_state :: {map(), non_neg_integer(), boolean() | :renamed}
 
   defguardp is_nil_or_empty(x) when x in [%{}, [], "", {}, nil]
 
@@ -66,12 +67,27 @@ defmodule Logflare.Logs.IngestTransformers do
     if map_size(data) >= @all_empty_map_threshold and all_empty_map?(data) do
       {%{}, 0, true}
     else
-      copy_on_write_clean_map(data)
+      clean_map_or_rebuild(data)
     end
   end
 
   defp clean_and_to_bigquery_column_spec(data) when is_list(data) do
     clean_list(data, [], 0, false)
+  end
+
+  # Copy-on-write wins when few keys change. Each rename copies the map, so a
+  # map with a second rename (dotted OpenTelemetry attribute keys rename almost
+  # every key) is rebuilt once instead. A single rename stays copy-on-write.
+  @spec clean_map_or_rebuild(map()) :: clean_result(map())
+  defp clean_map_or_rebuild(data) do
+    case copy_on_write_clean_map(data) do
+      {body, bytes, :renamed} -> {body, bytes, true}
+      result -> result
+    end
+  catch
+    :throw, :dense_bigquery_column_renames ->
+      {body, bytes} = rebuild_clean_map(data)
+      {body, bytes, true}
   end
 
   @spec clean_list(list(), list(), non_neg_integer(), boolean()) :: clean_result(list())
@@ -94,18 +110,18 @@ defmodule Logflare.Logs.IngestTransformers do
   defp clean_list([value | rest], acc, bytes, changed?),
     do: clean_list(rest, [value | acc], bytes + Size.body_byte_size(value), changed?)
 
-  @spec copy_on_write_clean_map(map()) :: clean_result(map())
+  @spec copy_on_write_clean_map(map()) :: cow_state()
   defp copy_on_write_clean_map(data) do
     :maps.fold(
       fn
-        key, value, {acc, bytes, _changed?} when is_nil_or_empty(value) ->
-          {Map.delete(acc, key), bytes, true}
+        key, value, {acc, bytes, changed?} when is_nil_or_empty(value) ->
+          {Map.delete(acc, key), bytes, mark_changed(changed?)}
 
-        key, value, {acc, bytes, _changed?} = state when is_map(value) or is_list(value) ->
+        key, value, {acc, bytes, changed?} = state when is_map(value) or is_list(value) ->
           {cleaned, value_bytes, value_changed?} = clean_and_to_bigquery_column_spec(value)
 
           if is_nil_or_empty(cleaned) do
-            {Map.delete(acc, key), bytes, true}
+            {Map.delete(acc, key), bytes, mark_changed(changed?)}
           else
             update_bigquery_column(state, key, cleaned, value_bytes, value_changed?)
           end
@@ -117,6 +133,12 @@ defmodule Logflare.Logs.IngestTransformers do
       data
     )
   end
+
+  # In the copy-on-write fold, changed? is false, true, or :renamed (changed,
+  # with one key renamed already). Marking a change keeps :renamed.
+  @compile {:inline, mark_changed: 1}
+  defp mark_changed(:renamed), do: :renamed
+  defp mark_changed(_changed?), do: true
 
   @spec rebuild_clean_map(map()) :: {map(), non_neg_integer()}
   defp rebuild_clean_map(data) do
@@ -171,8 +193,8 @@ defmodule Logflare.Logs.IngestTransformers do
     result
   end
 
-  @spec update_bigquery_column(clean_result(map()), term(), term(), non_neg_integer(), boolean()) ::
-          clean_result(map())
+  @spec update_bigquery_column(cow_state(), term(), term(), non_neg_integer(), boolean()) ::
+          cow_state()
   defp update_bigquery_column(
          {acc, bytes, changed?},
          key,
@@ -185,11 +207,14 @@ defmodule Logflare.Logs.IngestTransformers do
         {acc, bytes + value_bytes, changed?}
 
       ^key ->
-        {Map.put(acc, key, cleaned_value), bytes + value_bytes, true}
+        {Map.put(acc, key, cleaned_value), bytes + value_bytes, mark_changed(changed?)}
+
+      _normalized_key when changed? == :renamed ->
+        throw(:dense_bigquery_column_renames)
 
       normalized_key ->
         renamed = rename_bigquery_column(acc, key, normalized_key, cleaned_value)
-        {renamed, bytes + value_bytes, true}
+        {renamed, bytes + value_bytes, :renamed}
     end
   end
 

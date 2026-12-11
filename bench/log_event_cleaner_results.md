@@ -1,5 +1,34 @@
 # Payload cleaner benchmark results
 
+## Dense-rename fallback
+
+A map's first key rename stays copy-on-write. A second rename in the same map abandons copy-on-write for that map and rebuilds it once, as main does. OpenTelemetry resource and attribute maps keep dotted keys (`service.name`), so nearly every key is renamed; there, copy-on-write copied the map for every key.
+
+Allocation is deterministic between runs. Throughput on sub-microsecond inputs is noisy: the all-empty row does not touch this path and still moved by tens of points between runs.
+
+Synthetic inputs, same-VM against main `9e851fe25432` (2s throughput, 0.5s allocation, 0.5s warmup):
+
+| Input | Allocation vs main, before fallback | Allocation vs main, with fallback |
+|---|---:|---:|
+| Clean map, 4 keys | -26% | -26% |
+| Sparse dirty map, 66 keys | -54% | -53% |
+| Clean list of 64 maps | -16% | -16% |
+| All-unsafe map, 32 keys | +116% | +16% |
+| All-unsafe map, 33 keys | +6% | +18% |
+| All-unsafe map, 64 keys | +19% | +6% |
+| Tiny mixed dirty map, 4 keys | +46% | +51% |
+| Collision, 66 keys | -18% | +6% |
+| Dirty map chain, depth 512 | +12% | +12% |
+
+Payloads rebuilt from production rows: 990 JSON events from 11 high-volume sources, and 212 OpenTelemetry spans from 11 trace sources. Rebuilding loses the original `nil` and empty values, so the JSON events were re-dirtied: the edge gateway's known `nil`/`""` fields, and one injected `nil` per event for the other sources. Allocation per event against main:
+
+| Payloads | Before fallback | With fallback |
+|---|---:|---:|
+| JSON, 11 sources | -21% to -40% | unchanged |
+| OpenTelemetry spans | +37% | +22% |
+
+Rebuilding on the first rename instead brought spans to +13%, but a single unsafe key in a large clean map lost its gain (sparse dirty 66 keys: -54% became +14%). The second-rename threshold keeps that case.
+
 ## Refresh against main with ingestion byte accounting
 
 Baseline: `9e851fe25432`. The refreshed cleaner returns the same `{body, bytes}` as main on all inputs below. It adds byte totals while traversing and retains unchanged maps. Renames insert before deleting on maps above 32 entries, and delete first on smaller maps, to avoid temporarily crossing the BEAM's flat-map/HAMT boundary.
