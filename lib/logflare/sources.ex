@@ -211,6 +211,22 @@ defmodule Logflare.Sources do
     |> warn_missing_system_sources(user_id)
   end
 
+  @doc """
+  Creates the Issue Inbox system sources of the user, if they don't exist yet.
+  """
+  @spec create_alert_issue_sources(pos_integer()) :: :ok
+  def create_alert_issue_sources(user_id) do
+    Enum.each([:alert_issues, :alert_issue_updates], fn type ->
+      %Source{user_id: user_id, default_ingest_backend_enabled?: true}
+      |> Source.changeset(%{
+        name: "system.#{type}",
+        system_source: true,
+        system_source_type: type
+      })
+      |> Repo.insert(on_conflict: :nothing, conflict_target: [:user_id, :system_source_type])
+    end)
+  end
+
   defp warn_missing_system_sources(sources, user_id) do
     created_sources_types = Enum.map(sources, & &1.system_source_type)
 

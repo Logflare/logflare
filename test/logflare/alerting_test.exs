@@ -9,6 +9,7 @@ defmodule Logflare.AlertingTest do
   alias Logflare.Alerting.AlertWorker
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
+  alias Logflare.Sources
   alias Logflare.Utils.Tasks
 
   doctest Logflare.SynEventHandler
@@ -125,6 +126,16 @@ defmodule Logflare.AlertingTest do
       alert_query = alert_query_fixture(user)
       alert_query_fixture(insert(:user))
       assert Alerting.get_alert_query!(alert_query.id).id == alert_query.id
+    end
+
+    test "create_alert_query/2 provisions the alert issue sources", %{user: user} do
+      assert {:ok, _} = Alerting.create_alert_query(user, @valid_attrs)
+
+      assert [:alert_issue_updates, :alert_issues] =
+               user
+               |> Sources.list_system_sources_by_user()
+               |> Enum.map(& &1.system_source_type)
+               |> Enum.sort()
     end
 
     test "create_alert_query/1 with valid data creates a alert_query", %{user: user} do
