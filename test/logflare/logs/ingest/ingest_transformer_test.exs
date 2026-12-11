@@ -482,6 +482,34 @@ defmodule Logflare.Logs.IngestTransformerTest do
       end
     end
 
+    test "nested renames do linear work in both sparse and dense maps" do
+      for rename_count <- [2, 7] do
+        fields = Map.new(1..rename_count, &{"field.#{&1}", true})
+        normalized = Map.new(1..rename_count, &{"_field_#{&1}", true})
+
+        reductions =
+          for depth <- [6, 12] do
+            input =
+              Enum.reduce(1..depth, %{"leaf" => true}, fn _, acc -> Map.put(fields, "a", acc) end)
+
+            expected =
+              Enum.reduce(1..depth, %{"leaf" => true}, fn _, acc ->
+                Map.put(normalized, "a", acc)
+              end)
+
+            {:reductions, before_count} = Process.info(self(), :reductions)
+            actual = transform_with_byte_size(input)
+            {:reductions, after_count} = Process.info(self(), :reductions)
+
+            assert actual === {expected, 1 + depth * rename_count}
+            after_count - before_count
+          end
+
+        assert [shallow, deep] = reductions
+        assert deep < 4 * shallow
+      end
+    end
+
     test "shares unchanged maps and subtrees when a sibling changes" do
       shared = Map.new(1..64, &{"field_#{&1}", &1})
       input = %{"shared" => shared, "items" => [%{"id" => 1}, false]}
@@ -568,10 +596,14 @@ defmodule Logflare.Logs.IngestTransformerTest do
     end
 
     test "counts the surviving values after normalized keys collide" do
-      input = %{"a!b" => "short", "a?b" => "a much longer value"}
-      expected = transform(input, :to_bigquery_column_spec)
-      assert {^expected, bytes} = transform_with_byte_size(input)
-      assert bytes == Logflare.LogEvent.body_byte_size(expected)
+      collision = %{"a!b" => "short", "a?b" => "a much longer value"}
+      dense = Map.merge(collision, Map.new(1..8, &{"field.#{&1}", &1}))
+
+      for input <- [collision, dense] do
+        expected = transform(input, :to_bigquery_column_spec)
+        assert {^expected, bytes} = transform_with_byte_size(input)
+        assert bytes == Logflare.LogEvent.body_byte_size(expected)
+      end
     end
 
     test "preserves sequential behavior when cleaned keys collide" do

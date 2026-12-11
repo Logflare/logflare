@@ -8,8 +8,11 @@ defmodule Logflare.Logs.IngestTransformers do
   @alphanumeric_regex ~r/\W/
   # Above this size, scanning an all-empty map allocates less than deleting every key.
   @all_empty_map_threshold 16
+  @dense_rename_min_size 8
+  @dense_rename_sample_min 3
   @flat_map_limit 32
   @max_field_length 128
+  @rename_sample_size 4
 
   @typep direct_transform :: :clean_to_bigquery_column_spec | :to_bigquery_column_spec
   @typep transform_rule ::
@@ -19,7 +22,7 @@ defmodule Logflare.Logs.IngestTransformers do
            | :strip_bq_prefixes
            | {:field_length, max: pos_integer()}
   @typep clean_result(container) :: {container, non_neg_integer(), boolean()}
-  @typep cow_state :: {map(), non_neg_integer(), boolean() | :renamed}
+  @typep clean_map_strategy :: :empty | :rebuild | :copy_on_write
 
   defguardp is_nil_or_empty(x) when x in [%{}, [], "", {}, nil]
 
@@ -64,10 +67,20 @@ defmodule Logflare.Logs.IngestTransformers do
   end
 
   defp clean_and_to_bigquery_column_spec(data) when is_map(data) do
-    if map_size(data) >= @all_empty_map_threshold and all_empty_map?(data) do
-      {%{}, 0, true}
+    if map_size(data) < @dense_rename_min_size do
+      copy_on_write_clean_map(data)
     else
-      clean_map_or_rebuild(data)
+      case clean_map_strategy(data) do
+        :empty ->
+          {%{}, 0, true}
+
+        :rebuild ->
+          {body, bytes} = rebuild_clean_map(data)
+          {body, bytes, true}
+
+        :copy_on_write ->
+          copy_on_write_clean_map(data)
+      end
     end
   end
 
@@ -75,19 +88,38 @@ defmodule Logflare.Logs.IngestTransformers do
     clean_list(data, [], 0, false)
   end
 
-  # Copy-on-write wins when few keys change. Each rename copies the map, so a
-  # map with a second rename (dotted OpenTelemetry attribute keys rename almost
-  # every key) is rebuilt once instead. A single rename stays copy-on-write.
-  @spec clean_map_or_rebuild(map()) :: clean_result(map())
-  defp clean_map_or_rebuild(data) do
-    case copy_on_write_clean_map(data) do
-      {body, bytes, :renamed} -> {body, bytes, true}
-      result -> result
+  @spec clean_map_strategy(map()) :: clean_map_strategy()
+  defp clean_map_strategy(data) do
+    sample_map_strategy(
+      :maps.iterator(data),
+      @rename_sample_size,
+      @dense_rename_sample_min,
+      map_size(data) >= @all_empty_map_threshold
+    )
+  end
+
+  @spec sample_map_strategy(:maps.iterator(), non_neg_integer(), non_neg_integer(), boolean()) ::
+          clean_map_strategy()
+  defp sample_map_strategy(_iterator, _left, 0, _maybe_empty?), do: :rebuild
+
+  defp sample_map_strategy(_iterator, left, needed, false) when left < needed, do: :copy_on_write
+
+  defp sample_map_strategy(iterator, left, needed, true) when left < needed do
+    if all_empty_map_iterator?(iterator), do: :empty, else: :copy_on_write
+  end
+
+  defp sample_map_strategy(iterator, left, needed, maybe_empty?) do
+    case :maps.next(iterator) do
+      {_key, value, next} when is_nil_or_empty(value) ->
+        sample_map_strategy(next, left - 1, needed, maybe_empty?)
+
+      {key, _value, next} ->
+        needed = if is_binary(key) and not bq_safe_key?(key), do: needed - 1, else: needed
+        sample_map_strategy(next, left - 1, needed, false)
+
+      :none ->
+        if maybe_empty?, do: :empty, else: :copy_on_write
     end
-  catch
-    :throw, :dense_bigquery_column_renames ->
-      {body, bytes} = rebuild_clean_map(data)
-      {body, bytes, true}
   end
 
   @spec clean_list(list(), list(), non_neg_integer(), boolean()) :: clean_result(list())
@@ -110,18 +142,18 @@ defmodule Logflare.Logs.IngestTransformers do
   defp clean_list([value | rest], acc, bytes, changed?),
     do: clean_list(rest, [value | acc], bytes + Size.body_byte_size(value), changed?)
 
-  @spec copy_on_write_clean_map(map()) :: cow_state()
+  @spec copy_on_write_clean_map(map()) :: clean_result(map())
   defp copy_on_write_clean_map(data) do
     :maps.fold(
       fn
-        key, value, {acc, bytes, changed?} when is_nil_or_empty(value) ->
-          {Map.delete(acc, key), bytes, mark_changed(changed?)}
+        key, value, {acc, bytes, _changed?} when is_nil_or_empty(value) ->
+          {Map.delete(acc, key), bytes, true}
 
-        key, value, {acc, bytes, changed?} = state when is_map(value) or is_list(value) ->
+        key, value, {acc, bytes, _changed?} = state when is_map(value) or is_list(value) ->
           {cleaned, value_bytes, value_changed?} = clean_and_to_bigquery_column_spec(value)
 
           if is_nil_or_empty(cleaned) do
-            {Map.delete(acc, key), bytes, mark_changed(changed?)}
+            {Map.delete(acc, key), bytes, true}
           else
             update_bigquery_column(state, key, cleaned, value_bytes, value_changed?)
           end
@@ -133,12 +165,6 @@ defmodule Logflare.Logs.IngestTransformers do
       data
     )
   end
-
-  # In the copy-on-write fold, changed? is false, true, or :renamed (changed,
-  # with one key renamed already). Marking a change keeps :renamed.
-  @compile {:inline, mark_changed: 1}
-  defp mark_changed(:renamed), do: :renamed
-  defp mark_changed(_changed?), do: true
 
   @spec rebuild_clean_map(map()) :: {map(), non_neg_integer()}
   defp rebuild_clean_map(data) do
@@ -164,8 +190,7 @@ defmodule Logflare.Logs.IngestTransformers do
     )
   end
 
-  defp all_empty_map?(data), do: all_empty_map_iterator?(:maps.iterator(data))
-
+  @spec all_empty_map_iterator?(:maps.iterator()) :: boolean()
   defp all_empty_map_iterator?(iterator) do
     case :maps.next(iterator) do
       {_key, value, next_iterator} when is_nil_or_empty(value) ->
@@ -193,8 +218,8 @@ defmodule Logflare.Logs.IngestTransformers do
     result
   end
 
-  @spec update_bigquery_column(cow_state(), term(), term(), non_neg_integer(), boolean()) ::
-          cow_state()
+  @spec update_bigquery_column(clean_result(map()), term(), term(), non_neg_integer(), boolean()) ::
+          clean_result(map())
   defp update_bigquery_column(
          {acc, bytes, changed?},
          key,
@@ -207,14 +232,11 @@ defmodule Logflare.Logs.IngestTransformers do
         {acc, bytes + value_bytes, changed?}
 
       ^key ->
-        {Map.put(acc, key, cleaned_value), bytes + value_bytes, mark_changed(changed?)}
-
-      _normalized_key when changed? == :renamed ->
-        throw(:dense_bigquery_column_renames)
+        {Map.put(acc, key, cleaned_value), bytes + value_bytes, true}
 
       normalized_key ->
         renamed = rename_bigquery_column(acc, key, normalized_key, cleaned_value)
-        {renamed, bytes + value_bytes, :renamed}
+        {renamed, bytes + value_bytes, true}
     end
   end
 

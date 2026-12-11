@@ -1,6 +1,33 @@
 # Payload cleaner benchmark results
 
-## Dense-rename fallback
+## Bounded rebuild decision
+
+The cleaner chooses a strategy before descending into values. On maps with at least eight entries, it samples up to four entries and rebuilds when at least three non-empty entries have potentially unsafe binary keys. Otherwise it stays copy-on-write for that map. The sample shares its iterator with the large all-empty fast path. The sample can miss a dense map; it cannot trigger a recursive retry. Maps with only two unsafe keys stay copy-on-write regardless of iteration order.
+
+Same-VM comparison against main `9e851fe25432` and the second-rename retry `ba2c087bbc03`, using `transform_with_byte_size/1`. Two paired Benchee 1.5.0 runs (1.2s throughput, 0.4s allocation, 0.25s warmup), macOS arm64, Elixir 1.19.5, OTP 27, six schedulers. All 17 measured synthetic inputs matched main exactly for both cleaned output and byte count.
+
+| Nested input | Retry | Bounded | Main |
+|---|---:|---:|---:|
+| Two renames per level, depth 8 | 261 µs | 3.9 µs | 3.5 µs |
+| Two renames per level, depth 16 | 72 ms | 7.5 µs | 6.7 µs |
+| Seven renames per level, depth 8 | 626 µs | 14.3 µs | 13.2 µs |
+| Seven renames per level, depth 16 | 171 ms | 30.1 µs | 27.7 µs |
+
+| Input | Bounded throughput vs retry | Bounded allocation vs retry | Bounded allocation vs main |
+|---|---:|---:|---:|
+| Clean map, 8 keys | -23% | +35% | -12% |
+| Clean map, 33 keys | -6% | +3% | -67% |
+| Clean list of 64 maps | -22% | <+1% | -19% |
+| One rename and one deletion, 66 keys | -7% | +1% | -56% |
+| Two renames, 66 keys | +336% | -66% | -56% |
+| All-unsafe map, 32 keys | +5% | -8% | +8% |
+| All-unsafe map, 33 keys | +6% | -5% | +3% |
+| All-unsafe map, 64 keys | +2% | -7% | -1% |
+| Synthetic span with dotted attributes | +26% | -14% | +9% |
+
+Short timings, especially sub-microsecond cases and the clean list, varied across runs. Clean eight-key maps pay sampling overhead, and the sample is not a claim of universal improvement. The synthetic span is not a repeat of the production-row replay below. The new depth, two-rename and synthetic span inputs are in `bench/log_event_cleaner.exs`; use `LF_BENCH_FILTER='renames|dotted attributes|all unsafe|clean 8$'` to select them and the dense/clean controls.
+
+## Historical second-rename retry (`ba2c087bbc03`, superseded)
 
 A map's first key rename stays copy-on-write. A second rename in the same map abandons copy-on-write for that map and rebuilds it once, as main does. OpenTelemetry resource and attribute maps keep dotted keys (`service.name`), so nearly every key is renamed; there, copy-on-write copied the map for every key.
 
