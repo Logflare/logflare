@@ -1165,9 +1165,10 @@ defmodule Logflare.BigQuery.PipelineTest do
     } do
       source = insert(:source, user_id: source.user_id, bq_storage_write_api: nil)
       context = handle_batch_context(source)
+      rollout_identifier = to_string(source.id)
 
       stub(Logflare.Utils, :flag, fn
-        "BigqueryStorageWriteApi", _identifier -> true
+        "BigqueryStorageWriteApi", ^rollout_identifier -> true
         _feature, _identifier -> false
       end)
 
