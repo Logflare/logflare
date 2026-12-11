@@ -4,6 +4,7 @@ defmodule Logflare.UtilsTest do
   doctest Logflare.EnumDeepUpdate, import: true
   doctest Logflare.Utils, import: true
   doctest Logflare.Utils.Map, import: true
+  doctest Logflare.Utils.Postgres
 
   describe "parse_float!/1" do
     test "parses a decimal string" do
@@ -51,6 +52,24 @@ defmodule Logflare.UtilsTest do
       assert_raise RuntimeError, fn -> Logflare.Utils.parse_float!(nil) end
     end
   end
+
+  describe "jitter/2" do
+    test "stays within the ratio of the value" do
+      for _ <- 1..100 do
+        assert Logflare.Utils.jitter(1_000, 0.1) in 900..1_100
+      end
+    end
+
+    test "accepts the maximum ratio" do
+      for _ <- 1..100 do
+        assert Logflare.Utils.jitter(1_000, 0.5) in 500..1_500
+      end
+    end
+
+    test "rejects negative ratios" do
+      assert_raise ArgumentError, fn -> Logflare.Utils.jitter(1_000, -0.1) end
+    end
+  end
 end
 
 defmodule Logflare.Utils.FlagTest do
@@ -61,6 +80,9 @@ defmodule Logflare.Utils.FlagTest do
   alias Logflare.TestUtils
   alias Logflare.User
   alias Logflare.Utils
+
+  # Let cache callbacks use this test's mocks and reset any previous global owner.
+  setup :set_mimic_global
 
   setup do
     start_supervised!(ConfigCatCache)

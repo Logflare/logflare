@@ -1,6 +1,10 @@
 defmodule LogflareWeb.Utils do
   @moduledoc false
 
+  @timestamp_format "%a %b %d %Y %H:%M:%S"
+
+  @type timestamp_format_opts :: [format: String.t()]
+
   @doc """
   Converts changeset errors to a human-readable string format. There's an optional prefix message you can provide as the second argument.
 
@@ -46,13 +50,27 @@ defmodule LogflareWeb.Utils do
       iex> stringify_changeset_errors(changeset, "No errors")
       "No errors"
 
+      iex> profile = %Ecto.Changeset{
+      ...>   errors: [email: {"is invalid", []}],
+      ...>   data: %{},
+      ...>   types: %{email: :string}
+      ...> }
+      iex> changeset = %Ecto.Changeset{
+      ...>   changes: %{profile: profile},
+      ...>   data: %{},
+      ...>   types: %{profile: {:embed, %Ecto.Embedded{cardinality: :one}}}
+      ...> }
+      iex> stringify_changeset_errors(changeset, "Validation failed")
+      "Validation failed: profile: email: is invalid"
+
   """
   @spec stringify_changeset_errors(Ecto.Changeset.t()) :: String.t()
   def stringify_changeset_errors(%Ecto.Changeset{} = changeset) do
     changeset
     |> changeset_errors()
-    |> Enum.reduce([], fn {k, v}, acc ->
-      ["#{k}: #{Enum.join(v, " & ")}" | acc]
+    |> Enum.reduce([], fn
+      {:base, errors}, acc -> [Enum.join(errors, " & ") | acc]
+      {field, errors}, acc -> ["#{field}: #{Enum.join(errors, " & ")}" | acc]
     end)
     |> Enum.reverse()
     |> Enum.join("\n")
@@ -62,11 +80,23 @@ defmodule LogflareWeb.Utils do
   def stringify_changeset_errors(%Ecto.Changeset{} = changeset, default_message) do
     changeset
     |> changeset_errors()
-    |> Enum.map_join("; ", fn {field, errors} -> "#{field}: #{Enum.join(errors, ", ")}" end)
+    |> Enum.map_join("; ", fn
+      {:base, errors} -> format_nested_errors(errors)
+      {field, errors} -> "#{field}: #{format_nested_errors(errors)}"
+    end)
     |> case do
       "" -> default_message
       errors -> "#{default_message}: #{errors}"
     end
+  end
+
+  @spec format_nested_errors([String.t()] | map()) :: String.t()
+  defp format_nested_errors(errors) when is_list(errors), do: Enum.join(errors, ", ")
+
+  defp format_nested_errors(errors) when is_map(errors) do
+    Enum.map_join(errors, ", ", fn {field, nested} ->
+      "#{field}: #{format_nested_errors(nested)}"
+    end)
   end
 
   @spec changeset_errors(Ecto.Changeset.t()) :: Ecto.Changeset.traverse_result()
@@ -77,6 +107,45 @@ defmodule LogflareWeb.Utils do
       end)
     end)
   end
+
+  @spec format_timestamp(
+          integer() | DateTime.t() | NaiveDateTime.t(),
+          String.t() | nil,
+          timestamp_format_opts()
+        ) :: String.t()
+  def format_timestamp(timestamp, timezone \\ nil, opts \\ [])
+
+  def format_timestamp(timestamp, timezone, opts) when is_integer(timestamp) do
+    timestamp
+    |> Logflare.Utils.to_microseconds()
+    |> DateTime.from_unix!(:microsecond)
+    |> format_timestamp(timezone, opts)
+  end
+
+  def format_timestamp(%NaiveDateTime{} = timestamp, timezone, opts) do
+    timestamp
+    |> DateTime.from_naive!("Etc/UTC")
+    |> format_timestamp(timezone, opts)
+  end
+
+  def format_timestamp(%DateTime{} = timestamp, timezone, opts) do
+    format = Keyword.get(opts, :format, @timestamp_format)
+
+    timestamp
+    |> DateTime.shift_zone!("Etc/UTC")
+    |> convert_timezone(timezone)
+    |> Timex.format!(format, :strftime)
+  end
+
+  defp convert_timezone(%DateTime{} = datetime, timezone) when is_binary(timezone) do
+    with %DateTime{} = converted <- Timex.Timezone.convert(datetime, timezone) do
+      converted
+    else
+      _ -> datetime
+    end
+  end
+
+  defp convert_timezone(%DateTime{} = datetime, _timezone), do: datetime
 
   @spec time_ago(DateTime.t() | NaiveDateTime.t()) :: String.t()
   def time_ago(datetime) do

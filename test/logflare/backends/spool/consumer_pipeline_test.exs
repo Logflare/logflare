@@ -7,9 +7,36 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
   alias Broadway.Message
   alias Logflare.Backends.Spool.ConsumerPipeline
   alias Logflare.Backends.Spool.MemoryMonitor
+  alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
+  alias Logflare.Backends.Spool.SpoolAck
+  alias Logflare.Backends.Spool.Storage.GCS, as: StorageMod
   alias Logflare.TestUtils
 
-  setup :set_mimic_global
+  setup :verify_on_exit!
+
+  test "configures spool-consumer telemetry tags" do
+    previous_spool_config = Application.get_env(:logflare, :spool)
+    expect(QueueMod, :resolve, fn "test-queue" -> {:ok, "test-queue"} end)
+
+    Application.put_env(:logflare, :spool,
+      bucket: "test-bucket",
+      queue_name: "test-queue",
+      queue_mod: QueueMod,
+      storage_mod: StorageMod
+    )
+
+    on_exit(fn ->
+      if previous_spool_config do
+        Application.put_env(:logflare, :spool, previous_spool_config)
+      else
+        Application.delete_env(:logflare, :spool)
+      end
+    end)
+
+    TestUtils.assert_broadway_telemetry_tags(%{pipeline: :spool_consumer}, fn ->
+      ConsumerPipeline.start_link(name: :spool_consumer_telemetry_tags_test)
+    end)
+  end
 
   defp record(source_id, event_id, extra_body \\ %{}) do
     body =
@@ -40,7 +67,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
   describe "transform/2" do
     test "wraps the producer's raw segment and stashes its byte size for the in-flight counter" do
       segment = :erlang.term_to_binary([%{"id" => "e1"}, %{"id" => "e2"}])
-      unparsed = %{segment: segment}
+      unparsed = %{segment: segment, handle: "receipt-1"}
 
       assert %Message{data: ^unparsed, acknowledger: {ConsumerPipeline, :noop, ack_data}} =
                ConsumerPipeline.transform(unparsed, [])
@@ -49,6 +76,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
       # to give back rather than a message count.
       assert ack_data.bytes == byte_size(segment)
       assert Map.has_key?(ack_data, :in_flight_ref)
+      assert ack_data.handle == "receipt-1"
     end
   end
 
@@ -122,18 +150,29 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
     end
 
     test "dispatches events to the correct source by integer source_id", %{source: source} do
+      TestUtils.attach_forwarder([:logflare, :backends, :pipeline, :handle_batch])
       event_id = Ecto.UUID.generate()
       messages = [line_message(source.id, event_id, %{"message" => "hello"})]
 
       pid = self()
 
-      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, dispatched_source ->
+      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, dispatched_source, _handle ->
         send(pid, {:dispatched, event_params, dispatched_source.id})
         {:ok, length(event_params)}
       end)
 
-      ConsumerPipeline.handle_batch(:default, messages, %{}, %{})
+      assert ^messages =
+               ConsumerPipeline.handle_batch(
+                 :default,
+                 messages,
+                 %{size: 1, trigger: :timeout},
+                 %{}
+               )
 
+      assert_receive {:telemetry_event, [:logflare, :backends, :pipeline, :handle_batch],
+                      %{batch_size: 1, batch_trigger: :timeout}, metadata}
+
+      assert metadata == %{pipeline: :spool_consumer, batch_trigger: :timeout}
       assert_receive {:dispatched, [params], source_id}
       assert source_id == source.id
       assert params["id"] == event_id
@@ -147,7 +186,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
       pid = self()
 
-      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, _source ->
+      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, _source, _handle ->
         send(pid, {:dispatched, Enum.map(event_params, & &1["id"])})
         {:ok, length(event_params)}
       end)
@@ -165,7 +204,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
       pid = self()
 
-      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, _source ->
+      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, _source, _handle ->
         send(pid, {:dispatched, Enum.map(event_params, & &1["id"])})
         {:ok, length(event_params)}
       end)
@@ -186,7 +225,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
       pid = self()
 
-      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, source ->
+      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, source, _handle ->
         send(pid, {:dispatched, source.id, Enum.map(event_params, & &1["id"])})
         {:ok, length(event_params)}
       end)
@@ -214,7 +253,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
       pid = self()
 
-      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, source ->
+      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, source, _handle ->
         send(pid, {:dispatched, event_params, source.id})
         {:ok, length(event_params)}
       end)
@@ -241,7 +280,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
       pid = self()
 
-      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, source ->
+      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, source, _handle ->
         send(pid, {:dispatched, event_params, source.id})
         {:ok, length(event_params)}
       end)
@@ -265,7 +304,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
       pid = self()
 
-      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, dispatched_source ->
+      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, dispatched_source, _handle ->
         if dispatched_source.id == source.id do
           raise FunctionClauseError
         end
@@ -285,6 +324,73 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
       assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
                       %{count: 1}, %{reason: :dispatch_error}}
+    end
+
+    test "fails a message for redelivery when the SourceSup of its source does not start", %{
+      source: source
+    } do
+      TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
+      message = line_message(source.id, Ecto.UUID.generate())
+
+      stub(Logflare.Backends, :dispatch_from_spool, fn _params, _source, _handle ->
+        {:error, :source_unavailable}
+      end)
+
+      assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+      assert returned.status == {:failed, :dispatch_error}
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
+                      %{count: 1}, %{reason: :source_unavailable}}
+    end
+
+    test "skips a message without redelivery when its source was deleted", %{source: source} do
+      TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
+      message = line_message(source.id, Ecto.UUID.generate())
+
+      stub(Logflare.Backends, :dispatch_from_spool, fn _params, _source, _handle ->
+        {:error, :source_not_found}
+      end)
+
+      assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+      assert returned.status == :ok
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
+                      %{count: 1}, %{reason: :unknown_source_id}}
+    end
+
+    test "does not fail a handle's message when only a different handle's dispatch for the same source fails" do
+      source = insert(:source, user: insert(:user))
+      failing_handle = "spool-handle-failing-#{System.unique_integer([:positive])}"
+      healthy_handle = "spool-handle-healthy-#{System.unique_integer([:positive])}"
+
+      failing = %Message{
+        data: [record(source.id, Ecto.UUID.generate())],
+        acknowledger: {ConsumerPipeline, :noop, %{handle: failing_handle}}
+      }
+
+      healthy = %Message{
+        data: [record(source.id, Ecto.UUID.generate())],
+        acknowledger: {ConsumerPipeline, :noop, %{handle: healthy_handle}}
+      }
+
+      pid = self()
+
+      stub(Logflare.Backends, :dispatch_from_spool, fn event_params, _source, handle ->
+        if handle == failing_handle do
+          raise FunctionClauseError
+        end
+
+        send(pid, {:dispatched, handle})
+        {:ok, length(event_params)}
+      end)
+
+      assert [returned_failing, returned_healthy] =
+               ConsumerPipeline.handle_batch(:default, [failing, healthy], %{}, %{})
+
+      assert returned_failing.status == {:failed, :dispatch_error}
+      assert returned_healthy.status == :ok
+
+      assert_receive {:dispatched, ^healthy_handle}
     end
   end
 
@@ -314,6 +420,42 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
       refute_receive {:telemetry_event,
                       [:logflare, :backends, :spool, :consumer, :messages_failed], _, _}
+    end
+
+    test "releases a segment's bump only when it succeeds, not when dispatch fails" do
+      success_handle = "spool-handle-#{System.unique_integer([:positive])}"
+      failed_handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(success_handle, QueueMod, "queue-url")
+      SpoolAck.bump(success_handle, 1)
+      SpoolAck.register(failed_handle, QueueMod, "queue-url")
+      SpoolAck.bump(failed_handle, 1)
+
+      test_pid = self()
+      stub(QueueMod, :ack, fn url, h -> send(test_pid, {:acked, url, h}) end)
+
+      successful = [
+        %Message{data: [], acknowledger: {ConsumerPipeline, :noop, %{handle: success_handle}}}
+      ]
+
+      failed = [
+        %Message{
+          data: [],
+          acknowledger: {ConsumerPipeline, :noop, %{handle: failed_handle}},
+          status: {:failed, :dispatch_error}
+        }
+      ]
+
+      assert ConsumerPipeline.ack(:ref, successful, failed) == :ok
+
+      assert_receive {:acked, "queue-url", ^success_handle}
+      assert SpoolAck.lookup(success_handle) == :error
+
+      # a dispatch_error never reached any pipeline's own ack/3, so releasing
+      # its bump here would ack a segment that was never actually delivered
+      refute_receive {:acked, "queue-url", ^failed_handle}
+
+      assert {:ok, %{count: 1, queue_mod: QueueMod, queue_url: "queue-url"}} =
+               SpoolAck.lookup(failed_handle)
     end
 
     test "returns each message's bytes (not its count) to the producer's in-flight budget" do

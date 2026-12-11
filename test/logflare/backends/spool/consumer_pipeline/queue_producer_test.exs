@@ -7,7 +7,9 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   alias Logflare.Backends.Spool.Encoder
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
+  alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.Backends.Spool.Storage.GCS, as: StorageMod
+  alias Logflare.Readiness
   alias Logflare.TestUtils
 
   setup :set_mimic_global
@@ -120,6 +122,18 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
     end)
   end
 
+  # Confirms the producer registered `handle` and bumped it once per segment
+  # (defaults to 1, the common single-segment case).
+  defp assert_spool_ack_registered(handle, segment_count \\ 1) do
+    assert {:ok,
+            %{
+              count: ^segment_count,
+              queue_mod: QueueMod,
+              queue_url: "projects/p/subscriptions/s",
+              object: {StorageMod, _bucket, _file_key}
+            }} = SpoolAck.lookup(handle)
+  end
+
   # contents: %{file_key => body} | %{file_key => :raise} | %{file_key => {:error, reason}}
   # `:raise` simulates a crashing download (e.g. an uncaught exception during
   # a prefetch) — safe_fetch_next's rescue always loses the queue handle for
@@ -182,10 +196,24 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   end
 
   describe "happy path" do
-    test "streams segments from a file and acks the queue message once exhausted" do
+    test "registers the spool object so SpoolAck can delete it after the final ack" do
+      stub_ack_nack(self())
+      stub_queue([queue_message("h1", "0/a.v3.etf")])
+      stub_storage(%{"0/a.v3.etf" => framed_etf_body([%{"id" => "e1"}])})
+
+      pid = start_producer()
+      GenStage.stream([{pid, max_demand: 10}]) |> Enum.take(1)
+
+      assert {:ok,
+              %{count: _count, queue_mod: QueueMod, object: {StorageMod, bucket, "0/a.v3.etf"}}} =
+               SpoolAck.lookup("h1")
+
+      assert is_binary(bucket)
+    end
+
+    test "streams segments from a file, registers the handle with SpoolAck, and never acks it directly" do
       TestUtils.attach_forwarder([:logflare, :backends, :spool, :queue, :receive])
       TestUtils.attach_forwarder([:logflare, :backends, :spool, :storage, :get])
-      TestUtils.attach_forwarder([:logflare, :backends, :spool, :queue, :ack])
 
       stub_ack_nack(self())
       stub_queue([queue_message("h1", "0/a.v3.etf")])
@@ -200,7 +228,13 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         |> Enum.take(1)
 
       assert emitted_ids(events) == ["e1", "e2"]
-      assert_receive {:acked, "h1"}, 2000
+
+      # Draining every segment is no longer this producer's cue to ack —
+      # SpoolAck owns that now, once real processing completes (see its own
+      # test suite). This producer's only remaining job is registering the
+      # handle so SpoolAck knows how to ack it later.
+      refute_receive {:acked, "h1"}, 300
+      assert_spool_ack_registered("h1")
 
       assert_receive {:telemetry_event, [:logflare, :backends, :spool, :queue, :receive],
                       %{count: 1}, %{result: :ok}}
@@ -209,9 +243,6 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
                       %{bytes: bytes, segment_count: 1}, %{result: :ok}}
 
       assert bytes > 0
-
-      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :queue, :ack], %{},
-                      %{reason: :buffer_exhausted}}
     end
 
     test "streams segments from a zstd-compressed .etf.zst file" do
@@ -228,7 +259,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         |> Enum.take(1)
 
       assert emitted_ids(events) == ["e1", "e2"]
-      assert_receive {:acked, "h1"}, 2000
+      refute_receive {:acked, "h1"}, 300
+      assert_spool_ack_registered("h1")
     end
 
     test "emits one Broadway item per segment" do
@@ -252,7 +284,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         |> Enum.take(2)
 
       assert emitted_ids(events) == ["e1", "e2", "e3"]
-      assert_receive {:acked, "h1"}, 2000
+      refute_receive {:acked, "h1"}, 300
+      assert_spool_ack_registered("h1", 2)
     end
 
     test "streams every segment from a file with multiple raw segments compressed once as a whole (group commit)" do
@@ -274,7 +307,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         |> Enum.take(3)
 
       assert emitted_ids(events) == ["e1", "e2", "e3", "e4", "e5", "e6"]
-      assert_receive {:acked, "h1"}, 2000
+      refute_receive {:acked, "h1"}, 300
+      assert_spool_ack_registered("h1", 3)
     end
 
     test "streams every segment from a file with multiple uncompressed segments (group commit)" do
@@ -298,7 +332,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         |> Enum.take(2)
 
       assert emitted_ids(events) == ["e1", "e2", "e3"]
-      assert_receive {:acked, "h1"}, 2000
+      refute_receive {:acked, "h1"}, 300
+      assert_spool_ack_registered("h1", 2)
     end
   end
 
@@ -475,7 +510,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       :atomics.sub(in_flight_ref, 1, byte_size(second.segment))
       [third] = GenStage.stream([{pid, max_demand: 10}]) |> Enum.take(1)
       assert emitted_ids([third]) == ["e3"]
-      assert_receive {:acked, "h1"}, 2000
+      refute_receive {:acked, "h1"}, 300
+      assert_spool_ack_registered("h1", 3)
     end
 
     test "an :infinity budget (the default) emits every segment without capping" do
@@ -500,7 +536,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         |> Enum.take(3)
 
       assert emitted_ids(events) == ["e1", "e2", "e3"]
-      assert_receive {:acked, "h1"}, 2000
+      refute_receive {:acked, "h1"}, 300
+      assert_spool_ack_registered("h1", 3)
     end
   end
 
@@ -565,7 +602,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         |> Enum.take(2)
 
       assert emitted_ids(events) == ["e1", "e3"]
-      assert_receive {:acked, "h1"}, 2000
+      refute_receive {:acked, "h1"}, 300
+      assert_spool_ack_registered("h1")
     end
 
     test "a crashing blocking fetch does not kill the producer process" do
@@ -638,9 +676,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
     # poison is emitted as-is and isolated to its own Broadway message by
     # ConsumerPipeline.handle_message/3 (covered in consumer_pipeline_test.exs).
     # The file itself still acks normally.
-    test "emits an unparseable segment as-is and acks the file as exhausted, not decode_error" do
-      TestUtils.attach_forwarder([:logflare, :backends, :spool, :queue, :ack])
-
+    test "emits an unparseable segment as-is, not decode_error, and does not ack it directly" do
       stub_ack_nack(self())
       stub_queue([queue_message("h1", "0/corrupt.v3.etf")])
       # Well-formed bytes for storage.get and a valid frame, but not a valid
@@ -653,12 +689,10 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         GenStage.stream([{pid, max_demand: 10}])
         |> Enum.take(1)
 
-      assert events == [%{segment: "this is not valid etf"}]
+      assert events == [%{segment: "this is not valid etf", handle: "h1"}]
 
-      assert_receive {:acked, "h1"}, 2000
-
-      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :queue, :ack], %{},
-                      %{reason: :buffer_exhausted}}
+      refute_receive {:acked, "h1"}, 300
+      assert_spool_ack_registered("h1")
     end
 
     test "acks with reason: :decode_error when the downloaded .zst content is not valid zstd" do
@@ -730,10 +764,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         |> Enum.take(1)
 
       assert emitted_ids(events) == ["e1"]
-      assert_receive {:acked, "h1"}, 2000
-
-      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :queue, :ack], %{},
-                      %{reason: :buffer_exhausted}}
+      refute_receive {:acked, "h1"}, 300
+      assert_spool_ack_registered("h1")
     end
 
     test "nacks (not acks) a file tagged with a version newer than this build understands" do
@@ -846,14 +878,14 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       )
     end
 
-    test "acks an already-exhausted current file (everything in it was already handed off safely)" do
+    test "neither acks nor nacks an already-exhausted current file (SpoolAck owns its fate from here)" do
       stub_ack_nack(self())
 
       state = draining_state(%{current: %{handle: "h1", segments: []}})
 
       assert {:noreply, [], new_state} = QueueProducer.prepare_for_draining(state)
 
-      assert_receive {:acked, "h1"}
+      refute_receive {:acked, "h1"}
       refute_receive {:nacked, "h1"}
       assert new_state.draining == true
       assert new_state.demand == 0
@@ -880,7 +912,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
       state =
         draining_state(%{
-          prefetch: {:ready, {:ok, "h2", [etf_body([%{"id" => "e2"}])]}}
+          prefetch: {:ready, {:ok, "h2", [etf_body([%{"id" => "e2"}])], "0/b.etf"}}
         })
 
       assert {:noreply, [], new_state} = QueueProducer.prepare_for_draining(state)
@@ -987,6 +1019,214 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
       assert_receive {:nacked, "h1"}, 2000
       refute_received {:acked, "h1"}
+    end
+  end
+
+  describe "stop_receiving" do
+    test "a replacement producer does not fetch even when there is demand during shutdown" do
+      parent = self()
+
+      stub(QueueMod, :receive, fn _url, _opts ->
+        send(parent, :receive_called)
+        {:ok, []}
+      end)
+
+      Readiness.begin_draining()
+
+      on_exit(fn ->
+        Readiness.initialize()
+        Readiness.mark_ready()
+      end)
+
+      replacement = start_producer()
+      :sys.replace_state(replacement, fn stage -> put_in(stage.state.demand, 1) end)
+      send(replacement, :poll)
+
+      assert QueueProducer.drained?(replacement)
+      refute_receive :receive_called
+    end
+
+    defp producer_state(overrides) do
+      {:producer, state} =
+        QueueProducer.init(
+          queue_url: "q",
+          bucket: "test-bucket",
+          storage_mod: StorageMod,
+          queue_mod: QueueMod
+        )
+
+      Map.merge(state, overrides)
+    end
+
+    defp stopped_state(overrides) do
+      {:reply, :ok, [], state} =
+        QueueProducer.handle_call(:stop_receiving, {self(), make_ref()}, producer_state(%{}))
+
+      Map.merge(state, overrides)
+    end
+
+    test "stops intake without waiting for the prefetch nack, keeping the current file" do
+      test_pid = self()
+
+      stub(QueueMod, :nack, fn "q", "h2" ->
+        send(test_pid, {:nack_started, self()})
+
+        receive do
+          :release_nack -> :ok
+        end
+      end)
+
+      current = %{handle: "h1", segments: [etf_body([%{"id" => "e1"}])]}
+
+      state =
+        producer_state(%{
+          current: current,
+          prefetch: {:ready, {:ok, "h2", [etf_body([%{"id" => "e2"}])], "0/b.etf"}}
+        })
+
+      assert {:reply, :ok, [], new_state} =
+               QueueProducer.handle_call(:stop_receiving, {self(), make_ref()}, state)
+
+      assert_receive {:nack_started, worker}
+      assert {:settling, ^worker, _ref} = new_state.prefetch
+      assert new_state.current == current
+      refute new_state.receiving
+
+      assert {:reply, false, [], _} =
+               QueueProducer.handle_call(:drained?, self(), %{new_state | current: nil})
+
+      send(worker, :release_nack)
+      assert settle(new_state).prefetch == nil
+    end
+
+    test "keeps emitting the current file's segments but starts no new fetch" do
+      test_pid = self()
+
+      stub(QueueMod, :receive, fn _url, _opts ->
+        send(test_pid, :receive_called)
+        {:ok, []}
+      end)
+
+      state =
+        stopped_state(%{
+          current: %{handle: "h1", segments: [etf_body([%{"id" => "e1"}])]},
+          demand: 5
+        })
+
+      assert {:noreply, [event], new_state} = QueueProducer.handle_info(:poll, state)
+
+      assert segment_records(event) == [%{"id" => "e1"}]
+      assert new_state.prefetch == nil
+      refute_receive :receive_called, 200
+    end
+
+    test "nacks a prefetch that lands after receiving stopped instead of loading it" do
+      stub_ack_nack(self())
+
+      ok_state = stopped_state(%{prefetch: :running, demand: 5})
+
+      assert {:noreply, [], new_state} =
+               QueueProducer.handle_info(
+                 {:prefetch_result, {:ok, "h3", ["seg"], "0/c.etf"}},
+                 ok_state
+               )
+
+      assert_receive {:nacked, "h3"}
+      assert settle(new_state).prefetch == nil
+      assert new_state.current == nil
+
+      assert {:noreply, [], error_state} =
+               QueueProducer.handle_info(
+                 {:prefetch_result, {:error, "h4", :timeout}},
+                 stopped_state(%{prefetch: :running})
+               )
+
+      assert_receive {:nacked, "h4"}
+      assert settle(error_state).prefetch == nil
+
+      assert {:noreply, [], empty_state} =
+               QueueProducer.handle_info(
+                 {:prefetch_result, :empty},
+                 stopped_state(%{prefetch: :running})
+               )
+
+      assert empty_state.prefetch == nil
+    end
+
+    test "teardown accepts a nack result or worker exit after draining starts" do
+      stub(QueueMod, :nack, fn _url, _handle ->
+        receive do
+          :release_nack -> :ok
+        end
+      end)
+
+      for action <- [:release_nack, :kill_worker] do
+        state = stopped_state(%{prefetch: :running})
+        result = {:ok, "h1", ["seg"], "0/a.etf"}
+
+        assert {:noreply, [], settling} =
+                 QueueProducer.handle_info({:prefetch_result, result}, state)
+
+        assert {:settling, worker, ref} = settling.prefetch
+        assert {:noreply, [], draining} = QueueProducer.prepare_for_draining(settling)
+        assert draining.prefetch == settling.prefetch
+
+        case action do
+          :release_nack ->
+            send(worker, :release_nack)
+            assert settle(draining).prefetch == nil
+
+          :kill_worker ->
+            Process.exit(worker, :kill)
+            assert_receive {:DOWN, ^ref, :process, ^worker, :killed} = message
+
+            assert {:noreply, [], %{prefetch: :settlement_failed}} =
+                     QueueProducer.handle_info(message, draining)
+        end
+      end
+    end
+
+    defp settle(%{prefetch: {:settling, pid, _ref}} = state) do
+      assert_receive {:prefetch_settled, ^pid, _result} = message
+      assert {:noreply, [], settled} = QueueProducer.handle_info(message, state)
+      settled
+    end
+
+    test "drained? is true only once nothing loaded or prefetched is left, a running prefetch included" do
+      from = {self(), make_ref()}
+
+      for {overrides, expected} <- [
+            {%{prefetch: :running}, false},
+            {%{prefetch: :settlement_failed}, false},
+            {%{current: %{handle: "h1", segments: ["seg"]}}, false},
+            {%{current: %{handle: "h1", segments: []}}, true},
+            {%{current: nil, prefetch: nil}, true}
+          ] do
+        assert {:reply, ^expected, [], _state} =
+                 QueueProducer.handle_call(:drained?, from, stopped_state(overrides))
+      end
+
+      assert {:reply, false, [], _state} =
+               QueueProducer.handle_call(:drained?, from, producer_state(%{}))
+    end
+
+    test "a running producer stops receiving from the queue once told to stop receiving" do
+      test_pid = self()
+
+      stub(QueueMod, :receive, fn _url, _opts ->
+        send(test_pid, :receive_called)
+        {:ok, []}
+      end)
+
+      pid = start_producer()
+
+      assert QueueProducer.stop_receiving(pid) == :ok
+
+      task = Task.async(fn -> GenStage.stream([{pid, max_demand: 10}]) |> Enum.take(1) end)
+
+      refute_receive :receive_called, 500
+
+      Task.shutdown(task, :brutal_kill)
     end
   end
 end

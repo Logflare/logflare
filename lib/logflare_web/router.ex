@@ -76,18 +76,20 @@ defmodule LogflareWeb.Router do
     plug(LogflareWeb.Plugs.SetHeaders)
   end
 
+  # BERT is only accepted on :ingest_api, behind VerifyApiAccess. No route on
+  # this pipeline takes it, so unauthenticated requests never reach the decoder.
   pipeline :api do
     plug(Plug.RequestId)
     plug(LogflareWeb.Plugs.MaybeContentTypeToJson)
 
     plug(Plug.Parsers,
-      parsers: [JsonParser, BertParser, SyslogParser, NdjsonParser],
+      parsers: [JsonParser, SyslogParser, NdjsonParser],
       json_decoder: Jason,
       body_reader: {PlugCaisson, :read_body, []},
       length: 12_000_000
     )
 
-    plug(:accepts, ["json", "bert"])
+    plug(:accepts, ["json"])
     plug(LogflareWeb.Plugs.SetHeaders)
     plug(OpenApiSpex.Plug.PutApiSpec, module: LogflareWeb.ApiSpec)
   end
@@ -109,6 +111,7 @@ defmodule LogflareWeb.Router do
     )
 
     plug(LogflareWeb.Plugs.FetchResource)
+    plug(LogflareWeb.Plugs.VerifyDeclaredSources)
     plug(LogflareWeb.Plugs.VerifyResourceAccess)
     plug(:accepts, ["json", "bert"])
     plug(LogflareWeb.Plugs.SetHeaders)
@@ -278,6 +281,7 @@ defmodule LogflareWeb.Router do
 
     live_session :without_team_param, on_mount: @common_on_mount_hooks ++ @auth_live_hooks do
       live("/access-tokens", AccessTokensLive, :index)
+      live("/access-tokens/new", AccessTokensLive, :new)
 
       scope "/integrations" do
         live("/vercel/edit", VercelLogDrainsLive, :edit)
@@ -317,6 +321,7 @@ defmodule LogflareWeb.Router do
 
     delete("/:id", SourceController, :delete)
     delete("/:id/force-delete", SourceController, :del_source_and_redirect)
+    post("/:id/unlock", SourceController, :unlock)
   end
 
   scope "/sources", LogflareWeb do

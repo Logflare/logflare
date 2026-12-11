@@ -1,6 +1,7 @@
 defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
   use Logflare.DataCase, async: false
 
+  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
 
@@ -63,23 +64,49 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
 
       pools = QueryConnectionSup.list_read_pools()
 
-      assert {backend.id, nil, default_pool} in pools
-      assert {backend.id, "api", api_pool} in pools
-      refute Enum.any?(pools, fn {backend_id, _label, _pid} -> backend_id == other_backend.id end)
+      assert {backend.id, nil, default_pool, 50} in pools
+      assert {backend.id, "api", api_pool, 32} in pools
+
+      refute Enum.any?(pools, fn {backend_id, _label, _pid, _pool_size} ->
+               backend_id == other_backend.id
+             end)
     end
 
-    test "drops pools once they are stopped", %{backend: backend} do
+    test "reports the size each pool was started with" do
+      {_source, backend} =
+        setup_clickhouse_test(config: %{read_pool_size: 7, labeled_read_pool_size: 4})
+
+      {:ok, _} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
+
+      {:ok, _} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend, "api"))
+
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
+      assert :ok == ConnectionManager.ensure_pool_started(backend, "api")
+
+      default_pool = ConnectionManager.get_pool_pid(backend)
+      api_pool = ConnectionManager.get_pool_pid(backend, "api")
+      pools = QueryConnectionSup.list_read_pools()
+
+      assert {backend.id, nil, default_pool, 7} in pools
+      assert {backend.id, "api", api_pool, 4} in pools
+    end
+
+    test "pool draining after a refresh", %{backend: backend} do
       {:ok, _} =
         QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend, "api"))
 
       assert :ok == ConnectionManager.ensure_pool_started(backend, "api")
       api_pool = ConnectionManager.get_pool_pid(backend, "api")
-      assert {backend.id, "api", api_pool} in QueryConnectionSup.list_read_pools()
+      assert {backend.id, "api", api_pool, 32} in QueryConnectionSup.list_read_pools()
 
+      save_backend_config!(backend, %{labeled_read_pool_size: 2})
       assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
 
       TestUtils.retry_assert(fn ->
-        refute Enum.any?(QueryConnectionSup.list_read_pools(), fn {backend_id, _label, _pid} ->
+        refute Enum.any?(QueryConnectionSup.list_read_pools(), fn {backend_id, _label, _pid,
+                                                                   _pool_size} ->
                  backend_id == backend.id
                end)
       end)
@@ -151,28 +178,61 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
   end
 
   describe "refresh_backend_local/1" do
-    test "returns ok with no manager, then stops the backend's active pool", %{backend: backend} do
+    test "no manager running", %{backend: backend} do
       assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
+    end
 
+    test "backend saved with a new read pool size", %{backend: backend} do
       {:ok, _manager_pid} =
         QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
 
       assert :ok == ConnectionManager.ensure_pool_started(backend)
       assert ConnectionManager.pool_active?(backend)
 
+      save_backend_config!(backend, %{read_pool_size: 2})
       assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
 
       refute ConnectionManager.pool_active?(backend)
     end
+
+    test "cache still holding the backend from before a read pool size change", %{
+      backend: backend
+    } do
+      {:ok, _manager_pid} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
+
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
+      stub(Backends.Cache, :get_backend, fn _backend_id -> backend end)
+      save_backend_config!(backend, %{read_pool_size: 2})
+
+      assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
+
+      refute ConnectionManager.pool_active?(backend)
+    end
+
+    test "backend saved with new batch limits", %{backend: backend} do
+      {:ok, _manager_pid} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
+
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
+      pool_pid = ConnectionManager.get_pool_pid(backend)
+      save_backend_config!(backend, %{batch_size: 1_000, batch_timeout: 1_500})
+
+      assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
+
+      assert ^pool_pid = ConnectionManager.get_pool_pid(backend)
+      assert Process.alive?(pool_pid)
+    end
   end
 
   describe "refresh_backend/1" do
-    test "stops the backend's pool across the cluster", %{backend: backend} do
+    test "backend saved with a new read pool size", %{backend: backend} do
       {:ok, _manager_pid} =
         QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
 
       assert :ok == ConnectionManager.ensure_pool_started(backend)
 
+      save_backend_config!(backend, %{read_pool_size: 2})
       assert :ok == QueryConnectionSup.refresh_backend(backend)
 
       TestUtils.retry_assert(fn ->
@@ -217,16 +277,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
   end
 
   describe "label-aware read pools" do
-    test "connection_pool_via/2 is distinct per label and matches /1 for nil", %{backend: backend} do
-      default_via = ConnectionManager.connection_pool_via(backend)
-      api_via = ConnectionManager.connection_pool_via(backend, "api")
-      mcp_via = ConnectionManager.connection_pool_via(backend, "mcp")
-
-      assert default_via == ConnectionManager.connection_pool_via(backend, nil)
-      assert default_via != api_via
-      assert api_via != mcp_via
-    end
-
     test "starts a distinct manager per label for the same backend", %{backend: backend} do
       {:ok, default_pid} =
         QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
@@ -286,7 +336,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
       end)
     end
 
-    test "refresh_backend_local stops the active pool for every label", %{backend: backend} do
+    test "refresh_backend_local with a new labeled read pool size", %{backend: backend} do
       {:ok, _} =
         QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend, "api"))
 
@@ -298,6 +348,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
       assert ConnectionManager.pool_active?(backend, "api")
       assert ConnectionManager.pool_active?(backend, "mcp")
 
+      save_backend_config!(backend, %{labeled_read_pool_size: 2})
       assert :ok == QueryConnectionSup.refresh_backend_local(backend.id)
 
       refute ConnectionManager.pool_active?(backend, "api")

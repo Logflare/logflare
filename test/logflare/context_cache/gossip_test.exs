@@ -1,9 +1,12 @@
 defmodule Logflare.ContextCache.GossipTest do
   use Logflare.DataCase, async: false
   import Logflare.Factory
+  alias Logflare.Billing
   alias Logflare.ContextCache
   alias Logflare.ContextCache.Tombstones
+  alias Logflare.EnrichmentRules
   alias Logflare.Sources
+  alias Logflare.Sources.Catalog
 
   describe "record_tombstones/1" do
     setup do
@@ -51,6 +54,30 @@ defmodule Logflare.ContextCache.GossipTest do
 
       assert_receive {[:logflare, :context_cache_gossip, :multicast, :stop], ^telemetry_ref,
                       _measurements, %{cache: Sources.Cache, key: ^cache_key}}
+    end
+
+    test "does not gossip source catalogs", %{telemetry_ref: telemetry_ref} do
+      ContextCache.Gossip.multicast(Catalog.Cache, :catalog, [%{id: 123}])
+
+      assert_receive {[:logflare, :context_cache_gossip, :multicast, :stop], ^telemetry_ref,
+                      _measurements, %{action: :ignore, cache: Catalog.Cache, key: :catalog}}
+    end
+
+    test "does not gossip compiled enrichment rules", %{telemetry_ref: telemetry_ref} do
+      cache_key = {:compiled_by_source_id, [123]}
+      ContextCache.Gossip.multicast(EnrichmentRules.Cache, cache_key, %{mapping: make_ref()})
+
+      assert_receive {[:logflare, :context_cache_gossip, :multicast, :stop], ^telemetry_ref,
+                      _measurements,
+                      %{cache: EnrichmentRules.Cache, key: ^cache_key, action: :ignore}}
+    end
+
+    test "does not multicast derived user plans", %{telemetry_ref: telemetry_ref} do
+      cache_key = {:get_plan_by_user, [123]}
+      ContextCache.Gossip.multicast(Billing.Cache, cache_key, %{id: 456, name: "Free"})
+
+      assert_receive {[:logflare, :context_cache_gossip, :multicast, :stop], ^telemetry_ref,
+                      _measurements, %{cache: Billing.Cache, key: ^cache_key, action: :ignore}}
     end
   end
 

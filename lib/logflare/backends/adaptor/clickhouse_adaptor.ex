@@ -21,11 +21,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias __MODULE__.Ingester
   alias __MODULE__.Pipeline
   alias __MODULE__.Provisioner
+  alias __MODULE__.QueryClassSettings
   alias __MODULE__.QueryConnectionSup
+  alias __MODULE__.QueryErrorNormalizer
   alias __MODULE__.QueryTemplates
   alias Ecto.Changeset
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
   alias Logflare.Ecto.ClickHouse, as: EctoClickHouse
   alias Logflare.Backends.Backend
   alias Logflare.Backends.DynamicPipeline
@@ -33,6 +36,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
+  alias Logflare.Endpoints.ClickHouseSettings
+  alias Logflare.Endpoints.ClickHouseSqlSettings
   alias Logflare.LogEvent
   alias Logflare.LogEvent.TypeDetection
   alias Logflare.Sources.Source
@@ -42,8 +47,44 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @min_pipelines 1
   @resolve_interval 10_000
   @scaling_threshold 15_000
-  @async_insert_busy_timeout_max_ms 3_000
+  @pipeline_shutdown_ms 30_000
+  @min_batch_size 1_000
+  @min_batch_timeout_ms 1_000
+  @max_batch_timeout_ms 30_000
+  @pipeline_config_keys [:batch_size, :batch_timeout]
+  @runtime_config_keys [
+    :use_async_inserts_for_small_batches,
+    :use_async_inserts_only,
+    :async_insert_max_rows,
+    :async_insert_busy_timeout_max_ms,
+    :async_insert_max_data_size,
+    :async_insert_cluster_url,
+    :read_pool_size,
+    :labeled_read_pool_size,
+    :read_only_urls,
+    :default_read_cluster,
+    :query_class_settings,
+    :read_cluster_overrides,
+    :query_user,
+    :query_password,
+    :replica_routing_param
+  ]
+  @default_async_insert_busy_timeout_max_ms 3_000
+  @async_insert_flush_bounds %{
+    async_insert_busy_timeout_max_ms: %{min: 200, max: 4_000},
+    async_insert_max_data_size: %{min: 52_428_800, max: 268_435_456}
+  }
   @insert_max_execution_time_seconds 10
+
+  if @async_insert_flush_bounds.async_insert_busy_timeout_max_ms.max >
+       div(@insert_max_execution_time_seconds * 1_000, 2) do
+    raise "async insert flush timeout maximum must not exceed half the insert execution timeout"
+  end
+
+  unless @default_async_insert_busy_timeout_max_ms in @async_insert_flush_bounds.async_insert_busy_timeout_max_ms.min..@async_insert_flush_bounds.async_insert_busy_timeout_max_ms.max do
+    raise "default async insert flush timeout must be within its bounds"
+  end
+
   @max_read_pool_size 4096
   @ch_slow_pool_checkout_ms 1_000
   @us_per_hour 3_600 * 1_000_000
@@ -53,9 +94,16 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @replica_tag_max_bytes 256
   @replica_tag_value_pattern ~r/\A[\x21-\x7E]+\z/
   @param_name_pattern ~r/\A\w+\z/
+  @query_param_pattern ~r/'(?:[^'\\]++|\\.|'')*+'|"(?:[^"\\]++|\\.|"")*+"|`(?:[^`\\]++|\\.|``)*+`|\$(\w*)\$.*?\$\1\$|--[^\n]*+|#[^\n]*+|\/\/[^\n]*+|(?<block_comment>\/\*(?:[^*\/]++|\*(?!\/)|\/(?!\*)|(?&block_comment))*+(?:\*\/|\z))|@(\w+)/s
 
-  defdelegate connection_pool_via(arg), to: ConnectionManager
-  defdelegate connection_pool_via(arg, label), to: ConnectionManager
+  @spec async_insert_flush_bounds() :: %{
+          async_insert_busy_timeout_max_ms: %{min: pos_integer(), max: pos_integer()},
+          async_insert_max_data_size: %{min: pos_integer(), max: pos_integer()}
+        }
+  def async_insert_flush_bounds, do: @async_insert_flush_bounds
+
+  @spec default_async_insert_busy_timeout_max_ms() :: pos_integer()
+  def default_async_insert_busy_timeout_max_ms, do: @default_async_insert_busy_timeout_max_ms
 
   @doc false
   def child_spec(arg) do
@@ -70,12 +118,43 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   @impl Logflare.Backends.Adaptor
   def on_backend_config_changed(%Backend{id: backend_id}) do
+    Provisioner.config_changed(backend_id)
     QueryConnectionSup.refresh_backend(backend_id)
   end
 
   @impl Logflare.Backends.Adaptor
   def on_backend_deleted(%Backend{id: backend_id}) do
     QueryConnectionSup.terminate_backend(backend_id)
+  end
+
+  @impl Logflare.Backends.Adaptor
+  def pipeline_config_keys, do: @pipeline_config_keys
+
+  @impl Logflare.Backends.Adaptor
+  def runtime_config_keys, do: @runtime_config_keys
+
+  @impl Logflare.Backends.Adaptor
+  def replace_pipelines(%Backend{id: backend_id} = backend) do
+    name = Backends.via_backend(backend, Pipeline)
+
+    case GenServer.whereis(name) do
+      pid when is_pid(pid) ->
+        DynamicPipeline.replace_pipelines(name, fn -> changed_pipeline_args(name, backend_id) end)
+
+      nil ->
+        :ok
+    end
+  end
+
+  @spec changed_pipeline_args(GenServer.name(), pos_integer()) :: keyword() | nil
+  defp changed_pipeline_args(name, backend_id) do
+    with %Backend{} = backend <- Backends.get_backend(backend_id),
+         %{pipeline_args: running_args} <- DynamicPipeline.get_state(name),
+         false <- Pipeline.batch_opts(running_args[:backend]) == Pipeline.batch_opts(backend) do
+      [backend: backend]
+    else
+      _deleted_or_unchanged -> nil
+    end
   end
 
   @doc false
@@ -101,6 +180,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   def redact_config(config) do
     config
     |> Map.put(:password, "REDACTED")
+    |> Map.drop([:query_class_settings, :read_cluster_overrides])
     |> redact_query_password()
   end
 
@@ -113,12 +193,16 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
         :port,
         :read_pool_size,
         :labeled_read_pool_size,
-        :read_only_url,
         :read_only_urls,
         :default_read_cluster,
         :use_async_inserts_for_small_batches,
+        :use_async_inserts_only,
         :async_insert_cluster_url,
         :async_insert_max_rows,
+        :async_insert_busy_timeout_max_ms,
+        :async_insert_max_data_size,
+        :batch_size,
+        :batch_timeout,
         :max_event_age_hours,
         :replica_routing_param
       ]
@@ -153,7 +237,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       )
       when is_non_empty_binary(query_string) and is_list(declared_params) and is_map(input_params) and
              is_list(opts) do
-    with {:ok, {limited_query, max_rows}} <- limit_endpoint_query(query_string, endpoint_query) do
+    with {:ok, {limited_query, max_rows}} <-
+           limit_endpoint_query(query_string, endpoint_query, opts) do
       execute_query_with_params(
         backend,
         limited_query,
@@ -167,7 +252,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   def execute_query(%Backend{} = backend, %Ecto.Query{} = query, opts) when is_list(opts) do
     with {:ok, {ch_sql, ch_params}} <- ecto_to_sql(query, opts) do
-      execute_query(backend, {ch_sql, ch_params}, opts)
+      execute_query(
+        backend,
+        {ch_sql, ch_params},
+        Keyword.put(opts, :validated_clickhouse_sql, true)
+      )
     end
   end
 
@@ -267,13 +356,18 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
        port: :integer,
        read_pool_size: :integer,
        labeled_read_pool_size: :integer,
-       # read_only_url is depreciated and will be removed in the release after PR#3693 lands
-       read_only_url: :string,
        read_only_urls: {:map, :string},
        default_read_cluster: :string,
+       query_class_settings: :map,
+       read_cluster_overrides: {:array, :map},
        use_async_inserts_for_small_batches: :boolean,
+       use_async_inserts_only: :boolean,
        async_insert_cluster_url: :string,
        async_insert_max_rows: :integer,
+       async_insert_busy_timeout_max_ms: :integer,
+       async_insert_max_data_size: :integer,
+       batch_size: :integer,
+       batch_timeout: :integer,
        max_event_age_hours: :integer,
        replica_routing_param: :string
      }}
@@ -287,18 +381,27 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       :port,
       :read_pool_size,
       :labeled_read_pool_size,
-      :read_only_url,
       :read_only_urls,
       :default_read_cluster,
+      :query_class_settings,
+      :read_cluster_overrides,
       :use_async_inserts_for_small_batches,
+      :use_async_inserts_only,
       :async_insert_cluster_url,
       :async_insert_max_rows,
+      :async_insert_busy_timeout_max_ms,
+      :async_insert_max_data_size,
+      :batch_size,
+      :batch_timeout,
       :max_event_age_hours,
       :replica_routing_param
     ])
     |> preserve_blank_query_password()
     |> Logflare.Utils.default_field_value(:use_async_inserts_for_small_batches, false)
+    |> Logflare.Utils.default_field_value(:use_async_inserts_only, false)
     |> Logflare.Utils.default_field_value(:async_insert_max_rows, 1_000)
+    |> Logflare.Utils.default_field_value(:batch_size, Pipeline.max_batch_size())
+    |> Logflare.Utils.default_field_value(:batch_timeout, Pipeline.default_batch_timeout())
     |> Logflare.Utils.default_field_value(
       :max_event_age_hours,
       @default_max_event_age_hours
@@ -348,13 +451,30 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     |> Changeset.validate_format(:url, ~r/https?\:\/\/.+/)
     |> Changeset.validate_format(:async_insert_cluster_url, ~r/https?\:\/\/.+/)
     |> validate_number(:async_insert_max_rows, greater_than: 0)
+    |> validate_number(:async_insert_busy_timeout_max_ms,
+      greater_than_or_equal_to: @async_insert_flush_bounds.async_insert_busy_timeout_max_ms.min,
+      less_than_or_equal_to: @async_insert_flush_bounds.async_insert_busy_timeout_max_ms.max
+    )
+    |> validate_number(:async_insert_max_data_size,
+      greater_than_or_equal_to: @async_insert_flush_bounds.async_insert_max_data_size.min,
+      less_than_or_equal_to: @async_insert_flush_bounds.async_insert_max_data_size.max
+    )
+    |> validate_number(:batch_size,
+      greater_than_or_equal_to: @min_batch_size,
+      less_than_or_equal_to: Pipeline.max_batch_size()
+    )
+    |> validate_number(:batch_timeout,
+      greater_than_or_equal_to: @min_batch_timeout_ms,
+      less_than_or_equal_to: @max_batch_timeout_ms
+    )
     |> validate_number(:max_event_age_hours, greater_than_or_equal_to: 0)
     |> validate_format(:replica_routing_param, @param_name_pattern,
       message: "must be a parameter name using only letters, numbers, and underscores"
     )
-    |> validate_read_only_url()
     |> validate_read_only_urls()
     |> validate_default_read_cluster()
+    |> validate_query_class_settings()
+    |> validate_read_cluster_overrides()
     |> validate_user_pass()
     |> validate_query_user_pass()
     |> validate_number(:read_pool_size,
@@ -500,9 +620,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   @spec unlabeled_read_grant_targets(map()) :: [{nil, String.t()}]
-  defp unlabeled_read_grant_targets(%{read_only_url: url}) when is_non_empty_binary(url),
-    do: [{nil, url}]
-
   defp unlabeled_read_grant_targets(%{url: url} = config) when is_non_empty_binary(url) do
     if dedicated_query_user?(config), do: [{nil, url}], else: []
   end
@@ -566,8 +683,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   @doc """
-  Normalizes a read cluster label into a telemetry tag, mapping the legacy
-  unlabeled pool to `#{@unlabeled_read_cluster_tag}`.
+  Normalizes a read cluster label into a telemetry tag, mapping the unlabeled
+  primary-URL pool to `#{@unlabeled_read_cluster_tag}`.
 
   The value is reserved: `read_only_urls` rejects it as a cluster label, so a
   labeled pool can never share a tag with the unlabeled one.
@@ -600,18 +717,23 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   # The dedicated async endpoint is only checked when async routing is enabled and a
   # set, parsable `async_insert_cluster_url` is configured.
   @spec async_grant_check_url(map()) :: String.t() | nil
-  defp async_grant_check_url(%{
-         use_async_inserts_for_small_batches: true,
-         async_insert_cluster_url: url
-       })
-       when is_non_empty_binary(url) do
+  defp async_grant_check_url(%{use_async_inserts_only: true} = config),
+    do: parsable_async_url(config)
+
+  defp async_grant_check_url(%{use_async_inserts_for_small_batches: true} = config),
+    do: parsable_async_url(config)
+
+  defp async_grant_check_url(_config), do: nil
+
+  @spec parsable_async_url(map()) :: String.t() | nil
+  defp parsable_async_url(%{async_insert_cluster_url: url}) when is_non_empty_binary(url) do
     case EndpointUtils.host(url) do
       host when is_non_empty_binary(host) -> url
       _ -> nil
     end
   end
 
-  defp async_grant_check_url(_config), do: nil
+  defp parsable_async_url(_config), do: nil
 
   @spec check_async_grants(Backend.t(), map(), String.t()) ::
           :ok | {:error, :async_permissions_missing} | {:error, :grant_check_unknown_failure}
@@ -688,24 +810,148 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     requested = Keyword.get(opts, :read_cluster)
     label = resolve_read_cluster_label(backend, requested)
 
-    warn_on_unconfigured_read_cluster(backend, requested, label)
-    headers = Keyword.get(opts, :headers, [])
+    with {:ok, statement} <- prepare_query_result(backend, statement, opts) do
+      warn_on_unconfigured_read_cluster(backend, requested, label)
+      headers = Keyword.get(opts, :headers, [])
 
-    {result, queried_label} =
-      case do_ch_query_on_label(backend, statement, params, label, headers) do
-        {:error, %QueryError{kind: :connection_error}} = error ->
-          maybe_retry_on_default_cluster(backend, statement, params, label, headers, error)
+      {result, queried_label} =
+        case do_ch_query_on_label(backend, statement, params, label, headers) do
+          {:error, %QueryError{kind: :connection_error}} = error ->
+            maybe_retry_on_default_cluster(backend, statement, params, label, headers, error)
 
-        result ->
-          {result, label}
+          result ->
+            {result, label}
+        end
+
+      emit_query_error_telemetry(result, %{
+        backend_id: backend.id,
+        read_cluster: read_cluster_tag(queried_label)
+      })
+
+      result
+    else
+      {:error, reason} ->
+        :telemetry.execute(
+          [:logflare, :clickhouse, :read_pool, :query_error],
+          %{count: 1},
+          %{
+            backend_id: backend.id,
+            read_cluster: read_cluster_tag(label),
+            error_kind: :policy_rejection
+          }
+        )
+
+        {:error, query_policy_error(reason, requested)}
+    end
+  end
+
+  @spec query_policy_error(String.t() | ClickHouseSqlSettings.missing_baseline_error(), term()) ::
+          QueryError.t()
+  defp query_policy_error({:missing_clickhouse_sql_baseline, message}, requested_class) do
+    %{
+      query_error(:invalid_query, {:missing_clickhouse_sql_baseline, requested_class})
+      | description: message
+    }
+  end
+
+  defp query_policy_error(reason, _requested_class),
+    do: %{query_error(:invalid_query, reason) | description: reason}
+
+  @doc """
+  Applies policy to reads. Recognized raw maintenance statements pass through
+  unchanged; endpoint and validated SQL paths always retain policy enforcement.
+  """
+  @spec prepare_query(Backend.t(), iodata(), Keyword.t()) ::
+          {:ok, String.t()} | {:error, String.t()}
+  def prepare_query(%Backend{} = backend, statement, opts \\ []) do
+    case prepare_query_result(backend, statement, opts) do
+      {:error, {:missing_clickhouse_sql_baseline, message}} -> {:error, message}
+      result -> result
+    end
+  end
+
+  @spec prepare_query_result(Backend.t(), iodata(), keyword()) ::
+          {:ok, String.t()}
+          | {:error, String.t() | ClickHouseSqlSettings.missing_baseline_error()}
+  defp prepare_query_result(%Backend{config: config}, statement, opts) do
+    statement = IO.iodata_to_binary(statement)
+
+    if raw_maintenance_query?(statement, opts) do
+      {:ok, statement}
+    else
+      prepare_read_query(config, statement, opts)
+    end
+  end
+
+  @spec prepare_read_query(map(), String.t(), keyword()) ::
+          {:ok, String.t()}
+          | {:error, String.t() | ClickHouseSqlSettings.missing_baseline_error()}
+  defp prepare_read_query(config, statement, opts) do
+    classes = Map.get(config, :query_class_settings) || %{}
+    endpoint_settings = Keyword.get(opts, :enforced_clickhouse_settings, %{})
+
+    with {:ok, settings} <-
+           QueryClassSettings.resolve(
+             classes,
+             Keyword.get(opts, :read_cluster),
+             endpoint_settings
+           ) do
+      settings = Map.merge(Keyword.get(opts, :filesystem_cache_settings, %{}), settings)
+
+      cond do
+        Keyword.get(opts, :query_type) == :endpoint and
+            Keyword.get(opts, :allow_clickhouse_sql_settings, false) ->
+          ClickHouseSqlSettings.enforce(statement, settings, opts)
+
+        Keyword.get(opts, :validated_clickhouse_sql, false) ->
+          ClickHouseSettings.enforce_validated(statement, settings, opts)
+
+        true ->
+          ClickHouseSettings.enforce(statement, settings, opts)
       end
+    end
+  end
 
-    emit_query_error_telemetry(result, %{
-      backend_id: backend.id,
-      read_cluster: read_cluster_tag(queried_label)
-    })
+  @spec raw_maintenance_query?(String.t(), keyword()) :: boolean()
+  defp raw_maintenance_query?(statement, opts) do
+    Keyword.get(opts, :query_type) != :endpoint and
+      not Keyword.get(opts, :validated_clickhouse_sql, false) and
+      Keyword.get(opts, :enforced_clickhouse_settings, %{}) == %{} and
+      Regex.match?(
+        ~r/\A\s*(?:ALTER|ATTACH|CHECK|CREATE|DESCRIBE|DETACH|DROP|EXISTS|GRANT|KILL|OPTIMIZE|RENAME|REVOKE|SHOW|SYSTEM|TRUNCATE)\b/i,
+        statement
+      ) and
+      not Regex.match?(~r/;\s*\S/, statement)
+  end
 
-    result
+  @spec validate_query_class_settings(Changeset.t()) :: Changeset.t()
+  defp validate_query_class_settings(
+         %Changeset{params: %{"query_class_settings" => _}} = changeset
+       ) do
+    case Changeset.get_field(changeset, :query_class_settings) do
+      nil ->
+        changeset
+
+      settings ->
+        case QueryClassSettings.normalize(settings) do
+          {:ok, settings} -> Changeset.put_change(changeset, :query_class_settings, settings)
+          {:error, reason} -> Changeset.add_error(changeset, :query_class_settings, reason)
+        end
+    end
+  end
+
+  defp validate_query_class_settings(changeset), do: changeset
+
+  @spec validate_read_cluster_overrides(Changeset.t()) :: Changeset.t()
+  defp validate_read_cluster_overrides(changeset) do
+    rules = Changeset.get_field(changeset, :read_cluster_overrides) || []
+    urls = Changeset.get_field(changeset, :read_only_urls) || %{}
+    policies = Changeset.get_field(changeset, :query_class_settings) || %{}
+
+    case ReadClusterOverrides.validate(rules, urls, policies) do
+      :ok -> changeset
+      {:error, reason} -> Changeset.add_error(changeset, :read_cluster_overrides, reason)
+    end
   end
 
   @spec do_ch_query_on_label(
@@ -717,29 +963,53 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
         ) ::
           {:ok, {[map()], non_neg_integer() | :not_supported}} | {:error, term()}
   defp do_ch_query_on_label(%Backend{} = backend, statement, params, label, headers) do
-    with :ok <- ensure_query_connection_manager_started(backend, label) do
-      pool_via = connection_pool_via(backend, label)
+    timeout = if Application.get_env(:logflare, :env) == :test, do: 1_000, else: 60_000
 
-      timeout = if Application.get_env(:logflare, :env) == :test, do: 1_000, else: 60_000
+    backend_id = backend.id
+    log_fun = fn entry -> handle_read_pool_log(entry, backend_id, label) end
 
-      backend_id = backend.id
-      log_fun = fn entry -> handle_read_pool_log(entry, backend_id, label) end
+    ch_opts = [decode: false, timeout: timeout, log: log_fun, headers: headers]
+    query = fn pool -> Ch.query(pool, statement, params, ch_opts) end
 
-      ch_opts = [decode: false, timeout: timeout, log: log_fun, headers: headers]
+    case query_pool(backend, label, query) do
+      {:ok, %Ch.Result{} = result} ->
+        rows = decode_ch_result(result)
+        bytes = parse_summary_read_bytes(result.headers)
+        {:ok, {rows, bytes}}
 
-      case Ch.query(pool_via, statement, params, ch_opts) do
-        {:ok, %Ch.Result{} = result} ->
-          rows = decode_ch_result(result)
-          bytes = parse_summary_read_bytes(result.headers)
-          {:ok, {rows, bytes}}
+      {:error, error} ->
+        {:error, error |> to_query_error() |> log_query_error(backend, label)}
 
-        {:error, error} ->
-          {:error, error |> to_query_error() |> log_query_error(backend, label)}
-      end
-    else
-      {:error, reason} ->
+      {:connection_error, reason} ->
         {:error, :connection_error |> query_error(reason) |> log_query_error(backend, label)}
     end
+  end
+
+  @spec query_pool(
+          Backend.t(),
+          String.t() | nil,
+          (pid() -> {:ok, Ch.Result.t()} | {:error, Exception.t()}),
+          boolean()
+        ) :: {:ok, Ch.Result.t()} | {:error, Exception.t()} | {:connection_error, term()}
+  defp query_pool(%Backend{} = backend, label, query, retry? \\ true) do
+    case ensure_query_connection_manager_started(backend, label) do
+      {:ok, pool} -> query.(pool)
+      {:error, reason} -> {:connection_error, reason}
+    end
+  catch
+    # DBConnection exits the caller, rather than returning an error, when the
+    # pool stops mid-checkout. A pool stopped once drained after a refresh, or
+    # when idle, exits with :normal, or :noproc if the pool is gone before
+    # checkout; both are worth one retry.
+    # Backend deletion exits with :shutdown and must not restart the pool.
+    # The shape comes from the private DBConnection.Holder, so recheck it
+    # on upgrades.
+    :exit, {reason, {DBConnection.Holder, :checkout, _args}}
+    when reason in [:normal, :noproc] and retry? ->
+      query_pool(backend, label, query, false)
+
+    :exit, {reason, {DBConnection.Holder, :checkout, _args}} ->
+      {:connection_error, reason}
   end
 
   @spec log_query_error(QueryError.t(), Backend.t(), String.t() | nil) :: QueryError.t()
@@ -756,7 +1026,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @spec warn_on_unconfigured_read_cluster(Backend.t(), String.t() | nil, String.t() | nil) :: :ok
   defp warn_on_unconfigured_read_cluster(%Backend{} = backend, requested, label)
        when is_non_empty_binary(requested) and requested != label do
-    Logger.warning(
+    level = if QueryClassSettings.class_label?(requested), do: :debug, else: :warning
+
+    Logger.log(
+      level,
       "ClickHouse read cluster not configured, falling back to resolved read cluster",
       user_id: backend.user_id,
       backend_id: backend.id,
@@ -884,11 +1157,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   @spec to_query_error(term()) :: QueryError.t()
-  defp to_query_error(%Ch.Error{} = error) do
-    error
-    |> ch_query_error_kind()
-    |> query_error(error)
-  end
+  defp to_query_error(%Ch.Error{} = error), do: QueryErrorNormalizer.normalize(error)
 
   defp to_query_error(%DBConnection.ConnectionError{reason: :queue_timeout} = error) do
     query_error(:pool_exhausted, error)
@@ -913,19 +1182,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   defp to_query_error(error) do
     query_error(:backend_error, error)
   end
-
-  @spec ch_query_error_kind(term()) :: QueryError.kind()
-  defp ch_query_error_kind(%Ch.Error{code: code}) when code in [47, 62], do: :invalid_query
-
-  defp ch_query_error_kind(%Ch.Error{message: message}) when is_binary(message) do
-    if message =~ "UNKNOWN_IDENTIFIER" or message =~ "SYNTAX_ERROR" do
-      :invalid_query
-    else
-      :backend_error
-    end
-  end
-
-  defp ch_query_error_kind(%Ch.Error{}), do: :backend_error
 
   @spec query_error(QueryError.kind(), term()) :: QueryError.t()
   defp query_error(kind, raw_error) do
@@ -967,20 +1223,31 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     case Ch.start_link(ch_opts) do
       {:ok, pid} ->
         try do
-          case Ch.query(pid, statement, [], decode: false, timeout: timeout) do
-            {:ok, %Ch.Result{} = result} ->
-              {:ok, decode_ch_result(result)}
-
-            {:error, error} ->
-              {:error, to_query_error(error)}
-          end
+          run_direct_query(pid, statement, timeout)
         after
-          GenServer.stop(pid)
+          stop_direct_pool(pid)
         end
 
       {:error, error} ->
         {:error, to_query_error(error)}
     end
+  end
+
+  @spec run_direct_query(pid(), String.t(), timeout()) :: {:ok, list()} | {:error, QueryError.t()}
+  defp run_direct_query(pid, statement, timeout) do
+    case Ch.query(pid, statement, [], decode: false, timeout: timeout) do
+      {:ok, %Ch.Result{} = result} -> {:ok, decode_ch_result(result)}
+      {:error, error} -> {:error, to_query_error(error)}
+    end
+  catch
+    :exit, {_reason, {DBConnection.Holder, :checkout, _args}} = reason ->
+      {:error, query_error(:connection_error, reason)}
+  end
+
+  defp stop_direct_pool(pid) do
+    GenServer.stop(pid)
+  catch
+    :exit, {:noproc, {GenServer, :stop, _args}} -> :ok
   end
 
   @doc """
@@ -1004,7 +1271,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     Logger.metadata(backend_id: backend.id)
     table_name = clickhouse_ingest_table_name(backend, event_type)
     async? = Keyword.get(opts, :async, false)
-    insert_opts = [{:async, async?} | build_insert_opts(opts)]
+    insert_opts = [{:async, async?} | build_insert_opts(backend, opts)]
 
     backend
     |> Ingester.insert(table_name, events, event_type, insert_opts)
@@ -1027,7 +1294,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     Logger.metadata(backend_id: backend.id)
     table_name = clickhouse_ingest_table_name(backend, event_type)
     async? = Keyword.get(opts, :async, false)
-    insert_opts = [{:async, async?} | build_insert_opts(opts)]
+    insert_opts = [{:async, async?} | build_insert_opts(backend, opts)]
 
     backend
     |> Ingester.insert_compressed(table_name, event_type, compressed, insert_opts)
@@ -1077,16 +1344,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     )
   end
 
-  @spec build_insert_opts(keyword()) :: keyword()
-  defp build_insert_opts(opts) do
-    opts
-    |> Keyword.get(:async, false)
-    |> insert_settings()
+  @spec build_insert_opts(Backend.t(), keyword()) :: keyword()
+  defp build_insert_opts(%Backend{config: config}, opts) do
+    insert_settings(Keyword.get(opts, :async, false), config || %{})
   end
 
-  @spec insert_settings(boolean()) :: keyword()
-  defp insert_settings(true), do: base_insert_opts() ++ async_insert_opts()
-  defp insert_settings(false), do: base_insert_opts()
+  @spec insert_settings(boolean(), map()) :: keyword()
+  defp insert_settings(true, config), do: base_insert_opts() ++ async_insert_opts(config)
+  defp insert_settings(false, _config), do: base_insert_opts()
 
   @spec base_insert_opts() :: keyword()
   defp base_insert_opts do
@@ -1108,15 +1373,33 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   defp insert_host(_config, _async?), do: nil
 
-  @spec async_insert_opts() :: keyword()
-  defp async_insert_opts do
+  @spec async_insert_opts(map()) :: keyword()
+  defp async_insert_opts(config) do
     [
       async_insert: 1,
       wait_for_async_insert: 1,
       wait_for_async_insert_timeout: @insert_max_execution_time_seconds,
-      async_insert_busy_timeout_max_ms: @async_insert_busy_timeout_max_ms
-    ]
+      async_insert_busy_timeout_max_ms: async_insert_busy_timeout_max_ms(config)
+    ] ++ async_insert_max_data_size_opts(config)
   end
+
+  @spec async_insert_busy_timeout_max_ms(map()) :: pos_integer()
+  defp async_insert_busy_timeout_max_ms(%{async_insert_busy_timeout_max_ms: timeout_ms})
+       when is_integer(timeout_ms) do
+    bounds = @async_insert_flush_bounds.async_insert_busy_timeout_max_ms
+    timeout_ms |> max(bounds.min) |> min(bounds.max)
+  end
+
+  defp async_insert_busy_timeout_max_ms(_config), do: @default_async_insert_busy_timeout_max_ms
+
+  @spec async_insert_max_data_size_opts(map()) :: keyword()
+  defp async_insert_max_data_size_opts(%{async_insert_max_data_size: max_bytes})
+       when is_integer(max_bytes) do
+    bounds = @async_insert_flush_bounds.async_insert_max_data_size
+    [async_insert_max_data_size: max_bytes |> max(bounds.min) |> min(bounds.max)]
+  end
+
+  defp async_insert_max_data_size_opts(_config), do: []
 
   @doc """
   Provisions all type-specific ingest tables for the backend, if they do not already exist.
@@ -1149,6 +1432,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @doc false
   @impl Supervisor
   def init(%Backend{} = backend) do
+    backend = Backends.typecast_config_string_map_to_atom_map(backend)
+
     # create the startup queue and its generation, before any producer/traffic exists
     # for this queues_key — avoids racing concurrent first-time inserts against each
 
@@ -1159,7 +1444,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
     children =
       if(Application.get_env(:logflare, :env) != :test,
-        do: [Provisioner.child_spec(backend)],
+        do: [Provisioner.child_spec(backend.id)],
         else: []
       ) ++
         [
@@ -1173,6 +1458,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
             max_pipelines: 1,
             initial_count: @min_pipelines,
             resolve_interval: @resolve_interval,
+            shutdown: @pipeline_shutdown_ms,
             resolve_count: fn state ->
               lens = IngestEventQueue.list_pending_counts({:consolidated, backend.id})
 
@@ -1291,14 +1577,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     changeset
     |> Changeset.add_error(:query_user, msg)
     |> Changeset.add_error(:query_password, msg)
-  end
-
-  @spec validate_read_only_url(Changeset.t()) :: Changeset.t()
-  defp validate_read_only_url(changeset) do
-    case Changeset.get_field(changeset, :read_only_url) do
-      nil -> changeset
-      _url -> Changeset.validate_format(changeset, :read_only_url, ~r/https?\:\/\/.+/)
-    end
   end
 
   @spec validate_read_only_urls(Changeset.t()) :: Changeset.t()
@@ -1530,16 +1808,17 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     end
   end
 
-  @spec limit_endpoint_query(String.t(), term()) ::
+  @spec limit_endpoint_query(String.t(), term(), keyword()) ::
           {:ok, {String.t(), pos_integer() | nil}} | {:error, String.t()}
-  defp limit_endpoint_query(query_string, %{max_limit: max_limit})
+  defp limit_endpoint_query(query_string, %{max_limit: max_limit}, opts)
        when is_pos_integer(max_limit) do
-    with {:ok, limited_query} <- ClickHouseSqlTransformer.apply_limit(query_string, max_limit) do
+    with {:ok, limited_query} <-
+           ClickHouseSqlTransformer.apply_limit(query_string, max_limit, opts) do
       {:ok, {limited_query, max_limit}}
     end
   end
 
-  defp limit_endpoint_query(query_string, _endpoint_query), do: {:ok, {query_string, nil}}
+  defp limit_endpoint_query(query_string, _endpoint_query, _opts), do: {:ok, {query_string, nil}}
 
   @spec convert_query_params(sql_statement :: String.t(), allowed_params :: [String.t()]) ::
           String.t()
@@ -1547,17 +1826,13 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
        when is_non_empty_binary(sql_statement) and is_list(allowed_params) do
     allowed_set = MapSet.new(allowed_params)
 
-    Regex.replace(~r/@(\w+)/, sql_statement, fn match, param ->
-      if MapSet.member?(allowed_set, param) do
-        "{#{param}:String}"
-      else
-        match
-      end
+    Regex.replace(@query_param_pattern, sql_statement, fn match, _heredoc_tag, _comment, param ->
+      if MapSet.member?(allowed_set, param), do: "{#{param}:String}", else: match
     end)
   end
 
   @spec ensure_query_connection_manager_started(Backend.t(), String.t() | nil) ::
-          :ok | {:error, term()}
+          {:ok, pid()} | {:error, term()}
   defp ensure_query_connection_manager_started(%Backend{id: backend_id} = backend, label) do
     via = Backends.via_backend(backend, ConnectionManager, label)
 
@@ -1603,10 +1878,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   defp maybe_start_query_connection_manager(_pid, _backend_id, _label), do: :ok
 
-  @spec ensure_pool_and_notify(Backend.t(), String.t() | nil) :: :ok | {:error, term()}
+  @spec ensure_pool_and_notify(Backend.t(), String.t() | nil) :: {:ok, pid()} | {:error, term()}
   defp ensure_pool_and_notify(%Backend{} = backend, label) do
-    with :ok <- ConnectionManager.ensure_pool_started(backend, label) do
+    with {:ok, pool} <- ConnectionManager.fetch_pool(backend, label) do
       ConnectionManager.notify_activity(backend, label)
+      {:ok, pool}
     end
   end
 end

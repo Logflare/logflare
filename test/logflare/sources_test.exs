@@ -1,6 +1,8 @@
 defmodule Logflare.SourcesTest do
   use Logflare.DataCase
 
+  import ExUnit.CaptureLog
+
   alias Logflare.Google.BigQuery
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.Sources.Source
@@ -13,6 +15,181 @@ defmodule Logflare.SourcesTest do
   alias Logflare.Sources.Source.RateCounterServer
   alias Logflare.Backends.SourceRegistry
   alias Logflare.Backends.SourceSup
+
+  describe "default ingest opt-in" do
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      {:ok, user: user}
+    end
+
+    test "new sources are opted in by default", %{user: user} do
+      assert {:ok, %Source{default_ingest_backend_enabled?: true} = source} =
+               Sources.create_source(%{name: "opted-in"}, user)
+
+      assert Sources.get(source.id).default_ingest_backend_enabled? == true
+    end
+
+    test "new sources can be created opted out", %{user: user} do
+      assert {:ok, %Source{default_ingest_backend_enabled?: false} = source} =
+               Sources.create_source(
+                 %{name: "opted-out", default_ingest_backend_enabled?: false},
+                 user
+               )
+
+      assert Sources.get(source.id).default_ingest_backend_enabled? == false
+    end
+
+    test "new sources can be created opted out with string keys", %{user: user} do
+      assert {:ok, %Source{default_ingest_backend_enabled?: false}} =
+               Sources.create_source(
+                 %{"name" => "opted-out", "default_ingest_backend_enabled?" => "false"},
+                 user
+               )
+    end
+
+    test "new sources opted in explicitly stay opted in", %{user: user} do
+      assert {:ok, %Source{default_ingest_backend_enabled?: true}} =
+               Sources.create_source(
+                 %{name: "opted-in", default_ingest_backend_enabled?: true},
+                 user
+               )
+    end
+
+    test "system sources are created opted out", %{user: user} do
+      sources = Sources.create_user_system_sources(user.id)
+
+      assert sources != []
+      assert Enum.all?(sources, &(&1.default_ingest_backend_enabled? == false))
+    end
+
+    test "set_default_ingest_opt_in/2 flips every non-system source of the user", %{user: user} do
+      opted_out = insert(:source, user: user, default_ingest_backend_enabled?: false)
+      already_in = insert(:source, user: user, default_ingest_backend_enabled?: true)
+
+      other_user_source =
+        insert(:source, user: insert(:user), default_ingest_backend_enabled?: false)
+
+      [system | _] = Sources.create_user_system_sources(user.id)
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+
+      assert Sources.get(opted_out.id).default_ingest_backend_enabled? == true
+      assert Sources.get(already_in.id).default_ingest_backend_enabled? == true
+      assert Sources.get(other_user_source.id).default_ingest_backend_enabled? == false
+      assert Sources.get(system.id).default_ingest_backend_enabled? == false
+
+      assert {:ok, 2} = Sources.set_default_ingest_opt_in(user.id, false)
+      assert Sources.get(opted_out.id).default_ingest_backend_enabled? == false
+      assert Sources.get(already_in.id).default_ingest_backend_enabled? == false
+    end
+
+    test "set_default_ingest_opt_in/2 skips sources managed by IaC", %{user: user} do
+      unmanaged = insert(:source, user: user, default_ingest_backend_enabled?: false)
+
+      managed =
+        insert(:source,
+          user: user,
+          default_ingest_backend_enabled?: false,
+          managed_by: "logflare-iac"
+        )
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert Sources.get(unmanaged.id).default_ingest_backend_enabled? == true
+      assert Sources.get(managed.id).default_ingest_backend_enabled? == false
+    end
+
+    test "set_default_ingest_opt_in/2 busts the cached source", %{user: user} do
+      source = insert(:source, user: user, default_ingest_backend_enabled?: false)
+      assert Sources.Cache.get_by_id(source.id).default_ingest_backend_enabled? == false
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+
+      assert Sources.Cache.get_by_id(source.id).default_ingest_backend_enabled? == true
+    end
+
+    test "set_default_ingest_opt_in/2 treats a NULL flag as not opted in", %{user: user} do
+      source = insert(:source, user: user)
+      null_column!(source, :default_ingest_backend_enabled)
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert Sources.get(source.id).default_ingest_backend_enabled? == true
+    end
+
+    test "set_default_ingest_opt_in/2 treats a NULL system_source as a regular source", %{
+      user: user
+    } do
+      source = insert(:source, user: user, default_ingest_backend_enabled?: false)
+      null_column!(source, :system_source)
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert Sources.get(source.id).default_ingest_backend_enabled? == true
+    end
+
+    test "set_default_ingest_opt_in/2 still skips real system sources", %{user: user} do
+      system =
+        insert(:source,
+          user: user,
+          system_source: true,
+          system_source_type: :logs,
+          default_ingest_backend_enabled?: false
+        )
+
+      assert {:ok, 0} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert Sources.get(system.id).default_ingest_backend_enabled? == false
+    end
+
+    test "count_default_ingest_opt_in/1 counts the sources set_default_ingest_opt_in/2 updates",
+         %{user: user} do
+      insert(:source, user: user, default_ingest_backend_enabled?: true)
+      null_system = insert(:source, user: user, default_ingest_backend_enabled?: false)
+      null_column!(null_system, :system_source)
+      null_flag = insert(:source, user: user)
+      null_column!(null_flag, :default_ingest_backend_enabled)
+      insert(:source, user: insert(:user), default_ingest_backend_enabled?: true)
+      Sources.create_user_system_sources(user.id)
+
+      assert %{eligible: 3, opted_in: 1} = Sources.count_default_ingest_opt_in(user.id)
+
+      assert {:ok, 2} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert %{eligible: 3, opted_in: 3} = Sources.count_default_ingest_opt_in(user.id)
+    end
+
+    test "count_default_ingest_opt_in/1 leaves out sources managed by IaC", %{user: user} do
+      insert(:source, user: user, default_ingest_backend_enabled?: false)
+      insert(:source, user: user, default_ingest_backend_enabled?: true)
+
+      insert(:source,
+        user: user,
+        default_ingest_backend_enabled?: false,
+        managed_by: "logflare-iac"
+      )
+
+      insert(:source,
+        user: user,
+        default_ingest_backend_enabled?: true,
+        managed_by: "logflare-iac"
+      )
+
+      assert %{eligible: 2, opted_in: 1} = Sources.count_default_ingest_opt_in(user.id)
+
+      assert {:ok, 1} = Sources.set_default_ingest_opt_in(user.id, true)
+      assert %{eligible: 2, opted_in: 2} = Sources.count_default_ingest_opt_in(user.id)
+
+      assert {:ok, 2} = Sources.set_default_ingest_opt_in(user.id, false)
+      assert %{eligible: 2, opted_in: 0} = Sources.count_default_ingest_opt_in(user.id)
+    end
+  end
+
+  defp null_column!(source, column) do
+    {1, _} =
+      Logflare.Repo.update_all(
+        Ecto.Query.from(s in "sources", where: s.id == ^source.id),
+        set: [{column, nil}]
+      )
+
+    :ok
+  end
 
   describe "changesets" do
     setup do
@@ -29,6 +206,19 @@ defmodule Logflare.SourcesTest do
                Source.update_by_user_changeset(source, %{labels: "test=some_label"})
 
       assert changes == %{labels: "test=some_label"}
+    end
+
+    test "source updates cannot change the source token" do
+      source = insert(:source, user: insert(:user))
+      attrs = %{description: "updated description", token: Ecto.UUID.generate()}
+
+      for changeset <- [
+            Source.changeset(source, attrs),
+            Source.update_by_user_changeset(source, attrs)
+          ] do
+        assert Ecto.Changeset.get_change(changeset, :description) == "updated description"
+        assert Ecto.Changeset.get_field(changeset, :token) == source.token
+      end
     end
 
     test "bug: update_by_user_changeset  empty string should clear labels" do
@@ -100,6 +290,97 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "create_source_with/3" do
+    setup do
+      insert(:plan, name: "Free")
+      %{user: insert(:user)}
+    end
+
+    test "runs the callback on the new source inside the insert's transaction", %{user: user} do
+      name = TestUtils.random_string()
+
+      assert {:ok, %Source{name: ^name} = source} =
+               Sources.create_source_with(%{name: name}, user, fn source ->
+                 assert Repo.in_transaction?()
+                 {:ok, source.id}
+               end)
+
+      assert Sources.get(source.id)
+      assert SourceSchemas.get_source_schema_by(source_id: source.id)
+    end
+
+    test "rolls back the insert and skips the schema and start when the callback fails", %{
+      user: user
+    } do
+      reject(Logflare.Sources.Source.Supervisor, :start_source, 1)
+      name = TestUtils.random_string()
+
+      assert {:error, :rules_failed} =
+               Sources.create_source_with(%{name: name}, user, fn _source ->
+                 {:error, :rules_failed}
+               end)
+
+      refute Repo.get_by(Source, name: name)
+    end
+  end
+
+  describe "update_source_by_user_with/3" do
+    setup do
+      insert(:plan, name: "Free", limit_source_ttl: :timer.hours(24) * 20)
+      user = insert(:user)
+      %{source: insert(:source, user: user, description: "before")}
+    end
+
+    test "commits the update and the callback's writes together", %{source: source} do
+      assert {:ok, %Source{description: "after"}} =
+               Sources.update_source_by_user_with(source, %{"description" => "after"}, fn s ->
+                 assert Repo.in_transaction?()
+                 {:ok, s}
+               end)
+
+      assert Sources.get(source.id).description == "after"
+    end
+
+    test "rolls back the update and skips BigQuery patches when the callback fails", %{
+      source: source
+    } do
+      reject(BigQuery, :patch_table_ttl, 4)
+
+      assert {:error, :rules_failed} =
+               Sources.update_source_by_user_with(
+                 source,
+                 %{"description" => "after", "retention_days" => 12},
+                 fn _source -> {:error, :rules_failed} end
+               )
+
+      assert Sources.get(source.id).description == "before"
+    end
+  end
+
+  describe "delete_source/1" do
+    setup do
+      user = insert(:user)
+      %{user: user}
+    end
+
+    test "deletes a source that has attached backends", %{user: user} do
+      backend = insert(:backend, user: user)
+      source = insert(:source, user: user, backends: [backend])
+
+      assert {:ok, %Source{}} = Sources.delete_source(source)
+      refute Sources.get(source.id)
+      assert link_count("sources_backends", source.id) == 0
+      assert Backends.get_backend(backend.id)
+    end
+
+    test "deletes a source with no backends", %{user: user} do
+      source = insert(:source, user: user)
+
+      assert {:ok, %Source{}} = Sources.delete_source(source)
+      refute Sources.get(source.id)
+    end
+  end
+
   describe "update_source/2 with different retention_days" do
     setup do
       user = insert(:user)
@@ -159,6 +440,49 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "lookups by token string" do
+    setup do
+      insert(:plan)
+      source = insert(:source, user: insert(:user))
+      {:ok, source: source}
+    end
+
+    test "an unknown token returns nil without creating an atom" do
+      token = Ecto.UUID.generate()
+
+      assert Sources.get_by(token: token) == nil
+      assert Sources.Cache.get_by(token: token) == nil
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+    end
+
+    test "a known token returns the source with its atom token", %{source: source} do
+      source_id = source.id
+      token = Atom.to_string(source.token)
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.get_by(token: token)
+      assert token_atom == source.token
+      assert %Source{id: ^source_id} = Sources.Cache.get_by(token: token)
+    end
+
+    test "a stored token with no atom on this node returns the source with an atom token" do
+      token = Ecto.UUID.generate()
+      %Source{id: source_id} = insert(:source, token: token, user: insert(:user))
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.get_by(token: token)
+      assert token_atom == String.to_existing_atom(token)
+    end
+
+    test "a cached lookup of a stored token with no atom on this node returns the source" do
+      token = Ecto.UUID.generate()
+      %Source{id: source_id} = insert(:source, token: token, user: insert(:user))
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+
+      assert %Source{id: ^source_id, token: token_atom} = Sources.Cache.get_by(token: token)
+      assert token_atom == String.to_existing_atom(token)
+    end
+  end
+
   describe "get_source_by_user_access_and_preload/2" do
     test "get_source_by_user_access_and_preload/2" do
       insert(:plan)
@@ -185,7 +509,7 @@ defmodule Logflare.SourcesTest do
   describe "get_bq_schema/1" do
     setup do
       user = Users.get_by(email: System.get_env("LOGFLARE_TEST_USER_WITH_SET_IAM"))
-      source = insert(:source, token: TestUtils.gen_uuid(), rules: [], user_id: user.id)
+      source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [], user_id: user.id)
       plan = insert(:plan, limit_source_fields_limit: 500)
 
       start_supervised!(Schema,
@@ -679,17 +1003,36 @@ defmodule Logflare.SourcesTest do
     end
 
     test "abnormal exit restarts SourceSup", %{source: source} do
+      # SourceSup's rate counter reads BigQuery at startup; stub it before starting the tree.
+      stub(BigQuery, :get_table, fn _source_token -> {:error, :not_found} end)
+
+      # Also clean up if an assertion fails before the explicit stop below.
+      on_exit(fn -> Backends.stop_source_sup(source) end)
+
       assert :ok = Backends.start_source_sup(source)
       assert {:ok, pid} = Backends.lookup(SourceSup, source)
 
-      Logflare.Utils.try_to_stop_process(pid, :abnormal)
+      # The crash is deliberate; verify its log without printing it in passing runs.
+      assert capture_log(fn ->
+               Logflare.Utils.try_to_stop_process(pid, :abnormal)
+             end) =~ "** (stop) :abnormal"
 
       refute Process.alive?(pid)
 
-      TestUtils.retry_assert(fn ->
-        assert {:ok, pid2} = Backends.lookup(SourceSup, source)
-        assert pid != pid2
-      end)
+      pid2 =
+        TestUtils.retry_assert(fn ->
+          assert {:ok, pid2} = Backends.lookup(SourceSup, source)
+          assert pid != pid2
+          pid2
+        end)
+
+      # Registration precedes initialization; wait for the supervisor to start its children.
+      assert [_ | _] = Supervisor.which_children(pid2)
+
+      # Stop the restarted tree before its database fixtures and stubs are cleaned up.
+      assert :ok = Backends.stop_source_sup(source)
+      refute Process.alive?(pid2)
+      assert {:error, :not_started} = Backends.lookup(SourceSup, source)
     end
   end
 
@@ -713,6 +1056,15 @@ defmodule Logflare.SourcesTest do
         assert source.user_id == user.id
         assert String.starts_with?(source.name, "system.")
       end
+    end
+
+    test "loads a traces system source without creating one", %{user: user} do
+      traces = insert(:source, user: user, system_source: true, system_source_type: :traces)
+
+      sources = Sources.create_user_system_sources(user.id)
+
+      assert Sources.get(traces.id).system_source_type == :traces
+      assert Enum.count(sources, &(&1.system_source_type == :traces)) == 1
     end
   end
 
@@ -753,6 +1105,47 @@ defmodule Logflare.SourcesTest do
         assert %_{valid?: false} = changeset = Source.changeset(source, %{labels: input})
         assert expected_error in errors_on(changeset).labels
       end
+    end
+  end
+
+  describe "label directives" do
+    test "get_labels_mapping/1 leaves out __LF_ directive labels" do
+      source =
+        build(:source,
+          labels:
+            "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config,__LF_MONITORING_EXCLUDE_BYTES=m.skip,lvl=m.level,project"
+        )
+
+      assert Sources.get_labels_mapping(source) == %{
+               "lvl" => ["metadata", "level"],
+               "project" => ["project"]
+             }
+    end
+
+    test "get_labels_mapping/1 returns an empty map without labels" do
+      assert Sources.get_labels_mapping(build(:source, labels: nil)) == %{}
+      assert Sources.get_labels_mapping(build(:source, labels: "")) == %{}
+    end
+
+    test "get_directive_path/2 returns the directive's field path" do
+      source = build(:source, labels: "__LF_ONLY_DEFAULT_BACKENDS=m.flags.excluded,lvl=m.level")
+
+      assert Sources.get_directive_path(source, "__LF_ONLY_DEFAULT_BACKENDS") ==
+               ["metadata", "flags", "excluded"]
+
+      assert Sources.get_directive_path(source, "__LF_MONITORING_EXCLUDE_BYTES") == nil
+
+      assert Sources.get_directive_path(build(:source, labels: nil), "__LF_ONLY_DEFAULT_BACKENDS") ==
+               nil
+    end
+
+    test "directive_set?/2 is true only for the boolean true" do
+      path = ["excluded_by_user_config"]
+
+      assert Sources.directive_set?(path, build(:log_event, excluded_by_user_config: true))
+      refute Sources.directive_set?(path, build(:log_event, excluded_by_user_config: "true"))
+      refute Sources.directive_set?(path, build(:log_event, message: "unflagged"))
+      refute Sources.directive_set?(nil, build(:log_event, excluded_by_user_config: true))
     end
   end
 
@@ -834,5 +1227,12 @@ defmodule Logflare.SourcesTest do
       assert is_nil(result),
              "Expected nil when querying for non-existent source name, got: #{inspect(result)}"
     end
+  end
+
+  defp link_count(table, source_id) do
+    %{rows: [[count]]} =
+      Repo.query!("SELECT count(*) FROM #{table} WHERE source_id = $1", [source_id])
+
+    count
   end
 end

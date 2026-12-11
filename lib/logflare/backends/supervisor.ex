@@ -7,6 +7,7 @@ defmodule Logflare.Backends.Supervisor do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Sources.Source.BigQuery.SchemaMetrics
 
   def start_link(_) do
     Supervisor.start_link(__MODULE__, [])
@@ -41,15 +42,6 @@ defmodule Logflare.Backends.Supervisor do
 
     children =
       [
-        Backends.IngestEventQueue,
-        Backends.IngestEventQueue.BufferCacheWorker,
-        Backends.IngestEventQueue.MapperJanitor,
-        Backends.IngestEventQueue.GenerationJanitor,
-        Backends.Adaptor.PostgresAdaptor.Supervisor,
-        Backends.Adaptor.ClickHouseAdaptor.MappingConfigStore,
-        Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup,
-        Backends.ConsolidatedSup,
-        {PartitionSupervisor, child_spec: DynamicSupervisor, name: Backends.SourcesSup},
         {Registry,
          name: Backends.SourceRegistry, keys: :unique, partitions: max(round(base / 8), 1)},
         {Registry,
@@ -57,7 +49,23 @@ defmodule Logflare.Backends.Supervisor do
         {Registry,
          name: Backends.BufferProducer.InFlightRegistry,
          keys: :unique,
-         partitions: max(round(base / 8), 1)}
+         partitions: max(round(base / 8), 1)},
+        SchemaMetrics,
+        Backends.IngestEventQueue,
+        Backends.IngestEventQueue.BufferCacheWorker,
+        Backends.IngestEventQueue.MapperJanitor,
+        Backends.IngestEventQueue.GenerationJanitor,
+        Logflare.Mapper.ConfigStore,
+        Backends.Adaptor.PostgresAdaptor.Supervisor,
+        Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup,
+        Backends.ConsolidatedSup,
+        Backends.DefaultIngestRefresher.supervisor_spec(),
+        %{
+          id: Backends.SourceSupStarts,
+          start: {Cachex, :start_link, [Backends.SourceSupStarts, []]}
+        },
+        {PartitionSupervisor, child_spec: DynamicSupervisor, name: Backends.SourcesSup},
+        Backends.UserMonitoring.SystemSourceStarter
       ] ++
         spool_goth_children ++
         spool_memory_monitor_children ++ producer_children ++ consumer_children

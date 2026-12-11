@@ -49,6 +49,26 @@ defmodule Logflare.Backends.SpoolGcpAdaptersTest do
       GCS.put("b", "k", "data", [])
     end
 
+    test "never sends content-encoding, since GCS rejects zstd uploads with a 415" do
+      test_pid = self()
+
+      stub(Tesla, :request, fn _conn, opts ->
+        send(test_pid, {:request_headers, opts[:headers]})
+        {:ok, %Tesla.Env{status: 200, body: ""}}
+      end)
+
+      assert {:ok, "k"} =
+               GCS.put("b", "k", "data",
+                 headers: %{
+                   "content-type" => "application/octet-stream",
+                   "content-encoding" => "zstd"
+                 }
+               )
+
+      assert_received {:request_headers, headers}
+      assert headers == [{"Content-Type", "application/octet-stream"}]
+    end
+
     test "returns {:error, {status, body}} on non-2xx response" do
       stub(Tesla, :request, fn _conn, _opts ->
         {:ok, %Tesla.Env{status: 403, body: "Forbidden"}}
@@ -83,6 +103,32 @@ defmodule Logflare.Backends.SpoolGcpAdaptersTest do
       end)
 
       assert {:error, _} = GCS.get("b", "missing-key")
+    end
+  end
+
+  describe "Storage.GCS.delete/2" do
+    test "returns :ok on success" do
+      stub(Objects, :storage_objects_delete, fn _conn, "test-bucket", "0/abc.etf" ->
+        {:ok, %Tesla.Env{status: 204}}
+      end)
+
+      assert :ok = GCS.delete("test-bucket", "0/abc.etf")
+    end
+
+    test "treats a missing object (404) as success" do
+      stub(Objects, :storage_objects_delete, fn _conn, _bucket, _key ->
+        {:error, %Tesla.Env{status: 404}}
+      end)
+
+      assert :ok = GCS.delete("b", "missing-key")
+    end
+
+    test "returns {:error, reason} on other failures" do
+      stub(Objects, :storage_objects_delete, fn _conn, _bucket, _key ->
+        {:error, %Tesla.Env{status: 403}}
+      end)
+
+      assert {:error, %Tesla.Env{status: 403}} = GCS.delete("b", "key")
     end
   end
 

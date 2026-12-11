@@ -1,3 +1,30 @@
+defmodule Logflare.BigQuery.PipelineTelemetryTest do
+  use ExUnit.Case, async: true
+
+  import Mimic
+
+  alias Logflare.Backends.Backend
+  alias Logflare.Sources.Source
+  alias Logflare.Sources.Source.BigQuery.Pipeline
+  alias Logflare.TestUtils
+
+  setup :verify_on_exit!
+
+  test "configures BigQuery telemetry tags" do
+    source = %Source{id: 101}
+    backend = %Backend{id: 301, type: :bigquery}
+
+    TestUtils.assert_broadway_telemetry_tags(%{backend_type: :bigquery}, fn ->
+      Pipeline.start_link(
+        name: :bigquery_telemetry_tags_test,
+        source: source,
+        backend: backend,
+        pipeline_ref: make_ref()
+      )
+    end)
+  end
+end
+
 defmodule Logflare.BigQuery.PipelineTest do
   @moduledoc false
   use Logflare.DataCase
@@ -13,10 +40,14 @@ defmodule Logflare.BigQuery.PipelineTest do
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.IngestEventQueue.LogEventPointer
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
+  alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.LogEvent
   alias Logflare.Repo
   alias Logflare.Sources.Source.BigQuery.Pipeline
   alias Logflare.Sources.Source.BigQuery.Schema
+  alias Logflare.Sources.Source.BigQuery.SchemaMetrics
+  alias Logflare.Sources.Source.RateSampler
   alias Logflare.User
 
   @pipeline_name :test_pipeline
@@ -54,6 +85,33 @@ defmodule Logflare.BigQuery.PipelineTest do
       assert requeued.retries == 1
     end
 
+    test "ack acks the old pointer's spool handle when successfully requeuing a retriable event",
+         %{source: source} do
+      Mimic.set_mimic_global()
+      handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(handle, QueueMod, "queue-url")
+
+      sid_bid_pid = {source.id, nil, self()}
+      IngestEventQueue.upsert_tid(sid_bid_pid)
+      le = %{build(:log_event, source: source) | spool_handle: handle}
+      IngestEventQueue.add_to_table(sid_bid_pid, [le])
+
+      {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(sid_bid_pid, 1)
+
+      assert {:ok, %{count: count_before}} = SpoolAck.lookup(handle)
+
+      ref = {sid_bid_pid, %{max_retries: 1}}
+      message = Pipeline.transform(pointer, ref: ref)
+      {mod, ref, _data} = message.acknowledger
+
+      mod.ack(ref, [], [message])
+
+      # the old pointer's unit is acked, and the requeued replacement bumps a
+      # fresh one of its own -- net count is unchanged, not leaked upward
+      assert {:ok, %{count: count_after}} = SpoolAck.lookup(handle)
+      assert count_after == count_before
+    end
+
     test "ack emits telemetry and logs a warning when a retriable event's generation is already gone",
          %{source: source} do
       sid_bid_pid = {source.id, nil, self()}
@@ -83,11 +141,47 @@ defmodule Logflare.BigQuery.PipelineTest do
         end)
 
       assert log =~ "Dropped 1 BigQuery event(s) during retry requeue"
-      assert_receive {^event, ^ref, %{count: 1}, %{source_id: sid, backend_id: nil}}
+
+      assert_receive {^event, ^ref, %{count: 1},
+                      %{source_id: sid, backend_id: nil, backend_type: :bigquery}}
+
       assert sid == source.id
 
       # nothing left to requeue — the event was already gone at lookup time
       assert IngestEventQueue.total_pending(sid_bid_pid) == 0
+    end
+
+    test "ack does not ack the pointer's spool handle when a retriable event's generation is already gone",
+         %{source: source} do
+      Mimic.set_mimic_global()
+      handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(handle, QueueMod, "queue-url")
+
+      test_pid = self()
+      stub(QueueMod, :ack, fn url, h -> send(test_pid, {:acked, url, h}) end)
+
+      sid_bid_pid = {source.id, nil, self()}
+      IngestEventQueue.upsert_tid(sid_bid_pid)
+      le = %{build(:log_event, source: source) | spool_handle: handle}
+      IngestEventQueue.add_to_table(sid_bid_pid, [le])
+
+      {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(sid_bid_pid, 1)
+
+      # simulate GenerationJanitor dropping the generation before retry lookup
+      queues_key = Tuple.delete_at(sid_bid_pid, 2)
+      assert [{gen_tid, _created_at}] = IngestEventQueue.list_generations(queues_key)
+      :ok = IngestEventQueue.drop_generation(queues_key, gen_tid)
+
+      ack_ref = {sid_bid_pid, %{max_retries: 1}}
+      message = Pipeline.transform(pointer, ref: ack_ref)
+      {mod, ack_ref, _data} = message.acknowledger
+
+      capture_log(fn -> mod.ack(ack_ref, [], [message]) end)
+
+      refute_receive {:acked, "queue-url", ^handle}
+
+      assert {:ok, %{count: 1, queue_mod: QueueMod, queue_url: "queue-url"}} =
+               SpoolAck.lookup(handle)
     end
 
     test "ack will not requeue failed events that have exhausted retries", %{source: source} do
@@ -108,6 +202,81 @@ defmodule Logflare.BigQuery.PipelineTest do
       # Event is NOT requeued (retries == max_retries); its event row is deleted
       # from the generation store since nothing will ever ack it
       assert IngestEventQueue.total_pending(sid_bid_pid) == 0
+      assert IngestEventQueue.lookup_event(pointer.tid, pointer.gen_event_id) == nil
+    end
+
+    test "ack acks the pointer's spool handle on success, performing the real queue ack once its count reaches zero",
+         %{source: source} do
+      Mimic.set_mimic_global()
+      handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(handle, QueueMod, "queue-url")
+
+      test_pid = self()
+      stub(QueueMod, :ack, fn url, h -> send(test_pid, {:acked, url, h}) end)
+
+      sid_bid_pid = {source.id, nil, self()}
+      IngestEventQueue.upsert_tid(sid_bid_pid)
+      le = %{build(:log_event, source: source) | spool_handle: handle}
+      IngestEventQueue.add_to_table(sid_bid_pid, [le])
+
+      {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(sid_bid_pid, 1)
+
+      ref = {sid_bid_pid, %{max_retries: 0}}
+      message = Pipeline.transform(pointer, ref: ref)
+      {mod, ref, _} = message.acknowledger
+
+      mod.ack(ref, [message], [])
+
+      assert_receive {:acked, "queue-url", ^handle}
+      assert SpoolAck.lookup(handle) == :error
+    end
+
+    test "ack acks the pointer's spool handle when dropped after exhausting retries", %{
+      source: source
+    } do
+      Mimic.set_mimic_global()
+      handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(handle, QueueMod, "queue-url")
+
+      test_pid = self()
+      stub(QueueMod, :ack, fn url, h -> send(test_pid, {:acked, url, h}) end)
+
+      sid_bid_pid = {source.id, nil, self()}
+      IngestEventQueue.upsert_tid(sid_bid_pid)
+      le = %{build(:log_event, source: source) | spool_handle: handle}
+      IngestEventQueue.add_to_table(sid_bid_pid, [le])
+
+      {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(sid_bid_pid, 1)
+      pointer = %{pointer | retries: 1}
+
+      ref = {sid_bid_pid, %{max_retries: 1}}
+      message = Pipeline.transform(pointer, ref: ref)
+      {mod, ref, _data} = message.acknowledger
+
+      capture_log(fn -> mod.ack(ref, [], [message]) end)
+
+      assert_receive {:acked, "queue-url", ^handle}
+      assert SpoolAck.lookup(handle) == :error
+    end
+
+    test "a nil spool handle (an event that never came from the spool) is untouched by ack", %{
+      source: source
+    } do
+      sid_bid_pid = {source.id, nil, self()}
+      IngestEventQueue.upsert_tid(sid_bid_pid)
+      le = build(:log_event, source: source)
+      IngestEventQueue.add_to_table(sid_bid_pid, [le])
+
+      {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(sid_bid_pid, 1)
+
+      ref = {sid_bid_pid, %{max_retries: 0}}
+      message = Pipeline.transform(pointer, ref: ref)
+      {mod, ref, _} = message.acknowledger
+
+      # No SpoolAck.register/3 call for anything here -- if ack tried to touch
+      # a real handle, this would crash instead of silently no-op'ing.
+      mod.ack(ref, [message], [])
+
       assert IngestEventQueue.lookup_event(pointer.tid, pointer.gen_event_id) == nil
     end
 
@@ -248,8 +417,12 @@ defmodule Logflare.BigQuery.PipelineTest do
         {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
       end)
 
-      le = build(:log_event, source: source, metadata: %{"level" => "error"})
+      le =
+        build(:log_event, source: source, metadata: %{"level" => "error"})
+        |> LogEvent.cache_sizes()
+
       {messages, _tid} = setup_queue(source, [le])
+      assert hd(messages).data.size == :erlang.external_size(le.body)
 
       test_pid = self()
       handler = "test-ingest-labels-#{inspect(make_ref())}"
@@ -268,7 +441,9 @@ defmodule Logflare.BigQuery.PipelineTest do
       Pipeline.handle_batch(:bq, messages, batch_info, context)
 
       assert_receive {:ingest, %{ingested_bytes: bytes}, metadata}
-      assert bytes > 0
+      assert bytes == le.accounted_bytes
+      assert bytes == LogEvent.body_byte_size(le.body)
+      assert bytes < hd(messages).data.size
       # labels resolved from the event body, no per-event ETS lookup in ack
       assert metadata["lvl"] == "error"
     end
@@ -283,7 +458,7 @@ defmodule Logflare.BigQuery.PipelineTest do
         {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
       end)
 
-      le = build(:log_event, source: source)
+      le = %{build(:log_event, source: source) | accounted_bytes: nil, batch_bytes: nil}
       {messages, _tid} = setup_queue(source, [le])
 
       test_pid = self()
@@ -304,7 +479,178 @@ defmodule Logflare.BigQuery.PipelineTest do
 
       source_id = source.id
       assert_receive {:ingest, %{ingested_bytes: bytes}, %{"source_id" => ^source_id}}
-      assert bytes > 0
+      assert bytes == LogEvent.body_byte_size(le.body)
+      assert bytes < hd(messages).data.size
+    end
+
+    test "handle_batch counts events flagged by the exclude bytes directive as excluded_bytes", %{
+      source: source
+    } do
+      source =
+        insert(:source,
+          user_id: source.user_id,
+          labels: "__LF_MONITORING_EXCLUDE_BYTES=excluded_by_user_config,lvl=m.level"
+        )
+
+      context = bq_context(source)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 3, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      flagged =
+        build(:log_event,
+          source: source,
+          message: "flagged",
+          excluded_by_user_config: true,
+          metadata: %{"level" => "info"}
+        )
+
+      unflagged =
+        build(:log_event, source: source, message: "unflagged", metadata: %{"level" => "info"})
+
+      string_flag =
+        build(:log_event,
+          source: source,
+          message: "string flag",
+          excluded_by_user_config: "true",
+          metadata: %{"level" => "info"}
+        )
+
+      events = Enum.map([flagged, unflagged, string_flag], &LogEvent.cache_sizes/1)
+      {messages, _tid} = setup_queue(source, events)
+      attach_ingest_handler()
+
+      Pipeline.handle_batch(:bq, messages, batch_info, context)
+
+      [flagged_bytes, unflagged_bytes, string_bytes] =
+        Enum.map(events, &LogEvent.accounted_byte_size/1)
+
+      received =
+        for _ <- events do
+          assert_receive {:ingest, measurements, metadata}
+          {measurements, metadata}
+        end
+
+      assert Enum.sort(Enum.map(received, &elem(&1, 0))) ==
+               Enum.sort([
+                 %{ingested_bytes: 0, excluded_bytes: flagged_bytes},
+                 %{ingested_bytes: unflagged_bytes, excluded_bytes: 0},
+                 %{ingested_bytes: string_bytes, excluded_bytes: 0}
+               ])
+
+      assert [metadata] = received |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+      assert metadata["lvl"] == "info"
+      refute Map.has_key?(metadata, "__LF_MONITORING_EXCLUDE_BYTES")
+    end
+
+    test "handle_batch treats nested label paths through non-map values as missing", %{
+      source: source
+    } do
+      source =
+        insert(:source,
+          user_id: source.user_id,
+          labels: "__LF_MONITORING_EXCLUDE_BYTES=m.flags.excluded,lvl=m.level"
+        )
+
+      context = bq_context(source)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 4, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      events =
+        [
+          %{"flags" => %{"excluded" => true}, "level" => "info"},
+          %{"flags" => "excluded", "level" => "info"},
+          %{"flags" => [1, 2], "level" => "info"},
+          %{"flags" => 3, "level" => "info"}
+        ]
+        |> Enum.map(&build(:log_event, source: source, metadata: &1))
+        |> Enum.map(&LogEvent.cache_sizes/1)
+
+      {messages, _tid} = setup_queue(source, events)
+      attach_ingest_handler()
+
+      assert [_ | _] = acked = Pipeline.handle_batch(:bq, messages, batch_info, context)
+      assert Enum.all?(acked, &(&1.status == :ok))
+
+      [flagged_bytes | ingested] = Enum.map(events, &LogEvent.accounted_byte_size/1)
+
+      received =
+        for _ <- events do
+          assert_receive {:ingest, measurements, metadata}
+          {measurements, metadata}
+        end
+
+      assert Enum.sort(Enum.map(received, &elem(&1, 0))) ==
+               Enum.sort([
+                 %{ingested_bytes: 0, excluded_bytes: flagged_bytes}
+                 | Enum.map(ingested, &%{ingested_bytes: &1, excluded_bytes: 0})
+               ])
+
+      assert [%{"lvl" => "info"}] = received |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+    end
+
+    test "handle_batch counts every event as ingested_bytes without the exclude bytes directive",
+         %{source: source} do
+      source = insert(:source, user_id: source.user_id, labels: "flag=excluded_by_user_config")
+      context = bq_context(source)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 1, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      le =
+        build(:log_event, source: source, excluded_by_user_config: true)
+        |> LogEvent.cache_sizes()
+
+      {messages, _tid} = setup_queue(source, [le])
+      attach_ingest_handler()
+
+      Pipeline.handle_batch(:bq, messages, batch_info, context)
+
+      bytes = LogEvent.accounted_byte_size(le)
+      assert_receive {:ingest, %{ingested_bytes: ^bytes, excluded_bytes: 0}, metadata}
+      assert metadata["flag"] == true
+    end
+
+    test "handle_batch leaves every __LF_ directive label out of the ingest metadata", %{
+      source: source
+    } do
+      source =
+        insert(:source,
+          user_id: source.user_id,
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config,lvl=m.level"
+        )
+
+      context = bq_context(source)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 1, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      le =
+        build(:log_event,
+          source: source,
+          excluded_by_user_config: true,
+          metadata: %{"level" => "info"}
+        )
+        |> LogEvent.cache_sizes()
+
+      {messages, _tid} = setup_queue(source, [le])
+      attach_ingest_handler()
+
+      Pipeline.handle_batch(:bq, messages, batch_info, context)
+
+      bytes = LogEvent.accounted_byte_size(le)
+      assert_receive {:ingest, %{ingested_bytes: ^bytes, excluded_bytes: 0}, metadata}
+      assert metadata["lvl"] == "info"
+      refute Map.has_key?(metadata, "__LF_ONLY_DEFAULT_BACKENDS")
     end
 
     test "le_to_bq_row/1 generates TableDataInsertAllRequestRows struct correctly", %{
@@ -649,6 +995,22 @@ defmodule Logflare.BigQuery.PipelineTest do
       {messages, tid}
     end
 
+    defp attach_ingest_handler do
+      test_pid = self()
+      handler = "test-ingest-#{inspect(make_ref())}"
+
+      :telemetry.attach(
+        handler,
+        [:logflare, :backends, :ingest],
+        fn _event, measurements, metadata, _ ->
+          send(test_pid, {:ingest, measurements, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+    end
+
     defp bq_context(source) do
       %{
         source_id: source.id,
@@ -680,6 +1042,25 @@ defmodule Logflare.BigQuery.PipelineTest do
       assert %LogEventPointer{id: id, size: size} = pointer
       assert id == le.id
       assert is_integer(size) and size > 0
+    end
+
+    test "bumps the BQ-specific schema-check rate by the batch size, not per event", %{
+      source: source,
+      context: context
+    } do
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      events = for _ <- 1..5, do: build(:log_event, source: source)
+      {messages, _queue_tid} = setup_queue(source, events)
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 5, trigger: :flush}
+
+      assert RateSampler.rate({source.token, :bq_schema_check}) == 0.0
+
+      Pipeline.handle_batch(:bq, messages, batch_info, context)
+
+      assert RateSampler.rate({source.token, :bq_schema_check}) > 0.0
     end
 
     test "excludes missing IDs and emits telemetry", %{
@@ -911,8 +1292,61 @@ defmodule Logflare.BigQuery.PipelineTest do
         :ok
       end)
 
+      SchemaMetrics.reset()
+      handler_id = "pipeline-schema-sample-#{System.unique_integer()}"
+
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :bigquery, :schema, :report],
+        fn _, counts, _, pid ->
+          send(pid, {:sample_counts, counts})
+        end,
+        self()
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
       assert ^le = Pipeline.process_data(le, context, source)
       assert_received :schema_updated
+      assert :ok = SchemaMetrics.report()
+      assert_receive {:sample_counts, %{samples_selected: 1, samples_selected_zero_rate: 1}}
+    end
+
+    test "caps pending sampled updates across processor calls", %{
+      user: user,
+      context: context
+    } do
+      source = insert(:source, user_id: user.id, lock_schema: false)
+      schema_name = Backends.via_source(source, {Schema, nil})
+
+      schema_pid =
+        start_supervised!(
+          {Schema,
+           [
+             source: source,
+             max_pending_samples: 1,
+             plan: %{limit_source_fields_limit: 500},
+             bigquery_project_id: "some-id",
+             bigquery_dataset_id: "some-id",
+             name: schema_name
+           ]}
+        )
+
+      :ok = :sys.suspend(schema_pid)
+      on_exit(fn -> if Process.alive?(schema_pid), do: :sys.resume(schema_pid) end)
+
+      le = build(:log_event, source: source)
+
+      le =
+        %{le | body: %{"event_message" => "test", "id" => le.id, "timestamp" => 0}}
+
+      assert ^le = Pipeline.process_data(le, context, source)
+      assert ^le = Pipeline.process_data(le, context, source)
+
+      {:via, Registry, {registry, key}} = schema_name
+      assert [{^schema_pid, {:schema_admission, counter, 1}}] = Registry.lookup(registry, key)
+      assert Schema.pending_update_slots(counter) == 1
+      assert {:message_queue_len, 1} = Process.info(schema_pid, :message_queue_len)
     end
 
     test "does not crash when the passed source is nil", %{context: context} do
@@ -920,6 +1354,72 @@ defmodule Logflare.BigQuery.PipelineTest do
       reject(&Schema.update/3)
 
       assert ^le = Pipeline.process_data(le, context, nil)
+    end
+
+    test "always runs the schema update when the source has no schema yet, regardless of rate",
+         %{user: user, context: context} do
+      source = insert(:source, user_id: user.id, lock_schema: false)
+      le = build(:log_event, source: source)
+      test_pid = self()
+
+      RateSampler.bump({source.token, :bq_schema_check}, 100_000)
+
+      expect(Schema, :update, fn _via, ^le, ^source ->
+        send(test_pid, :schema_updated)
+        :ok
+      end)
+
+      assert ^le = Pipeline.process_data(le, context, source)
+      assert_received :schema_updated
+    end
+
+    test "samples against the BQ-specific rate once a schema exists, not the dispatch rate", %{
+      user: user,
+      context: context
+    } do
+      source = insert(:source, user_id: user.id, lock_schema: false)
+      insert(:source_schema, source: source)
+      le = build(:log_event, source: source)
+      test_pid = self()
+
+      RateSampler.bump(source.token, 100_000)
+
+      expect(Schema, :update, fn _via, ^le, ^source ->
+        send(test_pid, :schema_updated)
+        :ok
+      end)
+
+      assert ^le = Pipeline.process_data(le, context, source)
+      assert_received :schema_updated
+    end
+
+    test "a high BQ processing rate suppresses most schema checks once a schema exists", %{
+      user: user,
+      context: context
+    } do
+      source = insert(:source, user_id: user.id, lock_schema: false)
+      insert(:source_schema, source: source)
+      test_pid = self()
+
+      RateSampler.bump({source.token, :bq_schema_check}, 100_000)
+      stub(Schema, :update, fn _via, _le, _source -> send(test_pid, :schema_updated) end)
+
+      for _ <- 1..200 do
+        le = build(:log_event, source: source)
+        Pipeline.process_data(le, context, source)
+      end
+
+      updated_count =
+        Enum.count(1..200, fn _ ->
+          receive do
+            :schema_updated -> true
+          after
+            0 -> false
+          end
+        end)
+
+      assert updated_count < 20,
+             "expected sampling to suppress most checks, got #{updated_count}/200"
     end
   end
 

@@ -58,7 +58,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   def init({source, backend}) do
     backend = backend || %Backend{}
 
-    user = Users.Cache.get(source.user_id)
+    user = Users.Cache.get!(source.user_id)
     plan = Billing.Cache.get_plan_by_user(user)
 
     project_id = backend.config.project_id
@@ -72,6 +72,14 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
     )
 
     children = [
+      {Schema,
+       [
+         plan: plan,
+         source: source,
+         bigquery_project_id: project_id,
+         bigquery_dataset_id: dataset_id,
+         name: Backends.via_source(source, Schema, backend.id)
+       ]},
       {
         DynamicPipeline,
         # soft limit before a new pipeline is created
@@ -94,15 +102,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
 
           Backends.handle_resolve_count(state, lens, source.metrics.avg)
         end
-      },
-      {Schema,
-       [
-         plan: plan,
-         source: source,
-         bigquery_project_id: project_id,
-         bigquery_dataset_id: dataset_id,
-         name: Backends.via_source(source, Schema, backend.id)
-       ]}
+      }
     ]
 
     Supervisor.init(children, strategy: :one_for_one, max_restarts: 10)
@@ -424,15 +424,21 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   end
 
   @doc """
-  Returns a Goth child spec for a given service account key. If `sub` is provided, the tokens generated will be impersonated by the `sub` service account.
+  Returns a Goth child spec for a given service account key. If `impersonate_service_account` is provided, the tokens generated will be impersonated by that service account.
 
     iex> goth_child_spec(json)
     {Goth, ...}
   """
-  @spec goth_child_spec(String.t(), String.t()) :: Supervisor.child_spec()
-  def goth_child_spec(json, sub \\ nil) do
+  @spec goth_child_spec(String.t(), String.t() | nil) :: Supervisor.child_spec()
+  def goth_child_spec(json, impersonate_service_account \\ nil) do
     credentials = Jason.decode!(json)
-    source = {:service_account, credentials, if(sub, do: [sub: sub], else: [])}
+
+    source_opts =
+      if impersonate_service_account,
+        do: [impersonate_service_account: impersonate_service_account],
+        else: []
+
+    source = {:service_account, credentials, source_opts}
 
     {
       Goth,

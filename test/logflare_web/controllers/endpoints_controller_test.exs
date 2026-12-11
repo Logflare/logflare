@@ -5,8 +5,11 @@ defmodule LogflareWeb.EndpointsControllerTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryErrorNormalizer
   alias Logflare.Backends.Adaptor.PostgresAdaptor.PgRepo
   alias Logflare.Backends.Adaptor.PostgresAdaptor.SharedRepo
+  alias Logflare.Backends.Adaptor.QueryResult
+  alias Logflare.Endpoints
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.SingleTenant
   alias Logflare.Sources
@@ -26,6 +29,187 @@ defmodule LogflareWeb.EndpointsControllerTest do
       _plan = insert(:plan, name: "Free")
 
       {:ok, user: user, source: source}
+    end
+
+    for version <- [nil, "1"], cache_duration <- [0, 60] do
+      @version version
+      @cache_duration cache_duration
+
+      test "missing saved sources return HTTP 400 for version #{inspect(version)} with cache #{cache_duration}",
+           %{conn: conn, user: user} do
+        insert(:source, user: user, name: "reused_source")
+
+        endpoint =
+          insert(:endpoint,
+            user: user,
+            enable_auth: false,
+            cache_duration_seconds: @cache_duration,
+            query: "SELECT id FROM reused_source",
+            source_mapping: %{"reused_source" => Ecto.UUID.generate()}
+          )
+
+        insert(:endpoint_version,
+          endpoint: endpoint,
+          version_number: 1,
+          snapshot_overrides: %{"source_mapping" => endpoint.source_mapping}
+        )
+
+        reject(&Endpoints.run_cached_query/3)
+
+        conn = if @version, do: put_req_header(conn, "lf-endpoint-version", @version), else: conn
+        conn = get(conn, ~p"/endpoints/query/#{endpoint.token}")
+
+        assert %{"error" => "can't find source reused_source"} = json_response(conn, 400)
+        assert conn.halted
+      end
+    end
+
+    for version <- [nil, "1"] do
+      @unavailable_version version
+
+      test "catalog outages return HTTP 503 for version #{inspect(version)}", %{
+        conn: conn,
+        user: user
+      } do
+        endpoint = insert(:endpoint, user: user, enable_auth: false, query: "SELECT 1")
+        insert(:endpoint_version, endpoint: endpoint, version_number: 1)
+        Cachex.clear!(Logflare.Sources.Catalog.Cache)
+
+        stub(Sources, :list_source_catalog_by_user, fn _ ->
+          raise DBConnection.ConnectionError, message: "primary unavailable"
+        end)
+
+        reject(&Endpoints.run_cached_query/3)
+
+        conn =
+          if @unavailable_version,
+            do: put_req_header(conn, "lf-endpoint-version", @unavailable_version),
+            else: conn
+
+        conn = get(conn, ~p"/endpoints/query/#{endpoint.token}")
+
+        assert %{"error" => _message} = json_response(conn, 503)
+        assert get_resp_header(conn, "retry-after") == ["5"]
+        assert conn.halted
+      end
+    end
+
+    test "an ordinary request with a replaced result cache returns a retryable HTTP 503", %{
+      conn: conn,
+      user: user
+    } do
+      endpoint = insert(:endpoint, user: user, enable_auth: false, query: "SELECT 1")
+
+      expect(Endpoints, :run_cached_query, fn _, _, opts ->
+        assert is_nil(opts[:read_cluster])
+
+        {:error,
+         %{"status" => "CACHE_REPLACED", "message" => "Retry the request.", "code" => 503}}
+      end)
+
+      conn = get(conn, ~p"/endpoints/query/#{endpoint.token}")
+
+      assert %{"code" => "CACHE_REPLACED", "error" => "Retry the request."} =
+               json_response(conn, 503)
+
+      assert get_resp_header(conn, "retry-after") == ["5"]
+    end
+
+    test "a ClickHouse consumer quoting policy error is returned to the caller", %{
+      conn: conn,
+      user: user
+    } do
+      reject(&ClickHouseAdaptor.execute_query/3)
+      backend = insert(:backend, type: :clickhouse, user: user)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          enable_auth: false,
+          sandboxable: true,
+          query: "WITH rows AS (SELECT 'a' AS value) SELECT value FROM rows"
+        )
+
+      conn =
+        get(conn, ~p"/endpoints/query/#{endpoint.token}", %{
+          "sql" => ~S|SELECT value FROM rows WHERE value = 'a\\b'|
+        })
+
+      assert %{
+               "error" =>
+                 "String literals in sandboxed ClickHouse SQL cannot contain backslashes, NUL bytes, or consecutive apostrophes"
+             } = json_response(conn, 200)
+    end
+
+    test "a saved endpoint in another language that resolves to BigQuery returns the reason", %{
+      conn: conn,
+      user: user
+    } do
+      reject(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, 3)
+
+      for language <- [:ch_sql, :pg_sql] do
+        endpoint =
+          insert(:endpoint,
+            user: user,
+            language: language,
+            enable_auth: false,
+            query: "select 1 as a"
+          )
+
+        response =
+          conn
+          |> recycle()
+          |> get(~p"/endpoints/query/#{endpoint.token}")
+          |> json_response(200)
+
+        assert %{"error" => "Only BigQuery SQL can run on a BigQuery backend"} = response
+      end
+    end
+
+    test "a referenced endpoint's lower-only settings return an actionable error", %{
+      conn: conn,
+      user: user
+    } do
+      reject(&ClickHouseAdaptor.execute_query/3)
+      backend = insert(:backend, type: :clickhouse, user: user)
+
+      upstream =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          name: "upstream_query",
+          query: "SELECT 1 AS value"
+        )
+
+      downstream =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          enable_auth: true,
+          query: "SELECT value FROM upstream_query"
+        )
+
+      assert {:ok, _} =
+               Endpoints.update_query(
+                 user,
+                 upstream,
+                 %{query: "SELECT 1 AS value SETTINGS max_threads = 2"},
+                 user
+               )
+
+      conn =
+        conn
+        |> put_req_header("x-api-key", user.api_key)
+        |> get(~p"/api/endpoints/query/#{downstream.name}")
+
+      assert %{
+               "error" =>
+                 "Lower-only ClickHouse settings are only supported in the outer SETTINGS clause. Remove them from any referenced endpoint or subquery."
+             } = json_response(conn, 200)
     end
 
     test "GET query", %{conn: init_conn, user: user} do
@@ -62,7 +246,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       TestUtils.retry_assert(fn ->
         assert_received {:conn_adapter,
                          {Tesla.Adapter.Finch, :call,
-                          [[name: Logflare.FinchQuery, receive_timeout: _]]}}
+                          [[name: Logflare.FinchQuery, receive_timeout: _, request_timeout: _]]}}
       end)
 
       response =
@@ -381,6 +565,224 @@ defmodule LogflareWeb.EndpointsControllerTest do
     end
   end
 
+  describe "lf-endpoint-version" do
+    setup context do
+      insert(:plan, name: "Free")
+      user = insert(:user)
+      {_source, backend} = Logflare.DataCase.setup_clickhouse_test(user: user)
+
+      assert {:ok, endpoint} =
+               Endpoints.create_query(
+                 user,
+                 %{
+                   name: "versioned-clickhouse-endpoint",
+                   query:
+                     "with data as (select 'historical' as versioned_value) select versioned_value from data",
+                   backend_id: backend.id,
+                   cache_duration_seconds: context[:cache_duration_seconds] || 0,
+                   enable_auth: false,
+                   sandboxable: true,
+                   labels: "endpoint_version=caller"
+                 },
+                 user
+               )
+
+      assert {:ok, endpoint} =
+               Endpoints.update_query(
+                 user,
+                 endpoint,
+                 %{
+                   query:
+                     "with data as (select 'current' as versioned_value) select versioned_value from data",
+                   sandboxable: true
+                 },
+                 user
+               )
+
+      {:ok, user: user, endpoint: endpoint}
+    end
+
+    for cache_duration <- [0, 60] do
+      @tag cache_duration_seconds: cache_duration
+      test "version-pinned requests apply current limits with cache duration #{cache_duration}",
+           %{
+             conn: conn,
+             endpoint: endpoint
+           } do
+        admin = insert(:user, admin: true)
+
+        assert {:ok, _} =
+                 Endpoints.configure_enforced_clickhouse_settings(admin, endpoint, %{
+                   "max_execution_time" => 5
+                 })
+
+        Logflare.ContextCache.bust_keys([{Endpoints, endpoint.id}])
+
+        expect(ClickHouseAdaptor, :execute_query, fn backend, query_args, opts ->
+          assert opts[:enforced_clickhouse_settings]["max_execution_time"] == 5
+          assert {:ok, sql} = ClickHouseAdaptor.prepare_query(backend, elem(query_args, 0), opts)
+          assert sql =~ "'historical'"
+          assert sql =~ "max_execution_time = 5"
+
+          {:ok,
+           QueryResult.new([%{"versioned_value" => "historical"}], %{total_bytes_processed: 0})}
+        end)
+
+        response =
+          conn
+          |> put_req_header("lf-endpoint-version", "1")
+          |> get(~p"/endpoints/query/#{endpoint.token}")
+          |> json_response(200)
+
+        assert response["result"] == [%{"versioned_value" => "historical"}]
+      end
+    end
+
+    test "runs the requested endpoint version", %{
+      conn: init_conn,
+      endpoint: endpoint,
+      user: user
+    } do
+      conn =
+        init_conn
+        |> put_req_header("lf-endpoint-version", "1")
+        |> get(~p"/endpoints/query/#{endpoint.token}")
+
+      assert %{"result" => [%{"versioned_value" => "historical"}]} = json_response(conn, 200)
+
+      conn =
+        init_conn
+        |> put_req_header("x-api-key", user.api_key)
+        |> put_req_header("lf-endpoint-version", "1")
+        |> get(~p"/api/endpoints/query/#{endpoint.name}")
+
+      assert %{"result" => [%{"versioned_value" => "historical"}]} = json_response(conn, 200)
+
+      conn =
+        init_conn
+        |> put_req_header("x-api-key", user.api_key)
+        |> put_req_header("lf-endpoint-version", "1")
+        |> post(~p"/api/endpoints/query/#{endpoint.name}", %{})
+
+      assert %{"result" => [%{"versioned_value" => "historical"}]} = json_response(conn, 200)
+    end
+
+    @tag cache_duration_seconds: 60
+    test "current sandboxing controls cached overrides for a sandboxable historical version", %{
+      conn: init_conn,
+      endpoint: endpoint,
+      user: user
+    } do
+      assert {:ok, %{sandboxable: true} = versioned} =
+               Endpoints.get_endpoint_query_at_version(endpoint, 1)
+
+      conn =
+        init_conn
+        |> put_req_header("x-api-key", user.api_key)
+        |> put_req_header("content-type", "application/json")
+        |> put_req_header("lf-endpoint-version", "1")
+
+      path = ~p"/api/endpoints/query/#{endpoint.name}"
+      params = %{"sql" => "SELECT 'override' AS versioned_value"}
+      body = Jason.encode!(params)
+
+      cache_pid =
+        start_supervised!(
+          {Endpoints.ResultsCache,
+           {versioned, Map.put(params, "token_or_name", endpoint.name), []}}
+        )
+
+      response = get(conn, path, body)
+
+      assert %{"result" => [%{"versioned_value" => "override"}]} = json_response(response, 200)
+
+      reject(&ClickHouseAdaptor.execute_query/3)
+
+      assert %{"result" => [%{"versioned_value" => "override"}]} =
+               conn |> get(path, body) |> json_response(200)
+
+      assert {:ok, endpoint} =
+               Endpoints.update_query(user, endpoint, %{sandboxable: false}, user)
+
+      Logflare.ContextCache.bust_keys([{Endpoints, endpoint.id}])
+
+      assert {:ok, %{rows: [%{"versioned_value" => "override"}]}} =
+               Endpoints.ResultsCache.query(cache_pid)
+
+      assert %{"error" => "SQL and LQL overrides are disabled for this endpoint"} =
+               conn |> get(path, body) |> json_response(400)
+    end
+
+    test "returns version not found for a missing version", %{
+      conn: init_conn,
+      endpoint: endpoint
+    } do
+      conn =
+        init_conn
+        |> put_req_header("lf-endpoint-version", "99")
+        |> get(~p"/endpoints/query/#{endpoint.token}")
+
+      assert %{"error" => "version not found"} = json_response(conn, 404)
+
+      conn =
+        init_conn
+        |> put_req_header("lf-endpoint-version", "2147483648")
+        |> get(~p"/endpoints/query/#{endpoint.token}")
+
+      assert %{"error" => "version not found"} = json_response(conn, 404)
+    end
+
+    test "returns a client error for an invalid version", %{
+      conn: init_conn,
+      endpoint: endpoint
+    } do
+      for version <- ["latest", "0", "-1"] do
+        conn =
+          init_conn
+          |> put_req_header("lf-endpoint-version", version)
+          |> get(~p"/endpoints/query/#{endpoint.token}")
+
+        assert %{"error" => "invalid lf-endpoint-version"} = json_response(conn, 400)
+      end
+    end
+
+    test "adds the requested endpoint version to query telemetry labels", %{
+      conn: init_conn,
+      endpoint: endpoint,
+      user: user
+    } do
+      test_pid = self()
+      handler_id = "test-endpoint-version-label-#{inspect(self())}"
+
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :endpoints, :query],
+        fn _event, _measurements, metadata, _config ->
+          send(test_pid, {:endpoint_query_metadata, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      conn =
+        init_conn
+        |> put_req_header("x-api-key", user.api_key)
+        |> put_req_header("content-type", "application/json")
+        |> put_req_header("lf-endpoint-version", "1")
+        |> get(~p"/api/endpoints/query/#{endpoint.name}")
+
+      assert [_] = json_response(conn, 200)["result"]
+      assert conn.halted == false
+
+      assert_received {:endpoint_query_metadata,
+                       %{
+                         "endpoint_id" => _endpoint_id,
+                         "endpoint_version" => "1"
+                       }}
+    end
+  end
+
   describe "bigquery with labels" do
     setup do
       _plan = insert(:plan, name: "Free")
@@ -405,6 +807,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
         insert(:endpoint,
           user: user,
           enable_auth: true,
+          sandboxable: true,
           query: "with a as (select 1 as b) select b from a",
           labels: ",my_label=@my_param,other_value,my=value,"
         )
@@ -501,11 +904,70 @@ defmodule LogflareWeb.EndpointsControllerTest do
       assert String.downcase(sql) =~ "select 2"
     end
 
-    test "sql referencing a table not in the endpoint's CTE returns a specific error", %{
+    test "ClickHouse rejects out-of-scope relations and IN operands before execution", %{
       conn: conn,
       user: user
     } do
-      reject(&BigQueryJobs.bigquery_jobs_query/3)
+      reject(&ClickHouseAdaptor.execute_query/3)
+
+      backend = insert(:backend, type: :clickhouse, user: user)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          enable_auth: true,
+          sandboxable: true,
+          query: "with a as (select 1 as b) select b from a"
+        )
+
+      conn = put_req_header(conn, "x-api-key", user.api_key)
+
+      for {sql, error_prefix} <- [
+            {"SELECT b FROM unpublished", ~s(Table "unpublished" does not exist.)},
+            {"SELECT a.b FROM a CROSS JOIN unpublished", ~s(Table "unpublished" does not exist.)},
+            {"SELECT b FROM a WHERE b IN (unpublished)", ~s(Table "unpublished" does not exist.)},
+            {"SELECT b FROM a WHERE in(b, unpublished)", ~s(Table "unpublished" does not exist.)},
+            {"SELECT b FROM a WHERE b IN (1, a)",
+             "Unsupported right operand for sandboxed ClickHouse IN"}
+          ] do
+        response = get(conn, ~p"/api/endpoints/query/#{endpoint.name}", %{sql: sql})
+        assert %{"error" => error} = json_response(response, 200)
+        assert String.starts_with?(error, error_prefix)
+        refute json_response(response, 200)["result"]
+      end
+    end
+
+    test "unsupported ClickHouse settings return the sandbox validation message", %{
+      conn: conn,
+      user: user
+    } do
+      reject(&ClickHouseAdaptor.execute_query/3)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: insert(:backend, type: :clickhouse, user: user),
+          language: :ch_sql,
+          enable_auth: true,
+          sandboxable: true,
+          query: "WITH a AS (SELECT 1 AS b) SELECT b FROM a"
+        )
+
+      conn =
+        conn
+        |> put_req_header("x-api-key", user.api_key)
+        |> get(~p"/api/endpoints/query/#{endpoint.name}", %{
+          sql: "SELECT b FROM a SETTINGS max_threads = 1"
+        })
+
+      assert %{"error" => "ClickHouse setting max_threads is not supported in sandboxed SQL"} =
+               json_response(conn, 200)
+    end
+
+    test "sql that fails to parse returns the parser error", %{conn: conn, user: user} do
+      reject(&ClickHouseAdaptor.execute_query/3)
 
       backend = insert(:backend, type: :clickhouse, user: user)
 
@@ -522,9 +984,45 @@ defmodule LogflareWeb.EndpointsControllerTest do
       conn =
         conn
         |> put_req_header("x-api-key", user.api_key)
-        |> get(~p"/api/endpoints/query/#{endpoint.name}", %{sql: "select b from function_logs"})
+        |> get(~p"/api/endpoints/query/#{endpoint.name}", %{sql: "select b from"})
 
-      assert json_response(conn, 200)["error"] == ~s(Table "function_logs" does not exist.)
+      assert json_response(conn, 200)["error"] =~ "sql parser error: "
+      refute json_response(conn, 200)["result"]
+    end
+
+    test "ClickHouse user errors return the sanitized ClickHouse message", %{
+      conn: conn,
+      user: user
+    } do
+      backend = insert(:backend, type: :clickhouse, user: user)
+
+      expect(ClickHouseAdaptor, :execute_query, fn _backend, _query, _opts ->
+        {:error,
+         QueryErrorNormalizer.normalize(%Ch.Error{
+           code: 215,
+           message:
+             "Code: 215. DB::Exception: Column 'b' is not under aggregate function and not in GROUP BY keys. In query WITH a AS (SELECT 1 AS b FROM otel_logs_abc123def) SELECT b, count() FROM a. (NOT_AN_AGGREGATE) (version 26.2.19.43 (official build))"
+         })}
+      end)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          enable_auth: true,
+          sandboxable: true,
+          query: "with a as (select 1 as b) select b from a"
+        )
+
+      conn =
+        conn
+        |> put_req_header("x-api-key", user.api_key)
+        |> get(~p"/api/endpoints/query/#{endpoint.name}", %{sql: "select b, count() from a"})
+
+      assert json_response(conn, 200)["error"] ==
+               "Column 'b' is not under aggregate function and not in GROUP BY keys. (NOT_AN_AGGREGATE)"
+
       refute json_response(conn, 200)["result"]
     end
 
@@ -1058,6 +1556,45 @@ defmodule LogflareWeb.EndpointsControllerTest do
       {:ok, user: user, backend: backend, endpoint: endpoint}
     end
 
+    test "routes by the complete value of an endpoint label supplied in the header", %{
+      conn: conn,
+      user: user,
+      backend: backend
+    } do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          query: "select 1 as test",
+          enable_auth: false,
+          labels: "project"
+        )
+
+      assert {:ok, _} =
+               Backends.configure_read_cluster_overrides(user, backend, [
+                 %{"match" => %{"project" => "example=v2"}, "read_cluster" => "api"}
+               ])
+
+      pid = self()
+
+      expect(Ch, :query, fn pool, _statement, _params, _opts ->
+        send(pid, {:queried_pool, pool})
+        {:ok, %Ch.Result{rows: [], columns: [], num_rows: 0, headers: []}}
+      end)
+
+      conn =
+        conn
+        |> put_req_header("lf-endpoint-labels", "project=example=v2")
+        |> get(~p"/endpoints/query/#{endpoint.token}")
+
+      assert json_response(conn, 200)
+      refute conn.halted
+
+      assert_received {:queried_pool, pool}
+      assert pool == ConnectionManager.get_pool_pid(backend, "api")
+    end
+
     test "queries the read cluster named by the header", %{
       conn: init_conn,
       backend: backend,
@@ -1079,7 +1616,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       refute conn.halted
 
       assert_received {:queried_pool, pool}
-      assert pool == ClickHouseAdaptor.connection_pool_via(backend, "api")
+      assert pool == ConnectionManager.get_pool_pid(backend, "api")
       assert ConnectionManager.read_host(backend, "api") == "api-read.local"
     end
 
@@ -1101,7 +1638,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       refute conn.halted
 
       assert_received {:queried_pool, pool}
-      assert pool == ClickHouseAdaptor.connection_pool_via(backend, "dashboard_logs")
+      assert pool == ConnectionManager.get_pool_pid(backend, "dashboard_logs")
       assert ConnectionManager.read_host(backend, "dashboard_logs") == "logs-read.local"
     end
 
@@ -1125,7 +1662,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       assert json_response(conn, 200)
 
       assert_received {:queried_pool, pool}
-      assert pool == ClickHouseAdaptor.connection_pool_via(backend, "dashboard_logs")
+      assert pool == ConnectionManager.get_pool_pid(backend, "dashboard_logs")
     end
   end
 end

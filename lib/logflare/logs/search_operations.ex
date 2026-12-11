@@ -27,6 +27,7 @@ defmodule Logflare.Logs.SearchOperations do
   alias Logflare.Utils.Chart, as: ChartUtils
   alias Logflare.Utils.LoggerMetadata
   alias Logflare.Utils.List, as: ListUtils
+  alias Timex.AmbiguousDateTime
 
   @type chart_period :: :day | :hour | :minute | :second
   @type dt_or_ndt :: DateTime.t() | NaiveDateTime.t()
@@ -60,33 +61,51 @@ defmodule Logflare.Logs.SearchOperations do
 
   The first page does not need a cursor. Other pages require tailing to be false
   and a valid cursor to page from.
+
+  `requested_at` is the request time in microseconds. A next page scans no further than it.
   """
   @spec new_event_page(
           map() | SO.t(),
           EventPage.intent(),
           EventPage.cursor() | nil,
-          pos_integer() | nil
+          pos_integer() | nil,
+          integer()
         ) ::
           {:ok, SO.t()} | {:error, :invalid_request | :tailing}
-  def new_event_page(%SO{} = so, :initial, nil, nil) do
+  def new_event_page(
+        so_or_params,
+        intent,
+        cursor,
+        window_seconds,
+        requested_at \\ System.os_time(:microsecond)
+      )
+
+  def new_event_page(%SO{} = so, :initial, nil, nil, _requested_at) do
     {:ok, %{so | event_page_request: %{intent: :initial, cursor: nil}}}
   end
 
-  def new_event_page(%SO{tailing?: false} = so, intent, cursor, window_seconds) do
+  def new_event_page(%SO{tailing?: false} = so, intent, cursor, window_seconds, requested_at) do
     if EventPage.valid_request?(intent, cursor, window_seconds) do
-      request = %{intent: intent, cursor: cursor, window_seconds: window_seconds}
+      request = %{
+        intent: intent,
+        cursor: cursor,
+        window_seconds: window_seconds,
+        requested_at: requested_at
+      }
+
       {:ok, %{so | event_page_request: request}}
     else
       {:error, :invalid_request}
     end
   end
 
-  def new_event_page(%SO{}, _intent, _cursor, _window_seconds), do: {:error, :tailing}
+  def new_event_page(%SO{}, _intent, _cursor, _window_seconds, _requested_at),
+    do: {:error, :tailing}
 
-  def new_event_page(params, intent, cursor, window_seconds) when is_map(params) do
+  def new_event_page(params, intent, cursor, window_seconds, requested_at) when is_map(params) do
     params
     |> SO.new()
-    |> new_event_page(intent, cursor, window_seconds)
+    |> new_event_page(intent, cursor, window_seconds, requested_at)
   end
 
   @spec do_query(SO.t()) :: SO.t()
@@ -527,7 +546,7 @@ defmodule Logflare.Logs.SearchOperations do
 
     case direction do
       :previous -> {timestamp - window, timestamp}
-      :next -> {timestamp, timestamp + window}
+      :next -> {timestamp, max(timestamp, min(timestamp + window, request.requested_at))}
     end
   end
 
@@ -699,6 +718,8 @@ defmodule Logflare.Logs.SearchOperations do
 
   @spec apply_local_timestamp_correction(SO.t()) :: SO.t()
   def apply_local_timestamp_correction(%SO{} = so) do
+    timezone = so.search_timezone || "Etc/UTC"
+
     lql_ts_filters =
       so.lql_ts_filters
       |> Enum.map(fn
@@ -706,25 +727,43 @@ defmodule Logflare.Logs.SearchOperations do
           pvo
 
         %{path: "timestamp", values: values, operator: :range} = pvo ->
-          values =
-            for value <- values do
-              value
-              |> Timex.to_datetime(so.search_timezone || "Etc/UTC")
-              |> Timex.Timezone.convert("Etc/UTC")
-            end
+          values = for value <- values, do: local_to_utc(value, timezone)
 
           %{pvo | values: values}
 
         %{path: "timestamp", value: value} = pvo ->
-          value =
-            value
-            |> Timex.to_datetime(so.search_timezone || "Etc/UTC")
-            |> Timex.Timezone.convert("Etc/UTC")
-
-          %{pvo | value: value}
+          %{pvo | value: local_to_utc(value, timezone)}
       end)
 
     %{so | lql_ts_filters: lql_ts_filters}
+  end
+
+  @spec local_to_utc(dt_or_ndt(), String.t()) :: DateTime.t()
+  defp local_to_utc(value, timezone) do
+    case Timex.to_datetime(value, timezone) do
+      %DateTime{} = datetime ->
+        Timex.Timezone.convert(datetime, "Etc/UTC")
+
+      %AmbiguousDateTime{type: :ambiguous, before: first_occurrence} ->
+        Timex.Timezone.convert(first_occurrence, "Etc/UTC")
+
+      %AmbiguousDateTime{type: :gap, before: before_gap} ->
+        shift_through_gap(value, before_gap)
+
+      {:error, reason} ->
+        raise ArgumentError,
+              "cannot convert #{inspect(value)} from #{inspect(timezone)} to UTC: #{inspect(reason)}"
+    end
+  end
+
+  @spec shift_through_gap(dt_or_ndt(), DateTime.t()) :: DateTime.t()
+  defp shift_through_gap(value, %DateTime{} = before_gap) do
+    offset_seconds = before_gap.utc_offset + before_gap.std_offset
+
+    value
+    |> Timex.to_naive_datetime()
+    |> DateTime.from_naive!("Etc/UTC")
+    |> DateTime.add(-offset_seconds, :second)
   end
 
   def apply_numeric_aggs(%SO{query: query, lql_meta_and_msg_filters: filter_rules} = so) do
@@ -898,12 +937,22 @@ defmodule Logflare.Logs.SearchOperations do
   @spec intersperse_missing_range_timestamps(list(map), dt_or_ndt, dt_or_ndt, chart_period) ::
           list(map)
   def intersperse_missing_range_timestamps(aggs, min, max, chart_period) do
-    use Timex
-
     step_period = String.to_existing_atom("#{chart_period}s")
     from = DateTimeUtils.truncate(min, chart_period)
     until = DateTimeUtils.truncate(max, chart_period)
 
+    [aggs | empty_range_aggs(from, until, step_period)]
+    |> List.flatten()
+    |> Enum.uniq_by(& &1["timestamp"])
+    |> Enum.sort_by(& &1["timestamp"], :desc)
+  end
+
+  @spec empty_range_aggs(dt_or_ndt, dt_or_ndt, atom()) :: list(map)
+  defp empty_range_aggs(from, until, step_period)
+       when from == until and step_period != :seconds,
+       do: []
+
+  defp empty_range_aggs(from, until, step_period) do
     until =
       if from == until and step_period == :seconds do
         Timex.shift(until, seconds: 1)
@@ -911,29 +960,27 @@ defmodule Logflare.Logs.SearchOperations do
         until
       end
 
-    empty_aggs =
-      Interval.new(
-        from: from,
-        until: until,
-        left_open: false,
-        right_open: false,
-        step: [{step_period, 1}]
-      )
-      |> Enum.to_list()
-      |> Enum.map(fn dt ->
-        ts = dt |> DateTime.from_naive!("Etc/UTC") |> DateTime.to_unix(:microsecond)
+    case Timex.Interval.new(
+           from: from,
+           until: until,
+           left_open: false,
+           right_open: false,
+           step: [{step_period, 1}]
+         ) do
+      %Timex.Interval{} = interval ->
+        Enum.map(interval, fn dt ->
+          ts = dt |> DateTime.from_naive!("Etc/UTC") |> DateTime.to_unix(:microsecond)
 
-        %{
-          "timestamp" => ts,
-          "datetime" => dt,
-          "value" => 0
-        }
-      end)
+          %{
+            "timestamp" => ts,
+            "datetime" => dt,
+            "value" => 0
+          }
+        end)
 
-    [aggs | empty_aggs]
-    |> List.flatten()
-    |> Enum.uniq_by(& &1["timestamp"])
-    |> Enum.sort_by(& &1["timestamp"], :desc)
+      {:error, _reason} ->
+        []
+    end
   end
 
   def put_time_stats(%SO{} = so) do

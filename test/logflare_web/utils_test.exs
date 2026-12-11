@@ -4,9 +4,40 @@ defmodule LogflareWeb.UtilsTest do
   alias Ecto.Changeset
   alias Logflare.Rules
   alias Logflare.Utils, as: LogflareUtils
+  alias LogflareWeb.AccessTokensLive.Form
   alias LogflareWeb.Utils
 
   doctest LogflareWeb.Utils, import: true
+
+  describe "format_timestamp/3" do
+    test "formats timestamps with the default log timestamp format" do
+      timestamp = 1_234_567_890_000_000
+
+      assert Utils.format_timestamp(timestamp, "America/Los_Angeles") ==
+               "Fri Feb 13 2009 15:31:30"
+    end
+
+    test "formats timestamps with a custom Timex format" do
+      timestamp = 1_777_263_766_765_189
+
+      assert Utils.format_timestamp(timestamp, "Australia/Brisbane", format: "%Y-%m-%d %H:%M:%S") ==
+               "2026-04-27 14:22:46"
+    end
+
+    test "falls back to UTC when timezone conversion fails" do
+      timestamp = 1_777_263_766_765_189
+
+      assert Utils.format_timestamp(timestamp, "Not/A_Zone") ==
+               "Mon Apr 27 2026 04:22:46"
+    end
+
+    test "falls back to UTC when timezone is missing" do
+      timestamp = 1_777_263_766_765_189
+
+      assert Utils.format_timestamp(timestamp, nil) ==
+               "Mon Apr 27 2026 04:22:46"
+    end
+  end
 
   describe "flag/2" do
     setup tags do
@@ -271,6 +302,17 @@ defmodule LogflareWeb.UtilsTest do
   end
 
   describe "stringify_changeset_errors/2" do
+    test "omits the field prefix for form-level errors" do
+      changeset =
+        Changeset.change({%{}, %{}})
+        |> Changeset.add_error(:base, "select at least one scope")
+
+      assert Utils.stringify_changeset_errors(changeset) == "select at least one scope"
+
+      assert Utils.stringify_changeset_errors(changeset, "Validation failed") ==
+               "Validation failed: select at least one scope"
+    end
+
     test "joins multiple fields with semicolons and errors with commas" do
       changeset =
         example_config_changeset(%{
@@ -283,6 +325,23 @@ defmodule LogflareWeb.UtilsTest do
                "Backend configuration is invalid: name: has invalid format, " <>
                  "should be at least 3 character(s); port: is invalid; " <>
                  "endpoint: has invalid format"
+    end
+
+    test "formats errors in embedded permission fields" do
+      changeset =
+        Form.validate(
+          Form.new(),
+          %{
+            "private" => "false",
+            "ingest" => %{"enabled" => "true", "mode" => "invalid"},
+            "query" => %{"enabled" => "false", "mode" => "all"}
+          },
+          [],
+          []
+        )
+
+      assert Utils.stringify_changeset_errors(changeset, "Could not create access token") ==
+               "Could not create access token: ingest: mode: is invalid"
     end
   end
 

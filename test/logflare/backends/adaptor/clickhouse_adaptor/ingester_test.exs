@@ -6,10 +6,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.IngesterTest do
 
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester
-  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.MappingConfigStore
+  alias Logflare.Mapper.ConfigStore
 
   setup_all do
-    case MappingConfigStore.start_link([]) do
+    case ConfigStore.start_link([]) do
       {:ok, _pid} -> :ok
       {:error, {:already_started, _pid}} -> :ok
     end
@@ -342,6 +342,28 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.IngesterTest do
       assert Ingester.error_class(%Mint.TransportError{
                reason: {:tls_alert, {:bad_record_mac, "handshake failure"}}
              }) == :tls_alert
+    end
+
+    test "classifies Finch transport errors by their reason" do
+      for {reason, class} <- [
+            timeout: :timeout,
+            econnrefused: :connection_refused,
+            econnreset: :connection_reset,
+            closed: :connection_closed,
+            nxdomain: :dns_error
+          ] do
+        assert Ingester.error_class(%Finch.TransportError{reason: reason}) == class
+
+        assert Ingester.error_class(%Finch.TransportError{reason: reason, phase: :connect}) ==
+                 class
+      end
+
+      assert Ingester.error_class(%Finch.TransportError{
+               reason: {:tls_alert, {:bad_certificate, ""}}
+             }) ==
+               :tls_alert
+
+      assert Ingester.error_class(%Finch.TransportError{reason: :something_else}) == :unknown
     end
 
     test "classifies bare transport atoms" do

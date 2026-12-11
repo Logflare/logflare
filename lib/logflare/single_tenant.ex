@@ -9,7 +9,6 @@ defmodule Logflare.SingleTenant do
   alias Logflare.Sources.Source
   alias Logflare.Sources
   alias Logflare.Endpoints
-  alias Logflare.Repo
   alias Logflare.Sources.Source.Supervisor
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.LogEvent
@@ -316,7 +315,6 @@ defmodule Logflare.SingleTenant do
       tasks =
         get_default_user()
         |> Sources.list_sources_by_user()
-        |> Repo.preload(:rules)
         |> Enum.map(&async_update_source_schema/1)
 
       Task.await_many(tasks)
@@ -331,7 +329,12 @@ defmodule Logflare.SingleTenant do
     source = Sources.refresh_source_metrics_for_ingest(source)
     Logger.info("Updating schemas for #{source.name}")
     event = read_ingest_sample_json(source.name)
-    log_event = LogEvent.make(event, %{source: source})
+
+    log_event =
+      event
+      |> LogEvent.make(%{source: source})
+      |> LogEvent.apply_copy_fields(source)
+      |> LogEvent.transform(source, nil)
 
     source
     |> Backends.via_source(Schema)
@@ -386,6 +389,12 @@ defmodule Logflare.SingleTenant do
     url = Keyword.get(opts, :url)
     single_tenant?() && url != nil
   end
+
+  @doc """
+  Whether PostgreSQL backends accept BigQuery SQL, translated before it runs.
+  """
+  @spec bigquery_sql_on_postgres?() :: boolean()
+  def bigquery_sql_on_postgres?, do: supabase_mode?() and postgres_backend?()
 
   @doc """
   Returns the type of the default backend

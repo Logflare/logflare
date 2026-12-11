@@ -4,8 +4,8 @@ defmodule LogflareWeb.SearchLive.LogEventComponents do
 
   use Phoenix.Component
 
-  import LogflareWeb.Helpers.BqSchema
   import LogflareWeb.ModalLiveHelpers
+  import LogflareWeb.Utils, only: [format_timestamp: 2]
 
   alias Logflare.DateTimeUtils
   alias Logflare.Google.BigQuery.SchemaUtils
@@ -59,7 +59,7 @@ defmodule LogflareWeb.SearchLive.LogEventComponents do
                    click={JS.push("open_log_event_modal")}
                    close={JS.push("close_log_event_modal", target: "#source-logs-search-control") |> JS.push("close")}
                    class="tw-text-[0.65rem]"
-                   modal_id={:log_event_viewer}
+                   modal_id="log_event_viewer"
                    title="Log Event"
                    phx-value-log-event-id={log.id}
                    phx-value-log-event-timestamp={log.body["timestamp"]}
@@ -71,7 +71,7 @@ defmodule LogflareWeb.SearchLive.LogEventComponents do
                    click={JS.push("open_log_event_modal")}
                    close={JS.push("close_log_event_modal", target: "#source-logs-search-control") |> JS.push("close")}
                    class="tw-text-[0.65rem]"
-                   modal_id={:log_event_context_viewer}
+                   modal_id="log_event_context_viewer"
                    title="View Event Context"
                    phx-value-log-event-id={log.id}
                    phx-value-log-event-timestamp={log.body["timestamp"]}
@@ -112,7 +112,7 @@ defmodule LogflareWeb.SearchLive.LogEventComponents do
     ~H"""
     <div class={["tw-justify-center", if(@state == :hidden, do: "tw-hidden", else: "tw-flex")]}>
       <button id={@id} type="button" class="btn btn-outline-secondary btn-sm tw-text-xs" phx-click="load_events" phx-value-intent={@intent} phx-value-cursor-id={@cursor && @cursor.id} phx-value-cursor-timestamp={@cursor && @cursor.timestamp} disabled={@state != :ready}>
-        <span class="tw-inline-flex tw-items-center tw-justify-center tw-whitespace-nowrap tw-min-w-[5rem]">
+        <span class="tw-inline-flex tw-items-center tw-justify-center tw-whitespace-nowrap tw-align-top tw-min-w-[5rem]">
           <i :if={@state == :loading} class="spinner-border spinner-border-sm text-info tw-mr-1" aria-hidden="true"></i>
           <span>{if @state == :loading, do: "Loading", else: @label}</span>
         </span>

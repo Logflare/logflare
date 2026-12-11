@@ -109,10 +109,18 @@ defmodule Logflare.Logs.SearchOperationsTest do
     test "creates a page request from its cursor", %{so: so} do
       cursor = %{id: "event-id", timestamp: 1_769_904_600_000_000}
 
-      assert {:ok, %{event_page_request: request}} =
-               %{so | tailing?: false} |> SearchOperations.new_event_page(:next, cursor, 600)
+      requested_at = 1_769_904_700_000_000
 
-      assert request == %{intent: :next, cursor: cursor, window_seconds: 600}
+      assert {:ok, %{event_page_request: request}} =
+               %{so | tailing?: false}
+               |> SearchOperations.new_event_page(:next, cursor, 600, requested_at)
+
+      assert request == %{
+               intent: :next,
+               cursor: cursor,
+               window_seconds: 600,
+               requested_at: requested_at
+             }
     end
 
     test "returns an invalid request error when a page cursor is missing", %{so: so} do
@@ -417,6 +425,157 @@ defmodule Logflare.Logs.SearchOperationsTest do
       corrected = SearchOperations.apply_local_timestamp_correction(so)
 
       assert corrected.lql_ts_filters == so.lql_ts_filters
+    end
+
+    test "applies the daylight saving offset that is in effect on the filter's date" do
+      summer = ~N[2026-07-01 12:00:00]
+      winter = ~N[2026-01-15 12:00:00]
+
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{path: "timestamp", operator: :>, value: summer, modifiers: %{}},
+            %FilterRule{path: "timestamp", operator: :>, value: winter, modifiers: %{}}
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [summer_rule, winter_rule]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert summer_rule.value == ~U[2026-07-01 16:00:00Z]
+      assert winter_rule.value == ~U[2026-01-15 17:00:00Z]
+    end
+
+    test "shifts a time inside a daylight saving gap forward by the gap length" do
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{
+              path: "timestamp",
+              operator: :>,
+              value: ~N[2026-03-08 02:30:00],
+              modifiers: %{}
+            }
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [%FilterRule{value: value}]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert value == ~U[2026-03-08 07:30:00Z]
+    end
+
+    test "uses the first occurrence of a time inside a daylight saving overlap" do
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{
+              path: "timestamp",
+              operator: :>,
+              value: ~N[2026-11-01 01:30:00],
+              modifiers: %{}
+            }
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [%FilterRule{value: value}]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert value == ~U[2026-11-01 05:30:00Z]
+    end
+
+    test "converts range bounds that fall in a gap or an overlap" do
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{
+              path: "timestamp",
+              operator: :range,
+              value: nil,
+              values: [~N[2026-03-08 02:15:00], ~N[2026-03-08 03:15:00]],
+              modifiers: %{timestamp_origin: :local}
+            }
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [%FilterRule{values: values}]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert values == [~U[2026-03-08 07:15:00Z], ~U[2026-03-08 07:15:00Z]]
+    end
+
+    test "keeps the times on both sides of a daylight saving gap unchanged in meaning" do
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{
+              path: "timestamp",
+              operator: :>,
+              value: ~N[2026-03-08 01:59:59],
+              modifiers: %{}
+            },
+            %FilterRule{
+              path: "timestamp",
+              operator: :>,
+              value: ~N[2026-03-08 03:00:00],
+              modifiers: %{}
+            }
+          ],
+          search_timezone: "America/New_York"
+        }
+
+      assert %{lql_ts_filters: [before_gap, after_gap]} =
+               SearchOperations.apply_local_timestamp_correction(so)
+
+      assert before_gap.value == ~U[2026-03-08 06:59:59Z]
+      assert after_gap.value == ~U[2026-03-08 07:00:00Z]
+    end
+
+    test "raises a descriptive error for an unknown search timezone" do
+      so =
+        %SO{
+          partition_by: :timestamp,
+          querystring: "",
+          tailing?: false,
+          chart_data_shape_id: nil,
+          lql_ts_filters: [
+            %FilterRule{
+              path: "timestamp",
+              operator: :>,
+              value: ~N[2026-03-08 02:30:00],
+              modifiers: %{}
+            }
+          ],
+          search_timezone: "Not/AZone"
+        }
+
+      assert_raise ArgumentError, ~r/cannot convert/, fn ->
+        SearchOperations.apply_local_timestamp_correction(so)
+      end
     end
 
     test "shifts local timestamp filters using the search timezone" do
@@ -931,14 +1090,86 @@ defmodule Logflare.Logs.SearchOperationsTest do
     end
   end
 
+  describe "intersperse_missing_range_timestamps/4" do
+    test "fills the empty buckets between min and max" do
+      populated_ts =
+        ~N[2026-09-17 12:02:00]
+        |> DateTime.from_naive!("Etc/UTC")
+        |> DateTime.to_unix(:microsecond)
+
+      aggs = [%{"timestamp" => populated_ts, "datetime" => ~N[2026-09-17 12:02:00], "value" => 7}]
+
+      rows =
+        SearchOperations.intersperse_missing_range_timestamps(
+          aggs,
+          ~N[2026-09-17 12:00:00],
+          ~N[2026-09-17 12:04:00],
+          :minute
+        )
+
+      timestamps = Enum.map(rows, & &1["timestamp"])
+
+      assert length(rows) == 5
+      assert timestamps == Enum.sort(timestamps, :desc)
+      assert Enum.find(rows, &(&1["timestamp"] == populated_ts))["value"] == 7
+      assert Enum.count(rows, &(&1["value"] == 0)) == 4
+    end
+
+    test "returns the aggregates when the range is narrower than one chart period" do
+      aggs = [%{"timestamp" => 123, "value" => 7}]
+
+      assert SearchOperations.intersperse_missing_range_timestamps(
+               aggs,
+               ~N[2026-09-17 12:00:10],
+               ~N[2026-09-17 12:00:40],
+               :minute
+             ) == aggs
+    end
+
+    test "returns the aggregates when the range is inverted" do
+      aggs = [%{"timestamp" => 123, "value" => 7}]
+
+      assert SearchOperations.intersperse_missing_range_timestamps(
+               aggs,
+               ~N[2026-09-17 13:00:00],
+               ~N[2026-09-17 12:00:00],
+               :minute
+             ) == aggs
+    end
+
+    test "returns an empty list when there are no aggregates and the range is invalid" do
+      assert SearchOperations.intersperse_missing_range_timestamps(
+               [],
+               ~N[2026-09-17 12:00:10],
+               ~N[2026-09-17 12:00:40],
+               :minute
+             ) == []
+    end
+
+    test "still fills a single second bucket when min and max collapse" do
+      rows =
+        SearchOperations.intersperse_missing_range_timestamps(
+          [],
+          ~N[2026-09-17 12:00:10],
+          ~N[2026-09-17 12:00:10],
+          :second
+        )
+
+      refute rows == []
+    end
+  end
+
   describe "event page window" do
+    @page_cursor_timestamp 1_789_490_000_000_000
+    @page_requested_at 1_789_500_000_000_000
+
     setup %{user: user} do
       source = insert(:source, user: user, bq_table_id: "test_table")
       [source: source]
     end
 
-    defp page_sql(source, intent, ts_filters, window_seconds) do
-      cursor = %{id: "cursor-uuid", timestamp: 1_789_490_000_000_000}
+    defp page_sql(source, intent, ts_filters, window_seconds, requested_at \\ @page_requested_at) do
+      cursor = %{id: "cursor-uuid", timestamp: @page_cursor_timestamp}
 
       so =
         %SO{
@@ -954,7 +1185,8 @@ defmodule Logflare.Logs.SearchOperationsTest do
         }
         |> SearchOperations.apply_query_defaults()
 
-      {:ok, so} = SearchOperations.new_event_page(so, intent, cursor, window_seconds)
+      {:ok, so} =
+        SearchOperations.new_event_page(so, intent, cursor, window_seconds, requested_at)
 
       so =
         so
@@ -992,6 +1224,28 @@ defmodule Logflare.Logs.SearchOperationsTest do
       assert [min_us, max_us | _] = params
       assert min_us == 1_789_490_000_000_000
       assert max_us - min_us == 600 * 1_000_000
+    end
+
+    test "a next page scans no further than the request time", %{source: source} do
+      requested_at = @page_cursor_timestamp + 60 * 1_000_000
+
+      {_sql, params} = page_sql(source, :next, [], 600, requested_at)
+
+      assert [min_us, max_us | _] = params
+      assert min_us == @page_cursor_timestamp
+      assert max_us == requested_at
+    end
+
+    test "a next page from a cursor past the request time scans nothing past the cursor", %{
+      source: source
+    } do
+      requested_at = @page_cursor_timestamp - 60 * 1_000_000
+
+      {_sql, params} = page_sql(source, :next, [], 600, requested_at)
+
+      assert [min_us, max_us | _] = params
+      assert min_us == @page_cursor_timestamp
+      assert max_us == @page_cursor_timestamp
     end
 
     test "a page scans the window its request carries, whatever the filter", %{source: source} do

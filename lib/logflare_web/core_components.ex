@@ -5,9 +5,58 @@ defmodule LogflareWeb.CoreComponents do
   use LogflareWeb, :routes
   use Phoenix.Component
 
+  alias Logflare.ManagedBy
   alias Logflare.Teams.TeamContext
+  alias LogflareWeb.ManagedByHelpers
   alias Phoenix.HTML.Form
   alias Phoenix.LiveView.JS
+
+  @doc """
+  Render an input with id, name, and value from field.
+
+  ## Examples
+
+      <label for={@form[:description].id}>Description</label>
+      <.input field={@form[:description]} autofocus />
+
+      <div class="form-check">
+        <.input field={@form[:private]} type="checkbox" />
+        <label class="form-check-label" for={@form[:private].id}>Private</label>
+      </div>
+  """
+  attr :id, :string, default: nil
+  attr :name, :any
+  attr :value, :any
+  attr :field, Phoenix.HTML.FormField
+  attr :type, :string, default: "text"
+  attr :class, :any, default: nil
+  attr :checked, :boolean
+
+  attr :rest, :global,
+    include: ~w(disabled required placeholder autocomplete autofocus min max step form)
+
+  @spec input(map()) :: Phoenix.LiveView.Rendered.t()
+  def input(%{field: %Phoenix.HTML.FormField{} = field} = assigns) do
+    assigns
+    |> assign_form_field(field)
+    |> input()
+  end
+
+  def input(%{type: "checkbox"} = assigns) do
+    assigns =
+      assign_new(assigns, :checked, fn -> Form.normalize_value("checkbox", assigns.value) end)
+
+    ~H"""
+    <input type="hidden" name={@name} value="false" disabled={@rest[:disabled]} form={@rest[:form]} />
+    <input type="checkbox" id={@id} name={@name} value="true" checked={@checked} class={@class || "form-check-input"} {@rest} />
+    """
+  end
+
+  def input(assigns) do
+    ~H"""
+    <input type={@type} id={@id} name={@name} value={Form.normalize_value(@type, @value)} checked={assigns[:checked]} class={@class || "form-control"} {@rest} />
+    """
+  end
 
   @doc """
   Renders a select element.
@@ -24,6 +73,7 @@ defmodule LogflareWeb.CoreComponents do
   attr :prompt_hidden, :boolean, default: false
   attr :options, :list, required: true
   attr :class, :any, default: "form-control mt-1 form-control-sm"
+  attr :multiple, :boolean, default: false
 
   attr :rest, :global, include: ~w(disabled)
 
@@ -35,7 +85,7 @@ defmodule LogflareWeb.CoreComponents do
 
   def select(assigns) do
     ~H"""
-    <select id={@id} name={@name} class={@class} {@rest}>
+    <select id={@id} name={@name} class={@class} multiple={@multiple} {@rest}>
       <option :if={@prompt} value="" hidden={@prompt_hidden}>{@prompt}</option>
       {Form.options_for_select(@options, @value)}
     </select>
@@ -57,6 +107,7 @@ defmodule LogflareWeb.CoreComponents do
   attr :options, :list, required: true
   attr :class, :any, default: nil
   attr :empty_text, :string, default: "No options found."
+  attr :multiple, :boolean, default: false
   attr :rest, :global, include: ~w(disabled)
 
   def combobox(%{field: %Phoenix.HTML.FormField{} = field} = assigns) do
@@ -71,7 +122,7 @@ defmodule LogflareWeb.CoreComponents do
 
     ~H"""
     <div id={"#{@id}-combobox"} class="tw-w-full [&:has(input[role=combobox])>select]:tw-hidden" data-combobox-empty-text={@empty_text} data-combobox-prompt={@prompt} phx-hook="Combobox">
-      <.select id={@id} name={@name} value={@value} prompt={@prompt} prompt_hidden={@prompt_hidden} options={@options} class={@class} {@select_rest} />
+      <.select id={@id} name={@name} value={@value} prompt={@prompt} prompt_hidden={@prompt_hidden} options={@options} class={@class} multiple={@multiple} {@select_rest} />
       <div id={"#{@id}-react"} class="tw-w-full" data-combobox-container phx-update="ignore"></div>
     </div>
     """
@@ -99,17 +150,47 @@ defmodule LogflareWeb.CoreComponents do
     """
   end
 
+  @doc """
+  Renders a notice when an IaC tool manages the resource. Renders nothing otherwise.
+
+  With `unlock_event`, the notice has an Unlock button that sends this event after the user
+  confirms. With `unlock_to`, the Unlock button posts to this path instead, for a page
+  without LiveView.
+  """
+  attr :resource, :map, required: true
+  attr :class, :string, default: ""
+  attr :unlock_event, :string, default: nil
+  attr :unlock_to, :string, default: nil
+
+  @spec managed_notice(map()) :: Phoenix.LiveView.Rendered.t()
+  def managed_notice(assigns) do
+    ~H"""
+    <div :if={ManagedBy.managed?(@resource)} class={["alert alert-info", @class]} role="alert" id="managed-notice">
+      <i class="fas fa-lock"></i> {ManagedByHelpers.notice(@resource)}
+      <.button :if={@unlock_event} id="managed-unlock" class="btn-sm btn-outline-dark tw-ml-2" phx-click={@unlock_event} data-confirm={ManagedByHelpers.unlock_confirm(@resource)}>
+        <i class="fas fa-lock-open"></i> Unlock
+      </.button>
+      <.link :if={@unlock_to} id="managed-unlock" href={@unlock_to} method="post" class="btn btn-sm btn-outline-dark tw-ml-2" data-confirm={ManagedByHelpers.unlock_confirm(@resource)}>
+        <i class="fas fa-lock-open"></i> Unlock
+      </.link>
+    </div>
+    """
+  end
+
   @doc "button"
   attr :variant, :string,
-    values: ["primary", "secondary", "success", "danger", "warning", "info", "light", "dark"]
+    default: nil,
+    values: [nil, "primary", "secondary", "success", "danger", "warning", "info", "light", "dark"]
 
   attr :class, :string, default: ""
+  attr :disabled, :boolean, default: false
+  attr :type, :string, default: "button", values: ["button", "submit", "reset"]
   attr :rest, :global
   slot :inner_block, required: true
 
   def button(assigns) do
     ~H"""
-    <button class={"btn btn-#{@variant} #{@class}"} type="button" {@rest}>
+    <button class={["btn", @variant && "btn-#{@variant}", @class]} type={@type} disabled={@disabled} {@rest}>
       {render_slot(@inner_block)}
     </button>
     """
@@ -259,7 +340,7 @@ defmodule LogflareWeb.CoreComponents do
   def subheader_link(assigns) do
     ~H"""
     <.dynamic_link to={@to} patch={@live_patch} external={@external} team={@team} class="tw-text-black tw-p-1 tw-flex tw-gap-1 tw-items-center tw-justify-center">
-      <i :if={@fa_icon} class={"inline-block h-3 w-3 fas fa-#{@fa_icon}"}></i><span> <%= @text %></span>
+      <i :if={@fa_icon} class={"inline-block h-3 w-3 fas fa-#{@fa_icon}"}></i><span>{@text}</span>
     </.dynamic_link>
     """
   end
@@ -400,5 +481,65 @@ defmodule LogflareWeb.CoreComponents do
     assigns
     |> Map.merge(nav_assign)
     |> link()
+  end
+
+  @doc """
+  Renders a table with generic styling and labeled, stacked cells on small screens.
+
+  ## Examples
+
+      <.table id="users" rows={@users}>
+        <:col :let={user} label="id">{user.id}</:col>
+        <:col :let={user} label="username">{user.username}</:col>
+      </.table>
+  """
+  attr :id, :string, required: true
+  attr :rows, :list, required: true
+  attr :row_id, :any, default: nil, doc: "the function for generating the row id"
+
+  attr :row_item, :any,
+    default: &Function.identity/1,
+    doc: "the function for mapping each row before calling the :col slots"
+
+  slot :col, required: true do
+    attr :label, :string
+  end
+
+  slot :action, doc: "the slot for showing user actions in the last table column"
+
+  @spec table(map()) :: Phoenix.LiveView.Rendered.t()
+  def table(assigns) do
+    assigns =
+      with %{rows: %Phoenix.LiveView.LiveStream{}} <- assigns do
+        assign(assigns, row_id: assigns.row_id || fn {id, _item} -> id end)
+      end
+
+    ~H"""
+    <table class="table-dark table-auto w-full flex-grow tw-block md:tw-table" role="table">
+      <thead class="tw-sr-only md:tw-not-sr-only" role="rowgroup">
+        <tr role="row">
+          <th :for={col <- @col} class="p-2" role="columnheader">{col[:label]}</th>
+          <th :if={@action != []} class="p-2" role="columnheader">
+            <span class="tw-sr-only">Actions</span>
+          </th>
+        </tr>
+      </thead>
+      <tbody id={@id} class="tw-block md:tw-table-row-group" role="rowgroup" phx-update={is_struct(@rows, Phoenix.LiveView.LiveStream) && "stream"}>
+        <tr :for={row <- @rows} id={@row_id && @row_id.(row)} class="tw-block tw-border-0 tw-border-b tw-border-solid tw-border-gray-600 md:tw-table-row md:tw-border-0" role="row">
+          <td :for={col <- @col} class="p-2 tw-block tw-break-words md:tw-table-cell" role="cell">
+            <div class="tw-mb-1 tw-text-xs tw-font-semibold tw-text-gray-400 md:tw-hidden" aria-hidden="true">{col[:label]}</div>
+            {render_slot(col, @row_item.(row))}
+          </td>
+          <td :if={@action != []} class="p-2 tw-block md:tw-table-cell" role="cell">
+            <div class="tw-flex tw-items-center tw-justify-end tw-gap-2">
+              <%= for action <- @action do %>
+                {render_slot(action, @row_item.(row))}
+              <% end %>
+            </div>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    """
   end
 end

@@ -43,11 +43,6 @@ services:
         source: ${PWD}/gcloud.json
         target: /opt/app/rel/logflare/bin/gcloud.json
         read_only: true
-      # uncomment if you want to add a startup script
-      # - type: bind
-      #   source: ${PWD}/cloudbuild/startup.sh
-      #   target: /opt/app/rel/logflare/bin/startup.sh
-      #   read_only: true
     depends_on:
       - db
   filebeat:
@@ -70,6 +65,14 @@ services:
     # - ELASTICSEARCH_PASSWORD=${ELASTICSEARCH_PASSWORD:-changeme}
     # disable strict permission checks
     command: ["--strict.perms=false"]
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.13.3
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./test/logstash.conf:/usr/share/logstash/pipeline/logstash.conf
+    environment:
+      - xpack.monitoring.enabled=false
   loki:
     image: grafana/loki:3.1.0
     ports:
@@ -114,7 +117,7 @@ services:
       - 4317:4317 # OTLP gRPC receiver
       - 4318:4318 # OTLP http receiver
   clickhouse:
-    image: clickhouse/clickhouse-server:26.2
+    image: clickhouse/clickhouse-server:26.6
     ports:
       - "8123:8123" # HTTP interface
       - "9000:9000" # Native client interface

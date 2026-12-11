@@ -21,7 +21,6 @@ defmodule Logflare.Backends.Spool.DurableBuffer.Supervisor do
   alias Logflare.Backends.Spool.ProviderConfig
 
   @name __MODULE__.Buffer
-  @default_partitions 4
   # How much accumulates before a local commit (fsync, for :wal buffer
   # mode).
   @default_max_batch_bytes 64 * 1024
@@ -53,7 +52,7 @@ defmodule Logflare.Backends.Spool.DurableBuffer.Supervisor do
       {DurableBuffer,
        name: name(),
        backend: backend_spec(spool_config),
-       partitions: Keyword.get(spool_config, :partitions, @default_partitions),
+       partitions: Keyword.get_lazy(spool_config, :partitions, &System.schedulers_online/0),
        max_batch_bytes: Keyword.get(spool_config, :max_batch_bytes, @default_max_batch_bytes),
        flush_delay_ms: Keyword.get(spool_config, :flush_delay_ms, @default_flush_delay_ms)},
       id: __MODULE__
@@ -81,8 +80,7 @@ defmodule Logflare.Backends.Spool.DurableBuffer.Supervisor do
   # Falls back to a tmp dir so a plain boot with spool mode on doesn't
   # crash for lack of an explicit wal_dir — not durable across a real
   # restart, so anywhere the WAL is meant to survive one must set
-  # SPOOL_WAL_DIR/:wal_dir explicitly (see cloudbuild/gce-startup.sh's
-  # mount_wal_disk for how the dev/staging producer instances provide it).
+  # SPOOL_WAL_DIR/:wal_dir explicitly.
   defp wal_dir(spool_config) do
     Keyword.get_lazy(spool_config, :wal_dir, fn ->
       Path.join(System.tmp_dir!(), "logflare_spool_wal")

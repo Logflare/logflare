@@ -1,5 +1,17 @@
 defmodule Logflare.Backends.Spool.Storage.GCS do
-  @moduledoc false
+  @moduledoc """
+  Google Cloud Storage adapter for spool objects.
+
+  Uploads never send a `Content-Encoding` header, even when the caller passes
+  `"content-encoding"` in `:headers` (the spool does so for zstd-compressed objects).
+  GCS answers `415 Unsupported Media Type` to a `Content-Encoding: zstd` upload, and its
+  only supported upload encoding is gzip (decompressive transcoding), so a zstd label would
+  be wrong metadata anyway. The object is stored as opaque `application/octet-stream` bytes
+  and the consumer decompresses by the `.zst` key extension, not by this header.
+
+  Do not forward `content-encoding` here. It was added in #4082 and broke every compressed
+  GCS upload. The S3 adapter does forward it, because S3 accepts arbitrary values.
+  """
 
   @behaviour Logflare.Backends.Spool.Storage
 
@@ -46,6 +58,17 @@ defmodule Logflare.Backends.Spool.Storage.GCS do
       case Objects.storage_objects_get(conn, bucket, key, alt: "media") do
         {:ok, %Tesla.Env{body: body}} -> {:ok, body}
         {:error, %Tesla.Env{status: 404}} -> {:error, :not_found}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
+
+  @impl Logflare.Backends.Spool.Storage
+  def delete(bucket, key) do
+    with {:ok, conn} <- build_conn() do
+      case Objects.storage_objects_delete(conn, bucket, key) do
+        {:ok, _} -> :ok
+        {:error, %Tesla.Env{status: 404}} -> :ok
         {:error, reason} -> {:error, reason}
       end
     end

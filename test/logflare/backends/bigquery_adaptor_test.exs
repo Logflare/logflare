@@ -3,6 +3,9 @@ defmodule Logflare.Backends.BigQueryAdaptorTest do
   use Logflare.DataCase
   use ExUnitProperties
 
+  alias Google.Cloud.Bigquery.Storage.V1.AppendRowsRequest.ArrowData
+  alias Google.Cloud.Bigquery.Storage.V1.ArrowRecordBatch
+  alias Google.Cloud.Bigquery.Storage.V1.ArrowSchema
   alias Logflare.Backends
   alias Logflare.Backends.SourceSup
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
@@ -125,20 +128,22 @@ defmodule Logflare.Backends.BigQueryAdaptorTest do
       {:ok, source: source, backend: backend}
     end
 
-    test "plain ingest", %{source: source} do
+    test "plain ingest", %{source: source, backend: backend} do
       log_event = build(:log_event, source: source)
       pid = self()
+      project_id = backend.config.project_id
+      source_id = source.id
 
       Logflare.Google.BigQuery
-      |> stub(:stream_batch!, fn _, _ ->
-        send(pid, :streamed)
+      |> stub(:stream_batch!, fn context, _ ->
+        send(pid, {:streamed, context.source_id, context.bigquery_project_id})
         {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
       end)
 
       assert {:ok, _} = Backends.ingest_logs([log_event], source)
 
-      assert_receive :streamed, 2500
-      assert_buffers_empty(source.id)
+      assert_receive {:streamed, ^source_id, ^project_id}, to_timeout(second: 5)
+      assert_buffers_empty(source.id, backend.id)
     end
 
     test "update table", %{source: source} do
@@ -165,7 +170,8 @@ defmodule Logflare.Backends.BigQueryAdaptorTest do
 
       assert {:ok, _} = Backends.ingest_logs([log_event], source)
 
-      assert_receive :patched, 2500
+      # Allow for the 1 second producer poll, 1.5 second batch timeout, and CI scheduling delays.
+      assert_receive :patched, to_timeout(second: 5)
       assert_buffers_empty(source.id)
     end
 
@@ -212,6 +218,11 @@ defmodule Logflare.Backends.BigQueryAdaptorTest do
 
   describe "default bigquery backend - storage write api" do
     test "can ingest into source without creating a BQ backend" do
+      # The client call precedes batch completion; subscribe to its final acknowledgement.
+      telemetry_event = [:logflare, :backends, :pipeline, :ack]
+      telemetry_ref = :telemetry_test.attach_event_handlers(self(), [telemetry_event])
+      on_exit(fn -> :telemetry.detach(telemetry_ref) end)
+
       user = insert(:user)
       source = insert(:source, user: user, bq_storage_write_api: true)
       start_supervised!({SourceSup, source})
@@ -219,24 +230,26 @@ defmodule Logflare.Backends.BigQueryAdaptorTest do
       pid = self()
 
       Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient
-      |> expect(:append_rows, fn {:arrow, dataframe}, _context, _table_id ->
-        send(pid, :streamed)
-
-        {_arrow_schema, _batch_msgs} =
-          dataframe
-          |> Jason.encode!()
-          |> String.slice(1..-2//1)
-          |> String.replace("},{", "}\n{")
-          |> BigQueryAdaptor.ArrowIPC.get_ipc_bytes()
-
-        {:ok, %Google.Cloud.Bigquery.Storage.V1.AppendRowsResponse{}}
+      |> expect(:append_rows, fn arrow_data, _context, _table_id ->
+        # Forward the payload unchanged so assertions inspect what ingestion actually produced.
+        send(pid, {:streamed, arrow_data})
+        :ok
       end)
 
       assert {:ok, 1} = Backends.ingest_logs([log_event], source)
 
-      TestUtils.retry_assert(fn ->
-        assert_receive :streamed, 2500
-      end)
+      # Check the Arrow payload shape and require non-empty schema and record-batch bytes.
+      assert_receive {:streamed, {:arrow, [%ArrowData{} = arrow_data]}}, to_timeout(second: 5)
+      assert %ArrowSchema{serialized_schema: schema} = arrow_data.writer_schema
+      assert %ArrowRecordBatch{serialized_record_batch: batch} = arrow_data.rows
+      assert byte_size(schema) > 0
+      assert byte_size(batch) > 0
+
+      # Wait for successful completion before test cleanup removes mocks and fixtures.
+      assert_receive {^telemetry_event, ^telemetry_ref, %{successful: 1, failed: 0}, %{}},
+                     to_timeout(second: 5)
+
+      assert_buffers_empty(source.id)
     end
 
     test "can ingest logs with different schemas" do
@@ -436,6 +449,83 @@ defmodule Logflare.Backends.BigQueryAdaptorTest do
         warmup: 1,
         formatters: [{Benchee.Formatters.Console, extended_statistics: true}]
       )
+    end
+  end
+
+  describe "goth_child_spec/2 impersonation" do
+    setup do
+      key = :public_key.generate_key({:rsa, 2048, 65_537})
+      pem = :public_key.pem_encode([:public_key.pem_entry_encode(:RSAPrivateKey, key)])
+
+      json =
+        Jason.encode!(%{
+          "private_key" => pem,
+          "client_email" => "caller@p.iam.gserviceaccount.com",
+          "token_uri" => "https://oauth2.googleapis.com/token"
+        })
+
+      %{json: json}
+    end
+
+    defp fake_http_client(test_pid) do
+      fn opts ->
+        send(test_pid, {:http_request, opts})
+
+        body =
+          if String.contains?(opts[:url], "generateAccessToken") do
+            Jason.encode!(%{
+              "accessToken" => "impersonated_token",
+              "expireTime" => DateTime.to_iso8601(DateTime.add(DateTime.utc_now(), 3600))
+            })
+          else
+            Jason.encode!(%{
+              "access_token" => "caller_token",
+              "expires_in" => 3600,
+              "token_type" => "Bearer"
+            })
+          end
+
+        {:ok, %{status: 200, headers: [], body: body}}
+      end
+    end
+
+    test "impersonate_service_account exchanges the caller token for an impersonated token", %{
+      json: json
+    } do
+      target = "managed@p.iam.gserviceaccount.com"
+      {Goth, opts} = BigQueryAdaptor.goth_child_spec(json, target)
+
+      assert {:ok, token} =
+               Goth.Token.fetch(%{
+                 source: Keyword.fetch!(opts, :source),
+                 http_client: {fake_http_client(self()), []}
+               })
+
+      assert token.token == "impersonated_token"
+      assert_receive {:http_request, oauth}
+      assert oauth[:url] =~ "/oauth2/"
+      assert_receive {:http_request, iam}
+
+      assert iam[:url] ==
+               "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/#{target}:generateAccessToken"
+
+      assert {"authorization", "Bearer caller_token"} in Enum.map(iam[:headers], fn {k, v} ->
+               {String.downcase(k), v}
+             end)
+    end
+
+    test "without an impersonation target only the caller token is fetched", %{json: json} do
+      {Goth, opts} = BigQueryAdaptor.goth_child_spec(json)
+
+      assert {:ok, token} =
+               Goth.Token.fetch(%{
+                 source: Keyword.fetch!(opts, :source),
+                 http_client: {fake_http_client(self()), []}
+               })
+
+      assert token.token == "caller_token"
+      assert_receive {:http_request, _}
+      refute_receive {:http_request, _}
     end
   end
 

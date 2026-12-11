@@ -14,11 +14,14 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
   alias Logflare.LogEvent, as: LE
   alias Logflare.Mailer
   alias Logflare.Sources
+  alias Logflare.SourceSchemas
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.IngestEventQueue.LogEventPointer
   alias Logflare.Backends.BufferProducer
+  alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.Sources.Source.BigQuery.Schema
-  alias Logflare.Sources.Source.BigQuery.SchemaUpdateSampler
+  alias Logflare.Sources.Source.BigQuery.SchemaMetrics
+  alias Logflare.Sources.Source.RateSampler
   alias Logflare.Sources.Source.Supervisor
   alias Logflare.Sources
   alias Logflare.Sources.Source
@@ -39,6 +42,7 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
   # knob — see BufferProducer's capped_fetch_amount/2. Should never engage during
   # healthy operation; only caps genuinely runaway backlog.
   @max_in_flight 4 * @max_batch_size * @batcher_concurrency
+  @exclude_bytes_directive "__LF_MONITORING_EXCLUDE_BYTES"
 
   def start_link(args, opts \\ []) do
     {name, args} = Keyword.pop(args, :name)
@@ -88,6 +92,7 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
             ]
           ],
           context: %{
+            telemetry_tags: %{backend_type: :bigquery},
             bigquery_project_id: args[:bigquery_project_id],
             bigquery_dataset_id: args[:bigquery_dataset_id],
             source_token: source.token,
@@ -194,10 +199,13 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
   defp finalize_acked_events({sid, bid} = queues_key, successful) do
     record? = bid == nil and should_record_recent?(sid)
 
-    Enum.each(successful, fn %{data: %LogEventPointer{} = pointer} ->
+    successful
+    |> Enum.reduce(%{}, fn %{data: %LogEventPointer{} = pointer}, counts ->
       if record?, do: record_recent_copy(queues_key, pointer)
       IngestEventQueue.delete_id(pointer.tid, pointer.gen_event_id)
+      Map.update(counts, pointer.spool_handle, 1, &(&1 + 1))
     end)
+    |> Enum.each(fn {handle, count} -> SpoolAck.ack(handle, count) end)
   end
 
   defp record_recent_copy(queues_key, %LogEventPointer{} = pointer) do
@@ -284,6 +292,10 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
     OpenTelemetry.Tracer.with_span "ingest.bigquery_batch", %{
       attributes: Map.new(attributes)
     } do
+      if source do
+        RateSampler.bump(schema_check_rate_key(source), batch_info.size)
+      end
+
       # Fetch full LogEvents from ETS. Sizes were computed in the producer and are
       # carried on each message — no recomputation needed here. The batch is already
       # byte-bounded by bq_batch_size_splitter/0 in the batcher config.
@@ -372,13 +384,8 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
     {:ok, bq_timestamp} = DateTime.from_unix(body["timestamp"], :microsecond)
 
     body =
-      for {k, v} <- body, into: %{} do
-        if is_map(v) do
-          {k, EventUtils.prepare_for_ingest(v)}
-        else
-          {k, v}
-        end
-      end
+      body
+      |> EventUtils.wrap_body_fields()
       |> Map.put("timestamp", bq_timestamp)
       |> Map.put("event_message", body["event_message"])
       |> case do
@@ -497,15 +504,35 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
     # Send those events through the pipeline again, but run them through our schema process this time. Do all
     # these things a max of like 5 times and after that send them to the rejected pile.
 
-    # Random sample if local ingest rate is above a certain level.
-    if source && not source.lock_schema && SchemaUpdateSampler.sample?(source.token) do
-      :ok =
-        Backends.via_source(source, {Schema, Map.get(context, :backend_id)})
-        |> Schema.update(log_event, source)
+    if source && not source.lock_schema do
+      case schema_check_sample_mode(source) do
+        :skip ->
+          :ok
+
+        mode ->
+          SchemaMetrics.record_sample(mode)
+          schema_server = Backends.via_source(source, {Schema, Map.get(context, :backend_id)})
+          Schema.update(schema_server, log_event, source)
+      end
     end
 
     log_event
   end
+
+  # Never sample away a source's first schema check.
+  defp schema_check_sample_mode(source) do
+    case RateSampler.sample_mode(schema_check_rate_key(source)) do
+      :skip ->
+        if is_nil(SourceSchemas.Cache.get_source_schema_by(source_id: source.id)),
+          do: :bootstrap,
+          else: :skip
+
+      mode ->
+        mode
+    end
+  end
+
+  defp schema_check_rate_key(source), do: {source.token, :bq_schema_check}
 
   def name(source_id) when is_atom(source_id) do
     String.to_atom("#{source_id}" <> "-pipeline")
@@ -628,17 +655,20 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
     retriable_count = length(retriable)
     Logger.info("Requeuing #{retriable_count} BigQuery events for retry")
 
-    events =
+    resolved =
       for pointer <- retriable,
           event = IngestEventQueue.lookup_event(pointer.tid, pointer.gen_event_id),
           not is_nil(event) do
         IngestEventQueue.delete_id(pointer.tid, pointer.gen_event_id)
-        %{event | retries: pointer.retries + 1}
+        {pointer, %{event | retries: pointer.retries + 1}}
       end
 
-    emit_requeue_lookup_miss_telemetry(sid_bid, retriable_count - length(events))
+    emit_requeue_lookup_miss_telemetry(sid_bid, retriable_count - length(resolved))
 
+    events = Enum.map(resolved, fn {_pointer, event} -> event end)
     if events != [], do: IngestEventQueue.add_to_table(sid_bid, events)
+
+    Enum.each(resolved, fn {pointer, _event} -> SpoolAck.ack(pointer.spool_handle, 1) end)
 
     :ok
   end
@@ -661,7 +691,7 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
     :telemetry.execute(
       [:logflare, :ingest_event_queue, :requeue_lookup_miss],
       %{count: missing_count},
-      %{source_id: sid, backend_id: bid}
+      %{source_id: sid, backend_id: bid, backend_type: :bigquery}
     )
   end
 
@@ -670,9 +700,12 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
   defp drop_pointers(pointers, reason) do
     Logger.warning("Dropping #{length(pointers)} BigQuery events: #{reason}")
 
-    Enum.each(pointers, fn pointer ->
+    pointers
+    |> Enum.reduce(%{}, fn pointer, counts ->
       IngestEventQueue.delete_id(pointer.tid, pointer.gen_event_id)
+      Map.update(counts, pointer.spool_handle, 1, &(&1 + 1))
     end)
+    |> Enum.each(fn {handle, count} -> SpoolAck.ack(handle, count) end)
   end
 
   # Emit per-event ingest telemetry from handle_batch, where the full LogEvent is
@@ -682,12 +715,20 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
 
   defp emit_ingest_telemetry(context, source, triples) do
     label_mapping = Sources.get_labels_mapping(source)
+    exclude_bytes_path = Sources.get_directive_path(source, @exclude_bytes_directive)
     backend_metadata = backend_metadata(context.backend_id)
     queue = {context.source_id, context.backend_id, nil}
 
-    for {_msg, le, size} <- triples do
+    for {_msg, le, _batch_bytes} <- triples do
       event_labels = Sources.extract_labels(label_mapping, le)
-      emit_event_telemetry(queue, source, event_labels, size, backend_metadata)
+
+      measurements =
+        byte_measurements(
+          Sources.directive_set?(exclude_bytes_path, le),
+          LE.accounted_byte_size(le)
+        )
+
+      emit_event_telemetry(queue, source, event_labels, measurements, backend_metadata)
     end
   end
 
@@ -700,9 +741,7 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
     end
   end
 
-  defp emit_event_telemetry({sid, bid, _}, source, event_labels, size, backend_metadata) do
-    metrics = %{ingested_bytes: size}
-
+  defp emit_event_telemetry({sid, bid, _}, source, event_labels, measurements, backend_metadata) do
     metadata =
       %{
         "source_id" => sid,
@@ -714,6 +753,17 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
       |> Map.merge(event_labels)
       |> Map.merge(backend_metadata)
 
-    :telemetry.execute([:logflare, :backends, :ingest], metrics, metadata)
+    :telemetry.execute(
+      [:logflare, :backends, :ingest],
+      measurements,
+      metadata
+    )
   end
+
+  @spec byte_measurements(boolean(), non_neg_integer()) :: %{
+          ingested_bytes: non_neg_integer(),
+          excluded_bytes: non_neg_integer()
+        }
+  defp byte_measurements(true, size), do: %{ingested_bytes: 0, excluded_bytes: size}
+  defp byte_measurements(false, size), do: %{ingested_bytes: size, excluded_bytes: 0}
 end

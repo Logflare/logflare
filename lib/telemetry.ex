@@ -3,12 +3,15 @@ defmodule Logflare.Telemetry do
 
   import Telemetry.Metrics
   import Logflare.Utils, only: [ets_info: 1]
-  import Logflare.Utils.Guards, only: [is_non_empty_binary: 1, is_pos_integer: 1]
+
+  import Logflare.Utils.Guards,
+    only: [is_atom_value: 1, is_non_empty_binary: 1, is_pos_integer: 1]
 
   require Logger
 
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
+  alias Logflare.Cache.CachexOps
 
   def start_link(arg), do: Supervisor.start_link(__MODULE__, arg, name: __MODULE__)
 
@@ -17,7 +20,8 @@ defmodule Logflare.Telemetry do
   @caches [
             {Logflare.Logs.LogEvents.Cache, :log_events},
             {Logflare.Logs.RejectedLogEvents, :rejected_log_events},
-            {Logflare.PubSubRates.Cache, :pub_sub_rates}
+            {Logflare.PubSubRates.Cache, :pub_sub_rates},
+            {Logflare.RecordUsages.Cache, :record_usages}
           ] ++ context_caches_with_metrics
 
   @process_metrics %{
@@ -174,14 +178,12 @@ defmodule Logflare.Telemetry do
   # isn't the case in dev/test, so there'd otherwise be no way to exercise it.
   @doc false
   def metrics do
-    cache_stats? = Application.get_env(:logflare, :cache_stats, false)
+    cache_stats? = CachexOps.stats_enabled?()
 
     cache_metrics =
       if cache_stats? do
         Enum.flat_map(@caches, fn {_cache, metric} ->
           [
-            last_value("cachex.#{metric}.purge"),
-            last_value("cachex.#{metric}.stats"),
             last_value("cachex.#{metric}.evictions"),
             last_value("cachex.#{metric}.expirations"),
             last_value("cachex.#{metric}.operations"),
@@ -202,19 +204,31 @@ defmodule Logflare.Telemetry do
     ]
 
     database_metrics = [
-      distribution("logflare.repo.query.total_time", unit: {:native, :millisecond}),
+      distribution("logflare.repo.query.total_time",
+        unit: {:native, :millisecond},
+        tags: [:role],
+        tag_values: &repo_query_tags/1
+      ),
       # decode_time and queue_time/idle_time can be nil for certain query types
       # (e.g. Oban internal queries that bypass the pool). OtelMetricExporter crashes on
       # round(nil) when converting native time units, detaching the whole event handler.
       # Default nil to 0: semantically correct (nil queue_time = no pool wait).
-      distribution("logflare.repo.query.query_time", unit: {:native, :millisecond}),
+      distribution("logflare.repo.query.query_time",
+        unit: {:native, :millisecond},
+        tags: [:role],
+        tag_values: &repo_query_tags/1
+      ),
       distribution("logflare.repo.query.queue_time",
         measurement: fn m -> m[:queue_time] || 0 end,
-        unit: {:native, :millisecond}
+        unit: {:native, :millisecond},
+        tags: [:role],
+        tag_values: &repo_query_tags/1
       ),
       distribution("logflare.repo.query.idle_time",
         measurement: fn m -> m[:idle_time] || 0 end,
-        unit: {:native, :millisecond}
+        unit: {:native, :millisecond},
+        tags: [:role],
+        tag_values: &repo_query_tags/1
       )
     ]
 
@@ -223,7 +237,7 @@ defmodule Logflare.Telemetry do
       last_value("vm.total_run_queue_lengths.total"),
       last_value("vm.total_run_queue_lengths.cpu"),
       last_value("vm.total_run_queue_lengths.io"),
-      last_value("logflare.system.observer.metrics.uptime", unit: {:second, :millisecond}),
+      last_value("logflare.system.observer.metrics.uptime", unit: :millisecond),
       last_value("logflare.system.observer.metrics.run_queue"),
       last_value("logflare.system.observer.metrics.io_input", unit: {:byte, :kilobyte}),
       last_value("logflare.system.observer.metrics.io_output", unit: {:byte, :kilobyte}),
@@ -261,6 +275,8 @@ defmodule Logflare.Telemetry do
         1 ->
           [
             distribution("broadway.processor.message.stop.duration",
+              tags: [:backend_type, :pipeline],
+              tag_values: &broadway_tags/1,
               unit: {:native, :millisecond}
             )
           ]
@@ -268,6 +284,8 @@ defmodule Logflare.Telemetry do
         denominator ->
           [
             distribution("broadway.processor.message.stop.duration",
+              tags: [:backend_type, :pipeline],
+              tag_values: &broadway_tags/1,
               unit: {:native, :millisecond},
               keep: &sample_broadway_processor_message_duration?(&1, denominator)
             )
@@ -276,11 +294,25 @@ defmodule Logflare.Telemetry do
 
     broadway_metrics =
       [
-        distribution("broadway.batcher.stop.duration", unit: {:native, :millisecond}),
-        distribution("broadway.batch_processor.stop.duration", unit: {:native, :millisecond})
+        distribution("broadway.batcher.stop.duration",
+          tags: [:backend_type, :pipeline],
+          tag_values: &broadway_tags/1,
+          unit: {:native, :millisecond}
+        ),
+        distribution("broadway.batch_processor.stop.duration",
+          tags: [:backend_type, :pipeline],
+          tag_values: &broadway_tags/1,
+          unit: {:native, :millisecond}
+        )
       ] ++
         broadway_processor_message_metrics ++
-        [distribution("broadway.processor.stop.duration", unit: {:native, :millisecond})]
+        [
+          distribution("broadway.processor.stop.duration",
+            tags: [:backend_type, :pipeline],
+            tag_values: &broadway_tags/1,
+            unit: {:native, :millisecond}
+          )
+        ]
 
     application_metrics = [
       distribution("logflare.goth.fetch.stop.duration",
@@ -292,7 +324,7 @@ defmodule Logflare.Telemetry do
       ),
       counter("logflare.total_http_requests",
         measurement: :duration,
-        event_name: "bandit.request.stop.duration"
+        event_name: "bandit.request.stop"
       ),
       sum("logflare.logs.processor.ingest.logs.count",
         tags: [:processor],
@@ -303,13 +335,13 @@ defmodule Logflare.Telemetry do
         description: "Distribution of log request batch sizes ingested by processor"
       ),
       distribution("logflare.backends.pipeline.handle_batch.batch_size",
-        tags: [:backend_type],
+        tags: [:backend_type, :pipeline],
         reporter_options: batch_size_reporter_opts(),
-        description: "Distribution of batch sizes for broadway pipeline by backend type"
+        description: "Distribution of batch sizes by backend type or internal pipeline"
       ),
       sum("logflare.backends.pipeline.handle_batch.batch_size",
-        tags: [:backend_type],
-        description: "Sum of batch sizes for broadway pipeline by backend type"
+        tags: [:backend_type, :pipeline],
+        description: "Sum of batch sizes by backend type or internal pipeline"
       ),
       counter("logflare.backends.bigquery.pipeline.handle_batch.batch_size",
         event_name: [:logflare, :backends, :pipeline, :handle_batch],
@@ -337,23 +369,28 @@ defmodule Logflare.Telemetry do
       distribution("logflare.backends.spool.pipeline.handle_batch.batch_size",
         event_name: [:logflare, :backends, :pipeline, :handle_batch],
         measurement: :batch_size,
-        tags: [:backend_type, :batch_trigger],
+        tags: [:pipeline, :batch_trigger],
         keep: &spool_batch?/1,
         reporter_options: batch_size_reporter_opts(),
-        description:
-          "Distribution of spool producer/consumer batch sizes by backend type and trigger"
+        description: "Distribution of spool producer/consumer batch sizes by pipeline and trigger"
       ),
       sum("logflare.backends.spool.pipeline.handle_batch.batch_size",
         event_name: [:logflare, :backends, :pipeline, :handle_batch],
         measurement: :batch_size,
-        tags: [:backend_type, :batch_trigger],
+        tags: [:pipeline, :batch_trigger],
         keep: &spool_batch?/1,
-        description: "Sum of spool producer/consumer batch sizes by backend type and trigger"
+        description: "Sum of spool producer/consumer batch sizes by pipeline and trigger"
       ),
       distribution("logflare.backends.spool.queue.poll_backoff.backoff_ms",
         reporter_options: [buckets: [100, 200, 400, 800, 1_000]],
         description:
           "Distribution of the spool consumer queue producer's empty-queue poll backoff (ms)"
+      ),
+      sum("logflare.backends.spool_consumer.dispatch.count",
+        event_name: [:logflare, :backends, :spool_consumer, :dispatch],
+        measurement: :count,
+        description:
+          "Total events dispatched from the spool consumer to their destination backends"
       ),
       counter("logflare.cache_buster.to_bust.count", tags: []),
       sum("logflare.logs.ingest_logs.drop_lql",
@@ -438,7 +475,7 @@ defmodule Logflare.Telemetry do
         measurement: :ready_conn_count,
         tags: [:backend_id, :read_cluster],
         description:
-          "Idle, checked-in connections in a ClickHouse read pool on this node, sampled from `DBConnection.get_connection_metrics/1` every #{div(@metrics_interval, 1000)}s. Reads 0 whenever no connection is immediately available: every connection is checked out, or none is established because the pool is still starting or every connection is reconnecting. 0 here with 0 `checkout_queue_length` means no connection is immediately available and no caller is queued, not necessarily full utilization; `connected`/`disconnected` moving at the same time points to connectivity loss rather than saturation. A missing sample means the pool was idle-stopped or the poll failed; `poll_failure` tells the two apart. Pools are per node; view per instance"
+          "Idle, checked-in connections in a ClickHouse read pool on this node, sampled from `DBConnection.get_connection_metrics/1` every #{div(@metrics_interval, 1000)}s. Reads 0 whenever no connection is immediately available: every connection is checked out, or none is established because the pool is still starting or every connection is reconnecting. 0 here with 0 `checkout_queue_length` means no connection is immediately available and no caller is queued, not necessarily full utilization; `connected`/`disconnected` moving at the same time points to connectivity loss rather than saturation. A missing sample means the pool was idle-stopped or the poll failed; `poll_failure` tells the two apart. Only the pool serving new queries is sampled, not one draining after a config change. Pools are per node; view per instance"
       ),
       last_value("logflare.clickhouse.read_pool.checkout_queue_length",
         event_name: @ch_read_pool_status_event,
@@ -447,12 +484,19 @@ defmodule Logflare.Telemetry do
         description:
           "Callers waiting to check out a ClickHouse read pool connection on this node, sampled alongside `ready_conn_count`. Non-zero only while the pool is busy; a sustained depth is a pool stall, and whether `connected`/`disconnected` move at the same time tells reconnect recovery apart from drain"
       ),
+      last_value("logflare.clickhouse.read_pool.pool_size",
+        event_name: @ch_read_pool_status_event,
+        measurement: :pool_size,
+        tags: [:backend_id, :read_cluster],
+        description:
+          "Connection count a ClickHouse read pool on this node was started with, from the backend's `read_pool_size`/`labeled_read_pool_size` for the pool's read cluster at pool start, emitted alongside `ready_conn_count` so the two share a timestamp. This is the running pool's size, not the current config: a config change takes effect here when the pool restarts. `(pool_size - ready_conn_count) / pool_size` is the share of connections not immediately available, an upper bound on utilization because it also counts connections still establishing or reconnecting; read it with `connected`/`disconnected`. It tells a 0 `ready_conn_count` on a 32-connection labeled pool apart from one on a 50-connection default pool"
+      ),
       sum("logflare.clickhouse.read_pool.poll_failure",
         event_name: @ch_read_pool_poll_failure_event,
         measurement: :count,
         tags: [:backend_id, :read_cluster, :reason],
         description:
-          "ClickHouse read pool status polls that produced no sample, per backend and read cluster. `reason` is `:timeout` when the pool process did not answer within #{div(@ch_read_pool_poll_timeout, 1000)}s and `:unexpected_result` when it answered with a shape this poller does not understand. Each count is a sample missing from `ready_conn_count`/`checkout_queue_length` because the poll failed, not because the pool was idle-stopped"
+          "ClickHouse read pool status polls that produced no sample, per backend and read cluster. `reason` is `:timeout` when the pool process did not answer within #{div(@ch_read_pool_poll_timeout, 1000)}s and `:unexpected_result` when it answered with a shape this poller does not understand. Each count is a sample missing from `ready_conn_count`/`checkout_queue_length`/`pool_size` because the poll failed, not because the pool was idle-stopped"
       ),
       sum("logflare.clickhouse.insert.result.count",
         event_name: [:logflare, :clickhouse, :insert, :result],
@@ -473,6 +517,26 @@ defmodule Logflare.Telemetry do
         measurement: :count,
         description: "Sum of events dropped (timestamp more than 1h in the future)"
       ),
+      sum("logflare.enrichment_rules.unavailable.count",
+        event_name: [:logflare, :enrichment_rules, :unavailable],
+        measurement: :count,
+        description:
+          "Count of events dispatched without enrichment rules because the source's rules could not be loaded from the database"
+      ),
+      sum("logflare.sources.source_router.dropped.count",
+        event_name: [:logflare, :sources, :source_router, :dropped],
+        measurement: :count,
+        tags: [:reason],
+        description:
+          "Count of routed event copies that a rule could not write, because the SourceSup of the target did not start. These are copies of user logs; the original event is written to its own source. Tagged `:source_unavailable` when the start failed or timed out, or `:source_not_found` when the target was deleted"
+      ),
+      sum("logflare.user_monitoring.system_logs.dropped.count",
+        event_name: [:logflare, :user_monitoring, :system_logs, :dropped],
+        measurement: :count,
+        tags: [:reason],
+        description:
+          "Count of async system log events that the log interceptor dropped. A system log event is an internal Logflare log line copied to a user's system.logs source; logs that users ingest never count here. Tagged `:source_not_started` when the system logs source was down, `:source_unavailable` when its start did not finish in time, or `:source_not_found` when it was deleted"
+      ),
       sum("logflare.logs.ingest_logs.rejected",
         event_name: [:logflare, :logs, :ingest_logs, :rejected],
         measurement: :count,
@@ -488,7 +552,9 @@ defmodule Logflare.Telemetry do
           "Ingest requests rejected (429) — pending buffer full (per request, not per event)"
       ),
       last_value("logflare.system.finch.in_flight_requests", tags: [:pool, :url]),
-      distribution("logflare.backends.dynamic_pipeline.pipeline_count"),
+      distribution("logflare.backends.dynamic_pipeline.pipeline_count",
+        tags: [:backend_type]
+      ),
       distribution("logflare.ingest.pipeline.stream_batch.stop.duration",
         unit: {:native, :millisecond}
       ),
@@ -505,6 +571,57 @@ defmodule Logflare.Telemetry do
         description: "Top processes by memory usage",
         unit: {:byte, :megabyte}
       ),
+      sum("logflare.bigquery.schema.samples.selected",
+        event_name: [:logflare, :bigquery, :schema, :report],
+        measurement: :samples_selected
+      ),
+      sum("logflare.bigquery.schema.samples.selected_zero_rate",
+        event_name: [:logflare, :bigquery, :schema, :report],
+        measurement: :samples_selected_zero_rate
+      ),
+      sum("logflare.bigquery.schema.samples.selected_floor",
+        event_name: [:logflare, :bigquery, :schema, :report],
+        measurement: :samples_selected_floor
+      ),
+      sum("logflare.bigquery.schema.samples.selected_bootstrap",
+        event_name: [:logflare, :bigquery, :schema, :report],
+        measurement: :samples_selected_bootstrap
+      ),
+      sum("logflare.bigquery.schema.samples.admitted",
+        event_name: [:logflare, :bigquery, :schema, :report],
+        measurement: :samples_admitted
+      ),
+      sum("logflare.bigquery.schema.samples.rejected",
+        event_name: [:logflare, :bigquery, :schema, :report],
+        measurement: :samples_rejected
+      ),
+      sum("logflare.bigquery.schema.samples.unavailable",
+        event_name: [:logflare, :bigquery, :schema, :report],
+        measurement: :samples_unavailable
+      ),
+      sum("logflare.bigquery.schema.samples.handled",
+        event_name: [:logflare, :bigquery, :schema, :report],
+        measurement: :samples_handled
+      ),
+      last_value("logflare.bigquery.schema.queues.observed_process_count",
+        event_name: [:logflare, :bigquery, :schema, :queues],
+        measurement: :observed_process_count
+      ),
+      last_value("logflare.bigquery.schema.queues.queue_length_max",
+        event_name: [:logflare, :bigquery, :schema, :queues],
+        measurement: :queue_length_max
+      ),
+      last_value("logflare.bigquery.schema.queues.queue_length_sum",
+        event_name: [:logflare, :bigquery, :schema, :queues],
+        measurement: :queue_length_sum
+      ),
+      distribution("logflare.bigquery.schema.operation.stop.duration",
+        tags: [:phase, :result],
+        unit: {:native, :millisecond}
+      ),
+      counter("logflare.bigquery.schema.operation.exception.count",
+        tags: [:phase]
+      ),
       last_value("logflare.system.top_ets_tables.individual.memory",
         tags: [:name],
         description: "Top ETS individual tables by memory usage"
@@ -515,7 +632,8 @@ defmodule Logflare.Telemetry do
       ),
       sum("logflare.backends.ingest.dispatch.count",
         tags: [:backend_type],
-        description: "Ingest counts by backend type"
+        description:
+          "Backend dispatch attempts by backend type. Counts each fan-out copy, including attempts that fail to enqueue."
       ),
       distribution("logflare.backends.ingest.dispatch.stop.duration",
         tags: [:backend_type],
@@ -607,10 +725,31 @@ defmodule Logflare.Telemetry do
         description:
           "Spool queue ack (delete) count by reason, and whether the underlying SQS/PubSub call itself succeeded"
       ),
+      counter("logflare.backends.spool.storage.delete.count",
+        tags: [:result],
+        description: "Spool object deletes after ack, by result (ok, error, timeout)"
+      ),
+      counter("logflare.backends.spool.delete_buffer.dropped.count",
+        tags: [:reason],
+        description:
+          "Spool object deletes dropped, by reason (buffer_full, or not_running when the deleter is down)"
+      ),
       counter("logflare.backends.spool.queue.nack.count",
         tags: [:reason, :result],
         description:
           "Spool queue nack (requeue) count by reason, and whether the underlying SQS/PubSub call itself succeeded"
+      ),
+      counter("logflare.backends.spool.ack.missing_handle.count",
+        event_name: [:logflare, :backends, :spool, :ack, :missing_handle],
+        tags: [:op],
+        description:
+          "Count of SpoolAck bump/2 or ack/2 calls against a handle with no row (already resolved, orphaned by redelivery, or swept as stale)"
+      ),
+      sum("logflare.backends.spool.ack.swept_stale.count",
+        event_name: [:logflare, :backends, :spool, :ack, :swept_stale],
+        measurement: :count,
+        description:
+          "Count of SpoolAck rows deleted by the periodic stale sweep (orphaned by redelivery under a new handle, not acked)"
       ),
       sum("logflare.backends.spool.consumer.skipped.count",
         tags: [:reason],
@@ -641,6 +780,10 @@ defmodule Logflare.Telemetry do
         tags: [:cache, :action],
         unit: {:native, :millisecond},
         description: "Latency of processing an incoming cache gossip cast"
+      ),
+      counter("logflare.key_values.cache.db_lookup.count",
+        event_name: [:logflare, :key_values, :cache, :db_lookup],
+        description: "Count of key value cache misses that query the database"
       ),
       counter("logflare.ingest_event_queue.stale_table.count",
         event_name: [:logflare, :ingest_event_queue, :stale_table],
@@ -676,6 +819,7 @@ defmodule Logflare.Telemetry do
       sum("logflare.ingest_event_queue.requeue_lookup_miss.count",
         event_name: [:logflare, :ingest_event_queue, :requeue_lookup_miss],
         measurement: :count,
+        tags: [:backend_type],
         description:
           "Count of retriable events whose generation-store row was already gone by requeue lookup time"
       ),
@@ -720,6 +864,8 @@ defmodule Logflare.Telemetry do
       ),
       counter("finch.conn_max_idle_time_exceeded.idle_time",
         tags: [:host, :port],
+        # S3 drain endpoints are customer-supplied, so they are left out rather than tagged.
+        keep: &(not s3_drain_pool?(&1)),
         description: "Count of connections discarded due to exceeding max idle time"
       )
     ]
@@ -735,8 +881,14 @@ defmodule Logflare.Telemetry do
     ])
   end
 
+  @spec repo_query_tags(map()) :: %{role: :primary | :replica}
+  defp repo_query_tags(%{repo: repo} = metadata) do
+    fallback_role = if(repo.get_dynamic_repo() == repo, do: :primary, else: :replica)
+    %{role: Keyword.get(Map.get(metadata, :options, []), :role, fallback_role)}
+  end
+
   defp periodic_measurements do
-    cache_stats? = Application.get_env(:logflare, :cache_stats, false)
+    cache_stats? = CachexOps.stats_enabled?()
 
     cachex_metrics =
       if cache_stats? do
@@ -750,7 +902,8 @@ defmodule Logflare.Telemetry do
         {__MODULE__, :process_message_queue_metrics, []},
         {__MODULE__, :process_memory_metrics, []},
         {__MODULE__, :ets_table_metrics, []},
-        {__MODULE__, :clickhouse_read_pool_metrics, []}
+        {__MODULE__, :clickhouse_read_pool_metrics, []},
+        {Logflare.Sources.Source.BigQuery.SchemaMetrics, :report, []}
       ]
 
     cachex_metrics ++ process_metrics
@@ -762,13 +915,16 @@ defmodule Logflare.Telemetry do
 
   Each pool is polled in its own task bounded by `timeout`, so the sweep delays the
   poller by at most `timeout` per batch of pools rather than hanging on one
-  unresponsive pool. A pool that exited between enumeration and poll is skipped
-  silently; one that does not answer in time, or answers with an unexpected shape,
-  is skipped with a warning and a `#{inspect(@ch_read_pool_poll_failure_event)}`
-  count tagged with the reason so the missing sample is attributable on a dashboard.
+  unresponsive pool. The pool's size comes from the registry value it was started with,
+  so the sweep touches neither the backend cache nor the database, and the size is
+  emitted in the same event as the `DBConnection` counts. A pool that exited between
+  enumeration and poll is skipped silently; one that does not answer in time, or answers
+  with an unexpected shape, is skipped with a warning and a
+  `#{inspect(@ch_read_pool_poll_failure_event)}` count tagged with the reason so the
+  missing sample is attributable on a dashboard.
   """
   @spec clickhouse_read_pool_metrics(
-          [{pos_integer(), String.t() | nil, pid()}],
+          [{pos_integer(), String.t() | nil, pid(), pos_integer()}],
           non_neg_integer()
         ) :: :ok
   def clickhouse_read_pool_metrics(
@@ -785,9 +941,9 @@ defmodule Logflare.Telemetry do
     |> Enum.each(&emit_read_pool_status/1)
   end
 
-  @spec poll_read_pool({pos_integer(), String.t() | nil, pid()}) ::
+  @spec poll_read_pool({pos_integer(), String.t() | nil, pid(), pos_integer()}) ::
           {tuple(), [DBConnection.Pool.connection_metrics()] | :gone}
-  defp poll_read_pool({_backend_id, _label, pool_pid} = pool) do
+  defp poll_read_pool({_backend_id, _label, pool_pid, _pool_size} = pool) do
     {pool, DBConnection.get_connection_metrics(pool_pid)}
   catch
     :exit, _reason -> {pool, :gone}
@@ -798,17 +954,17 @@ defmodule Logflare.Telemetry do
 
   defp emit_read_pool_status(
          {:ok,
-          {{backend_id, label, _pool_pid},
+          {{backend_id, label, _pool_pid, pool_size},
            [%{ready_conn_count: ready, checkout_queue_length: queued}]}}
        ) do
     :telemetry.execute(
       @ch_read_pool_status_event,
-      %{ready_conn_count: ready, checkout_queue_length: queued},
+      %{ready_conn_count: ready, checkout_queue_length: queued, pool_size: pool_size},
       %{backend_id: backend_id, read_cluster: ClickHouseAdaptor.read_cluster_tag(label)}
     )
   end
 
-  defp emit_read_pool_status({:exit, {{backend_id, label, _pool_pid}, reason}}) do
+  defp emit_read_pool_status({:exit, {{backend_id, label, _pool_pid, _pool_size}, reason}}) do
     metadata = poll_failure_metadata(backend_id, label, :timeout)
 
     :telemetry.execute(@ch_read_pool_poll_failure_event, %{count: 1}, metadata)
@@ -820,7 +976,7 @@ defmodule Logflare.Telemetry do
     )
   end
 
-  defp emit_read_pool_status({:ok, {{backend_id, label, _pool_pid}, result}}) do
+  defp emit_read_pool_status({:ok, {{backend_id, label, _pool_pid, _pool_size}, result}}) do
     metadata = poll_failure_metadata(backend_id, label, :unexpected_result)
 
     :telemetry.execute(@ch_read_pool_poll_failure_event, %{count: 1}, metadata)
@@ -844,41 +1000,24 @@ defmodule Logflare.Telemetry do
 
   def cachex_metrics do
     Enum.each(@caches, fn {cache, metric} ->
-      {:ok, stats} = Cachex.stats(cache)
-
-      {:total_heap_size, total_heap_size} =
-        cache
-        |> Process.whereis()
-        |> Process.info(:total_heap_size)
-
-      metrics = %{
-        purge: Map.get(stats, :purge, 0),
-        stats: Map.get(stats, :stats, 0),
-        evictions: Map.get(stats, :evictions, 0),
-        expirations: Map.get(stats, :expirations, 0),
-        operations: Map.get(stats, :operations, 0),
-        hits: Map.get(stats, :hits, 0),
-        misses: Map.get(stats, :misses, 0),
-        hit_rate: Map.get(stats, :hit_rate, 0),
-        miss_rate: Map.get(stats, :miss_rate, 0),
-        total_heap_size: total_heap_size
-      }
-
-      :telemetry.execute([:cachex, metric], metrics)
+      :telemetry.execute([:cachex, metric], cache.stats())
     end)
   end
 
-  def process_message_queue_metrics,
-    do: process_attribute_metrics(:message_queue)
+  def process_message_queue_metrics do
+    :message_queue
+    |> process_attribute_metrics()
+    |> emit_schema_queue_metrics()
+  end
 
   def process_memory_metrics,
     do: process_attribute_metrics(:memory)
 
   defp process_attribute_metrics(type) do
     metric_params = @process_metrics[type]
+    processes = :recon.proc_count(metric_params.process_attribute, 10)
 
-    :recon.proc_count(metric_params.process_attribute, 10)
-    |> Enum.each(fn {pid, val, call_info} ->
+    Enum.each(processes, fn {pid, val, call_info} ->
       [current_function, initial_call] = get_current_and_initial_call(call_info)
       name = get_display_flag(call_info, initial_call, pid)
 
@@ -887,13 +1026,50 @@ defmodule Logflare.Telemetry do
       metadata = %{
         pid: inspect(pid),
         name: name,
-        current_fuction: mfa_to_string(current_function),
+        current_function: mfa_to_string(current_function),
         initial_call: mfa_to_string(initial_call)
       }
 
       :telemetry.execute([:logflare, :system, :top_processes, type], metrics, metadata)
     end)
+
+    processes
   end
+
+  defp emit_schema_queue_metrics(processes) do
+    counts = %{
+      observed_process_count: 0,
+      queue_length_max: 0,
+      queue_length_sum: 0
+    }
+
+    counts =
+      Enum.reduce(processes, counts, fn {pid, queue_length, call_info}, counts ->
+        [_, initial_call] = get_current_and_initial_call(call_info)
+
+        if schema_process?(pid, initial_call) do
+          %{
+            observed_process_count: counts.observed_process_count + 1,
+            queue_length_max: max(counts.queue_length_max, queue_length),
+            queue_length_sum: counts.queue_length_sum + queue_length
+          }
+        else
+          counts
+        end
+      end)
+
+    :telemetry.execute([:logflare, :bigquery, :schema, :queues], counts, %{})
+  end
+
+  defp schema_process?(pid, {:proc_lib, :init_p, 5}) do
+    :proc_lib.translate_initial_call(pid) ==
+      {Logflare.Sources.Source.BigQuery.Schema, :init, 1}
+  catch
+    :exit, _reason -> false
+  end
+
+  defp schema_process?(_pid, initial_call),
+    do: initial_call == {Logflare.Sources.Source.BigQuery.Schema, :init, 1}
 
   defp get_current_and_initial_call(call_info) do
     [:current_function, :initial_call]
@@ -981,13 +1157,35 @@ defmodule Logflare.Telemetry do
   defp bigquery_batch?(%{backend_type: :bigquery, insert_method: _}), do: true
   defp bigquery_batch?(_metadata), do: false
 
+  @spec broadway_tags(map()) :: %{
+          optional(:backend_type) => atom(),
+          optional(:pipeline) => atom()
+        }
+  defp broadway_tags(%{context: %{telemetry_tags: %{backend_type: backend_type}}})
+       when is_atom_value(backend_type),
+       do: %{backend_type: backend_type}
+
+  defp broadway_tags(%{context: %{telemetry_tags: %{pipeline: pipeline}}})
+       when is_atom_value(pipeline),
+       do: %{pipeline: pipeline}
+
+  defp broadway_tags(_metadata), do: %{pipeline: :unknown}
+
   defp clickhouse_batch?(%{backend_type: :clickhouse}), do: true
   defp clickhouse_batch?(_metadata), do: false
 
-  defp spool_batch?(%{backend_type: type}) when type in [:spool_producer, :spool_consumer],
+  defp spool_batch?(%{pipeline: type}) when type in [:spool_producer, :spool_consumer],
     do: true
 
   defp spool_batch?(_metadata), do: false
+
+  # Finch's idle-expiry metadata carries no pool name, but Finch emits it from the pool process,
+  # which registers itself in its Finch instance's Registry.
+  defp s3_drain_pool?(_metadata) do
+    Registry.keys(Logflare.FinchS3, self()) != []
+  rescue
+    ArgumentError -> false
+  end
 
   defp backend_scoped_drop?(%{backend_id: _, backend_type: _}), do: true
   defp backend_scoped_drop?(_metadata), do: false

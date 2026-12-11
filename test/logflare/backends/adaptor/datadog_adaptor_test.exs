@@ -18,6 +18,20 @@ defmodule Logflare.Backends.Adaptor.DatadogAdaptorTest do
     :ok
   end
 
+  test "pre_ingest invalidates size caches when translating the event body" do
+    source = build(:source)
+    backend = build(:backend, type: :datadog)
+    event = build(:log_event, source: source) |> Logflare.LogEvent.cache_sizes()
+
+    assert [translated] = @subject.pre_ingest(source, backend, [event])
+    assert translated.body["data"] == event.body
+    assert translated.accounted_bytes == nil
+    assert translated.batch_bytes == nil
+    cached = Logflare.LogEvent.cache_sizes(translated)
+    assert cached.accounted_bytes == Logflare.LogEvent.body_byte_size(translated.body)
+    assert cached.batch_bytes == :erlang.external_size(translated.body)
+  end
+
   describe "cast and validate" do
     test "API key is required and region only accepts valid regions" do
       changeset = Adaptor.cast_and_validate_config(@subject, %{})
@@ -128,6 +142,10 @@ defmodule Logflare.Backends.Adaptor.DatadogAdaptorTest do
       this = self()
       ref = make_ref()
 
+      duration_event = [:broadway, :batch_processor, :stop]
+      TestUtils.attach_forwarder(duration_event)
+      TestUtils.attach_forwarder([:logflare, :backends, :pipeline, :handle_batch])
+
       @client
       |> expect(:send, fn _req ->
         send(this, ref)
@@ -138,6 +156,18 @@ defmodule Logflare.Backends.Adaptor.DatadogAdaptorTest do
 
       assert {:ok, _} = Backends.ingest_logs([le], source)
       assert_receive ^ref, 2000
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :pipeline, :handle_batch],
+                      %{batch_size: 1}, %{backend_type: :datadog} = metadata}
+
+      assert metadata == %{backend_type: :datadog}
+
+      assert_receive {:telemetry_event, ^duration_event, %{duration: duration},
+                      %{context: %{telemetry_tags: %{backend_type: :datadog} = tags}}},
+                     1_000
+
+      assert tags == %{backend_type: :datadog}
+      assert is_integer(duration) and duration >= 0
     end
 
     test "bug: nil event_message is still handled correctly ", %{source: source} do
