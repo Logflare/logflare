@@ -13,7 +13,7 @@
   "license": "ISC",
   "devDependencies": {
     "@playwright/test": "^1.64.1",
-    "@types/node": "^24.10.0"
+    "@types/node": "^26.6.11"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.90.1",
