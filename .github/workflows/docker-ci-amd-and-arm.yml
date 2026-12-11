@@ -84,3 +84,48 @@ jobs:
         run: |
           docker buildx imagetools create -t ${{ env.tag_sha }}  \
           ${{ env.tag_amd64 }} ${{ env.tag_arm64 }}
+
+  deploy_dev:
+    name: Deploy to dev
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs:
+      - settings
+      - merge_publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Skip when a newer commit is on main
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tip=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)
+          if [[ "$tip" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Skipped::$GITHUB_SHA is not the tip of main ($tip), the run for the tip deploys it"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint token to start the release workflow
+        id: token
+        if: steps.tip.outputs.current == 'true'
+        uses: supabase/gh-org-manager/actions/mint-token@main
+        with:
+          app: logflare-dev-deploy-dispatch
+          repositories: k8s-observability
+
+      - name: Start the dev release in k8s-observability
+        if: steps.tip.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          VERSION: dev-${{ needs.settings.outputs.short_sha }}
+        run: |
+          gh workflow run logflare-release.yml \
+            --repo supabase/k8s-observability \
+            --ref main \
+            -f environment=dev \
+            -f cluster=all \
+            -f version="$VERSION"
