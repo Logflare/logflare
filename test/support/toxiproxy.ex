@@ -3,11 +3,13 @@ defmodule Logflare.TestUtils.Toxiproxy do
   Controls a Toxiproxy service through its HTTP API.
 
   Set `TOXIPROXY_URL` to override `http://127.0.0.1:8474`. The service publishes
-  the proxy listener on port 15474. Each test deletes its proxy on exit.
+  the proxy listener on port 15474. The suite reserves `logflare-db-outage` and
+  replaces it at startup if an interrupted run left it behind.
   """
 
   alias Logflare.JSON
 
+  @proxy_name "logflare-db-outage"
   @proxy_port 15_474
 
   @type proxy :: %{
@@ -20,19 +22,23 @@ defmodule Logflare.TestUtils.Toxiproxy do
   @spec create!(String.t()) :: proxy
   def create!(upstream) do
     api_url = System.get_env("TOXIPROXY_URL", "http://127.0.0.1:8474")
-    name = "logflare-" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    path = "/proxies/#{@proxy_name}"
+
+    if Map.has_key?(request!(api_url, :get, "/proxies"), @proxy_name) do
+      request!(api_url, :delete, path)
+    end
 
     request!(api_url, :post, "/proxies", %{
-      name: name,
+      name: @proxy_name,
       listen: "0.0.0.0:#{@proxy_port}",
       upstream: upstream
     })
 
-    ExUnit.Callbacks.on_exit({__MODULE__, name}, fn ->
-      request!(api_url, :delete, "/proxies/#{name}")
+    ExUnit.Callbacks.on_exit({__MODULE__, @proxy_name}, fn ->
+      request!(api_url, :delete, path)
     end)
 
-    %{name: name, host: URI.new!(api_url).host, port: @proxy_port, api_url: api_url}
+    %{name: @proxy_name, host: URI.new!(api_url).host, port: @proxy_port, api_url: api_url}
   end
 
   @spec enable!(proxy, boolean) :: :ok
