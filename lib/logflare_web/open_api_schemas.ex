@@ -403,7 +403,7 @@ defmodule LogflareWeb.OpenApiSchemas do
   defmodule WebhookConfigSchema do
     @properties %{
       url: %Schema{type: :string},
-      headers: %Schema{type: :object},
+      headers: %Schema{type: :object, additionalProperties: %Schema{type: :string}},
       http: %Schema{type: :string, nullable: true},
       gzip: %Schema{type: :boolean}
     }
@@ -627,6 +627,16 @@ defmodule LogflareWeb.OpenApiSchemas do
     use LogflareWeb.OpenApi, properties: @properties, required: [:endpoint]
   end
 
+  defmodule VictoriaMetricsConfigSchema do
+    @properties %{
+      url: %Schema{type: :string},
+      headers: %Schema{type: :object, additionalProperties: %Schema{type: :string}},
+      labels: %Schema{type: :object, nullable: true}
+    }
+
+    use LogflareWeb.OpenApi, properties: @properties, required: [:url]
+  end
+
   defmodule GoogleSecOpsConfigSchema do
     @properties %{
       region: %Schema{type: :string},
@@ -682,6 +692,7 @@ defmodule LogflareWeb.OpenApiSchemas do
           LogflareWeb.OpenApiSchemas.SigNozConfigSchema,
           LogflareWeb.OpenApiSchemas.SyslogConfigSchema,
           LogflareWeb.OpenApiSchemas.SplunkConfigSchema,
+          LogflareWeb.OpenApiSchemas.VictoriaMetricsConfigSchema,
           LogflareWeb.OpenApiSchemas.GoogleSecOpsConfigSchema
         ]
       },

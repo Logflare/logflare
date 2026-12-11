@@ -103,11 +103,32 @@ services:
           isDefault: true
           version: 1
           editable: false
+        - name: VictoriaMetrics
+          type: prometheus
+          access: proxy
+          orgId: 1
+          url: http://vm:8428
+          basicAuth: false
+          isDefault: false
+          version: 1
+          editable: false
         EOF
         /run.sh
     image: grafana/grafana:latest
     ports:
       - "3000:3000"
+    depends_on:
+      - loki
+      - vm
+  vm:
+    image: victoriametrics/victoria-metrics:latest
+    ports:
+      - "8428:8428"
+    command:
+      - "--storageDataPath=/storage"
+      - "--retentionPeriod=1w"
+    tmpfs:
+      - /storage:size=1G
   collector:
     image: otel/opentelemetry-collector-contrib:0.118.0
     volumes:
