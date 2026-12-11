@@ -72,6 +72,8 @@ defmodule LogflareWeb.Plugs.RateLimiter do
     end
   end
 
+  def call(%{method: "OPTIONS"} = conn, _opts), do: conn
+
   def put_x_rate_limit_headers(conn, metrics) do
     metrics = Iteraptor.map(metrics, fn {_, int} -> Integer.to_string(int) end)
 

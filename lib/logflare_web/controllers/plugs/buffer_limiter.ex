@@ -41,6 +41,8 @@ defmodule LogflareWeb.Plugs.BufferLimiter do
     end
   end
 
+  def call(%{method: "OPTIONS"} = conn, _opts), do: conn
+
   defp reduce_declared_source({_token, source}, conn) do
     if Backends.cached_local_pending_buffer_full?(source) do
       {:halt, handle_buffer_full(conn, source)}
