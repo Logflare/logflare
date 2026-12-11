@@ -166,6 +166,7 @@ config :logflare,
          config_cat_sdk_key: System.get_env("LOGFLARE_CONFIG_CAT_SDK_KEY"),
          single_tenant: Env.get_boolean("LOGFLARE_SINGLE_TENANT"),
          supabase_mode: Env.get_boolean("LOGFLARE_SUPABASE_MODE"),
+         show_commit_sha: Env.get_boolean("LOGFLARE_SHOW_COMMIT_SHA"),
          unsafe_disable_ssrf_s3_endpoint_check:
            Env.get_boolean("LOGFLARE_UNSAFE_DISABLE_SSRF_S3_ENDPOINT_CHECK"),
          public_access_token:
