@@ -984,12 +984,8 @@ defmodule LogflareWeb.AlertsLiveTest do
       conn: conn,
       alert_query: alert_query
     } do
+      alert_query |> Ecto.Changeset.change(query: nil) |> Logflare.Repo.update!()
       {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert_query.id}")
-
-      stub(Alerting, :update_alert_query, fn alert, attrs ->
-        {:error,
-         alert |> Ecto.Changeset.change(attrs) |> Ecto.Changeset.add_error(:enabled, "is invalid")}
-      end)
 
       html = render_hook(view, "toggle-enabled", %{"enabled" => "false"})
 
