@@ -393,7 +393,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     defp reserved_header_names(opts) do
       content_type = if json_encodable?(opts[:body]), do: ["content-type"], else: []
       content_encoding = if opts[:gzip], do: ["content-encoding"], else: []
-      content_type ++ content_encoding
+      ~w(content-length transfer-encoding) ++ content_type ++ content_encoding
     end
 
     # Mirrors Tesla.Middleware.JSON's encodability check: only non-binary,
