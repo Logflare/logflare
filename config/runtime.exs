@@ -605,7 +605,8 @@ config :logflare, Oban,
      crontab: [
        {"* * * * *", Logflare.Alerting.AlertSchedulerWorker},
        {"*/15 * * * *", Logflare.Sources.RecentEventsTouchWorker},
-       {"*/15 * * * *", Logflare.KeyValues.UsageTouchWorker}
+       {"*/15 * * * *", Logflare.KeyValues.UsageTouchWorker},
+       {"0 * * * *", Logflare.Backends.Adaptor.PostgresAdaptor.RetentionWorker}
      ]}
   ]
 

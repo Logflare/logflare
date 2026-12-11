@@ -34,6 +34,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor.SharedRepo
+  alias Logflare.Backends.Adaptor.PostgresAdaptor.Supervisor, as: RepoSupervisor
   alias Logflare.Backends.AdaptorSupervisor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
@@ -415,6 +416,28 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
       query = from(l in PostgresAdaptor.table_name(source), select: l.body)
       assert repo.all(query) == []
     end
+
+    test "destroy_instance/1 drops the events table and stops the repository", %{
+      backend: backend,
+      source: source
+    } do
+      assert :ok = PostgresAdaptor.create_events_table({source, backend})
+      assert events_table_exists?(source)
+      assert {:ok, _pid, _meta} = RepoSupervisor.get(backend)
+
+      assert :ok = PostgresAdaptor.destroy_instance({source, backend})
+
+      refute events_table_exists?(source)
+      assert :error = RepoSupervisor.get(backend)
+    end
+
+    test "destroy_instance/1 works when the events table doesn't exist", %{
+      backend: backend,
+      source: source
+    } do
+      assert :ok = PostgresAdaptor.destroy_instance({source, backend})
+      refute events_table_exists?(source)
+    end
   end
 
   describe "cast_and_validate_config" do
@@ -520,5 +543,13 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
 
   defp cast_and_validate_config(attrs \\ []) when is_list(attrs) do
     Adaptor.cast_and_validate_config(PostgresAdaptor, Map.new(attrs))
+  end
+
+  defp events_table_exists?(source) do
+    from(t in "tables",
+      prefix: "information_schema",
+      where: t.table_name == ^PostgresAdaptor.table_name(source)
+    )
+    |> Logflare.Repo.exists?()
   end
 end
