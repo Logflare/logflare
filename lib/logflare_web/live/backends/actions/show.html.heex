@@ -27,7 +27,9 @@
     </ul>
   </div>
   <div>
-    <.button variant="primary" phx-click="test_connection">Test connection</.button>
+    <.button variant="primary" phx-click="test_connection" disabled={not is_nil(@connection_status && @connection_status.loading)}>
+      Test connection
+    </.button>
     <.status_indicator :if={@connection_status} status={@connection_status} />
   </div>
 </section>
