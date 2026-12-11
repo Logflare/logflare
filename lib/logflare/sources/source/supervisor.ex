@@ -119,12 +119,6 @@ defmodule Logflare.Sources.Source.Supervisor do
     {:ok, source_token}
   end
 
-  def delete_all_user_sources(user) do
-    # TODO: use context func
-    Repo.all(Ecto.assoc(user, :sources))
-    |> Enum.each(fn s -> delete_source(s.token) end)
-  end
-
   def reset_all_user_sources(user) do
     # TODO: use context func
     Repo.all(Ecto.assoc(user, :sources))
