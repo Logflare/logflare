@@ -34,12 +34,14 @@ defmodule Logflare.DbOutageToxiproxyTest do
     db_proxy = Toxiproxy.create!(upstream)
     peer = start_peer(db_proxy, Repo.config())
 
-    assert %User{id: id, bigquery_project_id: nil} = Peer.call(peer, Users.Cache, :get, [user.id])
+    assert %User{id: id, bigquery_project_id: nil} =
+             :peer.call(peer, Users.Cache, :get, [user.id])
+
     assert id == user.id
 
     processes =
       for name <- [Logflare.Supervisor, Repo, Users.Cache], into: %{} do
-        pid = Peer.call(peer, Process, :whereis, [name])
+        pid = :peer.call(peer, Process, :whereis, [name])
         assert is_pid(pid)
         {name, pid}
       end
@@ -61,10 +63,13 @@ defmodule Logflare.DbOutageToxiproxyTest do
       attributes: %{timeout: 0}
     })
 
-    assert %User{id: ^id} = Peer.call(peer, Users.Cache, :get, [id])
-    assert {:ok, true} = Peer.call(peer, Cachex, :del, [Users.Cache, {:get, [id]}])
-    assert {:error, :database_unavailable} = Peer.call(peer, Users.Cache, :get, [id])
-    assert {:ok, nil} = Peer.call(peer, Cachex, :get, [Users.Cache, {:get, [id]}])
+    assert %User{id: ^id} = :peer.call(peer, Users.Cache, :get, [id])
+    assert {:ok, true} = :peer.call(peer, Cachex, :del, [Users.Cache, {:get, [id]}])
+
+    assert {:error, :database_unavailable} =
+             :peer.call(peer, Users.Cache, :get, [id], to_timeout(second: 40))
+
+    assert {:ok, nil} = :peer.call(peer, Cachex, :get, [Users.Cache, {:get, [id]}])
     assert_processes_unchanged(peer, processes)
 
     Toxiproxy.remove_toxic!(db_proxy, "disconnect")
@@ -72,7 +77,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
     assert_user_recovers(peer, id, System.monotonic_time(:millisecond) + 20_000)
 
     assert {:ok, {:cached, %User{id: ^id}}} =
-             Peer.call(peer, Cachex, :get, [Users.Cache, {:get, [id]}])
+             :peer.call(peer, Cachex, :get, [Users.Cache, {:get, [id]}])
 
     assert_processes_unchanged(peer, processes)
   end
@@ -85,7 +90,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
          processes: processes
        } do
     assert {:ok, %{rows: [[1]]}} =
-             Peer.call(peer, Repo, :query, ["SELECT 1", [], [timeout: 1_000, queue: false]])
+             :peer.call(peer, Repo, :query, ["SELECT 1", [], [timeout: 1_000, queue: false]])
 
     Toxiproxy.add_toxic!(db_proxy, %{
       name: "stall",
@@ -97,11 +102,17 @@ defmodule Logflare.DbOutageToxiproxyTest do
 
     task =
       Task.async(fn ->
-        Peer.call(peer, Repo, :query, ["SELECT 1", [], [timeout: 500, queue: false]])
+        :peer.call(
+          peer,
+          Repo,
+          :query,
+          ["SELECT 1", [], [timeout: 500, queue: false]],
+          to_timeout(second: 40)
+        )
       end)
 
     assert Task.yield(task, 100) == nil
-    assert %User{id: ^id} = Peer.call(peer, Users.Cache, :get, [id])
+    assert %User{id: ^id} = :peer.call(peer, Users.Cache, :get, [id])
 
     assert {:ok, {:error, %DBConnection.ConnectionError{}}} =
              Task.yield(task, to_timeout(second: 5))
@@ -112,7 +123,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
     Toxiproxy.enable!(db_proxy, false)
     Toxiproxy.enable!(db_proxy, true)
 
-    assert {:ok, true} = Peer.call(peer, Cachex, :del, [Users.Cache, {:get, [id]}])
+    assert {:ok, true} = :peer.call(peer, Cachex, :del, [Users.Cache, {:get, [id]}])
     assert_user_recovers(peer, id, System.monotonic_time(:millisecond) + 20_000)
     assert_processes_unchanged(peer, processes)
   end
@@ -126,31 +137,31 @@ defmodule Logflare.DbOutageToxiproxyTest do
     ch = start_supervised!({Ch, clickhouse_opts(backend)})
 
     assert {:ok, _} =
-             Peer.call(peer, Agent, :start, [
+             :peer.call(peer, Agent, :start, [
                AllLogsLogged,
                :create,
                [:total_logs_logged],
                [name: AllLogsLogged]
              ])
 
-    assert :ok = Peer.call(peer, ClickHouseAdaptor, :provision_ingest_tables, [backend])
-    assert {:ok, _} = Peer.call(peer, ConsolidatedSup, :start_pipeline, [backend])
-    assert {:ok, {{127, 0, 0, 1}, port}} = Peer.call(peer, Endpoint, :server_info, [:http])
+    assert :ok = :peer.call(peer, ClickHouseAdaptor, :provision_ingest_tables, [backend])
+    assert {:ok, _} = :peer.call(peer, ConsolidatedSup, :start_pipeline, [backend])
+    assert {:ok, {{127, 0, 0, 1}, port}} = :peer.call(peer, Endpoint, :server_info, [:http])
     url = "http://127.0.0.1:#{port}/logs?source=#{source.token}"
     table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
 
     assert_ingested(url, user.api_key, ch, table, "before outage")
     rate_counter = Backends.via_source(source, RateCounterServer)
-    rate_counter_pid = Peer.call(peer, GenServer, :whereis, [rate_counter])
+    rate_counter_pid = :peer.call(peer, GenServer, :whereis, [rate_counter])
     assert is_pid(rate_counter_pid)
 
     Toxiproxy.enable!(db_proxy, false)
 
     assert {:error, %DBConnection.ConnectionError{}} =
-             Peer.call(peer, Repo, :query, ["SELECT 1", [], [timeout: 1_000, queue: false]])
+             :peer.call(peer, Repo, :query, ["SELECT 1", [], [timeout: 1_000, queue: false]])
 
     assert_ingested(url, user.api_key, ch, table, "during outage")
-    assert Peer.call(peer, GenServer, :whereis, [rate_counter]) == rate_counter_pid
+    assert :peer.call(peer, GenServer, :whereis, [rate_counter]) == rate_counter_pid
   end
 
   @spec clickhouse_fixture!(User.t()) :: {Logflare.Sources.Source.t(), Backend.t()}
@@ -265,7 +276,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
   @spec assert_processes_unchanged(pid(), %{module() => pid()}) :: :ok
   defp assert_processes_unchanged(peer, processes) do
     for {name, pid} <- processes do
-      assert Peer.call(peer, Process, :whereis, [name]) == pid
+      assert :peer.call(peer, Process, :whereis, [name]) == pid
     end
 
     :ok
@@ -273,7 +284,7 @@ defmodule Logflare.DbOutageToxiproxyTest do
 
   @spec assert_user_recovers(pid(), integer(), integer()) :: :ok
   defp assert_user_recovers(peer, id, deadline) do
-    case Peer.call(peer, Users.Cache, :get, [id]) do
+    case :peer.call(peer, Users.Cache, :get, [id], to_timeout(second: 40)) do
       %User{id: ^id} ->
         :ok
 
