@@ -22,7 +22,7 @@ defmodule Logflare.DBOutageToxiproxyTest do
   alias LogflareWeb.Endpoint
 
   @moduletag :toxiproxy
-  @moduletag timeout: 90_000
+  @moduletag timeout: to_timeout(second: 90)
 
   setup context do
     user = Sandbox.unboxed_run(Repo, fn -> Factory.insert(:user, billing_enabled: false) end)
@@ -33,8 +33,7 @@ defmodule Logflare.DBOutageToxiproxyTest do
 
     clickhouse = if context[:clickhouse_fixture], do: clickhouse_fixture!(user)
 
-    upstream = System.get_env("TOXIPROXY_UPSTREAM", "db:5432")
-    db_proxy = Toxiproxy.create!(upstream)
+    db_proxy = Toxiproxy.create!("db:5432")
     peer = start_peer(db_proxy, Repo.config())
 
     assert %User{id: id, bigquery_project_id: nil} =
@@ -154,8 +153,36 @@ defmodule Logflare.DBOutageToxiproxyTest do
     assert {:ok, {{127, 0, 0, 1}, port}} = :peer.call(peer, Endpoint, :server_info, [:http])
     url = "http://127.0.0.1:#{port}/logs?source=#{source.token}"
     table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
+    query = "SELECT event_message FROM #{table} WHERE event_message = {message:String}"
+    headers = [{"content-type", "application/json"}, {"x-api-key", user.api_key}]
 
-    assert_ingested(url, user.api_key, ch, table, "before outage")
+    event = [:logflare, :clickhouse, :insert, :result]
+    backend_id = backend.id
+    mailbox = :peer.call(peer, :erlang, :spawn, [:timer, :sleep, [:infinity]])
+    ref = :peer.call(peer, :telemetry_test, :attach_event_handlers, [mailbox, [event]])
+
+    successful_inserts = fn ->
+      {:messages, messages} = :peer.call(peer, Process, :info, [mailbox, :messages])
+
+      Enum.count(messages, fn message ->
+        match?(
+          {^event, ^ref, _, %{backend_id: ^backend_id, event_type: :log, result: :ok}},
+          message
+        )
+      end)
+    end
+
+    assert %Finch.Response{status: 200} =
+             Finch.build(:post, url, headers, JSON.encode!(%{message: "before outage"}))
+             |> Finch.request!(Logflare.FinchDefault, receive_timeout: to_timeout(second: 5))
+
+    TestUtils.retry_assert([duration: to_timeout(second: 15)], fn ->
+      assert successful_inserts.() == 1
+    end)
+
+    assert {:ok, %Ch.Result{rows: [["before outage"]]}} =
+             Ch.query(ch, query, %{"message" => "before outage"})
+
     rate_counter = Backends.via_source(source, RateCounterServer)
     rate_counter_pid = :peer.call(peer, GenServer, :whereis, [rate_counter])
     assert is_pid(rate_counter_pid)
@@ -165,7 +192,17 @@ defmodule Logflare.DBOutageToxiproxyTest do
     assert {:error, %DBConnection.ConnectionError{}} =
              :peer.call(peer, Repo, :query, ["SELECT 1", [], [timeout: 1_000, queue: false]])
 
-    assert_ingested(url, user.api_key, ch, table, "during outage")
+    assert %Finch.Response{status: 200} =
+             Finch.build(:post, url, headers, JSON.encode!(%{message: "during outage"}))
+             |> Finch.request!(Logflare.FinchDefault, receive_timeout: to_timeout(second: 5))
+
+    TestUtils.retry_assert([duration: to_timeout(second: 15)], fn ->
+      assert successful_inserts.() == 2
+    end)
+
+    assert {:ok, %Ch.Result{rows: [["during outage"]]}} =
+             Ch.query(ch, query, %{"message" => "during outage"})
+
     assert :peer.call(peer, GenServer, :whereis, [rate_counter]) == rate_counter_pid
   end
 
@@ -245,24 +282,6 @@ defmodule Logflare.DBOutageToxiproxyTest do
       username: config.username,
       password: config.password
     ]
-  end
-
-  @spec assert_ingested(String.t(), String.t(), pid, String.t(), String.t()) :: term
-  defp assert_ingested(url, api_key, ch, table, message) do
-    headers = [{"content-type", "application/json"}, {"x-api-key", api_key}]
-
-    assert %Finch.Response{status: 200} =
-             Finch.build(:post, url, headers, JSON.encode!(%{message: message}))
-             |> Finch.request!(Logflare.FinchDefault, receive_timeout: to_timeout(second: 5))
-
-    TestUtils.retry_assert([duration: to_timeout(second: 15)], fn ->
-      assert {:ok, %Ch.Result{rows: [[^message]]}} =
-               Ch.query(
-                 ch,
-                 "SELECT event_message FROM #{table} WHERE event_message = {message:String}",
-                 %{"message" => message}
-               )
-    end)
   end
 
   @spec start_peer(Toxiproxy.proxy(), keyword()) :: pid()
