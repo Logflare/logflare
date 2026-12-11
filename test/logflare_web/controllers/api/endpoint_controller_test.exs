@@ -238,6 +238,33 @@ defmodule LogflareWeb.Api.EndpointControllerTest do
       assert %{"errors" => %{"name" => _, "query" => _}} = response
     end
 
+    test "returns 422 when the language cannot run on the backend", %{conn: conn, user: user} do
+      backend = insert(:backend, user: user, type: :clickhouse)
+
+      response =
+        conn
+        |> add_access_token(user, ~w(private))
+        |> post(~p"/api/endpoints", %{
+          name: TestUtils.random_string(),
+          language: "bq_sql",
+          query: "select 1 as a",
+          backend_id: backend.id
+        })
+        |> json_response(422)
+
+      assert %{
+               "errors" => %{
+                 "language" => ["Only ClickHouse SQL can run on a ClickHouse backend"]
+               }
+             } =
+               response
+
+      refute Enum.any?(
+               Endpoints.list_endpoints_by(user_id: user.id),
+               &(&1.backend_id == backend.id)
+             )
+    end
+
     test "attacker cannot create an endpoint with another user's backend", %{conn: conn} do
       attacker = insert(:user, endpoints_beta: true)
       victim = insert(:user)
@@ -323,6 +350,36 @@ defmodule LogflareWeb.Api.EndpointControllerTest do
       assert_in_delta length(initial_versions),
                       length(PaperTrail.get_versions(Endpoints.EndpointQuery, endpoint.id)),
                       2
+    end
+
+    test "returns 422 for a language endpoints cannot run", %{
+      conn: conn,
+      user: user,
+      endpoints: [endpoint | _]
+    } do
+      for params <- [%{language: "lql"}, %{language: "lql", query: "select 2 as b"}] do
+        response =
+          conn
+          |> add_access_token(user, ~w(private))
+          |> patch(~p"/api/endpoints/#{endpoint.token}", params)
+          |> json_response(422)
+
+        assert %{"errors" => %{"language" => [_message]}} = response
+      end
+
+      assert %{language: :bq_sql} = Endpoints.get_endpoint_query(endpoint.id)
+
+      response =
+        conn
+        |> add_access_token(user, ~w(private))
+        |> post(~p"/api/endpoints", %{
+          name: TestUtils.random_string(),
+          language: "lql",
+          query: "select 1 as a"
+        })
+        |> json_response(422)
+
+      assert %{"errors" => %{"language" => [_message]}} = response
     end
 
     test "returns not found if doesn't own the endpoint query", %{

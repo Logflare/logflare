@@ -36,6 +36,7 @@ defmodule Logflare.Endpoints do
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
   alias Logflare.Utils
+  alias Logflare.Utils.LoggerMetadata
   alias PaperTrail.Version
 
   @endpoint_version_label "endpoint_version"
@@ -449,7 +450,7 @@ defmodule Logflare.Endpoints do
   def derive_language_from_backend_id(backend_id) when is_integer(backend_id) do
     case Backends.get_backend(backend_id) do
       %Backend{} = backend ->
-        EndpointQuery.map_backend_to_language(backend, SingleTenant.supabase_mode?())
+        EndpointQuery.map_backend_to_language(backend, SingleTenant.bigquery_sql_on_postgres?())
 
       nil ->
         :bq_sql
@@ -919,6 +920,13 @@ defmodule Logflare.Endpoints do
              consistency: :cached,
              allow_clickhouse_sql_settings: Keyword.fetch!(opts, :allow_clickhouse_sql_settings)
            ) do
+      opts =
+        Keyword.put(
+          opts,
+          :sandboxed_clickhouse_sql,
+          query_language == :ch_sql and is_tuple(transform_input)
+        )
+
       :telemetry.span(
         [:logflare, :endpoints, :run_query, :exec_query_on_backend],
         %{endpoint_id: endpoint_query.id, language: query_language},
@@ -1041,11 +1049,7 @@ defmodule Logflare.Endpoints do
        do: {:ok, unmatched_route(nil, opts)}
 
   defp route_for_cache_lookup(%EndpointQuery{backend_id: id} = query, opts) when is_integer(id) do
-    type =
-      QueryContext.cached_backend_type(id, query.backend_type_snapshot) ||
-        QueryContext.get_backend_type(id)
-
-    case type do
+    case lookup_backend_type(query) do
       :clickhouse -> query_route(query, opts)
       nil -> {:error, "Backend not found"}
       {:error, _reason} = error -> error
@@ -1057,7 +1061,7 @@ defmodule Logflare.Endpoints do
 
   @spec query_route(EndpointQuery.t(), keyword()) :: query_route_result()
   defp query_route(query, opts) do
-    case get_backend_for_query(query) do
+    case route_backend(query, Keyword.get(opts, :default_backend)) do
       {:ok, %Backend{type: :clickhouse, config: config} = backend} ->
         case ReadClusterOverrides.match(config, query, opts[:read_cluster]) do
           {label, index} -> {:ok, %{backend: backend, effective_label: label, rule_index: index}}
@@ -1071,6 +1075,11 @@ defmodule Logflare.Endpoints do
         error
     end
   end
+
+  @spec route_backend(EndpointQuery.t(), Backend.t() | nil) ::
+          {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
+  defp route_backend(%EndpointQuery{backend_id: nil}, %Backend{} = backend), do: {:ok, backend}
+  defp route_backend(query, _default_backend), do: get_backend_for_query(query)
 
   @spec unmatched_route(Backend.t() | nil, keyword()) :: query_route()
   defp unmatched_route(backend, opts),
@@ -1172,16 +1181,62 @@ defmodule Logflare.Endpoints do
   end
 
   @spec validate_query_override(EndpointQuery.t(), map()) ::
-          :ok | {:error, :sandboxing_disabled}
-  defp validate_query_override(%EndpointQuery{sandboxable: false}, params) do
-    if is_non_empty_binary(params["sql"]) or is_non_empty_binary(params["lql"]) do
-      {:error, :sandboxing_disabled}
-    else
-      :ok
+          :ok | {:error, :sandboxing_disabled | :database_unavailable | String.t()}
+  defp validate_query_override(%EndpointQuery{} = query, params) do
+    if query_override?(params), do: validate_override_target(query), else: :ok
+  end
+
+  @spec query_override?(map()) :: boolean()
+  defp query_override?(params),
+    do: is_non_empty_binary(params["sql"]) or is_non_empty_binary(params["lql"])
+
+  @spec validate_override_target(EndpointQuery.t()) ::
+          :ok | {:error, :sandboxing_disabled | :database_unavailable | String.t()}
+  defp validate_override_target(%EndpointQuery{sandboxable: false}),
+    do: {:error, :sandboxing_disabled}
+
+  defp validate_override_target(%EndpointQuery{language: :ch_sql}), do: :ok
+
+  defp validate_override_target(%EndpointQuery{language: :pg_sql}),
+    do: {:error, :sandboxing_disabled}
+
+  defp validate_override_target(%EndpointQuery{backend_id: nil}), do: :ok
+
+  defp validate_override_target(%EndpointQuery{} = query) do
+    case lookup_backend_type(query) do
+      :clickhouse -> {:error, :sandboxing_disabled}
+      nil -> {:error, "Backend not found"}
+      {:error, _reason} = error -> error
+      _type -> :ok
     end
   end
 
-  defp validate_query_override(%EndpointQuery{}, _params), do: :ok
+  @spec lookup_backend_type(EndpointQuery.t()) :: atom() | nil | {:error, term()}
+  defp lookup_backend_type(%EndpointQuery{backend_id: id} = query) when is_integer(id),
+    do:
+      QueryContext.cached_backend_type(id, query.backend_type_snapshot) ||
+        QueryContext.get_backend_type(id)
+
+  @spec check_backend_language(EndpointQuery.t(), Backend.t()) :: :ok | {:error, String.t()}
+  defp check_backend_language(%EndpointQuery{id: endpoint_id, language: language}, backend) do
+    with {:error, reason} = error <- EndpointQuery.validate_backend_language(language, backend) do
+      log_language_refusal(endpoint_id, language, backend, reason)
+      error
+    end
+  end
+
+  @spec log_language_refusal(integer() | nil, language(), Backend.t(), String.t()) :: :ok
+  defp log_language_refusal(nil, _language, _backend, _reason), do: :ok
+
+  defp log_language_refusal(endpoint_id, language, backend, reason) do
+    Logger.warning("Endpoint language does not match its backend, query not run",
+      endpoint_id: endpoint_id,
+      language: language,
+      backend_id: backend.id,
+      backend_type: backend.type,
+      reason: reason
+    )
+  end
 
   @doc """
   Calculates and sets the `:metrics` key with `EndpointQuery.Metrics`, which contains info and stats relating to the endpoint
@@ -1210,7 +1265,11 @@ defmodule Logflare.Endpoints do
   """
   @spec get_transformed_query(EndpointQuery.t(), map(), Keyword.t()) ::
           {:ok, String.t()}
-          | {:error, String.t() | FilesystemCachePolicy.error() | Cache.policy_error()}
+          | {:error,
+             String.t()
+             | :sandboxing_disabled
+             | FilesystemCachePolicy.error()
+             | Cache.policy_error()}
   def get_transformed_query(%EndpointQuery{} = endpoint_query, params \\ %{}, opts \\ [])
       when is_map(params) and is_list(opts) do
     %EndpointQuery{
@@ -1224,6 +1283,7 @@ defmodule Logflare.Endpoints do
     lql_param = Map.get(params, "lql")
 
     with {:ok, endpoint_query} <- reload_enforced_settings(endpoint_query),
+         :ok <- validate_query_override(endpoint_query, params),
          {:ok, expanded_query} <- expand_query_subqueries(endpoint_query),
          {:ok, consumer_query} <-
            maybe_convert_lql_to_sql(
@@ -1241,6 +1301,12 @@ defmodule Logflare.Endpoints do
          {:ok, transformed_query} <-
            Sql.transform(query_language, transform_input, user_id,
              allow_clickhouse_sql_settings: true
+           ),
+         opts =
+           Keyword.put(
+             opts,
+             :sandboxed_clickhouse_sql,
+             query_language == :ch_sql and is_tuple(transform_input)
            ),
          {:ok, transformed_query} <-
            preview_query_policy(endpoint_query, transformed_query, params, opts) do
@@ -1266,9 +1332,15 @@ defmodule Logflare.Endpoints do
              include_cte_aliases: true
            ),
          {:ok, queries} <- queries_for_names(caller, names) do
-      Sql.expand_subqueries(language, query, queries)
+      LoggerMetadata.with_metadata(saved_query_metadata(caller), fn ->
+        Sql.expand_subqueries(language, query, queries)
+      end)
     end
   end
+
+  @spec saved_query_metadata(EndpointQuery.t() | AlertQuery.t()) :: keyword()
+  defp saved_query_metadata(%EndpointQuery{id: id}), do: [endpoint_id: id]
+  defp saved_query_metadata(%AlertQuery{}), do: []
 
   @spec queries_for_names(EndpointQuery.t() | AlertQuery.t(), [String.t()]) ::
           {:ok, [EndpointQuery.t() | AlertQuery.t()]} | {:error, :database_unavailable}
@@ -1336,6 +1408,7 @@ defmodule Logflare.Endpoints do
           policy_opts = [
             query_type: :endpoint,
             allow_clickhouse_sql_settings: true,
+            sandboxed_clickhouse_sql: Keyword.get(opts, :sandboxed_clickhouse_sql, false),
             read_cluster: label,
             filesystem_cache_settings: settings,
             enforced_clickhouse_settings: endpoint.enforced_clickhouse_settings
@@ -1446,11 +1519,11 @@ defmodule Logflare.Endpoints do
 
     with {:ok, %{backend: backend} = route} <- query_route(endpoint_query, opts),
          :ok <- allow_cache_execution(cache_execution_route, route, endpoint_query, opts),
+         :ok <- check_backend_language(endpoint_query, backend),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
-         {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params) do
-      # let the adaptor transform the query if needed
-      final_query = maybe_transform_query(backend, adaptor, transformed_query, sql_language)
-
+         {:ok, settings} <- endpoint_clickhouse_settings(endpoint_query, input_params),
+         {:ok, final_query} <-
+           maybe_transform_query(backend, adaptor, transformed_query, sql_language) do
       # handle parameter mapping
       query_args =
         if Backends.Adaptor.can_map_query_parameters?(backend) do
@@ -1555,26 +1628,26 @@ defmodule Logflare.Endpoints do
           adaptor :: module(),
           transformed_query :: String.t(),
           sql_language :: atom()
-        ) :: String.t()
+        ) :: {:ok, String.t()} | {:error, String.t()}
   defp maybe_transform_query(backend, adaptor, transformed_query, sql_language) do
     if Backends.Adaptor.can_transform_query?(backend) do
       transformation_context = build_transformation_context(backend)
 
       case adaptor.transform_query(transformed_query, sql_language, transformation_context) do
         {:ok, adapted_query} ->
-          adapted_query
+          {:ok, adapted_query}
 
         {:error, reason} ->
-          Logger.warning("transform_query failed, falling back to pre-transform query",
+          Logger.warning("transform_query failed, query not run",
             reason: inspect(reason),
             language: sql_language,
             backend_id: backend.id
           )
 
-          transformed_query
+          {:error, "The query could not be translated for this backend"}
       end
     else
-      transformed_query
+      {:ok, transformed_query}
     end
   end
 
@@ -1590,9 +1663,28 @@ defmodule Logflare.Endpoints do
   end
 
   defp get_backend_for_query(%EndpointQuery{user_id: user_id, language: language}) do
-    backend_type = language_to_backend_type(language)
+    backend_type = unassigned_backend_type(language, EndpointQuery.default_language())
     find_backend_by_type_or_default(user_id, backend_type)
   end
+
+  @spec unassigned_backend_type(
+          language :: :bq_sql | :ch_sql | :pg_sql,
+          default_language :: :bq_sql | :pg_sql
+        ) :: :bigquery | :clickhouse | :postgres
+  defp unassigned_backend_type(default_language, default_language), do: :bigquery
+
+  defp unassigned_backend_type(language, _default_language),
+    do: language_to_backend_type(language)
+
+  @spec default_query_backend(User.t()) ::
+          {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
+  def default_query_backend(%User{id: user_id}),
+    do: find_backend_by_type_or_default(user_id, :bigquery)
+
+  @spec first_query_backend(User.t(), :bq_sql | :ch_sql | :pg_sql) ::
+          {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
+  def first_query_backend(%User{id: user_id}, language),
+    do: find_backend_by_type_or_default(user_id, language_to_backend_type(language))
 
   @spec language_to_backend_type(:bq_sql | :ch_sql | :pg_sql) ::
           :bigquery | :clickhouse | :postgres
@@ -1631,7 +1723,7 @@ defmodule Logflare.Endpoints do
     context = %{}
 
     context =
-      if SingleTenant.supabase_mode?() and SingleTenant.postgres_backend?() do
+      if SingleTenant.bigquery_sql_on_postgres?() do
         schema_prefix = Keyword.get(SingleTenant.postgres_backend_adapter_opts(), :schema)
         Map.put(context, :schema_prefix, schema_prefix)
       else

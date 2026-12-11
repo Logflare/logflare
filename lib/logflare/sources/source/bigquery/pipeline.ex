@@ -41,7 +41,7 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
   # knob — see BufferProducer's capped_fetch_amount/2. Should never engage during
   # healthy operation; only caps genuinely runaway backlog.
   @max_in_flight 4 * @max_batch_size * @batcher_concurrency
-  @exclude_bytes_label "__LF_MONITORING_EXCLUDE_BYTES"
+  @exclude_bytes_directive "__LF_MONITORING_EXCLUDE_BYTES"
 
   def start_link(args, opts \\ []) do
     {name, args} = Keyword.pop(args, :name)
@@ -672,13 +672,20 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
 
   defp emit_ingest_telemetry(context, source, triples) do
     label_mapping = Sources.get_labels_mapping(source)
+    exclude_bytes_path = Sources.get_directive_path(source, @exclude_bytes_directive)
     backend_metadata = backend_metadata(context.backend_id)
     queue = {context.source_id, context.backend_id, nil}
 
     for {_msg, le, _batch_bytes} <- triples do
       event_labels = Sources.extract_labels(label_mapping, le)
-      accounted_bytes = LE.accounted_byte_size(le)
-      emit_event_telemetry(queue, source, event_labels, accounted_bytes, backend_metadata)
+
+      measurements =
+        byte_measurements(
+          Sources.directive_set?(exclude_bytes_path, le),
+          LE.accounted_byte_size(le)
+        )
+
+      emit_event_telemetry(queue, source, event_labels, measurements, backend_metadata)
     end
   end
 
@@ -691,9 +698,7 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
     end
   end
 
-  defp emit_event_telemetry({sid, bid, _}, source, event_labels, size, backend_metadata) do
-    {excluded, event_labels} = Map.pop(event_labels, @exclude_bytes_label)
-
+  defp emit_event_telemetry({sid, bid, _}, source, event_labels, measurements, backend_metadata) do
     metadata =
       %{
         "source_id" => sid,
@@ -707,15 +712,15 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
 
     :telemetry.execute(
       [:logflare, :backends, :ingest],
-      byte_measurements(excluded, size),
+      measurements,
       metadata
     )
   end
 
-  @spec byte_measurements(term(), non_neg_integer()) :: %{
+  @spec byte_measurements(boolean(), non_neg_integer()) :: %{
           ingested_bytes: non_neg_integer(),
           excluded_bytes: non_neg_integer()
         }
   defp byte_measurements(true, size), do: %{ingested_bytes: 0, excluded_bytes: size}
-  defp byte_measurements(_excluded, size), do: %{ingested_bytes: size, excluded_bytes: 0}
+  defp byte_measurements(false, size), do: %{ingested_bytes: size, excluded_bytes: 0}
 end

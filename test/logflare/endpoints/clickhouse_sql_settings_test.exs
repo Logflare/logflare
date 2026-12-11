@@ -280,6 +280,18 @@ defmodule Logflare.Endpoints.ClickHouseSqlSettingsTest do
     end
   end
 
+  test "settings rewrites propagate the sandboxed literal policy" do
+    query = ~S(SELECT 'settings workspace\\folder' AS label)
+
+    for validated? <- [true, false] do
+      assert {:error, "String literals in sandboxed ClickHouse SQL" <> _} =
+               ClickHouseSqlSettings.enforce(query, @limits,
+                 validated_clickhouse_sql: validated?,
+                 sandboxed_clickhouse_sql: true
+               )
+    end
+  end
+
   test "debug diagnostics show requested and effective settings" do
     Logger.put_module_level(ClickHouseSqlSettings, :debug)
     on_exit(fn -> Logger.delete_module_level(ClickHouseSqlSettings) end)

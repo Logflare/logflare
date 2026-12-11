@@ -120,6 +120,231 @@ defmodule Logflare.SqlTest do
       assert {:ok, _result} = Sql.transform(:bq_sql, input, user)
     end
 
+    test "sandboxed queries reject consumer SQL that serializes to a different query" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            ~S|select a from src where a = 'x\\' and a = ' b from other -- '|,
+            ~S|select '\'' as a, '\' b from other -- ' as b from src|
+          ] do
+        assert {:error, "Unsupported query syntax in sandboxed SQL"} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed queries keep consumer SQL that serializes unchanged" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            ~S|select a from src where regexp_contains(a, r'\d+')|,
+            ~S|select -(-2) as b, 1 - -1 as c, 'it''s' as d, '''triple''' as e from src|,
+            "select a, 'line one\nline two' as d from src"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed queries reject raw strings and backtick identifiers that end early for BigQuery" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            ~S|select r'x\' as a, ' b from other -- ' as b from src|,
+            ~S|select r"x\" as a, " b from other -- " as b from src|,
+            ~S|select r'''x\\\''' as a from src|
+          ] do
+        assert {:error, "Raw string literals in sandboxed BigQuery SQL" <> _} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+
+      for consumer_query <- [
+            ~S|select a from src as `x\` join src as ` b from other -- ` on true|,
+            ~S|select a as `x\\y` from src|
+          ] do
+        assert {:error, "Quoted identifiers in sandboxed BigQuery SQL" <> _} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed queries keep raw strings and backtick identifiers BigQuery reads the same way" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            ~S|select a from src where regexp_contains(a, r'\d+\.\w')|,
+            ~S|select r'x\\' as a, r"y" as b, r'''z\'q''' as c from src|,
+            "select `a` as `b c` from `src`"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed queries reject sources referenced outside the first FROM relation" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      insert(:source, user: user, name: "other_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+
+      for consumer_query <- [
+            "select o.a from src s join my_table o on true",
+            "select o.a from src s left join other_table o on s.a = o.a",
+            "select o.a from src s cross join my_table o",
+            "select o.a from (src s join my_table o on true)",
+            "select o.a from (my_table o cross join src s)",
+            "select a from src where a in (select s.a from src s join my_table o on true)",
+            "with c as (select o.a from src s join my_table o on true) select a from c",
+            "select x from my_table pivot(count(a) as x for b in ('y'))",
+            "select o.a from unnest([1]) as x join my_table o on true"
+          ] do
+        assert {:error, "Table not found in CTE: (" <> _} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+
+      assert {:error, "Pipe syntax is not supported in sandboxed BigQuery SQL"} =
+               Sql.transform(:bq_sql, {cte_query, "from src s |> join my_table o on true"}, user)
+    end
+
+    test "sandboxed queries keep consumer CTEs named after sources as CTE references" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+      consumer_query = "with my_table as (select a from src) select t.a from my_table t"
+
+      assert {:ok, sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      assert sql =~ "SELECT t.a FROM my_table t"
+      assert length(String.split(sql, "#{user.id}_test.")) == 2
+    end
+
+    test "sandboxed queries reject CTE names referenced outside their scope" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+
+      for {consumer_query, name} <- [
+            {"select a from (with my_table as (select a from src) select a from my_table) join my_table on true",
+             "my_table"},
+            {"select a from (with x as (select a from src) select a from x), x", "x"},
+            {"with y as (select a from src) select a from (select a from y) join (with z as (select a from y) select a from z) on true join z on true",
+             "z"}
+          ] do
+        assert {:error, "Table not found in CTE: (#{name})"} ==
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed queries only let a consumer CTE read CTEs declared before it" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+
+      for {consumer_query, name} <- [
+            {"with x as (select a from x) select a from x", "x"},
+            {"with x as (select a from y), y as (select a from src) select a from x", "y"},
+            {"select a from (with t as (select a from t) select a from t)", "t"}
+          ] do
+        assert {:error, "Table not found in CTE: (#{name})"} ==
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+
+      for consumer_query <- [
+            "with y as (select a from src), x as (select a from y) select a from x",
+            "with src as (select a from src where a > 0) select a from src",
+            "with recursive x as (select a from src union all select a from x) select a from x"
+          ] do
+        assert {:ok, sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert length(String.split(sql, "#{user.id}_test.")) == 2
+      end
+    end
+
+    test "sandboxed queries accept consumer CTEs nested in subqueries" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+
+      for consumer_query <- [
+            "select a from (with x as (select a from src) select a from x)",
+            "with y as (select a from (with x as (select a from src) select a from x)) select a from y",
+            "select a from src where a in (with x as (select a from src) select a from x)"
+          ] do
+        assert {:ok, sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert length(String.split(sql, "#{user.id}_test.")) == 2
+      end
+    end
+
+    test "sandboxed queries reject table functions over CTEs and sources" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table where a = @project) select a from src"
+
+      for consumer_query <- [
+            "select a from src join src(1) on true",
+            "select a from src join my_table(1) on true",
+            "select a from src, table(src)"
+          ] do
+        assert {:error,
+                "Table functions and other non-CTE relations are not allowed in sandboxed BigQuery SQL"} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed queries keep joins, subqueries and UNNEST over CTEs" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a, b from my_table where a = @project) select a from src"
+
+      for consumer_query <- [
+            "select s.a from src s join src t on s.a = t.a",
+            "select s.a from src s left join (select a from src) t on s.a = t.a",
+            "with c as (select a from src) select c.a from c join src s on c.a = s.a",
+            "select a from src where a in (select a from src)",
+            "select x from src cross join unnest([1, 2]) as x",
+            "select a from src union all select b as a from src",
+            "select x from src pivot(count(a) as x for b in ('y'))"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "restricted functions are rejected inside another function's arguments" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            "select lower(session_user()) as u from src",
+            "select concat('x', case when true then session_user() else '' end) as u from src",
+            "select count(a) over (partition by lower(session_user())) as n from src"
+          ] do
+        assert {:error, "Restricted function session_user"} =
+                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+
+        assert {:error, "Restricted function session_user"} =
+                 Sql.transform(:bq_sql, String.replace(consumer_query, "src", "my_table"), user)
+      end
+
+      assert {:ok, _sql} =
+               Sql.transform(:bq_sql, {cte_query, "select lower(upper(a)) as b from src"}, user)
+    end
+
+    test "sandboxed queries report the parser size limit when the combined query is too large" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      values = Enum.map_join(1..6_000, ", ", &Integer.to_string/1)
+      cte_query = "with src as (select a from my_table where a in (#{values})) select a from src"
+      consumer_query = "select a from src where a in (#{values})"
+
+      assert {:ok, _sql} = Sql.transform(:bq_sql, {cte_query, "select a from src"}, user)
+
+      assert {:error, "sql parser error: Query is too complex to parse" <> _} =
+               Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+    end
+
     test "parser can handle complex sql" do
       user = insert(:user)
 
@@ -334,6 +559,20 @@ defmodule Logflare.SqlTest do
               "drop table a",
               "Only SELECT queries allowed"
             },
+            {"create schema other_dataset", "Only SELECT queries allowed"},
+            {"alter schema `p.other_dataset` set options(description='x')",
+             "Only SELECT queries allowed"},
+            {"drop function other_dataset.fn", "Only SELECT queries allowed"},
+            {"drop procedure other_dataset.p", "Only SELECT queries allowed"},
+            {"export data options(uri='gs://bucket/x-*.csv', format='CSV') as select a from my_table",
+             "Only SELECT queries allowed"},
+            {"begin select a from my_table; end", "Only SELECT queries allowed"},
+            {"declare x int64", "Only SELECT queries allowed"},
+            {"set @@dataset_id = 'other_dataset'", "Only SELECT queries allowed"},
+            {"begin transaction", "Only SELECT queries allowed"},
+            {"assert true", "Only SELECT queries allowed"},
+            {"raise using message = 'x'", "Only SELECT queries allowed"},
+            {"explain select a from my_table", "Only SELECT queries allowed"},
             {{"with src as (select a from my_table) select c from src", "update a set x=2"},
              "Only SELECT queries allowed"},
             {{"with src as (select a from my_table) select c from src", "drop table a"},
@@ -361,25 +600,16 @@ defmodule Logflare.SqlTest do
       end
     end
 
-    test "verify logging works for nil replacement_query scenarios" do
+    test "a consumer statement that is not a query is rejected with the query string in metadata" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")
 
       query = "with src as (select a from my_table) select c from src"
-      sandboxed_query = "SHOW TABLES"
 
-      logs =
-        capture_log(fn ->
-          result = Sql.transform(:bq_sql, {query, sandboxed_query}, user)
-          assert {:error, "Only SELECT queries allowed in sandboxed queries"} = result
+      assert {:error, "Only SELECT queries allowed"} =
+               Sql.transform(:bq_sql, {query, "SHOW TABLES"}, user)
 
-          # Check that the `:query_string` metadata is set
-          metadata = Logger.metadata()
-          assert Keyword.get(metadata, :query_string) == query
-        end)
-
-      assert logs =~
-               "Sandboxed query validation: would produce nil replacement query. Transform count:"
+      assert Keyword.get(Logger.metadata(), :query_string) == query
     end
   end
 
@@ -407,6 +637,69 @@ defmodule Logflare.SqlTest do
              "with a as (select b from #{bq_table_name(source_cxyz)}) select b from a"}
           ] do
         assert Sql.transform(:bq_sql, input, user) |> elem(1) |> String.downcase() == expected
+      end
+    end
+
+    test "fully qualified names must start with exactly the user's bigquery project" do
+      user = insert(:user, bigquery_project_id: "ogflare-project-id")
+
+      for name <- [
+            "#{@logflare_project_id}.other_dataset.other_table",
+            "#{@logflare_project_id}.region-us.INFORMATION_SCHEMA.SCHEMATA",
+            "xogflare-project-id.other_dataset.other_table",
+            "ogflare-project-id.other_dataset",
+            "ogflare-project-id..other_table"
+          ] do
+        assert {:error, "can't find source " <> _} =
+                 Sql.transform(:bq_sql, "select a from `#{name}`", user)
+      end
+
+      for name <- [
+            "ogflare-project-id.my_dataset.my_table",
+            "ogflare-project-id.region-us.INFORMATION_SCHEMA.SCHEMATA"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:bq_sql, "select a from `#{name}`", user)
+      end
+    end
+
+    test "fully qualified names in the shared Logflare project are refused when loading the user by id" do
+      free_user = insert(:user)
+      insert(:source, user: free_user, name: "my_table")
+      shared_user = insert(:user, bigquery_project_id: @logflare_project_id)
+      byob_user = insert(:user, bigquery_project_id: @user_project_id)
+      shared_table = "`#{@logflare_project_id}.999_prod.other_table`"
+
+      for user <- [free_user, shared_user], consistency <- [:cached, :fresh] do
+        assert {:error, "can't find source " <> _} =
+                 Sql.transform(:bq_sql, "select a from #{shared_table}", user.id,
+                   consistency: consistency
+                 )
+      end
+
+      assert {:ok, _sql} = Sql.transform(:bq_sql, "select a from my_table", free_user.id)
+
+      assert {:ok, _sql} =
+               Sql.transform(
+                 :bq_sql,
+                 "select a from `#{@user_project_id}.my_dataset.my_table`",
+                 byob_user.id
+               )
+    end
+
+    test "fully qualified names accept a domain-scoped user project" do
+      user = insert(:user, bigquery_project_id: "example.com:proj")
+
+      for table <- [
+            "`example.com:proj.ds.tbl`",
+            "`example.com:proj`.ds.tbl",
+            "`example.com:proj`.`ds`.`tbl`"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:bq_sql, "select a from #{table}", user)
+      end
+
+      for table <- ["`example.com:proj.ds`", "`xexample.com:proj.ds.tbl`", "`example.com.ds.tbl`"] do
+        assert {:error, "can't find source " <> _} =
+                 Sql.transform(:bq_sql, "select a from #{table}", user)
       end
     end
 
@@ -447,6 +740,13 @@ defmodule Logflare.SqlTest do
       assert {:ok, transformed} = Sql.transform(:bq_sql, input, user)
       assert transformed =~ "`#{@single_tenant_bq_project_id}`.`my_dataset`.`my_table`"
       refute transformed =~ @logflare_project_id
+    end
+
+    test "fully qualified names in another project ending with the configured id are rejected" do
+      user = SingleTenant.get_default_user()
+      input = "select a from `other-#{@single_tenant_bq_project_id}.ds.tbl`"
+
+      assert {:error, "can't find source " <> _} = Sql.transform(:bq_sql, input, user)
     end
   end
 
@@ -571,6 +871,50 @@ defmodule Logflare.SqlTest do
       assert {:ok, result} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
       assert String.downcase(result) =~ "with src as"
       assert String.downcase(result) =~ "select a from src where a > 5"
+    end
+
+    test "sandboxed ClickHouse joins keep exposed CTE names even when a source has the same name" do
+      user = insert(:user)
+      insert(:source, user: user, name: "src")
+
+      cte_query = "WITH src AS (SELECT 1 AS a), extra AS (SELECT 2 AS a) SELECT a FROM src"
+      consumer_query = ~S|SELECT "src".a FROM "src" CROSS JOIN extra WHERE "src".a IN (1, 2)|
+
+      assert {:ok, sql} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      assert String.downcase(sql) =~ String.downcase(consumer_query)
+    end
+
+    test "sandboxed ClickHouse queries parenthesize bare current_timestamp without changing columns" do
+      user = insert(:user)
+
+      cte_query =
+        ~S|WITH src AS (SELECT 1 AS "current_timestamp") SELECT "current_timestamp" FROM src|
+
+      consumer_query =
+        ~S|SELECT CURRENT_TIMESTAMP AS clock, "current_timestamp" AS stored_value FROM src|
+
+      assert {:ok, sql} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      assert sql =~ ~S|SELECT CURRENT_TIMESTAMP() AS clock, "current_timestamp" AS stored_value|
+    end
+
+    test "sandboxed ClickHouse queries preserve ARRAY JOIN and scoped IN forms" do
+      user = insert(:user)
+
+      cte_query = """
+      WITH src AS (SELECT map('one', 1, 'two', 2) AS attrs),
+           allowed_keys AS (SELECT 'two' AS k)
+      SELECT attrs FROM src
+      """
+
+      for {condition, expected_condition} <- [
+            {"k IN allowed_keys", "k IN (allowed_keys)"},
+            {"in(k, allowed_keys)", "in(k, allowed_keys)"}
+          ] do
+        consumer_query = "SELECT k FROM src ARRAY JOIN mapKeys(attrs) AS k WHERE #{condition}"
+
+        assert {:ok, sql} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+        assert sql =~ "ARRAY JOIN mapKeys(attrs) AS k WHERE #{expected_condition}"
+      end
     end
 
     test "sandboxed queries with order by" do
@@ -788,6 +1132,92 @@ defmodule Logflare.SqlTest do
 
       assert {:error, err} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
       assert String.downcase(err) =~ "table not found in cte"
+    end
+
+    test "sandboxed ClickHouse SQL rejects quote delimiters and backslashes in quoted identifiers" do
+      user = insert(:user)
+      cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"
+
+      for consumer_query <- [
+            ~S(SELECT a AS `display\label` FROM src),
+            ~S(SELECT a AS "display\label" FROM src),
+            ~S(SELECT a AS `display``label` FROM src),
+            ~S(SELECT a FROM src AS "table""label"),
+            ~S|SELECT a FROM (SELECT a, a AS `display\label` FROM src)|
+          ] do
+        assert {:error, "Quoted identifiers in sandboxed ClickHouse SQL" <> _} =
+                 Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed ClickHouse SQL names unsupported clauses and shadowed CTEs in its errors" do
+      user = insert(:user)
+      cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"
+
+      for {consumer_query, message} <- [
+            {"SELECT a FROM src FORMAT JSON",
+             "Unsupported FORMAT clause in sandboxed ClickHouse SQL"},
+            {"SELECT a INTO t FROM src", "Unsupported INTO clause in sandboxed ClickHouse SQL"},
+            {"SELECT a FROM src FOR UPDATE",
+             "Unsupported locking clause in sandboxed ClickHouse SQL"},
+            {"WITH src AS (SELECT 2 AS a) SELECT a FROM src",
+             "CTE src shadows an existing CTE in sandboxed ClickHouse SQL"}
+          ] do
+        assert {:error, ^message} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      end
+    end
+
+    test "sandboxed ClickHouse SQL rejects string values the formatter cannot preserve" do
+      user = insert(:user)
+      cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"
+
+      for consumer_query <- [
+            ~S(SELECT 'workspace\\folder' AS label FROM src),
+            ~S(SELECT 'O''''Reilly' AS label FROM src),
+            ~S(SELECT 'before\0after' AS label FROM src)
+          ] do
+        assert {:error, "String literals in sandboxed ClickHouse SQL" <> _} =
+                 Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      end
+
+      assert {:error, "Unsupported string literal syntax in sandboxed ClickHouse SQL"} =
+               Sql.transform(
+                 :ch_sql,
+                 {cte_query, "SELECT N'ordinary text' AS label FROM src"},
+                 user
+               )
+    end
+
+    test "sandboxed ClickHouse SQL keeps negation and multi-line strings that serialize unchanged" do
+      user = insert(:user)
+      cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"
+      consumer_query = "SELECT -(-2) AS b, 1 - -1 AS c, 'line one\nline two' AS d FROM src"
+
+      assert {:ok, sql} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      assert sql =~ "'line one\nline two'"
+    end
+
+    test "ClickHouse quoting restrictions apply to the endpoint CTE only when sandboxing" do
+      user = insert(:user)
+      cte_query = "WITH 'src' AS (SELECT 1 AS label) SELECT label FROM src"
+
+      assert {:ok, _sql} = Sql.transform(:ch_sql, cte_query, user)
+
+      assert {:error, "Unsupported identifier quote style" <> _} =
+               Sql.transform(:ch_sql, {cte_query, "SELECT label FROM src"}, user)
+    end
+
+    test "sandboxed ClickHouse SQL still accepts ordinary quoted identifiers and string literals" do
+      user = insert(:user)
+      cte_query = "WITH src AS (SELECT 1 AS a) SELECT a FROM src"
+
+      consumer_query =
+        ~S(SELECT a AS "display name", a AS `output label`, 'O''Reilly' AS label FROM src)
+
+      assert {:ok, sql} = Sql.transform(:ch_sql, {cte_query, consumer_query}, user)
+      assert sql =~ ~S(AS "display name")
+      assert sql =~ ~S(AS `output label`)
+      assert sql =~ "'O''Reilly'"
     end
 
     test "sandboxed queries reject wildcards" do
@@ -1026,6 +1456,87 @@ defmodule Logflare.SqlTest do
     assert String.downcase(result) =~ "from (select 'val' as val) as tester"
   end
 
+  test "expand_subqueries/3 logs and keeps its output when the expanded SQL changes when parsed again" do
+    saved = build(:endpoint, name: "saved", query: ~S|select 'a\\b' as a|, language: :ch_sql)
+
+    logs =
+      capture_log([level: :warning], fn ->
+        assert {:ok, ~S|SELECT a FROM (SELECT 'a\b' AS a)|} =
+                 Sql.expand_subqueries(:ch_sql, "select a from saved", [saved])
+      end)
+
+    assert logs =~ "Rewritten saved SQL changes when parsed again"
+  end
+
+  test "expand_subqueries/3 does not log when the expanded SQL parses back the same" do
+    logs =
+      capture_log([level: :warning], fn ->
+        for language <- [:ch_sql, :bq_sql, :pg_sql] do
+          saved =
+            build(:endpoint,
+              name: "saved",
+              query: "select 'ab' as a from t where b > 1",
+              language: language
+            )
+
+          assert {:ok, "SELECT a FROM (SELECT 'ab' AS a FROM t WHERE b > 1) AS s"} =
+                   Sql.expand_subqueries(language, "select a from saved as s", [saved])
+        end
+      end)
+
+    refute logs =~ "Rewritten saved SQL"
+  end
+
+  test "expand_subqueries/3 returns the input unchanged when it references no saved query" do
+    saved = build(:endpoint, name: "saved", query: "select 'ab' as a", language: :ch_sql)
+    input = ~S|select a from other where a = 'a\\b'|
+
+    assert {:ok, ^input} = Sql.expand_subqueries(:ch_sql, input, [saved])
+  end
+
+  test "source_mapping/4 logs and keeps its output when the remapped SQL changes when parsed again" do
+    user = insert(:user)
+    source = insert(:source, user: user, name: "new_name")
+    mapping = %{"old_name" => Atom.to_string(source.token)}
+
+    logs =
+      capture_log([level: :warning], fn ->
+        assert {:ok, ~S|SELECT a FROM new_name WHERE a = 'a\b'|} =
+                 Sql.source_mapping(~S|select a from old_name where a = 'a\\b'|, user.id, mapping,
+                   dialect: "clickhouse"
+                 )
+      end)
+
+    assert logs =~ "Rewritten saved SQL changes when parsed again"
+  end
+
+  test "source_mapping/4 returns the input unchanged when no mapped source was renamed" do
+    user = insert(:user)
+    source = insert(:source, user: user, name: "same_name")
+    mapping = %{"same_name" => Atom.to_string(source.token)}
+    input = ~S|select a from same_name where match(a, '^\\d+$')|
+
+    logs =
+      capture_log([level: :warning], fn ->
+        assert {:ok, ^input} =
+                 Sql.source_mapping(input, user.id, mapping, dialect: "clickhouse")
+
+        assert {:ok, ^input} = Sql.source_mapping(input, user.id, %{}, dialect: "clickhouse")
+      end)
+
+    refute logs =~ "Rewritten saved SQL"
+  end
+
+  test "source_mapping/4 returns the input unchanged when only an unreferenced source was renamed" do
+    user = insert(:user)
+    source = insert(:source, user: user, name: "current_name")
+    mapping = %{"old_name" => Atom.to_string(source.token)}
+
+    for input <- ["select 1 as v", ~S|select a from other_table where match(a, '\\bx\\b')|] do
+      assert {:ok, ^input} = Sql.source_mapping(input, user.id, mapping, dialect: "clickhouse")
+    end
+  end
+
   test "expand_subqueries/3 returns sql parser errors" do
     alert = build(:alert, name: "my.alert", query: "select 'id' as id", language: :bq_sql)
 
@@ -1227,6 +1738,26 @@ defmodule Logflare.SqlTest do
                Sql.transform(:pg_sql, "SELECT pg_read_file('/etc/passwd'), id FROM #{name}", user)
 
       assert msg =~ "Restricted function"
+    end
+
+    test "rejects restricted functions nested in another function's arguments", %{
+      source: %{name: name},
+      user: user
+    } do
+      for query <- [
+            "SELECT length(pg_read_file('/etc/passwd')), id FROM #{name}",
+            "SELECT coalesce(NULL, upper(current_setting('server_version'))), id FROM #{name}",
+            "SELECT count(*) FILTER (WHERE pg_read_file('x') IS NULL), id FROM #{name} GROUP BY id"
+          ] do
+        assert {:error, "Restricted function " <> _} = Sql.transform(:pg_sql, query, user)
+      end
+
+      assert {:ok, _sql} =
+               Sql.transform(
+                 :pg_sql,
+                 "SELECT upper(lower(pg_typeof(id)::text)) FROM #{name}",
+                 user
+               )
     end
 
     test "rejects restricted function lo_import", %{source: %{name: name}, user: user} do

@@ -60,6 +60,56 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     assert {:error, :database_unavailable} = Endpoints.run_cached_query(endpoint)
   end
 
+  test "warm BigQuery override caches keep serving when backend reloads fail" do
+    user = insert(:user)
+    insert(:source, user: user, name: "override_source")
+
+    backend =
+      insert(:backend,
+        type: :bigquery,
+        user: user,
+        config: %{project_id: "local", dataset_id: "local"}
+      )
+
+    query = "WITH src AS (SELECT a FROM override_source) SELECT a FROM src"
+    override = %{"sql" => "SELECT a FROM src WHERE a > 0"}
+
+    explicit =
+      insert(:endpoint,
+        user: user,
+        backend: backend,
+        sandboxable: true,
+        query: query,
+        cache_duration_seconds: 60,
+        proactive_requerying_seconds: 0
+      )
+
+    implicit =
+      insert(:endpoint,
+        user: user,
+        backend: nil,
+        sandboxable: true,
+        query: query,
+        cache_duration_seconds: 60,
+        proactive_requerying_seconds: 0
+      )
+
+    expect(BigQueryAdaptor, :execute_query, 2, fn _, _, _ ->
+      {:ok, QueryResult.new([%{"a" => 1}], %{total_bytes_processed: 0})}
+    end)
+
+    assert {:ok, %{rows: [%{"a" => 1}]}} = Endpoints.run_cached_query(explicit, override)
+    assert {:ok, %{rows: [%{"a" => 1}]}} = Endpoints.run_cached_query(implicit, override)
+
+    assert {:ok, _} = Backends.update_backend(backend, %{name: "Renamed BigQuery backend"})
+    stub(QueryContext, :get_backend, fn _id -> {:error, :database_unavailable} end)
+    stub(QueryContext, :list_backends, fn _id -> {:error, :database_unavailable} end)
+    explicit = Cache.get_by(token: explicit.token)
+
+    assert {:ok, %{rows: [%{"a" => 1}]}} = Endpoints.run_cached_query(explicit, override)
+    assert {:ok, %{rows: [%{"a" => 1}]}} = Endpoints.run_cached_query(implicit, override)
+  end
+
   test "quarantine does not reuse a warm ordinary result when the explicit backend is gone" do
     user = insert(:user)
     backend = insert(:backend, type: :clickhouse, user: user)
@@ -226,12 +276,14 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
 
     assert ResultsCache.name(endpoint, params, quarantine) ==
-             {:via, :syn, {:endpoint_isolated_results, {id, version, digest, quarantine}}}
+             {:via, :syn,
+              {:endpoint_isolated_results, {id, version, {:params_v1, digest}, quarantine}}}
 
     routed = {:routed, {1, "quarantine", false}}
 
     assert ResultsCache.name(endpoint, params, routed) ==
-             {:via, :syn, {:endpoint_isolated_results, {id, version, digest, routed}}}
+             {:via, :syn,
+              {:endpoint_isolated_results, {id, version, {:params_v1, digest}, routed}}}
 
     assert ResultsCache.name(endpoint, params, quarantine) ==
              ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), quarantine)
@@ -239,8 +291,20 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     refute ResultsCache.name(endpoint, params, quarantine) ==
              ResultsCache.name(endpoint, %{params | "region" => "west"}, quarantine)
 
-    legacy = {:via, :syn, {legacy_scope, {id, version, :erlang.phash2(params)}}}
+    legacy = {:via, :syn, {legacy_scope, {id, version, {:params_v1, digest}}}}
     assert ResultsCache.name(endpoint, params) == legacy
+  end
+
+  test "routed and quarantine entries for query overrides carry the sandbox policy version" do
+    endpoint = insert(:endpoint)
+    {id, version} = ResultsCache.endpoint_cache_key(endpoint)
+
+    for override <- [%{"sql" => "select 1 as a"}, %{"lql" => "s:a"}],
+        route <- [{:quarantine, 1, false}, {:routed, {1, "quarantine", false}}] do
+      assert {:via, :syn,
+              {:endpoint_isolated_results, {^id, ^version, {:sandbox_v5, _digest}, ^route}}} =
+               ResultsCache.name(endpoint, override, route)
+    end
   end
 
   test "a version carries the type of its own backend, not the latest backend" do

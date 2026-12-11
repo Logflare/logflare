@@ -55,7 +55,7 @@ defmodule LogflareWeb.Api.QueryController do
       backend_id: [
         in: :query,
         description:
-          "Optional backend ID used to infer SQL language for parsing. If omitted, BigQuery SQL is used.",
+          "Optional backend ID used to infer SQL language for parsing. If omitted, BigQuery SQL is used, or PostgreSQL SQL on self-hosted PostgreSQL deployments without Supabase mode.",
         type: :integer,
         required: false
       ]
@@ -130,6 +130,7 @@ defmodule LogflareWeb.Api.QueryController do
   def query(%{assigns: %{user: user}} = conn, params) do
     with {:ok, requested_language, sql} <- extract_query(params),
          {:ok, backend} <- fetch_backend(user, params),
+         {:ok, backend} <- default_backend(requested_language, backend, user),
          language = resolve_language(requested_language, backend),
          opts = build_query_opts(backend),
          {:ok, %{rows: rows}} <- Endpoints.run_query_string(user, {language, sql}, opts) do
@@ -152,7 +153,7 @@ defmodule LogflareWeb.Api.QueryController do
   @spec resolve_language(:infer | :bq_sql | :ch_sql | :pg_sql, Backend.t() | nil) ::
           :bq_sql | :ch_sql | :pg_sql
   defp resolve_language(:infer, backend),
-    do: EndpointQuery.map_backend_to_language(backend, SingleTenant.supabase_mode?())
+    do: EndpointQuery.map_backend_to_language(backend, SingleTenant.bigquery_sql_on_postgres?())
 
   defp resolve_language(language, _backend), do: language
 
@@ -183,7 +184,13 @@ defmodule LogflareWeb.Api.QueryController do
 
   defp fetch_backend(_user, _params), do: {:ok, nil}
 
-  @spec build_query_opts(Backend.t() | nil) :: keyword()
-  defp build_query_opts(nil), do: []
+  @spec default_backend(:infer | :bq_sql | :ch_sql | :pg_sql, Backend.t() | nil, User.t()) ::
+          {:ok, Backend.t()} | {:error, String.t() | :database_unavailable}
+  defp default_backend(:infer, nil, user), do: Endpoints.default_query_backend(user)
+  defp default_backend(language, nil, user), do: Endpoints.first_query_backend(user, language)
+  defp default_backend(_requested_language, backend, _user), do: {:ok, backend}
+
+  @spec build_query_opts(Backend.t()) :: keyword()
+  defp build_query_opts(%Backend{id: nil} = backend), do: [default_backend: backend]
   defp build_query_opts(%Backend{id: id}), do: [backend_id: id]
 end

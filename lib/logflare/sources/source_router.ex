@@ -17,15 +17,41 @@ defmodule Logflare.Sources.SourceRouter do
   def route_to_sinks_and_ingest(events, source, router \\ @default_router)
 
   def route_to_sinks_and_ingest(events, source, router) when is_list(events),
-    do: Enum.map(events, &route_to_sinks_and_ingest(&1, source, router))
+    do: route_list(Enum.any?(events, &routable?/1), events, source, router)
 
   def route_to_sinks_and_ingest(%LE{via_rule_id: id} = le, _source, _router) when id != nil,
     do: le
 
-  def route_to_sinks_and_ingest(%LE{via_rule_id: nil} = le, source, router) do
+  def route_to_sinks_and_ingest(%LE{} = le, source, router) do
+    route(le, source, router, only_default_path(source))
+  end
+
+  @spec routable?(LE.t()) :: boolean()
+  defp routable?(%LE{via_rule_id: nil}), do: true
+  defp routable?(%LE{}), do: false
+
+  @spec route_list(boolean(), [LE.t()], Source.t(), module()) :: [LE.t()]
+  defp route_list(false, events, _source, _router), do: events
+
+  defp route_list(true, events, source, router) do
+    only_default_path = only_default_path(source)
+    Enum.map(events, &route(&1, source, router, only_default_path))
+  end
+
+  @spec only_default_path(Source.t()) :: [String.t()] | nil
+  defp only_default_path(source),
+    do: Sources.get_directive_path(source, Sources.only_default_backends_directive())
+
+  @spec route(LE.t(), Source.t(), module(), [String.t()] | nil) :: LE.t()
+  defp route(%LE{via_rule_id: id} = le, _source, _router, _only_default_path) when id != nil,
+    do: le
+
+  defp route(%LE{via_rule_id: nil} = le, source, router, only_default_path) do
+    only_default? = Sources.directive_set?(only_default_path, le)
+
     for %Rule{} = rule <- router.matching_rules(le, source) do
       rule
-      |> do_routing(le, source)
+      |> do_routing(le, source, only_default?)
       |> maybe_emit_dropped(rule, source)
     end
 
@@ -44,18 +70,22 @@ defmodule Logflare.Sources.SourceRouter do
 
   defp maybe_emit_dropped(_result, _rule, _source), do: :ok
 
-  defp do_routing(%Rule{backend_id: backend_id} = rule, %LE{} = le, source)
+  defp do_routing(%Rule{backend_id: backend_id} = rule, %LE{} = le, source, only_default?)
        when backend_id != nil do
-    # route to a backend
     backend = Backends.Cache.get_backend(backend_id)
-    le = %{le | via_rule_id: rule.id}
-    if SourceSup.rule_child_started?(rule) == false, do: SourceSup.start_rule_child(rule)
 
-    # ingest to a specific backend
-    Backends.ingest_logs([le], source, backend)
+    if only_default? and not backend.default_ingest? do
+      {:error, :excluded_by_directive}
+    else
+      le = %{le | via_rule_id: rule.id}
+      if SourceSup.rule_child_started?(rule) == false, do: SourceSup.start_rule_child(rule)
+
+      Backends.ingest_logs([le], source, backend)
+    end
   end
 
-  defp do_routing(%Rule{sink: sink} = rule, %LE{} = le, _source) when sink != nil do
+  defp do_routing(%Rule{sink: sink} = rule, %LE{} = le, _source, _only_default?)
+       when sink != nil do
     Sources.Cache.get_by(token: rule.sink)
     |> Sources.refresh_source_metrics_for_ingest()
     |> case do
@@ -69,7 +99,7 @@ defmodule Logflare.Sources.SourceRouter do
     end
   end
 
-  defp do_routing(%Rule{sink: nil}, _le, _source) do
+  defp do_routing(%Rule{sink: nil}, _le, _source, _only_default?) do
     {:error, :no_sink}
   end
 end

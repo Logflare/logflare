@@ -1,6 +1,7 @@
 defmodule Logflare.EndpointsTest do
   use Logflare.DataCase
 
+  import ExUnit.CaptureLog
   import Logflare.ClickHouseMappedEvents, only: [build_mapped_log_event: 1]
 
   alias Logflare.Backends
@@ -13,6 +14,7 @@ defmodule Logflare.EndpointsTest do
   alias Logflare.Endpoints.EndpointQuery
   alias Logflare.Endpoints.ResultsCache
   alias Logflare.QueryContext
+  alias Logflare.SingleTenant
   alias Logflare.Sources.Catalog
   alias PaperTrail.Version
 
@@ -219,6 +221,18 @@ defmodule Logflare.EndpointsTest do
                })
     end
 
+    test "consumer overrides cannot use a different dialect on a ClickHouse backend", %{
+      endpoint: endpoint
+    } do
+      reject(ClickHouseAdaptor, :execute_query, 3)
+      endpoint = %{endpoint | language: :bq_sql}
+      params = %{"sql" => "SELECT 42 AS value"}
+
+      assert {:error, :sandboxing_disabled} = Endpoints.run_query(endpoint, params)
+      assert {:error, :sandboxing_disabled} = Endpoints.run_cached_query(endpoint, params)
+      assert {:error, :sandboxing_disabled} = Endpoints.get_transformed_query(endpoint, params)
+    end
+
     test "rejects saving lower-only settings alongside sandboxing", %{
       owner: owner,
       endpoint: endpoint
@@ -372,7 +386,7 @@ defmodule Logflare.EndpointsTest do
       })
 
     assert {:error, %QueryError{} = error} =
-             Endpoints.run_query(endpoint, %{"sql" => "SELECT count() FROM src"})
+             Endpoints.run_query(endpoint, %{"sql" => "SELECT event_message FROM src"})
 
     assert inspect(error.raw_error) =~ "max_rows_to_read"
   end
@@ -983,6 +997,53 @@ defmodule Logflare.EndpointsTest do
     assert stored_sql =~ "my.date"
   end
 
+  describe "saved SQL rewrite warnings" do
+    test "name the endpoint whose saved-query expansion changes when parsed again" do
+      user = insert(:user)
+
+      insert(:endpoint,
+        user: user,
+        name: "saved",
+        query: ~S|select 'a\\b' as a|,
+        language: :ch_sql
+      )
+
+      endpoint =
+        insert(:endpoint, user: user, query: "select a from saved", language: :ch_sql)
+
+      logs =
+        capture_log([level: :warning, metadata: [:endpoint_id]], fn ->
+          assert {:ok, _sql} = Endpoints.expand_query_subqueries(endpoint)
+        end)
+
+      assert logs =~ "Rewritten saved SQL changes when parsed again"
+      assert logs =~ "endpoint_id=#{endpoint.id}"
+      refute Keyword.has_key?(Logger.metadata(), :endpoint_id)
+    end
+
+    test "name the endpoint whose source remap changes when parsed again" do
+      user = insert(:user)
+      source = insert(:source, user: user, name: "new_name")
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          query: ~S|select a from old_name where a = 'a\\b'|,
+          language: :ch_sql,
+          source_mapping: %{"old_name" => Atom.to_string(source.token)}
+        )
+
+      logs =
+        capture_log([level: :warning, metadata: [:endpoint_id]], fn ->
+          assert %EndpointQuery{} = EndpointQuery.map_query_sources(endpoint)
+        end)
+
+      assert logs =~ "Rewritten saved SQL changes when parsed again"
+      assert logs =~ "endpoint_id=#{endpoint.id}"
+      refute Keyword.has_key?(Logger.metadata(), :endpoint_id)
+    end
+  end
+
   describe "language inference from backend" do
     test "postgres backend maps to `pg_sql` language" do
       user = insert(:user)
@@ -1023,11 +1084,11 @@ defmodule Logflare.EndpointsTest do
       assert endpoint.backend_id == backend.id
     end
 
-    test "backend does not overwrite explicit language definition" do
+    test "an explicit language the backend cannot run is refused on save" do
       user = insert(:user)
       backend = insert(:backend, user: user, type: :bigquery)
 
-      assert {:ok, endpoint} =
+      assert {:error, %Ecto.Changeset{} = changeset} =
                Endpoints.create_query(
                  user,
                  %{
@@ -1039,8 +1100,129 @@ defmodule Logflare.EndpointsTest do
                  user
                )
 
-      assert endpoint.language == :pg_sql
-      assert endpoint.backend_id == backend.id
+      assert %{language: ["Only BigQuery SQL can run on a BigQuery backend"]} =
+               errors_on(changeset)
+
+      endpoint = insert(:endpoint, user: user, language: :bq_sql, query: "select 1 as a")
+      clickhouse = insert(:backend, user: user, type: :clickhouse)
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Endpoints.update_query(
+                 user,
+                 endpoint,
+                 %{backend_id: clickhouse.id, language: "bq_sql"},
+                 user
+               )
+
+      assert %{language: ["Only ClickHouse SQL can run on a ClickHouse backend"]} =
+               errors_on(changeset)
+    end
+
+    test "an endpoint saved before the language check can still be edited" do
+      user = insert(:user)
+      backend = insert(:backend, user: user, type: :clickhouse)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :bq_sql,
+          query: "select 1 as a"
+        )
+
+      assert {:ok, updated} =
+               Endpoints.update_query(user, endpoint, %{description: "edited"}, user)
+
+      assert %{language: :bq_sql, description: "edited"} = updated
+    end
+
+    test "an update that leaves the backend alone keeps the stored language" do
+      stub(SingleTenant, :backend_type, fn -> :postgres end)
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> false end)
+      user = insert(:user)
+      endpoint = insert(:endpoint, user: user, language: :bq_sql, query: "select 1 as a")
+
+      assert {:ok, updated} =
+               Endpoints.update_query(user, endpoint, %{description: "edited"}, user)
+
+      assert updated.language == :bq_sql
+
+      assert {:ok, updated} =
+               Endpoints.update_query(
+                 user,
+                 updated,
+                 %{description: "edited again", language: "bq_sql", backend_id: nil},
+                 user
+               )
+
+      assert updated.language == :bq_sql
+    end
+
+    test "changing the backend infers the new language" do
+      user = insert(:user)
+      endpoint = insert(:endpoint, user: user, language: :bq_sql, query: "select 1 as a")
+      backend = insert(:backend, user: user, type: :postgres)
+
+      assert {:ok, updated} =
+               Endpoints.update_query(user, endpoint, %{backend_id: backend.id}, user)
+
+      assert updated.language == :pg_sql
+    end
+
+    test "a language change validates the stored query in the new language" do
+      user = insert(:user)
+      endpoint = insert(:endpoint, user: user, language: :bq_sql, query: "select 1 as `a`")
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Endpoints.update_query(user, endpoint, %{language: "pg_sql"}, user)
+
+      assert %{query: [_error]} = errors_on(changeset)
+    end
+
+    test "an explicit language is kept on create even when it matches the schema default" do
+      stub(SingleTenant, :backend_type, fn -> :postgres end)
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> false end)
+      user = insert(:user)
+
+      assert {:ok, endpoint} =
+               Endpoints.create_query(
+                 user,
+                 %{name: "explicit-bq", query: "select 1 as `a`", language: "bq_sql"},
+                 user
+               )
+
+      assert endpoint.language == :bq_sql
+    end
+
+    test "a stored endpoint in a language that cannot run refuses SQL edits but keeps metadata edits" do
+      user = insert(:user)
+      endpoint = insert(:endpoint, user: user, language: :lql, query: "select 1 as a")
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Endpoints.update_query(user, endpoint, %{query: "select 2 as b"}, user)
+
+      assert %{language: [_message]} = errors_on(changeset)
+
+      assert {:ok, %{language: :lql, description: "edited"}} =
+               Endpoints.update_query(user, endpoint, %{description: "edited"}, user)
+    end
+
+    test "an explicit language is kept when the backend changes" do
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> true end)
+      user = insert(:user)
+      endpoint = insert(:endpoint, user: user, language: :bq_sql, query: "select 1 as a")
+      backend = insert(:backend, user: user, type: :postgres)
+
+      assert {:ok, updated} =
+               Endpoints.update_query(
+                 user,
+                 endpoint,
+                 %{backend_id: backend.id, language: "pg_sql"},
+                 user
+               )
+
+      assert updated.language == :pg_sql
+      assert updated.backend_id == backend.id
     end
   end
 
@@ -1205,6 +1387,89 @@ defmodule Logflare.EndpointsTest do
 
       assert_received {:backend_used, backend_id}
       assert backend_id == backend.id
+    end
+
+    test "a BigQuery backend refuses queries validated as another language" do
+      pid = self()
+
+      stub(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        send(pid, :bigquery_called)
+        {:ok, TestUtils.gen_bq_response([%{"testing" => "123"}])}
+      end)
+
+      user = insert(:user)
+      bigquery_backend = insert(:backend, user: user, type: :bigquery)
+      query_string = "select 1 as testing"
+      message = "Only BigQuery SQL can run on a BigQuery backend"
+
+      for language <- [:ch_sql, :pg_sql] do
+        assert {:error, ^message} = Endpoints.run_query_string(user, {language, query_string})
+
+        assert {:error, ^message} =
+                 Endpoints.run_query_string(user, {language, query_string},
+                   backend_id: bigquery_backend.id
+                 )
+
+        endpoint = insert(:endpoint, user: user, language: language, query: query_string)
+        assert {:error, ^message} = Endpoints.run_query(endpoint)
+      end
+
+      refute_received :bigquery_called
+
+      assert {:ok, %{rows: [%{"testing" => "123"}]}} =
+               Endpoints.run_query_string(user, {:bq_sql, query_string},
+                 backend_id: bigquery_backend.id
+               )
+
+      assert_received :bigquery_called
+    end
+
+    test "a refused saved endpoint logs a warning naming it" do
+      user = insert(:user)
+      insert(:backend, user: user, type: :bigquery)
+      endpoint = insert(:endpoint, user: user, language: :pg_sql, query: "select 1 as a")
+
+      logs =
+        capture_log([level: :warning, metadata: [:endpoint_id, :language]], fn ->
+          assert {:error, _message} = Endpoints.run_query(endpoint)
+        end)
+
+      assert logs =~ "Endpoint language does not match its backend, query not run"
+      assert logs =~ "endpoint_id=#{endpoint.id}"
+      assert logs =~ "language=pg_sql"
+
+      ad_hoc_logs =
+        capture_log([level: :warning], fn ->
+          assert {:error, _message} = Endpoints.run_query_string(user, {:pg_sql, "select 1 as a"})
+        end)
+
+      refute ad_hoc_logs =~ "Endpoint language does not match its backend"
+    end
+
+    test "a ClickHouse backend refuses queries validated as another language" do
+      reject(ClickHouseAdaptor, :execute_query, 3)
+
+      user = insert(:user)
+      clickhouse_backend = insert(:backend, user: user, type: :clickhouse)
+      query_string = "select 1 as testing"
+      message = "Only ClickHouse SQL can run on a ClickHouse backend"
+
+      for language <- [:bq_sql, :pg_sql] do
+        assert {:error, ^message} =
+                 Endpoints.run_query_string(user, {language, query_string},
+                   backend_id: clickhouse_backend.id
+                 )
+
+        endpoint =
+          insert(:endpoint,
+            user: user,
+            language: language,
+            query: query_string,
+            backend_id: clickhouse_backend.id
+          )
+
+        assert {:error, ^message} = Endpoints.run_query(endpoint)
+      end
     end
 
     for unavailable <- [nil, {:error, :database_unavailable}] do
@@ -1570,7 +1835,7 @@ defmodule Logflare.EndpointsTest do
         PostgresAdaptor.destroy_instance({source, backend})
       end)
 
-      %{source: source, user: user}
+      %{backend: backend, source: source, user: user}
     end
 
     test "run an endpoint query without caching", %{source: source, user: user} do
@@ -1584,10 +1849,153 @@ defmodule Logflare.EndpointsTest do
       assert {:ok, %{rows: []}} = Endpoints.run_query_string(user, {:pg_sql, query})
     end
 
+    test "self-hosted PostgreSQL runs endpoints without a backend on the configured default", %{
+      user: user
+    } do
+      stub(SingleTenant, :single_tenant?, fn -> true end)
+      stub(SingleTenant, :postgres_backend?, fn -> true end)
+      stub(SingleTenant, :supabase_mode?, fn -> false end)
+      stub(SingleTenant, :backend_type, fn -> :postgres end)
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> false end)
+
+      stub(SingleTenant, :postgres_backend_adapter_opts, fn ->
+        [url: "postgresql://default/db"]
+      end)
+
+      test_pid = self()
+
+      stub(PostgresAdaptor, :execute_query, fn executed_on, _query, _opts ->
+        send(test_pid, {:executed_on, executed_on})
+        {:ok, QueryResult.new([%{"a" => 1}], %{})}
+      end)
+
+      assert {:ok, endpoint} =
+               Endpoints.create_query(user, %{name: "default-pg", query: "select 1 as a"}, user)
+
+      assert %{backend_id: nil, language: :pg_sql} = endpoint
+
+      assert {:ok, _result} = Endpoints.run_query(endpoint)
+      assert_received {:executed_on, %{id: nil, name: "Default PostgreSQL backend"}}
+
+      assert {:ok, _result} = Endpoints.run_query_string(user, {:pg_sql, "select 1 as a"})
+      assert_received {:executed_on, %{id: nil, name: "Default PostgreSQL backend"}}
+    end
+
     test "run_cached_query/1", %{source: source, user: user} do
       query = "select body from #{source.name}"
       endpoint = insert(:endpoint, user: user, query: query, language: :pg_sql)
       assert {:ok, %{rows: []}} = Endpoints.run_cached_query(endpoint)
+    end
+
+    test "a PostgreSQL backend refuses BigQuery and ClickHouse SQL", %{
+      backend: backend,
+      user: user
+    } do
+      message = "Only PostgreSQL SQL can run on a PostgreSQL backend"
+
+      for language <- [:bq_sql, :ch_sql] do
+        assert {:error, ^message} =
+                 Endpoints.run_query_string(user, {language, "select 1 as testing"},
+                   backend_id: backend.id
+                 )
+      end
+
+      assert {:ok, %{rows: [%{"testing" => 1}]}} =
+               Endpoints.run_query_string(user, {:pg_sql, "select 1 as testing"},
+                 backend_id: backend.id
+               )
+    end
+
+    test "single-tenant PostgreSQL without Supabase mode runs only PostgreSQL SQL", %{
+      backend: backend,
+      user: user
+    } do
+      stub(SingleTenant, :backend_type, fn -> :postgres end)
+      stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> false end)
+
+      assert EndpointQuery.default_language() == :pg_sql
+      assert EndpointQuery.map_backend_to_language(nil, false) == :pg_sql
+
+      assert {:error, "Only PostgreSQL SQL can run on a PostgreSQL backend"} =
+               Endpoints.run_query_string(user, {:bq_sql, "select 1 as testing"},
+                 backend_id: backend.id
+               )
+    end
+
+    test "Supabase mode translates BigQuery SQL before it runs on PostgreSQL", %{
+      backend: backend,
+      user: user
+    } do
+      stub_supabase_postgres_mode()
+
+      assert EndpointQuery.default_language() == :bq_sql
+
+      assert {:ok, %{rows: [%{"testing" => 7}]}} =
+               Endpoints.run_query_string(
+                 user,
+                 {:bq_sql, "select safe_cast('7' as INT64) as testing"},
+                 backend_id: backend.id
+               )
+    end
+
+    test "a sandboxable PostgreSQL SQL endpoint refuses consumer overrides", %{
+      backend: backend,
+      user: user
+    } do
+      reject(PostgresAdaptor, :execute_query, 3)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :pg_sql,
+          sandboxable: true,
+          cache_duration_seconds: 60,
+          query: "with src as (select 1 as a) select a from src"
+        )
+
+      for params <- [%{"sql" => "select a from src"}, %{"lql" => "a:1"}] do
+        assert {:error, :sandboxing_disabled} = Endpoints.run_query(endpoint, params)
+        assert {:error, :sandboxing_disabled} = Endpoints.run_cached_query(endpoint, params)
+        assert {:error, :sandboxing_disabled} = Endpoints.get_transformed_query(endpoint, params)
+      end
+    end
+
+    test "Supabase mode runs BigQuery double-quoted strings as PostgreSQL string literals", %{
+      backend: backend,
+      user: user
+    } do
+      stub_supabase_postgres_mode()
+
+      assert {:ok, %{rows: [%{"a" => "hello"}]}} =
+               Endpoints.run_query_string(user, {:bq_sql, ~s|select "hello" as a|},
+                 backend_id: backend.id
+               )
+    end
+
+    test "Supabase mode runs BigQuery double-quoted strings in IN lists as string literals", %{
+      backend: backend,
+      user: user
+    } do
+      stub_supabase_postgres_mode()
+
+      assert {:ok, %{rows: [%{"a" => true}]}} =
+               Endpoints.run_query_string(user, {:bq_sql, ~s|select 'x' in ("x", "y") as a|},
+                 backend_id: backend.id
+               )
+    end
+
+    test "a failed translation is not run untranslated", %{backend: backend, user: user} do
+      stub_supabase_postgres_mode()
+
+      stub(PostgresAdaptor, :transform_query, fn _query, _language, _context -> {:error, "no"} end)
+
+      reject(PostgresAdaptor, :execute_query, 3)
+
+      assert {:error, "The query could not be translated for this backend"} =
+               Endpoints.run_query_string(user, {:bq_sql, "select 1 as testing"},
+                 backend_id: backend.id
+               )
     end
   end
 
@@ -1640,6 +2048,13 @@ defmodule Logflare.EndpointsTest do
         )
 
       assert {:ok, %{rows: [%{"testing" => _}]}} = Endpoints.run_query(endpoint)
+    end
+  end
+
+  describe "default_language/0" do
+    test "is BigQuery SQL outside single-tenant PostgreSQL" do
+      assert EndpointQuery.default_language() == :bq_sql
+      assert EndpointQuery.map_backend_to_language(nil, false) == :bq_sql
     end
   end
 
@@ -1769,5 +2184,11 @@ defmodule Logflare.EndpointsTest do
              expected_endpoint_snapshot(endpoint)
 
     version
+  end
+
+  defp stub_supabase_postgres_mode do
+    stub(SingleTenant, :backend_type, fn -> :postgres end)
+    stub(SingleTenant, :bigquery_sql_on_postgres?, fn -> true end)
+    stub(SingleTenant, :postgres_backend_adapter_opts, fn -> [] end)
   end
 end

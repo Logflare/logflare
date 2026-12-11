@@ -1,12 +1,14 @@
 defmodule Logflare.Sources.SourceRouterTest do
   use Logflare.DataCase
 
+  alias Logflare.Backends
   alias Logflare.Backends.SourceSup
   alias Logflare.LogEvent
   alias Logflare.Lql.Parser
   alias Logflare.Lql.Rules.FilterRule
   alias Logflare.Rules
   alias Logflare.Rules.Rule
+  alias Logflare.Sources
   alias Logflare.Sources.SourceRouter
   alias Logflare.SystemMetrics.AllLogsLogged
 
@@ -807,6 +809,121 @@ defmodule Logflare.Sources.SourceRouterTest do
 
       assert_receive {:telemetry_event, [:logflare, :sources, :source_router, :dropped],
                       %{count: 1}, %{reason: :source_unavailable, source_id: ^source_id}}
+    end
+  end
+
+  describe "__LF_ONLY_DEFAULT_BACKENDS directive" do
+    setup %{user: user, backend: backend} do
+      sink = insert(:source, user: user)
+
+      rules = [
+        build(:rule, backend: backend, lql_string: "testing"),
+        build(:rule, sink: sink.token, lql_string: "testing")
+      ]
+
+      source =
+        insert(:source,
+          user: user,
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config,lvl=m.level",
+          rules: rules
+        )
+
+      start_supervised!({SourceSup, source})
+      pid = self()
+
+      stub(Backends, :ingest_logs, fn [le], _source, backend ->
+        send(pid, {:backend_ingest, backend.id, le.body["event_message"]})
+        :ok
+      end)
+
+      stub(Backends, :ingest_logs, fn [le], sink_source ->
+        send(pid, {:sink_ingest, sink_source.id, le.body["event_message"]})
+        :ok
+      end)
+
+      [source: source, sink: sink]
+    end
+
+    test "skips backend rules for flagged events and still routes to sinks", %{
+      source: source,
+      sink: sink
+    } do
+      le = build(:log_event, source: source, message: "testing", excluded_by_user_config: true)
+
+      assert [^le] = SourceRouter.route_to_sinks_and_ingest([le], source)
+      assert ^le = SourceRouter.route_to_sinks_and_ingest(le, source)
+
+      sink_id = sink.id
+      assert_received {:sink_ingest, ^sink_id, "testing"}
+      assert_received {:sink_ingest, ^sink_id, "testing"}
+      refute_received {:backend_ingest, _, _}
+    end
+
+    test "routes events without a boolean true flag to backend rules", %{
+      source: source,
+      backend: backend
+    } do
+      unflagged = build(:log_event, source: source, message: "testing unflagged")
+
+      string_flag =
+        build(:log_event,
+          source: source,
+          message: "testing string",
+          excluded_by_user_config: "true"
+        )
+
+      SourceRouter.route_to_sinks_and_ingest([unflagged, string_flag], source)
+
+      backend_id = backend.id
+      assert_received {:backend_ingest, ^backend_id, "testing unflagged"}
+      assert_received {:backend_ingest, ^backend_id, "testing string"}
+    end
+
+    test "routes flagged events to a default ingest backend rule", %{user: user} do
+      default = insert(:backend, user: user, default_ingest?: true)
+      rule = build(:rule, backend: default, lql_string: "testing")
+
+      source =
+        insert(:source,
+          user: user,
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config",
+          rules: [rule]
+        )
+
+      start_supervised!({SourceSup, source}, id: :default_rule_source)
+
+      le = build(:log_event, source: source, message: "testing", excluded_by_user_config: true)
+      SourceRouter.route_to_sinks_and_ingest([le], source)
+
+      default_id = default.id
+      assert_received {:backend_ingest, ^default_id, "testing"}
+    end
+
+    test "routes flagged events to backend rules when the source has no directive", %{
+      user: user,
+      backend: backend
+    } do
+      rule = build(:rule, backend: backend, lql_string: "testing")
+      source = insert(:source, user: user, labels: "lvl=m.level", rules: [rule])
+      start_supervised!({SourceSup, source}, id: :no_directive_source)
+
+      le = build(:log_event, source: source, message: "testing", excluded_by_user_config: true)
+      SourceRouter.route_to_sinks_and_ingest([le], source)
+
+      backend_id = backend.id
+      assert_received {:backend_ingest, ^backend_id, "testing"}
+    end
+  end
+
+  describe "already routed events" do
+    test "do not resolve the directive path", %{user: user} do
+      source = insert(:source, user: user, labels: "lvl=m.level")
+      le = %{build(:log_event, source: source, message: "testing") | via_rule_id: 1}
+
+      reject(&Sources.get_directive_path/2)
+
+      assert [^le] = SourceRouter.route_to_sinks_and_ingest([le], source)
+      assert ^le = SourceRouter.route_to_sinks_and_ingest(le, source)
     end
   end
 end
