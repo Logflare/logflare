@@ -16,6 +16,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
   @pt_warmed_at {__MODULE__, :warmed_at}
   @pt_filter_built_at {__MODULE__, :filter_built_at}
   @pt_recent_since {__MODULE__, :recent_since}
+  @pt_first_run_done {__MODULE__, :first_run_done}
   @retry_task {__MODULE__, :filter_retry_task}
   @warm_limit Application.compile_env!(:logflare, [__MODULE__, :warm_limit])
   @filter_rebuild_interval to_timeout(hour: 12)
@@ -35,7 +36,15 @@ defmodule Logflare.KeyValues.CacheWarmer do
     end
 
     :ignore
+  after
+    unless first_run_done?(), do: :persistent_term.put(@pt_first_run_done, true)
   end
+
+  @doc """
+  Whether the warmer's first run on this node has finished, whether it succeeded or not.
+  """
+  @spec first_run_done?() :: boolean()
+  def first_run_done?, do: :persistent_term.get(@pt_first_run_done, false)
 
   defp refresh_filter_or_retry do
     with :error <- refresh_filter() do
