@@ -26,6 +26,7 @@ defmodule Logflare.ContextCache do
   """
 
   alias Logflare.Cache.CachexOps
+  alias Logflare.ContextCache.Tombstones
 
   @doc """
   Returns the keys of the entries to bust for a keyword of values.
@@ -46,6 +47,14 @@ defmodule Logflare.ContextCache do
   Replaces the value cached for `key`. Does nothing when `key` is not cached.
   """
   @callback update(key :: term(), value :: term()) :: :ok
+
+  @doc """
+  Returns the tombstones to record, each with its time-to-live in ms (`nil` for the default), for
+  a keyword of values of a busted change.
+
+  Defaults to `Logflare.ContextCache.Tombstones.pkey_tombstones/1`.
+  """
+  @callback tombstones(keyword()) :: [{tombstone :: term(), ttl :: non_neg_integer() | nil}]
 
   @doc """
   Busts the entries for a keyword of values, returning the number of entries changed.
@@ -73,9 +82,17 @@ defmodule Logflare.ContextCache do
       def update(key, value), do: unquote(impl).update(__MODULE__, key, value)
 
       @impl Logflare.ContextCache
+      def tombstones(kw), do: unquote(Tombstones).pkey_tombstones(kw)
+
+      @impl Logflare.ContextCache
       def bust_by(kw), do: delete_keys(keys_to_bust(kw))
 
-      defoverridable keys_to_bust: 1, delete_keys: 1, fetch: 2, update: 2, bust_by: 1
+      defoverridable keys_to_bust: 1,
+                     delete_keys: 1,
+                     fetch: 2,
+                     update: 2,
+                     tombstones: 1,
+                     bust_by: 1
     end
   end
 
