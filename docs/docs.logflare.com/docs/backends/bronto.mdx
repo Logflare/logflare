@@ -16,7 +16,7 @@ The backend can be configured with the following options:
 
 - `api_key` : (`string`, required) a API Key generated within bronto, specific for that region.
 - `region` : (`string`, required) specific region API to send the events to. Corresponds to the [Bronto ingestion regions](https://docs.bronto.io/getting-started/bronto-endpoints) (for example `EU`, `US`)
-- `dataset` : (`string`, optional) name of the dataset in which to store your data. We recommend using a meaningful name like the project name. Default: 'unknown_service'
+- `dataset` : (`string`, optional) name of the dataset in which to store your data. We recommend using a meaningful name like the project name. Defaults to the backend name. Changing the backend name while this is unset will send new events to a different dataset.
 - `collection` : (`string`, optional) namespace of the dataset in the event you wish to organise your data storage. Default: 'default'
 
 ### Implementation Details

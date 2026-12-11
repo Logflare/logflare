@@ -96,28 +96,37 @@ defmodule Logflare.Backends.Adaptor.BrontoAdaptorTest do
              }
     end
 
-    test "omits service headers when dataset and collection are missing" do
+    test "prefers the dataset over the backend name for the service name header" do
+      backend = named_backend(@valid_config)
+
+      assert @subject.client_opts(backend)[:headers]["x-bronto-service-name"] == "my-dataset"
+    end
+
+    test "falls back to the backend name when dataset is missing" do
       config = Map.drop(@valid_config, [:dataset, :collection])
-      backend = build(:backend, type: :bronto, config: config)
-
-      assert @subject.client_opts(backend)[:headers] == %{"x-bronto-api-key" => "test-api-key"}
-    end
-
-    test "omits service headers when dataset and collection are nil or blank" do
-      backend =
-        build(:backend, type: :bronto, config: %{@valid_config | dataset: nil, collection: ""})
-
-      assert @subject.client_opts(backend)[:headers] == %{"x-bronto-api-key" => "test-api-key"}
-    end
-
-    test "includes only the header whose config value is present" do
-      config = Map.delete(@valid_config, :dataset)
-      backend = build(:backend, type: :bronto, config: config)
+      backend = named_backend(config)
 
       assert @subject.client_opts(backend)[:headers] == %{
                "x-bronto-api-key" => "test-api-key",
-               "x-bronto-service-namespace" => "my-collection"
+               "x-bronto-service-name" => "My Backend"
              }
+    end
+
+    test "falls back to the backend name when dataset is nil or blank" do
+      for dataset <- [nil, ""] do
+        backend = named_backend(%{@valid_config | dataset: dataset})
+
+        assert @subject.client_opts(backend)[:headers]["x-bronto-service-name"] == "My Backend"
+      end
+    end
+
+    test "omits the service namespace header when collection is nil or blank" do
+      for collection <- [nil, ""] do
+        backend =
+          build(:backend, type: :bronto, config: %{@valid_config | collection: collection})
+
+        refute Map.has_key?(@subject.client_opts(backend)[:headers], "x-bronto-service-namespace")
+      end
     end
   end
 
@@ -214,6 +223,10 @@ defmodule Logflare.Backends.Adaptor.BrontoAdaptorTest do
       assert redacted_config.api_key == "REDACTED"
       assert redacted_config.dataset == "my-dataset"
     end
+  end
+
+  defp named_backend(config) do
+    %{build(:backend, type: :bronto, config: config) | name: "My Backend"}
   end
 
   defp mock_adapter(calls_num \\ 1, function) do

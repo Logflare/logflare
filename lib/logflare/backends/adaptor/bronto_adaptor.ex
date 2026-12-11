@@ -6,7 +6,7 @@ defmodule Logflare.Backends.Adaptor.BrontoAdaptor do
   ## Configuration
   - `region` - Region determining endpoint address
   - `api_key` - an API Key generated within bronto, specific for that region
-  - `dataset` - name of the dataset in which to store your data
+  - `dataset` - name of the dataset in which to store your data, defaults to the backend name
   - `collection` - namespace of the dataset in the event you wish to organise your data storage
   """
 
@@ -79,10 +79,10 @@ defmodule Logflare.Backends.Adaptor.BrontoAdaptor do
   end
 
   @impl HttpBased.Client
-  def client_opts(%Backend{config: config}) do
+  def client_opts(%Backend{config: config} = backend) do
     headers =
       %{"x-bronto-api-key" => config.api_key}
-      |> add_if_present("x-bronto-service-name", Map.get(config, :dataset))
+      |> add_if_present("x-bronto-service-name", dataset(backend))
       |> add_if_present("x-bronto-service-namespace", Map.get(config, :collection))
 
     [
@@ -93,6 +93,12 @@ defmodule Logflare.Backends.Adaptor.BrontoAdaptor do
       json: false
     ]
   end
+
+  @spec dataset(Backend.t()) :: String.t() | nil
+  defp dataset(%Backend{config: %{dataset: dataset}}) when is_non_empty_binary(dataset),
+    do: dataset
+
+  defp dataset(%Backend{name: name}), do: name
 
   @spec add_if_present(map(), String.t(), String.t() | nil) :: map()
   defp add_if_present(headers, key, value) when is_non_empty_binary(value),
