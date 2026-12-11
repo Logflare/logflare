@@ -199,7 +199,10 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
       view
       |> with_target("#saved-searches-modal")
-      |> render_click("delete_saved_search", %{"id" => saved_search.id})
+      |> render_click("update_saved_search", %{
+        "id" => saved_search.id,
+        "saved_search" => %{"saved_by_user" => false}
+      })
 
       refute Logflare.Repo.reload(saved_search).saved_by_user
       refute view |> has_element?("#logflare-modal #saved-searches-list", "team_saved_query")
@@ -227,10 +230,13 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
       view
       |> with_target("#saved-searches-modal")
-      |> render_click("delete_saved_search", %{"id" => saved_search.id})
+      |> render_click("update_saved_search", %{
+        "id" => saved_search.id,
+        "saved_search" => %{"saved_by_user" => false}
+      })
 
       assert Logflare.Repo.reload(saved_search).saved_by_user
-      assert render(view) =~ "You don&#39;t have permission to delete this saved search"
+      assert render(view) =~ "You don&#39;t have permission to update this saved search"
     end
 
     test "switches team automatically if viewing", %{
@@ -488,7 +494,11 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
   describe "search tasks" do
     setup context do
-      plan = insert(:plan, name: Map.get(context, :plan_name, "Free"))
+      plan_attrs =
+        [name: Map.get(context, :plan_name, "Free")]
+        |> Keyword.merge(Map.get(context, :plan_attrs, []))
+
+      plan = insert(:plan, plan_attrs)
       user = insert(:user, billing_enabled: plan.name != "Legacy")
 
       source_attrs =
@@ -510,6 +520,47 @@ defmodule LogflareWeb.Source.SearchLVTest do
     end
 
     setup [:setup_mocks, :setup_user_session]
+
+    @tag plan_attrs: [limit_saved_search_limit: 2]
+    test "saving opens naming, and search results do not reopen it after cancel",
+         %{
+           conn: conn,
+           source: source
+         } do
+      {:ok, view, _html} =
+        live_with_redirect(
+          conn,
+          ~p"/sources/#{source.id}/search?#{%{querystring: "naming-test", tailing?: false}}"
+        )
+
+      view |> element("#save-search") |> render_click()
+
+      search =
+        SavedSearches.get_by_qs_source_id("naming-test #{@default_querystring}", source.id)
+
+      TestUtils.wait_for_render(view, "#saved-search-name-#{search.id}")
+
+      view |> element("#cancel-saved-search-name-#{search.id}") |> render_click()
+      send(view.pid, {:search_result, %{aggregates: struct(Logflare.Logs.SearchOperation)}})
+      render(view)
+
+      refute has_element?(view, "#rename-saved-search-#{search.id}")
+      assert has_element?(view, "#run-saved-search-#{search.id}", "untitled")
+    end
+
+    @tag plan_attrs: [limit_saved_search_limit: 0]
+    test "the saved search limit does not open the saved searches modal", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} =
+        live_with_redirect(conn, ~p"/sources/#{source.id}/search?querystring=over-limit")
+
+      view |> element("#save-search") |> render_click()
+      refute has_element?(view, "#saved-searches-modal")
+      assert render(view) =~ "saved search limit"
+      assert Logflare.SavedSearches.list_by_sources([source.id]) == []
+    end
 
     test "subheader - lql docs", %{conn: conn, source: source} do
       {:ok, view, _html} =
@@ -627,70 +678,30 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
     test "subheader - saved searches", %{conn: conn, source: source} do
       {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
-      %{executor_pid: search_executor_pid} = get_view_assigns(view)
-      allow_sandbox(search_executor_pid)
 
-      assert view
-             |> element(".subhead a", "saved")
-             |> render_click()
-
-      view
-      |> TestUtils.wait_for_render("#logflare-modal")
-
-      assert view
-             |> has_element?("#logflare-modal #saved-searches-empty")
-
-      saved_search = insert(:saved_search, %{source: source})
-
-      _ =
-        Logflare.ContextCache.bust_keys([
-          {Logflare.SavedSearches, source_id: saved_search.source_id}
-        ])
-
-      {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
-
-      assert view
-             |> element(".subhead a", "saved")
-             |> render_click()
-
-      view
-      |> TestUtils.wait_for_render("#logflare-modal")
-
-      view
-      |> TestUtils.wait_for_render("#logflare-modal #saved-searches-list")
-
-      assert view
-             |> has_element?("#logflare-modal #saved-searches-list", saved_search.querystring)
+      refute has_element?(view, "#saved-searches-modal")
+      view |> element(".subhead a", "saved") |> render_click()
+      assert has_element?(view, "#logflare-modal #saved-searches-modal")
     end
 
-    test "subheader - saved searches stay listed while new search results refresh them", %{
+    test "subheader - saved searches stay listed when new search results arrive", %{
       conn: conn,
       source: source
     } do
       saved_search = insert(:saved_search, source: source)
       test_pid = self()
-      {:ok, hold_refresh} = Agent.start_link(fn -> false end)
-
-      stub(SavedSearches.Cache, :list_saved_searches_by_source, fn source_id ->
-        if Agent.get(hold_refresh, & &1) do
-          send(test_pid, {:refreshing_saved_searches, self()})
-
-          receive do
-            :continue -> :ok
-          end
-        end
-
-        SavedSearches.list_saved_searches_by_source(source_id)
-      end)
-
       {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
       %{executor_pid: search_executor_pid} = get_view_assigns(view)
       allow_sandbox(search_executor_pid)
 
+      stub(SavedSearches.Cache, :list_by_sources, fn source_ids ->
+        send(test_pid, :listing_saved_searches)
+        SavedSearches.list_by_sources(source_ids)
+      end)
+
       view |> element(".subhead a", "saved") |> render_click()
       TestUtils.wait_for_render(view, "#logflare-modal #saved-search-#{saved_search.id}")
-
-      Agent.update(hold_refresh, fn _ -> true end)
+      assert_receive :listing_saved_searches
 
       aggregates =
         SearchOperation.new(%{
@@ -703,11 +714,9 @@ defmodule LogflareWeb.Source.SearchLVTest do
         })
 
       send(view.pid, {:search_result, %{aggregates: aggregates}})
-      assert_receive {:refreshing_saved_searches, refresh}, 1_000
 
       assert has_element?(view, "#saved-search-#{saved_search.id}")
-
-      send(refresh, :continue)
+      refute_receive :listing_saved_searches
     end
 
     test "ignores a log event modal request with a timestamp that is not a number", %{

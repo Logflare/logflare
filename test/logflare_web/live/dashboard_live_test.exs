@@ -212,16 +212,16 @@ defmodule LogflareWeb.DashboardLiveTest do
       insert(:saved_search, source: source, querystring: "previous-source-search")
       other_account_source = insert(:source, user: insert(:user))
       test_pid = self()
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
 
-      stub(SavedSearches.Cache, :list_saved_searches_by_source, fn source_id ->
+      stub(SavedSearches.Cache, :list_by_sources, fn source_ids ->
         send(test_pid, {:listing_saved_searches, self()})
 
         receive do
-          :continue -> SavedSearches.list_saved_searches_by_source(source_id)
+          :continue -> SavedSearches.list_by_sources(source_ids)
         end
       end)
 
-      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
       link = element(view, "#source-#{source.token} a[phx-click='show_live_modal']")
 
       render_click(link)
@@ -254,13 +254,160 @@ defmodule LogflareWeb.DashboardLiveTest do
 
       for id <- ["not-a-number", "9223372036854775808"] do
         view
-        |> element("#saved-search-#{saved_search.id} button")
-        |> render_click(%{"id" => id})
+        |> with_target("#saved-searches-modal")
+        |> render_click("update_saved_search", %{
+          "id" => id,
+          "saved_search" => %{"saved_by_user" => false}
+        })
 
         assert render(view) =~ "Saved search not found"
       end
 
       assert Repo.get(SavedSearch, saved_search.id).saved_by_user
+    end
+
+    test "limits saved searches to the resolved team owner even when the owner belongs to other teams",
+         %{
+           conn: conn,
+           user: user,
+           team: team,
+           source: source
+         } do
+      member = insert(:team_user, team: team)
+      own_search = insert(:saved_search, source: source, name: "Team search")
+      other_team = insert(:team)
+      insert(:team_user, team: other_team, email: user.email)
+      foreign_source = insert(:source, user: other_team.user)
+      foreign_search = insert(:saved_search, source: foreign_source, name: "Owner-only search")
+      conn = login_user(conn, user, member)
+
+      {:ok, view, _html} = live(conn, ~p"/dashboard?t=#{team.id}")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#saved-search-#{own_search.id}")
+
+      view
+      |> element("#logflare-modal .phx-modal-close")
+      |> render_click()
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"source-id" => to_string(foreign_source.id)})
+
+      TestUtils.retry_assert(fn ->
+        assert has_element?(view, "#saved-searches-empty")
+        refute has_element?(view, "#saved-search-#{foreign_search.id}")
+        refute render(view) =~ foreign_search.querystring
+      end)
+    end
+
+    test "favorite shortcuts reflect starring, renaming, and deleting in the modal", %{
+      conn: conn,
+      source: source
+    } do
+      searches =
+        for name <- ["Timeouts", "Errors"] do
+          insert(:saved_search, source: source, name: name, description: "Context for #{name}")
+        end
+
+      unstarred = insert(:saved_search, source: source, name: "Not starred")
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/dashboard")
+
+      refute has_element?(view, "#source-#{source.id}-saved-searches")
+
+      view
+      |> element("#source-#{source.token} a[phx-click='show_live_modal']")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#saved-searches-list")
+
+      for search <- searches do
+        view |> element("#favorite-saved-search-#{search.id}") |> render_click()
+        TestUtils.wait_for_render(view, "#saved-search-shortcut-#{search.id}")
+        assert has_element?(view, "#saved-search-shortcut-#{search.id}", search.name)
+
+        assert has_element?(
+                 view,
+                 "#saved-search-shortcut-#{search.id}.logflare-tooltip[data-original-title='#{search.description}']"
+               )
+      end
+
+      assert has_element?(
+               view,
+               "#source-#{source.id}-saved-searches-toggle[aria-expanded='false']",
+               "Show more"
+             )
+
+      assert has_element?(
+               view,
+               "#source-#{source.id}-saved-searches-panel[data-expanded='false']"
+             )
+
+      html = view |> render() |> Floki.parse_document!()
+
+      assert html
+             |> Floki.find("#source-#{source.id}-saved-searches a")
+             |> Enum.map(&Floki.text/1)
+             |> Enum.map(&String.trim/1) ==
+               ["Errors", "Timeouts"]
+
+      refute has_element?(view, "#saved-search-shortcut-#{unstarred.id}")
+
+      search = hd(searches)
+      view |> element("#edit-saved-search-name-#{search.id}") |> render_click()
+
+      view
+      |> form("#rename-saved-search-#{search.id}",
+        saved_search: %{name: "Aardvark", description: "Updated context"}
+      )
+      |> render_submit()
+
+      TestUtils.retry_assert(fn ->
+        assert has_element?(view, "#saved-search-shortcut-#{search.id}", "Aardvark")
+
+        assert has_element?(
+                 view,
+                 "#saved-search-shortcut-#{search.id}[data-original-title='Updated context']"
+               )
+      end)
+
+      view |> element("#edit-saved-search-name-#{search.id}") |> render_click()
+
+      view
+      |> form("#rename-saved-search-#{search.id}", saved_search: %{description: ""})
+      |> render_submit()
+
+      TestUtils.retry_assert(fn ->
+        refute has_element?(view, "#saved-search-shortcut-#{search.id}[data-original-title]")
+      end)
+
+      deleted = List.last(searches)
+      view |> element("#edit-saved-search-name-#{deleted.id}") |> render_click()
+      view |> element("#delete-saved-search-#{deleted.id}") |> render_click()
+
+      assert %{saved_by_user: false, name: nil, description: nil, favorite: false} =
+               SavedSearches.get(deleted.id)
+
+      TestUtils.retry_assert(fn ->
+        refute has_element?(view, "#saved-search-shortcut-#{deleted.id}")
+        assert has_element?(view, "#saved-search-shortcut-#{search.id}")
+      end)
+
+      view |> element("#favorite-saved-search-#{search.id}") |> render_click()
+
+      TestUtils.retry_assert(fn ->
+        refute has_element?(view, "#source-#{source.id}-saved-searches")
+      end)
+
+      assert {:ok, restored} =
+               SavedSearches.save_by_user(deleted.querystring, [], source, false)
+
+      assert restored.id == deleted.id
+      assert %{saved_by_user: true, name: nil, description: nil, favorite: false} = restored
     end
   end
 
@@ -555,7 +702,15 @@ defmodule LogflareWeb.DashboardLiveTest do
       team = insert(:team, user: user)
       team_user = insert(:team_user, team: team, email: user.email)
       source = insert(:source, user: user)
-      saved_search = insert(:saved_search, source: source)
+
+      saved_search =
+        insert(:saved_search,
+          source: source,
+          name: "Errors and warnings",
+          querystring: "error OR warning",
+          favorite: true,
+          tailing: false
+        )
 
       conn = login_user(conn, user, team_user)
 
@@ -585,9 +740,10 @@ defmodule LogflareWeb.DashboardLiveTest do
     test "dashboard links preserve team param", %{
       conn: conn,
       team_user: team_user,
-      source: source
+      source: source,
+      saved_search: search
     } do
-      {:ok, _view, html} = live(conn, ~p"/dashboard?t=#{team_user.team_id}")
+      {:ok, view, html} = live(conn, ~p"/dashboard?t=#{team_user.team_id}")
 
       for path <- [
             "sources/#{source.id}",
@@ -597,6 +753,23 @@ defmodule LogflareWeb.DashboardLiveTest do
           ] do
         assert html =~ ~r/#{path}[^"<]*t=#{team_user.team_id}/
       end
+
+      href =
+        view
+        |> element("#saved-search-shortcut-#{search.id}")
+        |> render()
+        |> Floki.parse_fragment!()
+        |> Floki.attribute("href")
+        |> hd()
+
+      uri = URI.parse(href)
+      assert uri.path == "/sources/#{source.id}/search"
+
+      assert URI.decode_query(uri.query) == %{
+               "querystring" => "error OR warning",
+               "tailing?" => "false",
+               "t" => to_string(team_user.team_id)
+             }
     end
   end
 
@@ -652,7 +825,10 @@ defmodule LogflareWeb.DashboardLiveTest do
 
       view
       |> with_target("#saved-searches-modal")
-      |> render_click("delete_saved_search", %{"id" => -1})
+      |> render_click("update_saved_search", %{
+        "id" => -1,
+        "saved_search" => %{"saved_by_user" => false}
+      })
 
       assert render(view) =~ "Saved search not found"
     end
@@ -673,7 +849,10 @@ defmodule LogflareWeb.DashboardLiveTest do
 
       view
       |> with_target("#saved-searches-modal")
-      |> render_click("delete_saved_search", %{"id" => own_saved_search.id})
+      |> render_click("update_saved_search", %{
+        "id" => own_saved_search.id,
+        "saved_search" => %{"saved_by_user" => false}
+      })
 
       refute render(view) =~ "other_user_saved_query"
     end
