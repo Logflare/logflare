@@ -494,7 +494,7 @@ defmodule Logflare.Ecto.ClickHouse do
 
   defp join(%{joins: joins} = query, sources, params) do
     Enum.map(joins, fn
-      %JoinExpr{qual: qual, ix: ix, source: source, on: %QueryExpr{expr: on_exrp}, hints: hints} ->
+      %JoinExpr{qual: qual, ix: ix, source: source, on: %{expr: on_exrp}, hints: hints} ->
         {join, name} = get_source(query, sources, params, ix, source)
 
         [

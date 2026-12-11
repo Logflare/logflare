@@ -3,7 +3,7 @@ defmodule Logflare.Repo.Migrations.AddPlanType do
 
   def change do
     alter table(:plans) do
-      add :type, :string, default: "standard", nullable: false
+      add :type, :string, default: "standard"
     end
   end
 end

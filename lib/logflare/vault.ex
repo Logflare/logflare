@@ -1,104 +1,111 @@
 defmodule Logflare.Vault do
-  @doc """
-  GenServer needed for Cloak.
-  It handles secrets migration for key rolling at startup.
+  @moduledoc """
+  Encrypts and decrypts values using `Ecto.Encrypted`, with read support for the
+  format previously written by Cloak.
 
-  To run the migration at runtime, use the following:
+  To re-encrypt stored data with the current default key, use:
+
   ```elixir
-  iex> Logflare.Vault.do_migrate()
+  iex> Logflare.Vault.migrate()
   ```
-  An old encryption key should be present for the migration.
-
   """
-  use Cloak.Vault, otp_app: :logflare
 
-  alias Cloak.Ecto.Migrator
-  require Logger
+  import Ecto.Query
 
-  @schemas [
-    Logflare.Backends.Backend
-  ]
+  alias Logflare.Repo
 
-  @impl GenServer
-  def init(config) do
-    if Application.get_env(:logflare, :env) == :test do
-      # make ets table public
-      :ets.new(@table_name, [:named_table, :public])
+  @legacy_aad "AES256GCM"
+  @legacy_iv_size 16
+  @legacy_tag_size 16
+
+  @type key :: %{tag: binary(), cipher: :aes_256_gcm, key: binary()}
+
+  @spec encrypt(binary()) :: binary()
+  def encrypt(plaintext) when is_binary(plaintext), do: Ecto.Encrypted.encrypt(keys(), plaintext)
+
+  @spec decrypt(binary()) :: {:ok, binary()} | :error
+  def decrypt(ciphertext) when is_binary(ciphertext) do
+    case Ecto.Encrypted.decrypt(keys(), ciphertext) do
+      {:ok, plaintext} -> {:ok, plaintext}
+      :error -> decrypt_legacy(ciphertext)
     end
+  end
 
-    fallback_key = Application.get_env(:logflare, :encryption_key_fallback) |> maybe_decode!()
+  @spec keys() :: [key(), ...]
+  def keys do
+    [default_key(), retired_key(), fallback_key()]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq_by(& &1)
+    |> Enum.map(&%{tag: "v2." <> hash(&1), cipher: :aes_256_gcm, key: &1})
+    |> Enum.uniq_by(& &1.tag)
+  end
 
-    default_key =
-      Application.get_env(:logflare, :encryption_key_default) |> maybe_decode!() || fallback_key
+  @spec migrate() :: non_neg_integer()
+  def migrate do
+    current_tag = hd(keys()).tag
 
-    retired_key = Application.get_env(:logflare, :encryption_key_retired) |> maybe_decode!()
+    from(b in "backends",
+      where: not is_nil(b.config_encrypted),
+      select: {b.id, b.config_encrypted}
+    )
+    |> Repo.all()
+    |> Enum.reject(fn {_id, ciphertext} -> current?(ciphertext, current_tag) end)
+    |> Enum.map(fn {id, ciphertext} ->
+      {:ok, plaintext} = decrypt(ciphertext)
 
-    ciphers =
-      [
-        default:
-          {Cloak.Ciphers.AES.GCM, tag: "AES.GCM.V1." <> hash(default_key), key: default_key},
-        retired:
-          if(retired_key != nil,
-            do: {Cloak.Ciphers.AES.GCM, tag: "AES.GCM.V1" <> hash(retired_key), key: retired_key},
-            else: nil
-          ),
-        fallback:
-          {Cloak.Ciphers.AES.GCM, tag: "AES.GCM.V1." <> hash(fallback_key), key: fallback_key}
-      ]
-      |> Enum.filter(fn {_k, v} -> v != nil end)
-
-    config = Keyword.put(config, :ciphers, ciphers)
-
-    Task.start_link(fn ->
-      # wait for genserver config to be saved, see https://github.com/danielberkompas/cloak/blob/v1.1.4/lib/cloak/vault.ex#L186
-      :timer.sleep(1_000)
-
-      result =
-        if retired_key != nil do
-          Logger.info("Encryption key marked as 'retired' found, migrating schemas to new key.")
-
-          do_migrate()
-        else
-          :noop
-        end
-
-      if result != :noop do
-        Logger.info("Encryption migration complete")
-      end
+      from(b in "backends", where: b.id == ^id)
+      |> Repo.update_all(set: [config_encrypted: encrypt(plaintext)])
     end)
-
-    {:ok, config}
+    |> length()
   end
 
-  # helper, exposed for testing
-  def do_migrate do
-    for schema <- @schemas do
-      Migrator.migrate(Logflare.Repo, schema)
+  defp current?(<<1, size, tag::binary-size(size), _rest::binary>>, tag), do: true
+  defp current?(_ciphertext, _tag), do: false
+
+  defp decrypt_legacy(
+         <<1, size, tag::binary-size(size), iv::binary-size(@legacy_iv_size),
+           auth_tag::binary-size(@legacy_tag_size), ciphertext::binary>>
+       )
+       when size < 128 do
+    with %{key: key} <- Enum.find(legacy_keys(), &(&1.tag == tag)),
+         plaintext when is_binary(plaintext) <-
+           :crypto.crypto_one_time_aead(
+             :aes_256_gcm,
+             key,
+             iv,
+             ciphertext,
+             @legacy_aad,
+             auth_tag,
+             false
+           ) do
+      {:ok, plaintext}
+    else
+      _ -> :error
     end
   end
 
-  # helper for loading keys
-  defp maybe_decode!(nil), do: nil
-  defp maybe_decode!(str), do: Base.decode64!(str)
+  defp decrypt_legacy(_ciphertext), do: :error
 
-  # used to hash the tag based on the key, as cloak uses the tag to determine cipher to use.
-  defp hash(key) do
-    :sha256 |> :crypto.hash(key) |> Base.encode64()
+  defp legacy_keys do
+    [
+      {"AES.GCM.V1.", default_key()},
+      {"AES.GCM.V1", retired_key()},
+      {"AES.GCM.V1.", fallback_key()}
+    ]
+    |> Enum.reject(fn {_prefix, key} -> is_nil(key) end)
+    |> Enum.map(fn {prefix, key} -> %{tag: prefix <> hash(key), key: key} end)
   end
 
-  # helper for tests
-  def get_config do
-    Cloak.Vault.read_config(@table_name)
+  defp default_key, do: decode_key(:encryption_key_default) || fallback_key()
+  defp retired_key, do: decode_key(:encryption_key_retired)
+  defp fallback_key, do: decode_key(:encryption_key_fallback)
+
+  defp decode_key(name) do
+    case Application.get_env(:logflare, name) do
+      nil -> nil
+      encoded -> Base.decode64!(encoded)
+    end
   end
 
-  # helper for tests
-  def save_config(config) do
-    Cloak.Vault.save_config(@table_name, config)
-  end
-
-  # helper for tests
-  def get_cipher(key) do
-    key = key |> maybe_decode!()
-    {Cloak.Ciphers.AES.GCM, tag: "AES.GCM.V1" <> hash(key), key: key}
-  end
+  defp hash(key), do: :sha256 |> :crypto.hash(key) |> Base.encode64()
 end
