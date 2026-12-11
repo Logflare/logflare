@@ -341,7 +341,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
         user: Logflare.Users.get(backend.user_id),
         backend: backend,
         language: :ch_sql,
-        query: "SELECT toUInt64(getSetting('max_threads')) AS threads SETTINGS max_threads = 3",
+        query: "SELECT 3 AS threads SETTINGS max_threads = 3",
         cache_duration_seconds: 60,
         proactive_requerying_seconds: 60
       )
@@ -424,8 +424,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
         user: Logflare.Users.get(backend.user_id),
         backend: backend,
         language: :ch_sql,
-        query:
-          "SELECT @value AS value, toInt64(getSetting('priority')) AS priority, toInt64(getSetting('max_threads')) AS threads",
+        query: "SELECT @value AS value",
         enforced_clickhouse_settings: %{"max_threads" => 2, "max_execution_time" => 0.5}
       )
 
@@ -446,11 +445,22 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
       assert sql =~ "max_execution_time = 0.5"
     end
 
-    assert {:ok, %{rows: [%{"value" => "hello", "priority" => 10, "threads" => 2}]}} =
+    test_pid = self()
+
+    stub(Ch, :query, fn pool, statement, params, opts ->
+      send(test_pid, {:clickhouse_statement, statement})
+      Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+    end)
+
+    assert {:ok, %{rows: [%{"value" => "hello"}]}} =
              Endpoints.run_query(endpoint, %{"value" => "hello"},
                read_cluster: "api_paid",
                enforced_clickhouse_settings: %{"priority" => 1}
              )
+
+    assert_received {:clickhouse_statement, statement}
+    assert statement =~ ~r/\bpriority = 10\b/
+    assert statement =~ ~r/\bmax_threads = 2\b/
 
     assert {:error, %QueryError{kind: :invalid_query, description: reason}} =
              ClickHouseAdaptor.execute_ch_query(
@@ -470,12 +480,20 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
         user: Logflare.Users.get(backend.user_id),
         backend: backend,
         language: :ch_sql,
-        query:
-          "SELECT toFloat64(getSetting('max_execution_time')) AS timeout SETTINGS max_execution_time = 0.25",
+        query: "SELECT 1 AS n SETTINGS max_execution_time = 0.25",
         enforced_clickhouse_settings: %{"max_execution_time" => 2}
       )
 
-    assert {:ok, %{rows: [%{"timeout" => 0.25}]}} = Endpoints.run_query(endpoint)
+    test_pid = self()
+
+    stub(Ch, :query, fn pool, statement, params, opts ->
+      send(test_pid, {:clickhouse_statement, statement})
+      Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+    end)
+
+    assert {:ok, %{rows: [%{"n" => 1}]}} = Endpoints.run_query(endpoint)
+    assert_received {:clickhouse_statement, statement}
+    assert statement =~ ~r/\bmax_execution_time = 0\.25\b/
 
     query = String.replace(endpoint.query, "0.25", "9e-7")
 

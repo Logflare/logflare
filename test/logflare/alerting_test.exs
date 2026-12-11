@@ -337,6 +337,19 @@ defmodule Logflare.AlertingTest do
       assert log =~ "error_kind=connection_error"
     end
 
+    test "execute_alert_query refuses alerts that are not BigQuery SQL", %{user: user} do
+      reject(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, 3)
+
+      for language <- [:pg_sql, :lql] do
+        alert_query =
+          insert(:alert, user: user, language: language, query: "select 1 as testing")
+          |> Logflare.Repo.preload([:user])
+
+        assert {:error, "Only BigQuery SQL alerts can run"} =
+                 Alerting.execute_alert_query(alert_query)
+      end
+    end
+
     test "execute_alert_query returns an error for empty queries", %{user: user} do
       insert(:endpoint, user: user)
 

@@ -193,7 +193,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
 
   @impl Logflare.Backends.Adaptor
   def transform_query(query, :bq_sql, context) do
-    if should_transform_bigquery_to_postgres?() do
+    if SingleTenant.bigquery_sql_on_postgres?() do
       schema_prefix = Map.get(context, :schema_prefix)
       Sql.translate(:bq_sql, :pg_sql, query, schema_prefix)
     else
@@ -356,12 +356,6 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
 
     {:ok, _pipeline_pid} = Pipeline.start_link(state)
     {:ok, state}
-  end
-
-  @spec should_transform_bigquery_to_postgres?() :: boolean()
-  defp should_transform_bigquery_to_postgres? do
-    # Only transform BigQuery SQL -> PostgreSQL in SingleTenant Supabase mode with PostgreSQL backend enabled
-    SingleTenant.supabase_mode?() and SingleTenant.postgres_backend?()
   end
 
   @spec pg_meta(list()) :: map()

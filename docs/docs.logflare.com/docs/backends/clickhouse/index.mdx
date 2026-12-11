@@ -66,7 +66,7 @@ ClickHouse backends support SQL querying through Logflare Endpoints and Alerts. 
 
 ### Sandboxed Queries
 
-ClickHouse backends fully support [sandboxed queries](/concepts/endpoints#query-sandboxing) within Endpoints, allowing you to create secure, parameterized API endpoints where consumers can provide custom SQL while being restricted to pre-defined data subsets.
+ClickHouse endpoints with sandboxing enabled accept `sql` and `lql` overrides. The endpoint definition provides the CTEs for the consumer query. See [query sandboxing](/concepts/endpoints#query-sandboxing) for input restrictions.
 
 Example sandboxed ClickHouse endpoint:
 

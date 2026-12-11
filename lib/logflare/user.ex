@@ -12,6 +12,7 @@ defmodule Logflare.User do
   alias Logflare.Google.BigQuery
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.Partners.Partner
+  alias Logflare.SingleTenant
   alias Logflare.Sources.Source
   alias Logflare.Teams.Team
   alias Logflare.Users.UserPreferences
@@ -205,7 +206,19 @@ defmodule Logflare.User do
     |> unique_constraint(:email, name: :users_lower_email_index)
     |> validate_bq_dataset_location()
     |> validate_bq_dataset_id()
+    |> validate_own_gcp_project()
     |> validate_gcp_project(:bigquery_project_id, user_id: user.id)
+  end
+
+  @spec validate_own_gcp_project(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  defp validate_own_gcp_project(changeset) do
+    if SingleTenant.single_tenant?() do
+      changeset
+    else
+      validate_exclusion(changeset, :bigquery_project_id, [bq_project_id()],
+        message: "must be a Google Cloud project you own"
+      )
+    end
   end
 
   @spec parse_bigquery_additional_projects(t()) :: [String.t()]
@@ -244,7 +257,12 @@ defmodule Logflare.User do
     end
   end
 
-  def validate_gcp_project(changeset, field, options \\ []) do
+  def validate_gcp_project(changeset, field, options \\ [])
+
+  def validate_gcp_project(%Ecto.Changeset{valid?: false} = changeset, _field, _options),
+    do: changeset
+
+  def validate_gcp_project(changeset, field, options) do
     validate_change(changeset, field, fn _, bigquery_project_id ->
       dataset_id =
         changeset.changes[:bigquery_dataset_id] ||
