@@ -302,7 +302,7 @@ defmodule LogflareWeb.QueryLiveTest do
       assert html =~ "my_source"
     end
 
-    test "keeps requested team when t param is present and source name is ambiguous",
+    test "keeps requested team on mount and run when t param is present and source name is ambiguous",
          %{
            conn: conn,
            user: user,
@@ -327,6 +327,7 @@ defmodule LogflareWeb.QueryLiveTest do
       end)
 
       assert submit_query_form(view, conn) =~ "Ran query successfully"
+      assert assert_patch(view) =~ "t=#{team.id}"
     end
 
     test "updates team param from uniquely matched source in query URL", %{
