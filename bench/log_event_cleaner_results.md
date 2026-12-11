@@ -27,6 +27,16 @@ Same-VM comparison against main `9e851fe25432` and the second-rename retry `ba2c
 
 Short timings, especially sub-microsecond cases and the clean list, varied across runs. Clean eight-key maps pay sampling overhead, and the sample is not a claim of universal improvement. The synthetic span is not a repeat of the production-row replay below. The new depth, two-rename and synthetic span inputs are in `bench/log_event_cleaner.exs`; use `LF_BENCH_FILTER='renames|dotted attributes|all unsafe|clean 8$'` to select them and the dense/clean controls.
 
+The production-row replay (payloads described under the retry section below) was rerun with the bounded sampler, in one VM with main, the PR before any fallback (`e5fee20e7`) and the retry (3s throughput, 0.5s allocation). All four cleaners returned identical output and byte counts on all 2,192 payloads. Allocation per event against main:
+
+| Payloads | Before fallback | Retry | Bounded |
+|---|---:|---:|---:|
+| JSON, 11 sources, as stored | -36% to -44% | -36% to -44% | -18% to -41% |
+| JSON, 11 sources, re-dirtied | -22% to -40% | -22% to -40% | -12% to -36% |
+| OpenTelemetry spans | +37% | +22% | +14% |
+
+Spans also went from -12% throughput (retry) to -3% (bounded). Sampling every map with eight or more entries costs the JSON events 2 to 18 points of their allocation saving; the largest drops are on pgbouncer, PostgREST and Realtime events.
+
 ## Historical second-rename retry (`ba2c087bbc03`, superseded)
 
 A map's first key rename stays copy-on-write. A second rename in the same map abandons copy-on-write for that map and rebuilds it once, as main does. OpenTelemetry resource and attribute maps keep dotted keys (`service.name`), so nearly every key is renamed; there, copy-on-write copied the map for every key.
@@ -202,7 +212,7 @@ MIX_ENV=test LF_BENCH_TIME=3 LF_BENCH_WARMUP=1 LF_BENCH_MEMORY_TIME=2 \
 
 `LF_BENCH_FILTER` accepts a regular expression, for example `^depth:` or `^map:.* (1|4|8|16)$`. Unmatched filters fail rather than silently benchmarking nothing.
 
-Local paired-run harnesses: `/tmp/pr3974-fixed-comparison.exs`, `/tmp/pr3974-fixed-end-to-end.exs`, `/tmp/pr3974-small-strategy.exs`. Raw JSON: `/tmp/pr3974-fixed-{depth,original,small,large,end-to-end}-{1,2}.json` and `/tmp/pr3974-small-strategy-{1,2}.json`. Standalone filtered script and JSON output smoke-tested separately.
+The paired main-versus-branch tables, the `LogEvent.make/2` table and the production-row replay come from local harnesses that are not published. The production-row replay rebuilds payloads from customer log rows, so its inputs cannot be checked in. The synthetic inputs are all in `bench/log_event_cleaner.exs`.
 
 ## Compatibility and quality gates
 
