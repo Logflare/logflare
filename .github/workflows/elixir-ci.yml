@@ -300,7 +300,7 @@ jobs:
     needs: versions
     if: needs.versions.outputs.backend == 'true'
     services:
-      postgres:
+      db:
         image: bitnamilegacy/postgresql:15
         ports:
           - 5432:5432
@@ -406,8 +406,6 @@ jobs:
         run: epmd -daemon
 
       - name: Run tests
-        env:
-          TOXIPROXY_UPSTREAM: postgres:5432
         run: |
           curl -fsS --retry 10 --retry-delay 1 --retry-connrefused --max-time 1 http://127.0.0.1:8474/version
           mix test.coverage.ci --include toxiproxy
