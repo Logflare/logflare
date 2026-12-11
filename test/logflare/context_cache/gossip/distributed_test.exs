@@ -55,7 +55,7 @@ defmodule Logflare.ContextCache.Gossip.DistributedTest do
 
     peer =
       Peer.start!(%{
-        name: :peer,
+        name: :gossip_peer,
         host: ~c"127.0.0.1",
         env: [{~c"ERL_AFLAGS", ~c"-setcookie #{:erlang.get_cookie()}"}]
       })
@@ -67,7 +67,7 @@ defmodule Logflare.ContextCache.Gossip.DistributedTest do
     user = unboxed_insert_then_delete_on_exit(:user)
 
     # trigger cache miss on the peer
-    Peer.call(peer, Users.Cache, :get_by, [[email: user.email]])
+    :peer.call(peer, Users.Cache, :get_by, [[email: user.email]])
 
     # wait for the local telemetry event indicating gossip was received
     assert_receive {[:logflare, :context_cache_gossip, :receive, :stop], ^telemetry_ref,
@@ -90,7 +90,7 @@ defmodule Logflare.ContextCache.Gossip.DistributedTest do
     ContextCache.Gossip.record_tombstones([{Users, user.id}])
 
     # trigger cache miss ON THE PEER
-    Peer.call(peer, Users.Cache, :get_by, [[email: user.email]])
+    :peer.call(peer, Users.Cache, :get_by, [[email: user.email]])
 
     # wait for the local telemetry event
     assert_receive {[:logflare, :context_cache_gossip, :receive, :stop], ^telemetry_ref,

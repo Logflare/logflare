@@ -23,8 +23,8 @@ defmodule Logflare.TestUtils.Peer do
     end)
 
     connect(node)
-    :ok = call(peer, :code, :add_paths, [:code.get_path()])
-    {:ok, _apps} = call(peer, Application, :ensure_all_started, [:elixir])
+    :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
+    {:ok, _apps} = :peer.call(peer, Application, :ensure_all_started, [:elixir])
 
     environment =
       for {app, _description, _version} <- Application.loaded_applications() do
@@ -41,17 +41,12 @@ defmodule Logflare.TestUtils.Peer do
       |> Keyword.update!(:logflare, &Keyword.merge(&1, logflare_opts))
       |> Keyword.update!(:logger, &Keyword.put(&1, :default_handler, filters: [], level: :error))
 
-    :ok = call(peer, Application, :put_all_env, [environment, [persistent: true]])
+    :ok = :peer.call(peer, Application, :put_all_env, [environment, [persistent: true]])
 
     {:ok, _apps} =
       :peer.call(peer, Application, :ensure_all_started, [:logflare], to_timeout(second: 60))
 
     peer
-  end
-
-  @spec call(pid, module, atom, list) :: term
-  def call(peer, module, function, args) do
-    :peer.call(peer, module, function, args, to_timeout(second: 40))
   end
 
   @spec connect(node) :: :ok
