@@ -71,6 +71,28 @@ mix lint
 
 To configure the BigQuery backend, please follow the [BigQuery setup documentation](https://docs.logflare.app/self-hosting/#bigquery-setup).
 
+### Testing network failures with Toxiproxy
+
+Start the test services with Docker Compose, then opt in to the outage tests:
+
+```bash
+docker compose up -d --wait db clickhouse telegraf toxiproxy
+mix test --include toxiproxy test/logflare/db_outage_toxiproxy_test.exs
+```
+
+Toxiproxy uses port `8474` for its API and `15474` for proxied PostgreSQL
+connections. It reaches PostgreSQL using the Compose service name `db`. CI
+starts Toxiproxy as a service and includes the outage tests automatically.
+
+The database outage tests start a separate BEAM instance with Logflare's test
+supervision tree and a normal connection pool routed through the proxy. The
+parent test runner keeps its direct database connections for fixture setup and
+cleanup. The fixtures are committed so a connection reset cannot roll them back.
+Teardown stops the peer, drops the ClickHouse tables, and deletes the PostgreSQL
+fixtures. Use disposable test database storage if the runner might be killed
+before teardown can run. The tests cover context cache recovery and HTTP
+ingestion into ClickHouse during an outage.
+
 ### Developing for Single Tenant
 
 Use the single tenant `make start.*` variations. This works by switching out the `LOGFLARE_SINGLE_TENANT` env var.
