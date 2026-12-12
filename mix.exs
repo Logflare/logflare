@@ -172,7 +172,8 @@ defmodule Logflare.Mixfile do
       # Test
       {:mix_test_watch, "~> 1.0", only: [:dev, :test], runtime: false},
       {:phoenix_test, "~> 0.14", only: :test, runtime: false},
-      {:phoenix_test_playwright, "~> 0.19", only: :test, runtime: false},
+      {:fluffy, "~> 0.9", only: :test},
+      {:playwright, "~> 1.65", hex: :playwright_ex, only: :test},
       {:mimic, "~> 2.0", only: [:dev, :test]},
       {:stream_data, "~> 1.4", only: [:dev, :test]},
 

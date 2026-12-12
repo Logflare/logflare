@@ -85,6 +85,8 @@ config :logflare, Oban, testing: :manual
 config :phoenix_test, otp_app: :logflare, endpoint: LogflareWeb.Endpoint
 
 config :phoenix_live_view, :test_warnings, missing_form_id: :raise
+config :fluffy, endpoint: LogflareWeb.Endpoint, ecto_repos: [Logflare.Repo]
+config :fluffy, Fluffy.Sandbox, header: "user-agent"
 
 config :opentelemetry,
   sdk_disabled: false,
