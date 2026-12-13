@@ -321,6 +321,7 @@ defmodule LogflareWeb.Router do
 
     delete("/:id", SourceController, :delete)
     delete("/:id/force-delete", SourceController, :del_source_and_redirect)
+    post("/:id/unlock", SourceController, :unlock)
   end
 
   scope "/sources", LogflareWeb do

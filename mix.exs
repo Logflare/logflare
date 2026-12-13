@@ -150,7 +150,7 @@ defmodule Logflare.Mixfile do
       {:timber_logfmt, "~> 2.0"},
 
       # in-app docs
-      {:mdex, "~> 0.14.9"},
+      {:mdex, "~> 0.15.1"},
 
       # Outbound Requests
       {:inet_cidr, "~> 1.0"},
@@ -178,6 +178,7 @@ defmodule Logflare.Mixfile do
 
       # Pagination
       {:scrivener_ecto, "~> 3.1"},
+      {:scrivener_list, "~> 2.1"},
       {:numerator, "~> 0.3"},
 
       # GCP
@@ -277,7 +278,7 @@ defmodule Logflare.Mixfile do
       {:opentelemetry_phoenix, "~> 2.0.0-rc.2"},
       {:opentelemetry_bandit, "~> 0.3"},
       {:otel_metric_exporter,
-       git: "https://github.com/supabase/elixir-otel-metric-exporter", ref: "2a6de91"},
+       git: "https://github.com/supabase/elixir-otel-metric-exporter", ref: "2190fb4"},
       {:live_monaco_editor, "~> 0.2"}
     ]
   end

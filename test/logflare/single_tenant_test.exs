@@ -9,6 +9,7 @@ defmodule Logflare.SingleTenantTest do
   alias Logflare.Billing.Plan
   alias Logflare.Sources
   alias Logflare.Endpoints
+  alias Logflare.Endpoints.EndpointQuery
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.Sources.Source
   alias Logflare.Auth
@@ -148,6 +149,11 @@ defmodule Logflare.SingleTenantTest do
       :ok
     end
 
+    test "PostgreSQL backends don't accept BigQuery SQL" do
+      refute SingleTenant.bigquery_sql_on_postgres?()
+      assert EndpointQuery.default_language() == :bq_sql
+    end
+
     test "create_supabase_sources/0, create_supabase_endpoints/0" do
       assert {:ok, [_ | _]} = SingleTenant.create_supabase_sources()
       assert {:error, :already_created} = SingleTenant.create_supabase_sources()
@@ -186,6 +192,11 @@ defmodule Logflare.SingleTenantTest do
 
   describe "single tenant mode using Postgres" do
     TestUtils.setup_single_tenant(backend_type: :postgres)
+
+    test "the default backend runs PostgreSQL SQL only" do
+      refute SingleTenant.bigquery_sql_on_postgres?()
+      assert EndpointQuery.default_language() == :pg_sql
+    end
 
     test "create_default_plan/0 creates default enterprise plan if not present" do
       assert {:ok, plan} = SingleTenant.create_default_plan()
@@ -243,6 +254,11 @@ defmodule Logflare.SingleTenantTest do
     setup do
       stub(Schema, :update, fn _token, _le, _source -> :ok end)
       :ok
+    end
+
+    test "the default backend accepts BigQuery SQL" do
+      assert SingleTenant.bigquery_sql_on_postgres?()
+      assert EndpointQuery.default_language() == :bq_sql
     end
 
     test "create_supabase_sources/0, create_supabase_endpoints/0" do

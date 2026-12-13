@@ -807,6 +807,46 @@ defmodule LogflareWeb.LogControllerTest do
     end
   end
 
+  describe "source tokens resolved from the database" do
+    setup [:multi_source_setup]
+
+    setup %{user: user, conn: conn} do
+      {:ok, conn: put_req_header(conn, "x-api-key", user.api_key)}
+    end
+
+    test "an unknown source token is unauthorized and creates no atom", %{conn: conn} do
+      token = Ecto.UUID.generate()
+
+      conn = post(conn, Routes.log_path(conn, :create, source: token), @valid)
+
+      assert json_response(conn, 401)
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+    end
+
+    test "an unknown __LF_SOURCE token is unauthorized and creates no atom", %{conn: conn} do
+      token = Ecto.UUID.generate()
+
+      conn =
+        post(conn, Routes.log_path(conn, :create), %{
+          "batch" => [%{"__LF_SOURCE" => token, "event_message" => "hi"}]
+        })
+
+      assert json_response(conn, 401)
+      assert_raise ArgumentError, fn -> String.to_existing_atom(token) end
+    end
+
+    test "a known source token string is resolved and ingested", %{conn: conn, source: source} do
+      conn =
+        post(
+          conn,
+          Routes.log_path(conn, :create, source: Atom.to_string(source.token)),
+          @valid
+        )
+
+      assert json_response(conn, 200)
+    end
+  end
+
   describe "create with __LF_SOURCE multi-source ingestion" do
     setup [:multi_source_setup, :warm_caches]
 

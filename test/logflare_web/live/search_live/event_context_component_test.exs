@@ -271,6 +271,24 @@ defmodule LogflareWeb.SearchLive.EventContextComponentTest do
       assert view |> has_element?("#context_log_events #log-events li", "event message 10")
     end
 
+    @tag bq_response: {:ok, TestUtils.gen_bq_response([])}
+    test "shows an empty state when the selected event is no longer available", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} =
+        live_with_redirect(conn, ~p"/sources/#{source.id}/search?tailing=false")
+
+      view
+      |> TestUtils.wait_for_render("#logs-list li[data-event-id] a")
+      |> element("#logs-list li[data-event-id] a", "context")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#context_log_events_empty")
+
+      refute view |> has_element?("#context_log_events #log-events li")
+    end
+
     @tag bq_response: {:error, TestUtils.gen_bq_error("bad query")}
     test "renders the error message", %{conn: conn, source: source} do
       {:ok, view, _html} =

@@ -206,7 +206,7 @@ defmodule Logflare.DataCase do
   @doc """
   Builds ClickHouse connection options for testing.
   """
-  def build_clickhouse_connection_opts(source, backend, type) when type in [:ingest, :query] do
+  def build_clickhouse_connection_opts(_source, _backend, type) when type in [:ingest, :query] do
     base_opts = [
       scheme: "http",
       hostname: "localhost",
@@ -222,15 +222,7 @@ defmodule Logflare.DataCase do
         :query -> [pool_size: 3, timeout: 60_000]
       end
 
-    connection_name =
-      case type do
-        :ingest -> ClickHouseAdaptor.connection_pool_via({source, backend})
-        :query -> ClickHouseAdaptor.connection_pool_via(backend)
-      end
-
-    base_opts
-    |> Keyword.merge(type_specific_opts)
-    |> Keyword.put(:name, connection_name)
+    Keyword.merge(base_opts, type_specific_opts)
   end
 
   @doc """
@@ -259,11 +251,7 @@ defmodule Logflare.DataCase do
         |> Enum.map(fn type ->
           table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, type)
 
-          {table,
-           driver.query(conn, "DROP TABLE IF EXISTS #{table} SYNC", [],
-             decode: false,
-             timeout: 5_000
-           )}
+          {table, drop_clickhouse_table(driver, conn, table, 3)}
         end)
         |> Enum.reject(&match?({_table, {:ok, _result}}, &1))
 
@@ -273,6 +261,22 @@ defmodule Logflare.DataCase do
       end
     after
       GenServer.stop(conn)
+    end
+  end
+
+  @spec drop_clickhouse_table(module(), pid(), String.t(), pos_integer()) ::
+          {:ok, term()} | {:error, term()}
+  defp drop_clickhouse_table(driver, conn, table, attempts) do
+    case driver.query(conn, "DROP TABLE IF EXISTS #{table} SYNC", [],
+           decode: false,
+           timeout: 5_000
+         ) do
+      {:error, %DBConnection.ConnectionError{}} when attempts > 1 ->
+        Process.sleep(500)
+        drop_clickhouse_table(driver, conn, table, attempts - 1)
+
+      result ->
+        result
     end
   end
 

@@ -101,6 +101,148 @@ defmodule LogflareWeb.AlertsLiveTest do
     end
   end
 
+  describe "team member access" do
+    setup %{conn: conn} do
+      owner = insert(:user)
+      team = insert(:team, user: owner)
+      member = insert(:team_user, team: team)
+      alert = insert(:alert, user: owner)
+
+      invited_team = insert(:team)
+      insert(:team_user, team: invited_team, email: owner.email)
+
+      {:ok, view, _html} =
+        conn |> login_user(owner, member) |> live(~p"/alerts/#{alert.id}?t=#{team.id}")
+
+      [
+        view: view,
+        owner: owner,
+        member: member,
+        alert: alert,
+        invited_team: invited_team
+      ]
+    end
+
+    test "can attach a team backend", %{view: view, owner: owner, alert: alert} do
+      team_backend = insert(:backend, user: owner, type: :incidentio)
+
+      add_backend(view, team_backend)
+
+      assert alert_backend_ids(alert) == [team_backend.id]
+    end
+
+    test "cannot attach a backend only the team owner can access", %{
+      view: view,
+      alert: alert,
+      invited_team: invited_team
+    } do
+      invited_backend = insert(:backend, user: invited_team.user, type: :incidentio)
+
+      assert add_backend(view, invited_backend) =~ "Backend not found"
+      assert alert_backend_ids(alert) == []
+    end
+
+    test "can attach a backend from another team the member belongs to", %{
+      view: view,
+      member: member,
+      alert: alert
+    } do
+      member_team = insert(:team)
+      insert(:team_user, team: member_team, email: member.email)
+      member_team_backend = insert(:backend, user: member_team.user, type: :incidentio)
+
+      add_backend(view, member_team_backend)
+
+      assert alert_backend_ids(alert) == [member_team_backend.id]
+    end
+
+    test "an owner viewing a team they were invited to can attach its backends", %{
+      conn: conn,
+      owner: owner,
+      invited_team: invited_team
+    } do
+      invited_alert = insert(:alert, user: invited_team.user)
+      invited_backend = insert(:backend, user: invited_team.user, type: :incidentio)
+
+      {:ok, view, _html} =
+        conn
+        |> login_user(owner)
+        |> live(~p"/alerts/#{invited_alert.id}?t=#{invited_team.id}")
+
+      add_backend(view, invited_backend)
+
+      assert alert_backend_ids(invited_alert) == [invited_backend.id]
+    end
+
+    test "an owner on their home team can attach a backend from a team they were invited to", %{
+      conn: conn,
+      owner: owner,
+      alert: alert,
+      invited_team: invited_team
+    } do
+      invited_backend = insert(:backend, user: invited_team.user, type: :incidentio)
+
+      {:ok, view, _html} =
+        conn
+        |> login_user(owner)
+        |> live_with_redirect(~p"/alerts/#{alert.id}")
+
+      add_backend(view, invited_backend)
+
+      assert alert_backend_ids(alert) == [invited_backend.id]
+    end
+
+    test "can remove a backend attached from another team the member belongs to", %{
+      view: view,
+      member: member,
+      alert: alert
+    } do
+      member_team = insert(:team)
+      insert(:team_user, team: member_team, email: member.email)
+      member_team_backend = insert(:backend, user: member_team.user, type: :incidentio)
+      add_backend(view, member_team_backend)
+
+      render_hook(view, "remove-backend", %{"backend_id" => to_string(member_team_backend.id)})
+
+      assert alert_backend_ids(alert) == []
+    end
+
+    test "removing a backend that is not attached to the alert shows a not found message", %{
+      view: view,
+      owner: owner,
+      alert: alert
+    } do
+      team_backend = insert(:backend, user: owner, type: :incidentio)
+
+      assert render_hook(view, "remove-backend", %{"backend_id" => to_string(team_backend.id)}) =~
+               "Backend not found"
+
+      assert alert_backend_ids(alert) == []
+    end
+
+    test "submitting without choosing a backend shows a not found message", %{
+      view: view,
+      alert: alert
+    } do
+      assert render_hook(view, "add-backend", %{"backend" => %{"backend_id" => ""}}) =~
+               "Backend not found"
+
+      assert alert_backend_ids(alert) == []
+    end
+
+    defp add_backend(view, backend) do
+      render_hook(view, "add-backend", %{"backend" => %{"backend_id" => to_string(backend.id)}})
+    end
+
+    defp alert_backend_ids(alert) do
+      alert.id
+      |> Alerting.get_alert_query!()
+      |> Alerting.preload_alert_query()
+      |> Map.fetch!(:backends)
+      |> Enum.map(& &1.id)
+    end
+  end
+
   describe "Index" do
     setup [:create_alert_query]
 
@@ -1013,6 +1155,155 @@ defmodule LogflareWeb.AlertsLiveTest do
       for {_bytes, label} <- sizes do
         assert html =~ label
       end
+    end
+  end
+
+  describe "managed by IaC" do
+    @notice "Managed by logflare-iac. Change it in code, not here."
+
+    setup %{user: user} do
+      backend = insert(:backend, user: user, type: :incidentio)
+      alert = insert(:alert, user_id: user.id, managed_by: "logflare-iac", backends: [backend])
+      [alert: alert, backend: backend]
+    end
+
+    test "index shows who manages the alert", %{conn: conn} do
+      {:ok, _view, html} = live_with_redirect(conn, ~p"/alerts")
+
+      assert html =~ "managed by logflare-iac"
+    end
+
+    test "show page has the notice and no edit, Slack or backend actions", %{
+      conn: conn,
+      alert: alert
+    } do
+      {:ok, view, html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}")
+
+      assert html =~ @notice
+      refute has_element?(view, "a", "edit")
+      refute has_element?(view, "button", "Remove Slack")
+      refute has_element?(view, "button", "Add Backend")
+      refute has_element?(view, "button", "Remove backend")
+      assert has_element?(view, "button", "Run query")
+      assert has_element?(view, "button", "Trigger now")
+    end
+
+    test "edit page has the notice and no form or delete button", %{conn: conn, alert: alert} do
+      {:ok, view, html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}/edit")
+
+      assert html =~ @notice
+      refute has_element?(view, "form#alert")
+      refute has_element?(view, "button", "Delete")
+    end
+
+    test "mutating events are refused and change nothing", %{
+      conn: conn,
+      user: user,
+      alert: alert,
+      backend: backend
+    } do
+      other_backend = insert(:backend, user: user, type: :incidentio)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}")
+
+      assert render_hook(view, "save", %{"alert" => %{"name" => "changed"}}) =~ @notice
+      assert render_hook(view, "remove-slack", %{}) =~ @notice
+
+      assert render_hook(view, "add-backend", %{"backend" => %{"backend_id" => other_backend.id}}) =~
+               @notice
+
+      assert render_hook(view, "remove-backend", %{"backend_id" => backend.id}) =~ @notice
+      assert render_hook(view, "delete", %{"alert_id" => to_string(alert.id)}) =~ @notice
+
+      reloaded = alert.id |> Alerting.get_alert_query!() |> Alerting.preload_alert_query()
+      assert reloaded.name == alert.name
+      assert reloaded.slack_hook_url == alert.slack_hook_url
+      assert Enum.map(reloaded.backends, & &1.id) == [backend.id]
+      assert reloaded.managed_by == "logflare-iac"
+    end
+
+    test "a page loaded before the lock cannot save", %{conn: conn, user: user} do
+      alert = insert(:alert, user_id: user.id)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}/edit")
+
+      {:ok, _alert} = Alerting.update_alert_query(alert, %{managed_by: "logflare-iac"})
+
+      assert view
+             |> element("form#alert")
+             |> render_submit(%{alert: %{name: "changed"}}) =~ @notice
+
+      assert Alerting.get_alert_query!(alert.id).name == alert.name
+    end
+
+    test "the UI form cannot set managed_by", %{conn: conn, user: user} do
+      alert = insert(:alert, user_id: user.id)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}/edit")
+
+      view
+      |> element("form#alert")
+      |> render_submit(%{
+        alert: %{name: "renamed", managed_by: "someone", managed_by_url: "https://example.com"}
+      })
+
+      reloaded = Alerting.get_alert_query!(alert.id)
+      assert reloaded.name == "renamed"
+      assert reloaded.managed_by == nil
+      assert reloaded.managed_by_url == nil
+    end
+
+    test "the notice links managed_by_url and the lock error flash does too", %{
+      conn: conn,
+      user: user
+    } do
+      alert =
+        insert(:alert,
+          user_id: user.id,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}")
+
+      assert has_element?(
+               view,
+               "#managed-notice a[href='https://github.com/acme/infra'][target='_blank'][rel='noopener noreferrer']"
+             )
+
+      render_hook(view, "remove-slack", %{})
+
+      assert has_element?(view, ".alert-danger a[href='https://github.com/acme/infra']")
+    end
+
+    test "unlock clears the fields, then the alert can be edited", %{conn: conn, user: user} do
+      alert =
+        insert(:alert,
+          user_id: user.id,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}/edit")
+
+      assert view |> element("#managed-unlock") |> render() =~
+               "next apply locks the resource again"
+
+      view |> element("#managed-unlock") |> render_click()
+
+      assert %{managed_by: nil, managed_by_url: nil} = Alerting.get_alert_query!(alert.id)
+      refute has_element?(view, "#managed-notice")
+
+      view
+      |> element("form#alert")
+      |> render_submit(%{alert: %{name: "renamed"}})
+
+      assert Alerting.get_alert_query!(alert.id).name == "renamed"
+    end
+
+    test "an unmanaged alert has no Unlock button", %{conn: conn, user: user} do
+      alert = insert(:alert, user_id: user.id)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/alerts/#{alert.id}")
+
+      refute has_element?(view, "#managed-notice")
+      refute has_element?(view, "#managed-unlock")
     end
   end
 end

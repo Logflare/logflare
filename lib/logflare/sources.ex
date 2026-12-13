@@ -31,6 +31,8 @@ defmodule Logflare.Sources do
   require Logger
 
   @default_bucket_width 60
+  @directive_prefix "__LF_"
+  @only_default_backends_directive "__LF_ONLY_DEFAULT_BACKENDS"
 
   @spec count_sources_by_user(User.t() | pos_integer()) :: non_neg_integer()
   def count_sources_by_user(%User{id: user_id}), do: count_sources_by_user(user_id)
@@ -338,6 +340,8 @@ defmodule Logflare.Sources do
 
   @doc """
   Counts the user's non-system sources and how many of them participate in default ingest.
+  Leaves out sources that an IaC tool manages (`managed_by` is set), because
+  `set_default_ingest_opt_in/2` skips them.
   """
   @spec count_default_ingest_opt_in(pos_integer()) :: %{
           eligible: non_neg_integer(),
@@ -355,7 +359,8 @@ defmodule Logflare.Sources do
 
   @doc """
   Flips default-ingest participation for every non-system source owned by the user.
-  Returns the number of sources updated.
+  Skips sources that an IaC tool manages (`managed_by` is set), because only the UI
+  calls this function. Returns the number of sources updated.
   """
   @spec set_default_ingest_opt_in(pos_integer(), boolean()) :: {:ok, non_neg_integer()}
   def set_default_ingest_opt_in(user_id, opt_in?)
@@ -376,9 +381,11 @@ defmodule Logflare.Sources do
     {:ok, count}
   end
 
+  @spec default_ingest_eligible_query(pos_integer()) :: Ecto.Query.t()
   defp default_ingest_eligible_query(user_id) do
     from(s in Source,
-      where: s.user_id == ^user_id and (s.system_source == false or is_nil(s.system_source))
+      where: s.user_id == ^user_id and (s.system_source == false or is_nil(s.system_source)),
+      where: is_nil(s.managed_by)
     )
   end
 
@@ -440,7 +447,7 @@ defmodule Logflare.Sources do
     |> put_retention_days()
   end
 
-  @spec get_by_user_access(User.t() | TeamUser.t(), atom()) :: Source.t() | nil
+  @spec get_by_user_access(User.t() | TeamUser.t(), integer() | String.t()) :: Source.t() | nil
   def get_by_user_access(user, id) do
     Source
     |> Logflare.Teams.filter_by_user_access(user)
@@ -735,25 +742,62 @@ defmodule Logflare.Sources do
   @spec extract_labels(map(), LogEvent.t()) :: map()
   def extract_labels(mapping, log_event) do
     for {label, path} <- mapping, into: %{} do
-      {label, get_in(log_event.body, path)}
+      {label, label_value(log_event.body, path)}
     end
   end
 
-  def get_labels_mapping(%{labels: nil}), do: %{}
-  def get_labels_mapping(%{labels: ""}), do: %{}
+  @spec label_value(term(), [String.t()]) :: term()
+  defp label_value(value, []), do: value
+  defp label_value(%{} = map, [key | rest]), do: map |> Map.get(key) |> label_value(rest)
+  defp label_value(_value, _path), do: nil
 
+  @doc """
+  Returns the source's label mapping, without `__LF_` directive labels.
+  """
+  @spec get_labels_mapping(Source.t() | map()) :: %{String.t() => [String.t()]}
   def get_labels_mapping(source) do
-    (source.labels || "")
+    for {label, path} <- parse_labels(source),
+        not String.starts_with?(label, @directive_prefix),
+        into: %{},
+        do: {label, path}
+  end
+
+  @spec only_default_backends_directive() :: String.t()
+  def only_default_backends_directive, do: @only_default_backends_directive
+
+  @doc """
+  Returns the field path of a `__LF_` directive label, or `nil` when unset.
+  """
+  @spec get_directive_path(Source.t() | map(), String.t()) :: [String.t()] | nil
+  def get_directive_path(source, @directive_prefix <> _ = directive) do
+    Enum.find_value(parse_labels(source), fn
+      {^directive, path} -> path
+      _ -> nil
+    end)
+  end
+
+  @doc """
+  Returns true when the directive's field on the event is the boolean `true`.
+  """
+  @spec directive_set?([String.t()] | nil, LogEvent.t()) :: boolean()
+  def directive_set?(nil, _log_event), do: false
+  def directive_set?(path, %LogEvent{body: body}), do: label_value(body, path) == true
+
+  @spec parse_labels(Source.t() | map()) :: [{String.t(), [String.t()]}]
+  defp parse_labels(%{labels: labels}) when labels in [nil, ""], do: []
+
+  defp parse_labels(%{labels: labels}) do
+    labels
     |> String.split(",")
     |> Enum.map(fn label ->
-      String.split(label, "=", parts: 2)
+      label
+      |> String.split("=", parts: 2)
       |> then(fn
         [label, "m." <> path] -> {label, ["metadata" | String.split(path, ".")]}
         [label, path] -> {label, String.split(path, ".")}
         [label] -> {label, [label]}
       end)
     end)
-    |> Map.new()
   end
 
   defp source_idle?(source) do

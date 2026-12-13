@@ -188,6 +188,109 @@ defmodule LogflareWeb.OAuthControllerTest do
     refute Sources.get(victim_source.id).slack_hook_url == slack_hook_url
   end
 
+  describe "slack oauth2 for a resource managed by IaC" do
+    setup do
+      insert(:plan, name: "Free")
+      [user: insert(:user)]
+    end
+
+    test "does not save the hook url on a managed alert", %{conn: conn, user: user} do
+      alert_query =
+        insert(:alert,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      conn =
+        slack_callback(conn, user, %{
+          "action" => "save_hook_url",
+          "alert_query_id" => alert_query.id
+        })
+
+      assert redirected_to(conn) == ~p"/alerts/#{alert_query.id}"
+
+      assert Phoenix.HTML.safe_to_string(conn.assigns.flash["error"]) =~
+               ~s(Managed by logflare-iac. Change it in code: <a href="https://github.com/acme/infra")
+
+      assert Logflare.Alerting.get_alert_query!(alert_query.id).slack_hook_url ==
+               alert_query.slack_hook_url
+    end
+
+    test "does not save the hook url on a managed source", %{conn: conn, user: user} do
+      source = insert(:source, user: user, managed_by: "logflare-iac")
+
+      conn =
+        slack_callback(conn, user, %{
+          "action" => "save_hook_url",
+          "source" => %{"id" => source.id}
+        })
+
+      assert Phoenix.HTML.safe_to_string(conn.assigns.flash["error"]) =~ "Managed by logflare-iac"
+      assert Sources.get(source.id).slack_hook_url == nil
+    end
+
+    test "does not save the hook url on an alert loaded before the lock", %{
+      conn: conn,
+      user: user
+    } do
+      alert_query = insert(:alert, user: user)
+      Logflare.Repo.update!(Ecto.Changeset.change(alert_query, managed_by: "logflare-iac"))
+      stub(Logflare.Alerting, :get_alert_query_by_user_access, fn _user, _id -> alert_query end)
+
+      conn =
+        slack_callback(conn, user, %{
+          "action" => "save_hook_url",
+          "alert_query_id" => alert_query.id
+        })
+
+      assert redirected_to(conn) == ~p"/alerts/#{alert_query.id}"
+      assert Phoenix.HTML.safe_to_string(conn.assigns.flash["error"]) =~ "Managed by logflare-iac"
+
+      assert Logflare.Alerting.get_alert_query!(alert_query.id).slack_hook_url ==
+               alert_query.slack_hook_url
+    end
+
+    test "does not save the hook url on a source loaded before the lock", %{
+      conn: conn,
+      user: user
+    } do
+      source = insert(:source, user: user)
+      Logflare.Repo.update!(Ecto.Changeset.change(source, managed_by: "logflare-iac"))
+      stub(Sources, :get_by_user_access, fn _user, _id -> source end)
+
+      conn =
+        slack_callback(conn, user, %{
+          "action" => "save_hook_url",
+          "source" => %{"id" => source.id}
+        })
+
+      assert redirected_to(conn) == ~p"/sources/#{source.id}/edit"
+      assert Phoenix.HTML.safe_to_string(conn.assigns.flash["error"]) =~ "Managed by logflare-iac"
+      assert Sources.get(source.id).slack_hook_url == nil
+    end
+  end
+
+  defp slack_callback(conn, user, payload) do
+    conn
+    |> login_user(user)
+    |> bypass_through(LogflareWeb.Router, [:browser])
+    |> assign(:ueberauth_auth, %{
+      extra: %{
+        raw_info: %{
+          token: %{
+            other_params: %{"incoming_webhook" => %{"url" => "https://hooks.slack.example/x"}}
+          }
+        }
+      }
+    })
+    |> get(~p"/auth/slack/callback")
+    |> OauthController.callback(%{
+      "provider" => "slack",
+      "state" => SlackOauthState.sign(user, payload)
+    })
+  end
+
   describe "bug: ueberauth port does not match url config" do
     setup do
       start_supervised!(Logflare.SystemMetricsSup)

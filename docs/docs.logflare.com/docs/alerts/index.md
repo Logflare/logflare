@@ -32,6 +32,10 @@ Query Alerts allows for cron-based scheduling, with a minimum interval of 5 minu
 
 The Upcoming Jobs list reflects the saved schedule immediately after changing the cron expression or enabling or disabling an alert. Past execution history may appear after a short replication delay.
 
+### Managed by Infrastructure as Code
+
+An infrastructure as code (IaC) tool can manage an alert. The web UI then locks the alert. See [Managed Resources](../concepts/managed-resources.md).
+
 ### Testing
 
 To test if your Query Alert is working, you can use the **Manual Trigger** button, which will execute the query and dispatch the results to the connected integrations.
