@@ -1,4 +1,4 @@
-<div class="banner">
+<div class="tw-flex tw-items-center tw-gap-1.5 tw-p-2.5">
     <%= @message %>
 
     <%= if @cta_text != nil and @cta_link != nil do %>
