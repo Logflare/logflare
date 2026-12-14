@@ -174,6 +174,31 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ProvisionerTest do
       refute_received {:connection_tested, _database}
     end
 
+    for {scenario, changes} <- [
+          {"unchanged config", %{}},
+          {"a changed batch size", %{batch_size: 2_000}}
+        ] do
+      @tag capture_log: true
+      test "a failing backend saved with #{scenario} while waiting for a retry", %{
+        backend: backend
+      } do
+        Application.put_env(:logflare, Provisioner, initial_retry_ms: :timer.minutes(1))
+        on_exit(fn -> Application.delete_env(:logflare, Provisioner) end)
+
+        backend = update_backend_config!(backend, %{database: "logflare_test_missing"})
+        stub_missing_database("logflare_test_missing")
+
+        pid = start_provisioner!(backend)
+        assert_receive {:connection_tested, "logflare_test_missing"}, 1_000
+
+        update_backend_config!(backend, unquote(Macro.escape(changes)))
+        :ok = Provisioner.config_changed(backend.id)
+        await_idle(pid)
+
+        refute_received {:connection_tested, _database}
+      end
+    end
+
     @tag capture_log: true
     test "a backend fixed while waiting for a retry", %{backend: backend} do
       Application.put_env(:logflare, Provisioner, initial_retry_ms: :timer.minutes(1))

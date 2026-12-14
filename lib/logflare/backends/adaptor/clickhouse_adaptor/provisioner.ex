@@ -51,8 +51,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
   backend's connection settings differ from those it last provisioned.
 
   Call it once the change is committed. Returns without waiting for provisioning. A
-  pending retry runs immediately with the backoff reset. Does nothing when no Provisioner
-  runs for the backend on this node.
+  pending retry runs immediately with the backoff reset, unless the connection settings
+  are those of the failed attempt. Does nothing when no Provisioner runs for the backend
+  on this node.
   """
   @spec config_changed(pos_integer()) :: :ok
   def config_changed(backend_id) do
@@ -68,6 +69,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
       backend_id: backend_id,
       backend: nil,
       provisioned_hash: nil,
+      attempted_hash: nil,
       retry_ms: initial_retry_ms(),
       retry_ref: nil
     }
@@ -87,6 +89,25 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
 
       {:error, reason} ->
         schedule_retry("ClickHouse backend lookup failed", reason, state)
+    end
+  end
+
+  def handle_continue(:reload_pending, %{attempted_hash: attempted_hash} = state) do
+    case Backends.read_backend_from_primary(state.backend_id) do
+      {:ok, %Backend{} = backend} ->
+        case connection_hash(backend) do
+          ^attempted_hash ->
+            {:noreply, state}
+
+          hash ->
+            maybe_provision(hash, backend, %{state | retry_ms: initial_retry_ms(), retry_ref: nil})
+        end
+
+      {:ok, nil} ->
+        {:stop, :normal, state}
+
+      {:error, _reason} ->
+        {:noreply, state}
     end
   end
 
@@ -116,10 +137,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
 
   @doc false
   @impl GenServer
-  def handle_cast(:config_changed, state) do
-    state = %{state | retry_ms: initial_retry_ms(), retry_ref: nil}
-    {:noreply, state, {:continue, :load_backend}}
-  end
+  def handle_cast(:config_changed, %{retry_ref: nil} = state),
+    do: {:noreply, state, {:continue, :load_backend}}
+
+  def handle_cast(:config_changed, state), do: {:noreply, state, {:continue, :reload_pending}}
 
   @doc false
   @impl GenServer
@@ -135,8 +156,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner do
   defp maybe_provision(hash, _backend, %{provisioned_hash: hash} = state),
     do: {:noreply, state, :hibernate}
 
-  defp maybe_provision(_hash, backend, state),
-    do: {:noreply, %{state | backend: backend}, {:continue, :test_connection}}
+  defp maybe_provision(hash, backend, state),
+    do:
+      {:noreply, %{state | backend: backend, attempted_hash: hash}, {:continue, :test_connection}}
 
   @spec schedule_retry(String.t(), term(), map()) :: {:noreply, map()}
   defp schedule_retry(message, reason, %{retry_ms: retry_ms} = state) do
