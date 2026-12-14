@@ -16,12 +16,12 @@ defmodule Logflare.Logs.Otel do
       iex> handle_resource(%Resource{attributes: [%KeyValue{key: "service.name", value: "foo"}]})
       %{"service.name" => "foo"}
   """
-  @spec handle_resource(Resource.t()) :: map()
+  @spec handle_resource(Resource.t() | nil) :: map()
   def handle_resource(%{attributes: attributes}) do
     Map.new(attributes, &extract_key_value/1)
   end
 
-  def handle_resource(resource) when is_map(resource), do: %{}
+  def handle_resource(resource) when is_map(resource) or is_nil(resource), do: %{}
 
   @doc """
   Extracts the project name from the *handled* resource
@@ -33,9 +33,13 @@ defmodule Logflare.Logs.Otel do
   end
 
   @doc """
-  Converts a InstrumentationScope to a map
+  Converts an InstrumentationScope to a map
+
+  A missing scope is converted like an empty one.
   """
-  @spec handle_scope(InstrumentationScope.t()) :: map()
+  @spec handle_scope(InstrumentationScope.t() | nil) :: map()
+  def handle_scope(nil), do: handle_scope(%InstrumentationScope{})
+
   def handle_scope(scope) do
     %{name: name, version: version, attributes: scope_attributes} = scope
 
