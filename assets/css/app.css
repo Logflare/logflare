@@ -1,5 +1,5 @@
 @import "../../deps/live_monaco_editor/priv/static/live_monaco_editor.min.css";
-@import "./bootstrap.css";
+@import "bootstrap/dist/css/bootstrap.css";
 @import "./dashboard.css";
 @import "./header.css";
 @import "./buttons.css";

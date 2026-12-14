@@ -31,3 +31,8 @@
 .btn-primary:focus {
   box-shadow: 0 0 0 0.2rem rgba(255, 255, 255, 0.27);
 }
+
+.btn-outline-secondary.focus,
+.btn-outline-secondary:focus {
+  box-shadow: 0 0 0 0.2rem #6c757d80;
+}

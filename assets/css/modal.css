@@ -1,3 +1,7 @@
 body.modal-open {
   overflow: visible;
 }
+
+.modal-body .table-dark thead th {
+  border-bottom-color: #dee2e6;
+}

@@ -14,7 +14,7 @@ mix assets.build
 
 Tailwind builds plain CSS from `assets/css/app.css` to `/js/app.css` with CSS imports, Autoprefixer, and `tw-` utility precedence. esbuild bundles JavaScript and automatic JSX from `assets/js/` to `/js/app.js` and `/js/source.js`. Edit static source files directly in `priv/static/`; Git and Docker ignore `priv/static/js/`, digested and compressed files, and `cache_manifest.json`.
 
-Keep the import order in `assets/css/app.css`: Monaco styles, `bootstrap.css`, application styles, `tailwind.css`, then the date range picker. `assets/css/bootstrap.css` is a checked-in Bootstrap 4.6.2 snapshot from the previous Sass 1.84.0 build, including extended modal and table selectors. It preserves declaration order and numeric/colour values that differ from Bootstrap's distributed CSS, where appending numeric overrides can break responsive grid precedence. Review this snapshot when upgrading Bootstrap; npm still supplies its JavaScript.
+Keep the import order in `assets/css/app.css`: Monaco styles, Bootstrap from npm, application styles, `tailwind.css`, then the date range picker. Use Bootstrap's `table table-dark` classes for tables inside modals, including tables rendered from Markdown.
 
 ## Dev Env Setup
 
