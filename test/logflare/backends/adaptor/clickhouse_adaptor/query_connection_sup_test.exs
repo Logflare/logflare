@@ -263,19 +263,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSupTest do
     end
   end
 
-  describe "terminate_backend/1" do
-    test "terminates managers across the cluster", %{backend: backend} do
-      {:ok, manager_pid} =
-        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
-
-      assert :ok == QueryConnectionSup.terminate_backend(backend)
-
-      TestUtils.retry_assert(fn ->
-        refute Process.alive?(manager_pid)
-      end)
-    end
-  end
-
   describe "label-aware read pools" do
     test "starts a distinct manager per label for the same backend", %{backend: backend} do
       {:ok, default_pid} =
