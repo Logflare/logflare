@@ -251,11 +251,7 @@ defmodule Logflare.DataCase do
         |> Enum.map(fn type ->
           table = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, type)
 
-          {table,
-           driver.query(conn, "DROP TABLE IF EXISTS #{table} SYNC", [],
-             decode: false,
-             timeout: 5_000
-           )}
+          {table, drop_clickhouse_table(driver, conn, table, 3)}
         end)
         |> Enum.reject(&match?({_table, {:ok, _result}}, &1))
 
@@ -265,6 +261,22 @@ defmodule Logflare.DataCase do
       end
     after
       GenServer.stop(conn)
+    end
+  end
+
+  @spec drop_clickhouse_table(module(), pid(), String.t(), pos_integer()) ::
+          {:ok, term()} | {:error, term()}
+  defp drop_clickhouse_table(driver, conn, table, attempts) do
+    case driver.query(conn, "DROP TABLE IF EXISTS #{table} SYNC", [],
+           decode: false,
+           timeout: 5_000
+         ) do
+      {:error, %DBConnection.ConnectionError{}} when attempts > 1 ->
+        Process.sleep(500)
+        drop_clickhouse_table(driver, conn, table, attempts - 1)
+
+      result ->
+        result
     end
   end
 

@@ -94,6 +94,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @replica_tag_max_bytes 256
   @replica_tag_value_pattern ~r/\A[\x21-\x7E]+\z/
   @param_name_pattern ~r/\A\w+\z/
+  @query_param_pattern ~r/'(?:[^'\\]++|\\.|'')*+'|"(?:[^"\\]++|\\.|"")*+"|`(?:[^`\\]++|\\.|``)*+`|\$(\w*)\$.*?\$\1\$|--[^\n]*+|#[^\n]*+|\/\/[^\n]*+|(?<block_comment>\/\*(?:[^*\/]++|\*(?!\/)|\/(?!\*)|(?&block_comment))*+(?:\*\/|\z))|@(\w+)/s
 
   @spec async_insert_flush_bounds() :: %{
           async_insert_busy_timeout_max_ms: %{min: pos_integer(), max: pos_integer()},
@@ -236,7 +237,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       )
       when is_non_empty_binary(query_string) and is_list(declared_params) and is_map(input_params) and
              is_list(opts) do
-    with {:ok, {limited_query, max_rows}} <- limit_endpoint_query(query_string, endpoint_query) do
+    with {:ok, {limited_query, max_rows}} <-
+           limit_endpoint_query(query_string, endpoint_query, opts) do
       execute_query_with_params(
         backend,
         limited_query,
@@ -902,10 +904,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
           ClickHouseSqlSettings.enforce(statement, settings, opts)
 
         Keyword.get(opts, :validated_clickhouse_sql, false) ->
-          ClickHouseSettings.enforce_validated(statement, settings)
+          ClickHouseSettings.enforce_validated(statement, settings, opts)
 
         true ->
-          ClickHouseSettings.enforce(statement, settings)
+          ClickHouseSettings.enforce(statement, settings, opts)
       end
     end
   end
@@ -1806,16 +1808,17 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     end
   end
 
-  @spec limit_endpoint_query(String.t(), term()) ::
+  @spec limit_endpoint_query(String.t(), term(), keyword()) ::
           {:ok, {String.t(), pos_integer() | nil}} | {:error, String.t()}
-  defp limit_endpoint_query(query_string, %{max_limit: max_limit})
+  defp limit_endpoint_query(query_string, %{max_limit: max_limit}, opts)
        when is_pos_integer(max_limit) do
-    with {:ok, limited_query} <- ClickHouseSqlTransformer.apply_limit(query_string, max_limit) do
+    with {:ok, limited_query} <-
+           ClickHouseSqlTransformer.apply_limit(query_string, max_limit, opts) do
       {:ok, {limited_query, max_limit}}
     end
   end
 
-  defp limit_endpoint_query(query_string, _endpoint_query), do: {:ok, {query_string, nil}}
+  defp limit_endpoint_query(query_string, _endpoint_query, _opts), do: {:ok, {query_string, nil}}
 
   @spec convert_query_params(sql_statement :: String.t(), allowed_params :: [String.t()]) ::
           String.t()
@@ -1823,12 +1826,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
        when is_non_empty_binary(sql_statement) and is_list(allowed_params) do
     allowed_set = MapSet.new(allowed_params)
 
-    Regex.replace(~r/@(\w+)/, sql_statement, fn match, param ->
-      if MapSet.member?(allowed_set, param) do
-        "{#{param}:String}"
-      else
-        match
-      end
+    Regex.replace(@query_param_pattern, sql_statement, fn match, _heredoc_tag, _comment, param ->
+      if MapSet.member?(allowed_set, param), do: "{#{param}:String}", else: match
     end)
   end
 

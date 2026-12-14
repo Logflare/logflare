@@ -17,8 +17,7 @@ defmodule Logflare.Endpoints.FilesystemCacheClickHouseTest do
         backend: backend,
         language: :ch_sql,
         max_limit: 1,
-        query:
-          "SELECT @from AS start_time, @to AS end_time, toUInt8(getSetting('#{@setting}')) AS mode",
+        query: "SELECT @from AS start_time, @to AS end_time",
         filesystem_cache_policy: %{
           "start_param" => "from",
           "end_param" => "to",
@@ -27,10 +26,23 @@ defmodule Logflare.Endpoints.FilesystemCacheClickHouseTest do
         }
       )
 
-    assert {:ok, %{rows: [%{"mode" => 1, "start_time" => "0", "end_time" => "7200"}]}} =
+    test_pid = self()
+
+    stub(Ch, :query, fn pool, statement, params, opts ->
+      send(test_pid, {:clickhouse_statement, statement})
+      Mimic.call_original(Ch, :query, [pool, statement, params, opts])
+    end)
+
+    assert {:ok, %{rows: [%{"start_time" => "0", "end_time" => "7200"}]}} =
              Endpoints.run_query(endpoint, %{"from" => "0", "to" => "7200"})
 
-    assert {:ok, %{rows: [%{"mode" => 0}]}} =
+    assert_received {:clickhouse_statement, statement}
+    assert statement =~ ~r/#{@setting} = 1\b/
+
+    assert {:ok, %{rows: [%{"start_time" => "0", "end_time" => "3600"}]}} =
              Endpoints.run_query(endpoint, %{"from" => "0", "to" => "3600"})
+
+    assert_received {:clickhouse_statement, statement}
+    refute statement =~ @setting
   end
 end
