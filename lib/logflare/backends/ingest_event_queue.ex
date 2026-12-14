@@ -522,7 +522,7 @@ defmodule Logflare.Backends.IngestEventQueue do
             :set,
             {:decentralized_counters, false},
             {:write_concurrency, :auto},
-            {:read_concurrency, true}
+            {:read_concurrency, false}
           ])
 
         :ets.insert(@ets_table_mapper, {mapper_key, pid, tid, :active})
