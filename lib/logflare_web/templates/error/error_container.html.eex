@@ -1,4 +1,4 @@
-<div class="container-fluid errors hero pb-5">
+<div class="container-fluid hero pb-5 tw-relative tw-min-h-[50vh] tw-overflow-hidden tw-bg-marketing-hero tw-bg-center tw-bg-no-repeat tw-bg-cover">
     <div class="container my-5">
         <div class="row cta">
             <div class="col-lg-10 order-lg-1">

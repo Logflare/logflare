@@ -6,6 +6,12 @@ module.exports = {
   ],
   theme: {
     extend: {
+      backgroundImage: {
+        "marketing-hero": "url('/images/marketing/homepage/bgDesktopTop-4x.png')",
+      },
+      maxWidth: {
+        form: "400px",
+      },
       colors: {
         "brand-black": "#161616",
         "brand-gray": "#9a9a9a",
