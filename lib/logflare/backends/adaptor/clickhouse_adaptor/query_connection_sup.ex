@@ -42,8 +42,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
   `refresh_backend/1` drains, on every node, a backend's read pools whose connection
   options changed, so new queries run on pools with the current backend configuration.
 
-  `terminate_backend/1` terminates a backend's read `ConnectionManager` on every node,
-  e.g. after a backend is deleted.
+  `terminate_backend_local/1` terminates a backend's read `ConnectionManager` on the
+  local node, e.g. after a backend is deleted.
   """
 
   use Supervisor
@@ -235,25 +235,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup do
   end
 
   @doc """
-  Terminates the read `ConnectionManager` and its pool for a backend on every node
-  in the cluster. Used when a backend is deleted. Fire-and-forget.
-  """
-  @spec terminate_backend(Backend.t() | pos_integer()) :: :ok
-  def terminate_backend(%Backend{id: backend_id}), do: terminate_backend(backend_id)
-
-  def terminate_backend(backend_id) when is_pos_integer(backend_id) do
-    Logger.info("Terminating ClickHouse read connection managers across the cluster",
-      backend_id: backend_id
-    )
-
-    Cluster.Utils.rpc_multicast(__MODULE__, :terminate_backend_local, [backend_id])
-    :ok
-  end
-
-  @doc """
   Terminates the backend's read `ConnectionManager` on the local node.
-
-  Invoked on each node by `terminate_backend/1`.
   """
   @spec terminate_backend_local(pos_integer()) :: :ok
   def terminate_backend_local(backend_id) when is_pos_integer(backend_id) do
