@@ -31,6 +31,8 @@ OpenAPI documentation for querying Logflare Endpoints can be found [here](https:
 
 Queries will be passed to the underlying backend to perform the querying.
 
+An endpoint's query language must be one its backend can run: BigQuery SQL on BigQuery, ClickHouse SQL on ClickHouse, and PostgreSQL SQL on PostgreSQL. Self-hosted Supabase deployments that store logs in PostgreSQL also accept BigQuery SQL there. Creating or updating an endpoint with a `language` its `backend_id` cannot run returns a validation error. When `language` is omitted, it is set from the selected backend.
+
 ### SQL parsing limits
 
 SQL parsed by Logflare, including sandbox queries and internally converted ClickHouse SQL,
@@ -80,6 +82,20 @@ You can create sandboxed queries by using a CTE within the query. It allows the 
 
 :::note
 Sandboxed queries are supported for BigQuery and ClickHouse backends. PostgreSQL backends do not currently support this feature.
+
+ClickHouse consumer overrides must use ClickHouse SQL (or LQL) and can only read unqualified CTEs in scope, including in joins and subqueries. `IN` predicates and their function forms, such as `in()` and `notIn()`, accept literal values, declared value parameters, a single unqualified CTE in scope, or a subquery over exposed CTEs. `ARRAY JOIN` accepts column references and allowlisted expression functions such as `mapKeys()`, not table functions.
+
+Consumer SQL cannot call table functions and can call only allowlisted expression functions, such as `count`, `groupArrayIf`, `lagInFrame`, `startsWith`, `JSONExtractRaw`, and `toUInt16OrZero`. Both `INTERVAL 1 DAY` and interval constructors such as `toIntervalDay(1)` and `toInterval(1, 'day')` are supported. Consumer queries can also use `CURRENT_TIMESTAMP` with or without parentheses, or `timestamp(value)` with a date or date-time value. Put any other required operations in the saved endpoint SQL and expose their results through a CTE.
+
+For `arrayReduce`, pass a supported aggregate name as a string literal, such as `arrayReduce('sum', values)`. For `quantile` and `quantileExact`, you can pass one decimal percentile from 0 to 1, such as `arrayReduce('quantile(0.9)', values)`. Computed names and other embedded aggregate parameters or expressions are not supported in consumer SQL.
+
+For `JSONExtract` and `JSONExtractKeysAndValues`, pass the return type as the last argument, as a string literal, such as `JSONExtract(event_message, 'duration', 'Nullable(Int64)')` or `JSONExtractKeysAndValues(event_message, 'String')`. Supported types include scalars such as `String`, `Int64`, and `Float64`, and bounded `Array`, scalar `Nullable`, unnamed `Tuple`, and `Map(String, …)` types. Computed types and parameter placeholders in the return-type position are not supported.
+
+When upgrading from 1.56.0, check both the endpoint's CTEs and consumer overrides. Logflare applies these quoting rules to the merged ClickHouse query:
+
+- Quote identifiers (including aliases) with backticks or double quotes, not single quotes. An identifier cannot contain a backslash, a NUL byte, or its quote delimiter.
+- Use ordinary single-quoted string literals without backslashes, NUL bytes, or consecutive apostrophes in the value. This also applies to enum and set labels and to strings generated from LQL filters. For example, use `[0-9]+` instead of `\d+` in a regular expression.
+- Use ordinary timezone names such as `UTC` or `America/New_York` in `DateTime64`. Custom type modifiers are not supported.
 :::
 
 For example, this sandboxed query creates a temporary result called `errors`, which limits the results to containing the `"ERROR"` string as well as being before the year `2020` .

@@ -31,6 +31,8 @@ defmodule Logflare.Sources do
   require Logger
 
   @default_bucket_width 60
+  @directive_prefix "__LF_"
+  @only_default_backends_directive "__LF_ONLY_DEFAULT_BACKENDS"
 
   @spec count_sources_by_user(User.t() | pos_integer()) :: non_neg_integer()
   def count_sources_by_user(%User{id: user_id}), do: count_sources_by_user(user_id)
@@ -749,21 +751,53 @@ defmodule Logflare.Sources do
   defp label_value(%{} = map, [key | rest]), do: map |> Map.get(key) |> label_value(rest)
   defp label_value(_value, _path), do: nil
 
-  def get_labels_mapping(%{labels: nil}), do: %{}
-  def get_labels_mapping(%{labels: ""}), do: %{}
-
+  @doc """
+  Returns the source's label mapping, without `__LF_` directive labels.
+  """
+  @spec get_labels_mapping(Source.t() | map()) :: %{String.t() => [String.t()]}
   def get_labels_mapping(source) do
-    (source.labels || "")
+    for {label, path} <- parse_labels(source),
+        not String.starts_with?(label, @directive_prefix),
+        into: %{},
+        do: {label, path}
+  end
+
+  @spec only_default_backends_directive() :: String.t()
+  def only_default_backends_directive, do: @only_default_backends_directive
+
+  @doc """
+  Returns the field path of a `__LF_` directive label, or `nil` when unset.
+  """
+  @spec get_directive_path(Source.t() | map(), String.t()) :: [String.t()] | nil
+  def get_directive_path(source, @directive_prefix <> _ = directive) do
+    Enum.find_value(parse_labels(source), fn
+      {^directive, path} -> path
+      _ -> nil
+    end)
+  end
+
+  @doc """
+  Returns true when the directive's field on the event is the boolean `true`.
+  """
+  @spec directive_set?([String.t()] | nil, LogEvent.t()) :: boolean()
+  def directive_set?(nil, _log_event), do: false
+  def directive_set?(path, %LogEvent{body: body}), do: label_value(body, path) == true
+
+  @spec parse_labels(Source.t() | map()) :: [{String.t(), [String.t()]}]
+  defp parse_labels(%{labels: labels}) when labels in [nil, ""], do: []
+
+  defp parse_labels(%{labels: labels}) do
+    labels
     |> String.split(",")
     |> Enum.map(fn label ->
-      String.split(label, "=", parts: 2)
+      label
+      |> String.split("=", parts: 2)
       |> then(fn
         [label, "m." <> path] -> {label, ["metadata" | String.split(path, ".")]}
         [label, path] -> {label, String.split(path, ".")}
         [label] -> {label, [label]}
       end)
     end)
-    |> Map.new()
   end
 
   defp source_idle?(source) do

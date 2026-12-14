@@ -17,6 +17,9 @@ defmodule Logflare.Endpoints.EndpointQuery do
   alias Logflare.SingleTenant
   alias Logflare.Sql
   alias Logflare.User
+  alias Logflare.Utils.LoggerMetadata
+
+  @sql_languages [:bq_sql, :ch_sql, :pg_sql]
 
   @version_snapshot_fields [
     :name,
@@ -177,6 +180,9 @@ defmodule Logflare.Endpoints.EndpointQuery do
     ])
     |> ManagedBy.cast_and_validate(attrs)
     |> infer_language_from_backend()
+    |> validate_sql_language()
+    |> validate_language_runs_on_backend()
+    |> revalidate_query_on_language_change()
     |> validate_query(:query)
     |> validate_sandboxable_clickhouse_query()
     |> FilesystemCachePolicy.validate()
@@ -212,11 +218,13 @@ defmodule Logflare.Endpoints.EndpointQuery do
       end
 
     validate_change(changeset, field, fn field, value ->
-      with {:ok, expanded_query} <- Sql.expand_subqueries(language, value, queries),
+      with true <- language in @sql_languages,
+           {:ok, expanded_query} <- Sql.expand_subqueries(language, value, queries),
            {:ok, _} <-
              Sql.transform(language, expanded_query, user, allow_clickhouse_sql_settings: true) do
         []
       else
+        false -> []
         {:error, :database_unavailable} -> [{field, "source catalog is temporarily unavailable"}]
         {:error, error} -> [{field, error}]
       end
@@ -260,31 +268,115 @@ defmodule Logflare.Endpoints.EndpointQuery do
 
   def update_source_mapping(changeset), do: changeset
 
-  @spec map_backend_to_language(Backend.t() | nil, supabase_mode :: boolean()) ::
+  @spec map_backend_to_language(Backend.t() | nil, bigquery_sql_on_postgres :: boolean()) ::
           :bq_sql | :ch_sql | :pg_sql
-  def map_backend_to_language(%Backend{type: :clickhouse}, _supabase_mode), do: :ch_sql
+  def map_backend_to_language(nil, _bigquery_sql_on_postgres), do: default_language()
+  def map_backend_to_language(%Backend{type: :clickhouse}, _bigquery_sql_on_postgres), do: :ch_sql
   def map_backend_to_language(%Backend{type: :postgres}, false), do: :pg_sql
-  def map_backend_to_language(_backend, _supabase_mode), do: :bq_sql
+  def map_backend_to_language(_backend, _bigquery_sql_on_postgres), do: :bq_sql
 
-  @spec infer_language_from_backend(%Changeset{}) :: %Changeset{}
-  defp infer_language_from_backend(%Changeset{} = changeset) do
-    case get_change(changeset, :language) do
+  @spec validate_backend_language(:bq_sql | :ch_sql | :pg_sql | :lql, Backend.t()) ::
+          :ok | {:error, String.t()}
+  def validate_backend_language(:bq_sql, %Backend{type: :bigquery}), do: :ok
+
+  def validate_backend_language(_language, %Backend{type: :bigquery}),
+    do: {:error, "Only BigQuery SQL can run on a BigQuery backend"}
+
+  def validate_backend_language(:ch_sql, %Backend{type: :clickhouse}), do: :ok
+
+  def validate_backend_language(_language, %Backend{type: :clickhouse}),
+    do: {:error, "Only ClickHouse SQL can run on a ClickHouse backend"}
+
+  def validate_backend_language(:pg_sql, %Backend{type: :postgres}), do: :ok
+
+  def validate_backend_language(:bq_sql, %Backend{type: :postgres}) do
+    if SingleTenant.bigquery_sql_on_postgres?(), do: :ok, else: postgres_language_error()
+  end
+
+  def validate_backend_language(_language, %Backend{type: :postgres}),
+    do: postgres_language_error()
+
+  def validate_backend_language(_language, %Backend{}), do: :ok
+
+  @spec postgres_language_error() :: {:error, String.t()}
+  defp postgres_language_error,
+    do: {:error, "Only PostgreSQL SQL can run on a PostgreSQL backend"}
+
+  @spec default_language() :: :bq_sql | :pg_sql
+  def default_language do
+    map_backend_to_language(
+      %Backend{type: SingleTenant.backend_type()},
+      SingleTenant.bigquery_sql_on_postgres?()
+    )
+  end
+
+  @spec infer_language_from_backend(Changeset.t()) :: Changeset.t()
+  defp infer_language_from_backend(%Changeset{params: %{"language" => language}} = changeset)
+       when language not in [nil, ""],
+       do: changeset
+
+  defp infer_language_from_backend(changeset) do
+    changeset
+    |> delete_change(:language)
+    |> maybe_infer_language()
+  end
+
+  @spec maybe_infer_language(Changeset.t()) :: Changeset.t()
+  defp maybe_infer_language(%Changeset{data: %{__meta__: %{state: :built}}} = changeset),
+    do: put_change(changeset, :language, inferred_language(changeset))
+
+  defp maybe_infer_language(%Changeset{changes: %{backend_id: _}} = changeset),
+    do: put_change(changeset, :language, inferred_language(changeset))
+
+  defp maybe_infer_language(changeset), do: changeset
+
+  @spec inferred_language(Changeset.t()) :: :bq_sql | :ch_sql | :pg_sql
+  defp inferred_language(changeset) do
+    case get_field(changeset, :backend_id) do
       nil ->
-        case get_field(changeset, :backend_id) do
-          nil ->
-            # Default to BigQuery when no backend is selected
-            put_change(changeset, :language, :bq_sql)
+        default_language()
 
-          backend_id ->
-            backend = Backends.get_backend(backend_id)
-            language = map_backend_to_language(backend, SingleTenant.supabase_mode?())
-            put_change(changeset, :language, language)
-        end
-
-      _ ->
-        changeset
+      backend_id ->
+        backend_id
+        |> Backends.get_backend()
+        |> map_backend_to_language(SingleTenant.bigquery_sql_on_postgres?())
     end
   end
+
+  @spec validate_sql_language(Changeset.t()) :: Changeset.t()
+  defp validate_sql_language(%Changeset{changes: changes} = changeset)
+       when is_map_key(changes, :language) or is_map_key(changes, :query) do
+    case get_field(changeset, :language) do
+      language when language in @sql_languages ->
+        changeset
+
+      _other ->
+        add_error(changeset, :language, "must be BigQuery SQL, ClickHouse SQL or PostgreSQL SQL")
+    end
+  end
+
+  defp validate_sql_language(changeset), do: changeset
+
+  @spec validate_language_runs_on_backend(Changeset.t()) :: Changeset.t()
+  defp validate_language_runs_on_backend(%Changeset{valid?: true, changes: changes} = changeset)
+       when is_map_key(changes, :language) or is_map_key(changes, :backend_id) do
+    with language when language in @sql_languages <- get_field(changeset, :language),
+         backend_id when is_integer(backend_id) <- get_field(changeset, :backend_id),
+         %Backend{} = backend <- Backends.get_backend(backend_id),
+         {:error, message} <- validate_backend_language(language, backend) do
+      add_error(changeset, :language, message)
+    else
+      _matching_or_unassigned -> changeset
+    end
+  end
+
+  defp validate_language_runs_on_backend(changeset), do: changeset
+
+  @spec revalidate_query_on_language_change(Changeset.t()) :: Changeset.t()
+  defp revalidate_query_on_language_change(%Changeset{changes: %{language: _}} = changeset),
+    do: force_change(changeset, :query, get_field(changeset, :query))
+
+  defp revalidate_query_on_language_change(changeset), do: changeset
 
   @doc """
   Replaces a query with latest source names.
@@ -294,7 +386,12 @@ defmodule Logflare.Endpoints.EndpointQuery do
   def map_query_sources(
         %__MODULE__{query: query, source_mapping: source_mapping, user_id: user_id} = q
       ) do
-    case Sql.source_mapping(query, user_id, source_mapping, dialect: Sql.to_dialect(q.language)) do
+    mapped =
+      LoggerMetadata.with_metadata([endpoint_id: q.id], fn ->
+        Sql.source_mapping(query, user_id, source_mapping, dialect: Sql.to_dialect(q.language))
+      end)
+
+    case mapped do
       {:ok, query} ->
         Map.put(q, :query, query)
 

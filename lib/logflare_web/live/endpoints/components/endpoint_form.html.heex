@@ -1,6 +1,5 @@
 <div id="endpoint-edit" class="tw-grid tw-grid-cols-1 tw-gap-8 tw-py-5 lg:tw-grid-cols-2">
   <.form :let={f} for={@endpoint_changeset} as={:endpoint} id="endpoint" phx-change="validate" phx-submit="save-endpoint" class="tw-flex tw-min-w-0 tw-flex-col tw-gap-5">
-    <.input field={f[:language]} type="hidden" />
     <div class="tw-flex tw-items-center tw-justify-between tw-gap-4">
       <button :if={@show_endpoint} data-confirm="Are you sure? This cannot be undone" phx-click="delete-endpoint" phx-value-endpoint_id={@show_endpoint.id} class="btn btn-outline-danger" type="button">
         <i class="fas fa-trash"></i> Delete

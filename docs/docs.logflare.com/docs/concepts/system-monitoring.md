@@ -94,3 +94,13 @@ __LF_MONITORING_EXCLUDE_BYTES=excluded_by_user_config
 When that field is the boolean `true`, the default BigQuery backend counts the event's bytes as `excluded_bytes` instead of `ingested_bytes`. Any other value, including the string `"true"`, counts as ingested. Directive labels are not added to metrics, so it never appears in the `attributes` field.
 
 `excluded_bytes` is exported on the `logflare.backends.ingest.ingested_bytes` event, under `metadata`, and is left out when it is zero. Excluded events still count towards `logflare.backends.ingest.ingested_count`.
+
+### Only Default Backends
+
+The directive label `__LF_ONLY_DEFAULT_BACKENDS` names a field that restricts an event to default backends:
+
+```
+__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config
+```
+
+When that field is the boolean `true`, the event is sent only to the source's default backends: the default BigQuery backend and any backend marked as a default ingest backend. Backends linked to the source that are not default ingest backends, and rules that route to a non-default backend, skip the event. Rules that route to another source still apply. Any other value, including the string `"true"`, routes as normal.
