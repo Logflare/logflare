@@ -307,18 +307,32 @@ defmodule Logflare.SingleTenant do
   end
 
   @doc """
-  Adds ingestion samples for supabase sources, so that schema is built and stored correctly.
+  Adds ingestion samples for the default user's seeded supabase sources, so that schema is built and stored correctly.
+  Sources outside the seeded set are skipped.
   """
   @spec update_supabase_source_schemas :: nil
   def update_supabase_source_schemas do
     if supabase_mode?() do
-      tasks =
+      {seeded, skipped} =
         get_default_user()
         |> Sources.list_sources_by_user()
-        |> Enum.map(&async_update_source_schema/1)
+        |> Enum.split_with(&(&1.name in @source_names))
 
-      Task.await_many(tasks)
+      log_skipped_sources(skipped)
+
+      seeded
+      |> Enum.map(&async_update_source_schema/1)
+      |> Task.await_many()
     end
+  end
+
+  @spec log_skipped_sources([Source.t()]) :: :ok
+  defp log_skipped_sources([]), do: :ok
+
+  defp log_skipped_sources(sources) do
+    Logger.info(
+      "Skipping schema samples for sources outside the seeded set: #{inspect(Enum.map(sources, & &1.name))}"
+    )
   end
 
   defp async_update_source_schema(source) do
