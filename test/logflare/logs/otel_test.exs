@@ -146,5 +146,15 @@ defmodule Logflare.Logs.OtelTest do
       result = handle_resource(%Resource{attributes: []})
       assert result == %{}
     end
+
+    test "missing resource" do
+      assert handle_resource(nil) == %{}
+    end
+  end
+
+  describe "handle_scope/1" do
+    test "missing scope" do
+      assert handle_scope(nil) == %{"name" => "", "version" => "", "attributes" => %{}}
+    end
   end
 end
