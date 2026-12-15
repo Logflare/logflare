@@ -11,8 +11,66 @@ defmodule Logflare.Alerting.Issues do
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.Backend
+  alias Logflare.Backends.QueryError
+  alias Logflare.Endpoints
   alias Logflare.Sources
+  alias Logflare.Sql
   alias Logflare.User
+
+  @doc "Runs the check on the issue store, or on the check backend, and ingests changed issues."
+  @spec run(AlertQuery.t()) :: {:ok, map()} | {:error, term()}
+  def run(%AlertQuery{user: %User{} = user} = alert) do
+    with %Backend{} = store <- issue_store(user) || {:error, :no_issue_store},
+         {:ok, check_backend} <- fetch_check_backend(alert),
+         :ok <- Sources.create_alerts_source(user.id),
+         {:error, %QueryError{} = error} <- check(store, check_backend, alert) do
+      {:error, error.description || Atom.to_string(error.kind)}
+    end
+  end
+
+  defp fetch_check_backend(%AlertQuery{check_backend_id: nil}), do: {:ok, nil}
+
+  defp fetch_check_backend(%AlertQuery{check_backend_id: id, user_id: user_id}) do
+    with {:error, :not_found} <- Backends.fetch_backend_by(id: id, user_id: user_id),
+         do: {:error, :check_backend_not_found}
+  end
+
+  defp check(store, check_backend, %AlertQuery{language: language, user: user} = alert) do
+    if in_store?(store, check_backend, language) do
+      with {:ok, sql} <- Sql.transform(language, alert.query, user),
+           do: transition(store, alert, checked_sql(language, alert, sql))
+    else
+      query = {language, checked_sql(language, alert, alert.query)}
+
+      with {:ok, %{rows: rows}} <-
+             Endpoints.run_query_string(user, query,
+               backend_id: check_backend && check_backend.id
+             ),
+           do: transition(store, alert, rows_sql(store), rows_params(store, rows))
+    end
+  end
+
+  defp in_store?(%Backend{id: id}, %Backend{id: id}, _language), do: true
+  defp in_store?(%Backend{type: :postgres}, nil, :pg_sql), do: true
+  defp in_store?(%Backend{type: :clickhouse}, nil, :ch_sql), do: true
+  defp in_store?(_store, _check_backend, _language), do: false
+
+  defp rows_sql(%Backend{type: :postgres}),
+    do:
+      "SELECT * FROM jsonb_to_recordset($5::text::jsonb) " <>
+        "AS c(fingerprint text, project text, title text, description text)"
+
+  defp rows_sql(%Backend{type: :clickhouse}) do
+    """
+    SELECT tupleElement(r, 'fingerprint') AS fingerprint, tupleElement(r, 'project') AS project,
+      tupleElement(r, 'title') AS title, tupleElement(r, 'description') AS description
+    FROM (SELECT arrayJoin(JSONExtract({rows:String}, 'Array(Tuple(fingerprint String,
+      project Nullable(String), title Nullable(String), description Nullable(String)))')) AS r)
+    """
+  end
+
+  defp rows_params(%Backend{type: :postgres}, rows), do: [Jason.encode!(rows)]
+  defp rows_params(%Backend{type: :clickhouse}, rows), do: %{"rows" => Jason.encode!(rows)}
 
   @doc "Returns the default ingest, or single-tenant, ClickHouse or Postgres backend."
   @spec issue_store(User.t()) :: Backend.t() | nil
