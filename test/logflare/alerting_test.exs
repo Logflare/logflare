@@ -128,14 +128,9 @@ defmodule Logflare.AlertingTest do
       assert Alerting.get_alert_query!(alert_query.id).id == alert_query.id
     end
 
-    test "create_alert_query/2 provisions the alert issue sources", %{user: user} do
+    test "create_alert_query/2 provisions the alerts system source", %{user: user} do
       assert {:ok, _} = Alerting.create_alert_query(user, @valid_attrs)
-
-      assert [:alert_issue_updates, :alert_issues] =
-               user
-               |> Sources.list_system_sources_by_user()
-               |> Enum.map(& &1.system_source_type)
-               |> Enum.sort()
+      assert [%{system_source_type: :alerts}] = Sources.list_system_sources_by_user(user)
     end
 
     test "create_alert_query/1 with valid data creates a alert_query", %{user: user} do

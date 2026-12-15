@@ -26,9 +26,9 @@ The supported integrations are:
 1. Slack (via the Logflare v2 app)
 2. Webhooks
 
-### Issue Sources
+### Alerts System Source
 
-Creating a Query Alert also creates the `system.alert_issues` and `system.alert_issue_updates` system sources, if they don't exist yet. They are opted in to the default ingest backend.
+Creating a Query Alert also creates the `system.alerts` system source, if it doesn't exist yet. It is opted in to the default ingest backend. Issue snapshots and issue updates are both sent to it, and the `kind` field (`issue` or `issue_update`) tells them apart.
 
 ### Scheduling
 

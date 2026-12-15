@@ -1036,19 +1036,15 @@ defmodule Logflare.SourcesTest do
     end
   end
 
-  describe "create_alert_issue_sources/1" do
-    test "creates both sources once, opted in to default ingest" do
-      insert(:plan)
-      user = insert(:user)
+  test "create_alerts_source/1 creates system.alerts once, opted in to default ingest" do
+    insert(:plan)
+    user = insert(:user)
 
-      assert :ok = Sources.create_alert_issue_sources(user.id)
-      assert :ok = Sources.create_alert_issue_sources(user.id)
+    assert :ok = Sources.create_alerts_source(user.id)
+    assert :ok = Sources.create_alerts_source(user.id)
 
-      assert [
-               %Source{name: "system.alert_issue_updates", default_ingest_backend_enabled?: true},
-               %Source{name: "system.alert_issues", default_ingest_backend_enabled?: true}
-             ] = user.id |> Sources.list_system_sources_by_user() |> Enum.sort_by(& &1.name)
-    end
+    assert [%Source{name: "system.alerts", default_ingest_backend_enabled?: true}] =
+             Sources.list_system_sources_by_user(user.id)
   end
 
   describe "create_user_system_sources/1" do

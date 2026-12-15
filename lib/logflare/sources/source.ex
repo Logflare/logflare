@@ -123,7 +123,7 @@ defmodule Logflare.Sources.Source do
   end
 
   @system_source_types [:metrics, :logs]
-  @system_source_type_values [:metrics, :logs, :traces, :alert_issues, :alert_issue_updates]
+  @system_source_type_values [:metrics, :logs, :traces, :alerts]
   @reserved_drop_field_heads ~w(id event_message timestamp)
 
   typed_schema "sources" do

@@ -133,7 +133,7 @@ defmodule Logflare.Alerting do
            |> AlertQuery.changeset(attrs)
            |> put_backends(backends)
            |> Repo.insert() do
-      :ok = Sources.create_alert_issue_sources(user.id)
+      :ok = Sources.create_alerts_source(user.id)
       {:ok, alert_query}
     end
   end
