@@ -26,20 +26,22 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.SingleTenantIngestionTest 
     source = insert(:source, user: user)
     backend = Logflare.Backends.get_default_backend(user)
 
+    table_name = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
+    assert table_name == "otel_logs_test"
+
     start_supervised!(AllLogsLogged)
     start_supervised!({ConnectionManager, backend})
     start_supervised!({ClickHouseAdaptor, backend})
 
-    cleanup_single_tenant_tables(backend)
-
     on_exit(fn -> cleanup_single_tenant_tables(backend) end)
 
-    [source: source, backend: backend]
+    [source: source, backend: backend, table_name: table_name]
   end
 
   test "the pipeline consumes normally ingested events", %{
     source: source,
-    backend: backend
+    backend: backend,
+    table_name: table_name
   } do
     provisioner_pid = start_supervised!({Provisioner, backend.id})
     assert %{backend_id: 0, provisioned_hash: hash} = :sys.get_state(provisioner_pid)
@@ -48,8 +50,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.SingleTenantIngestionTest 
 
     message = "synthetic pipeline #{System.unique_integer([:positive])}"
     assert {:ok, 1} = Logflare.Backends.ingest_logs([%{"message" => message}], source)
-
-    table_name = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log)
 
     TestUtils.retry_assert([duration: 10_000], fn ->
       assert {:ok, {[%{"count" => 1}], _bytes}} =
@@ -73,9 +73,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.SingleTenantIngestionTest 
       end
 
     try do
-      for event_type <- [:log, :metric, :trace] do
-        table_name = ClickHouseAdaptor.clickhouse_ingest_table_name(backend, event_type)
-        ClickHouseAdaptor.execute_ch_query(backend, "DROP TABLE IF EXISTS #{table_name}")
+      for table <- ~w(otel_logs_test otel_metrics_test otel_traces_test) do
+        assert {:ok, _} =
+                 ClickHouseAdaptor.execute_ch_query(backend, "DROP TABLE IF EXISTS #{table}")
       end
     after
       if stop_manager? and Process.alive?(manager_pid) do

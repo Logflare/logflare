@@ -143,6 +143,6 @@ defmodule Logflare.RuntimeConfigTest do
   end
 
   defp runtime_config do
-    Config.Reader.read!("config/runtime.exs", env: :test)
+    Config.Reader.read!("config/runtime.exs", env: :prod)
   end
 end

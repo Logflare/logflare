@@ -160,7 +160,8 @@ case Env.parse_broadway_message_sample_denominator(
   denominator -> config :logflare, broadway_message_sample_denominator: denominator
 end
 
-clickhouse_table_suffix = System.get_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", "default")
+clickhouse_table_suffix =
+  if config_env() != :test, do: System.get_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", "default")
 
 config :logflare,
        [
@@ -447,7 +448,8 @@ cond do
            )
 
   single_tenant? and single_tenant_backend == :clickhouse ->
-    unless Regex.match?(~r/\A[A-Za-z0-9_]{1,186}\z/, clickhouse_table_suffix) do
+    if clickhouse_table_suffix &&
+         !Regex.match?(~r/\A[A-Za-z0-9_]{1,186}\z/, clickhouse_table_suffix) do
       raise "LOGFLARE_CLICKHOUSE_TABLE_SUFFIX must contain 1 to 186 ASCII letters, digits, or underscores"
     end
 
