@@ -30,7 +30,6 @@ defmodule LogflareWeb.ConnCase do
 
   import ExUnit.Assertions
 
-  alias Logflare.Partners.Partner
   alias LogflareWeb.Router
   alias OpenApiSpex.Plug.PutApiSpec
 
@@ -124,22 +123,9 @@ defmodule LogflareWeb.ConnCase do
   defp loaded_team_id(_user), do: nil
 
   # for api use
-  def add_partner_access_token(conn, partner) do
-    add_access_token(conn, partner, ~w(partner))
-  end
-
-  def add_access_token(conn, user, scopes \\ ~w(public))
-
-  def add_access_token(conn, %Logflare.User{} = user, scopes) do
+  def add_access_token(conn, %Logflare.User{} = user, scopes \\ ~w(public)) do
     scopes = if is_list(scopes), do: Enum.join(scopes, " "), else: scopes
     {:ok, access_token} = Logflare.Auth.create_access_token(user, %{scopes: scopes})
-
-    Plug.Conn.put_req_header(conn, "authorization", "Bearer #{access_token.token}")
-  end
-
-  def add_access_token(conn, %Partner{} = partner, scopes) do
-    scopes = if is_list(scopes), do: Enum.join(scopes, " "), else: scopes
-    {:ok, access_token} = Logflare.Auth.create_access_token(partner, %{scopes: scopes})
 
     Plug.Conn.put_req_header(conn, "authorization", "Bearer #{access_token.token}")
   end
