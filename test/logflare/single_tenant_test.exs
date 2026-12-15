@@ -154,6 +154,20 @@ defmodule Logflare.SingleTenantTest do
       assert EndpointQuery.default_language() == :bq_sql
     end
 
+    test "every seeded source has an ingest sample" do
+      assert {:ok, [_ | _] = seeded} = SingleTenant.create_supabase_sources()
+      samples_dir = Application.app_dir(:logflare, "priv/supabase/ingest_samples")
+
+      for %{name: name} <- seeded do
+        path = Path.join(samples_dir, "#{name}.json")
+
+        assert File.regular?(path), "missing sample for #{name}"
+
+        assert match?({:ok, %{}}, path |> File.read!() |> Jason.decode()),
+               "invalid sample for #{name}"
+      end
+    end
+
     test "create_supabase_sources/0, create_supabase_endpoints/0" do
       assert {:ok, [_ | _]} = SingleTenant.create_supabase_sources()
       assert {:error, :already_created} = SingleTenant.create_supabase_sources()
