@@ -357,15 +357,17 @@ defmodule Logflare.Users do
   end
 
   defp delete_user_and_backends(user) do
-    Repo.transact(fn ->
-      Backends.delete_user_backends(user)
-      tokens = user |> Ecto.assoc(:sources) |> select([s], s.token) |> Repo.all()
+    Repo.transact(fn -> do_delete_user_and_backends(user) end)
+  end
 
-      with {:ok, deleted} <- Repo.delete(user) do
-        Repo.after_commit(fn -> Enum.each(tokens, &Supervisor.stop_source/1) end)
-        {:ok, deleted}
-      end
-    end)
+  defp do_delete_user_and_backends(user) do
+    Backends.delete_user_backends(user)
+    tokens = user |> Ecto.assoc(:sources) |> select([s], s.token) |> Repo.all()
+
+    with {:ok, deleted} <- Repo.delete(user) do
+      Repo.after_commit(fn -> Enum.each(tokens, &Supervisor.stop_source/1) end)
+      {:ok, deleted}
+    end
   end
 
   defp update_user_by_email(user, auth_params) do
