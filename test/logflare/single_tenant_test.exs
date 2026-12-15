@@ -461,15 +461,6 @@ defmodule Logflare.SingleTenantTest do
     end
 
     test "startup uses a synthetic ClickHouse backend" do
-      expect(SingleTenant, :create_supabase_sources, fn -> {:ok, []} end)
-      expect(SingleTenant, :create_supabase_endpoints, fn -> {:ok, []} end)
-      expect(SingleTenant, :ensure_supabase_sources_started, fn -> :ok end)
-
-      previous_supabase_mode = Application.get_env(:logflare, :supabase_mode)
-      Application.put_env(:logflare, :supabase_mode, true)
-
-      on_exit(fn -> Application.put_env(:logflare, :supabase_mode, previous_supabase_mode) end)
-
       Logflare.Application.startup_tasks()
 
       user = SingleTenant.get_default_user()
