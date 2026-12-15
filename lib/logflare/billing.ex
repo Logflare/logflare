@@ -8,7 +8,6 @@ defmodule Logflare.Billing do
   alias Logflare.Billing.BillingAccount
   alias Logflare.Billing.PaymentMethod
   alias Logflare.Billing.Plan
-  alias Logflare.Partners
   alias Logflare.Repo
   alias Logflare.SingleTenant
   alias Logflare.Sources.Source
@@ -352,16 +351,11 @@ defmodule Logflare.Billing do
   """
   @spec get_plan_by_user(User.t()) :: Plan.t()
   def get_plan_by_user(%User{} = user) do
-    cond do
-      SingleTenant.single_tenant?() ->
-        get_plan_by(name: "Enterprise")
-
-      Partners.user_upgraded?(user) ->
-        get_plan_by(name: "Enterprise")
-
-      true ->
-        billing_account = user.billing_enabled && get_billing_account_by(user_id: user.id)
-        resolve_plan(user.billing_enabled, billing_account, &get_plan_by/1)
+    if SingleTenant.single_tenant?() do
+      get_plan_by(name: "Enterprise")
+    else
+      billing_account = user.billing_enabled && get_billing_account_by(user_id: user.id)
+      resolve_plan(user.billing_enabled, billing_account, &get_plan_by/1)
     end
   end
 
@@ -369,9 +363,9 @@ defmodule Logflare.Billing do
   Bulk-resolves plans for a list of users in a bounded number of queries.
 
   Equivalent to calling `get_plan_by_user/1` for each user, but batches the
-  `partner_users` and `billing_accounts` lookups instead of issuing one query
-  per user. Reuses an already-preloaded `:billing_account` association when
-  present instead of re-querying it.
+  `billing_accounts` lookup instead of issuing one query per user. Reuses an
+  already-preloaded `:billing_account` association when present instead of
+  re-querying it.
   """
   @spec get_plans_by_users([User.t()]) :: %{optional(pos_integer()) => Plan.t()}
   def get_plans_by_users(users) when is_list(users) do
@@ -381,50 +375,21 @@ defmodule Logflare.Billing do
     else
       plans = list_plans()
       plan_finder = &find_plan_in(plans, &1)
-      upgraded_ids = fetch_upgraded_user_ids(users)
       billing_accounts_by_user_id = fetch_billing_accounts_by_user_id(users)
 
       Map.new(users, fn user ->
         billing_account = resolve_billing_account(user, billing_accounts_by_user_id)
-        plan = resolve_user_plan(user, billing_account, upgraded_ids, plan_finder)
+        plan = resolve_plan(user.billing_enabled, billing_account, plan_finder)
         {user.id, plan}
       end)
     end
   end
-
-  defp upgraded?(%User{partner_upgraded: upgraded?}, _upgraded_ids) when is_boolean(upgraded?),
-    do: upgraded?
-
-  defp upgraded?(%User{id: id}, upgraded_ids), do: MapSet.member?(upgraded_ids, id)
 
   defp resolve_billing_account(user, billing_accounts_by_user_id) do
     if Ecto.assoc_loaded?(user.billing_account) do
       user.billing_account
     else
       Map.get(billing_accounts_by_user_id, user.id)
-    end
-  end
-
-  defp resolve_user_plan(user, billing_account, upgraded_ids, plan_finder) do
-    if upgraded?(user, upgraded_ids) do
-      plan_finder.(name: "Enterprise")
-    else
-      resolve_plan(user.billing_enabled, billing_account, plan_finder)
-    end
-  end
-
-  defp fetch_upgraded_user_ids(users) do
-    case users |> Enum.reject(&is_boolean(&1.partner_upgraded)) |> Enum.map(& &1.id) do
-      [] ->
-        MapSet.new()
-
-      pending_ids ->
-        from(pu in "partner_users",
-          where: pu.user_id in ^pending_ids and pu.upgraded == true,
-          select: pu.user_id
-        )
-        |> Repo.all()
-        |> MapSet.new()
     end
   end
 

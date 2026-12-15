@@ -2,7 +2,6 @@ defmodule Logflare.BillingTest do
   use Logflare.DataCase
   alias Logflare.{User, Billing, Billing.BillingAccount, Billing.PaymentMethod, Billing.Plan}
 
-  alias Logflare.Partners
   alias Logflare.Repo.Replicas
 
   describe "billing accounts" do
@@ -514,24 +513,10 @@ defmodule Logflare.BillingTest do
       assert Billing.Cache.get_plan_by_user(user) == lifetime
     end
 
-    test "get_plan_by_user/1 with partner upgrade/downgrade" do
-      insert(:plan, name: "Free")
-      insert(:plan, name: "Enterprise")
-      partner = insert(:partner)
-      user = insert(:user, partner: partner)
-      assert %Plan{name: "Free"} = Billing.get_plan_by_user(user)
-      # upgrade user
-      assert {:ok, user} = Partners.upgrade_user(user)
-
-      assert %Plan{name: "Enterprise"} = Billing.get_plan_by_user(user)
-    end
-
     test "get_plans_by_users/1 matches get_plan_by_user/1 for each user" do
       insert(:plan, name: "Free")
       insert(:plan, name: "Lifetime")
-      insert(:plan, name: "Enterprise")
       plan = insert(:plan, name: "Custom", stripe_id: "stripe-id")
-      partner = insert(:partner)
 
       free_user = insert(:user, billing_enabled: true)
 
@@ -547,16 +532,12 @@ defmodule Logflare.BillingTest do
 
       legacy_user = insert(:user, billing_enabled: false)
 
-      partner_user = insert(:user, partner: partner)
-      assert {:ok, upgraded_partner_user} = Partners.upgrade_user(partner_user)
-
       users = [
         free_user,
         lifetime_user,
         no_stripe_user,
         custom_user,
-        legacy_user,
-        upgraded_partner_user
+        legacy_user
       ]
 
       plans_by_user_id = Billing.get_plans_by_users(users)

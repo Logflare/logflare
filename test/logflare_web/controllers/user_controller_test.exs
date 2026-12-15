@@ -56,6 +56,17 @@ defmodule LogflareWeb.UserControllerTest do
       assert redirected_to(conn, 302) =~ ~p"/account/edit"
     end
 
+    test "cannot self-upgrade the billing plan", %{conn: conn, users: [u1 | _]} do
+      insert(:plan, name: "Enterprise")
+      plan_before = Logflare.Billing.get_plan_by_user(u1)
+
+      conn
+      |> login_user(u1)
+      |> put(~p"/account/edit", %{"user" => %{"partner_upgraded" => "true"}})
+
+      assert Logflare.Billing.get_plan_by_user(Users.get(u1.id)) == plan_before
+    end
+
     test "of allowed fields succeeds", %{
       conn: conn,
       users: [u1 | _]

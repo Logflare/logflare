@@ -53,7 +53,6 @@ defmodule Logflare.Users do
 
   Filters:
   - `metadata`: filter on each key-value pair provided, each additional is considered an AND.
-  - `partner_id`: filters down to users of that partner.
 
   Options:
   - `limit`: max returned users. Defaults to #{@max_limit}
@@ -72,10 +71,6 @@ defmodule Logflare.Users do
     |> limit(^min(opts.limit, @max_limit))
     |> Repo.all()
     |> Enum.map(&maybe_put_bigquery_defaults/1)
-  end
-
-  defp apply_user_filter({:partner_id, partner_id}, query) when is_integer(partner_id) do
-    where(query, [u], u.partner_id == ^partner_id)
   end
 
   defp apply_user_filter({:metadata, %{} = filters}, query) do
@@ -245,8 +240,7 @@ defmodule Logflare.Users do
   defp invalidate_billing_plan_cache({:ok, user} = result, original_user) do
     QueryContext.invalidate_user(user)
 
-    if user.billing_enabled != original_user.billing_enabled or
-         user.partner_upgraded != original_user.partner_upgraded do
+    if user.billing_enabled != original_user.billing_enabled do
       Billing.Cache.delete_keys([{:get_plan_by_user, [user.id]}])
     end
 
