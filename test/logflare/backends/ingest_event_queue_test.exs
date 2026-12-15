@@ -703,7 +703,7 @@ defmodule Logflare.Backends.IngestEventQueueTest do
 
       assert :ok = IngestEventQueue.add_to_table(key, [le])
       assert {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(key, 1)
-      assert pointer.id == le.id
+      assert pointer.id == {source.id, le.id}
       assert IngestEventQueue.total_pending(key) == 0
     end
 
@@ -1563,6 +1563,24 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       assert IngestEventQueue.get_table_size(startup_key) == 5
     end
 
+    test "an expired startup event does not block a retry on an active producer", %{
+      source: source,
+      backend: backend
+    } do
+      key = {:consolidated, backend.id}
+      active = {:consolidated, backend.id, self()}
+      event = build(:log_event, source: source)
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      :ok = IngestEventQueue.add_to_table(key, [event])
+      generation = IngestEventQueue.current_generation_tid(key)
+      :ok = IngestEventQueue.new_generations([key])
+      :ok = IngestEventQueue.drop_generation(key, generation)
+
+      IngestEventQueue.upsert_tid(active)
+      :ok = IngestEventQueue.add_to_table(key, [event])
+      assert {:ok, [^event]} = IngestEventQueue.pop_pending(active, 1)
+    end
+
     test "skips consolidated queues at max capacity when `check_queue_size` is true", %{
       source: source,
       backend: backend
@@ -2179,7 +2197,7 @@ defmodule Logflare.Backends.IngestEventQueueTest do
               [%LogEventPointer{id: claimed_id, tid: claimed_tid, gen_event_id: gen_event_id}],
               _tid} = IngestEventQueue.pop_pending_pointers(consolidated_key, 1)
 
-      assert claimed_id == le.id
+      assert claimed_id == {le.source_id, le.id}
       assert claimed_tid == gen_tid
       assert IngestEventQueue.lookup_event(claimed_tid, gen_event_id) == nil
 

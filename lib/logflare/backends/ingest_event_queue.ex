@@ -757,7 +757,7 @@ defmodule Logflare.Backends.IngestEventQueue do
     |> Enum.group_by(& &1.spool_handle)
     |> Enum.each(fn {handle, events} ->
       SpoolAck.bump(handle, length(events))
-      insert_reserved_rows(gen_tid, queue_tid, handle, events)
+      insert_reserved_rows(queues_key, gen_tid, queue_tid, handle, events)
     end)
 
     :ok
@@ -771,9 +771,14 @@ defmodule Logflare.Backends.IngestEventQueue do
       end
   end
 
-  defp insert_reserved_rows(_gen_tid, _queue_tid, _handle, []), do: :ok
+  @spec pointer_id(tuple(), LogEvent.t()) :: term()
+  defp pointer_id({:consolidated, _}, event), do: {event.source_id, event.id}
+  defp pointer_id(_key, event), do: event.id
 
-  defp insert_reserved_rows(gen_tid, queue_tid, handle, [%{id: id} = event | rest]) do
+  defp insert_reserved_rows(_key, _gen_tid, _queue_tid, _handle, []), do: :ok
+
+  defp insert_reserved_rows(key, gen_tid, queue_tid, handle, [event | rest]) do
+    id = pointer_id(key, event)
     gen_event_id = make_ref()
 
     row =
@@ -796,7 +801,7 @@ defmodule Logflare.Backends.IngestEventQueue do
         reraise error, __STACKTRACE__
     end
 
-    insert_reserved_rows(gen_tid, queue_tid, handle, rest)
+    insert_reserved_rows(key, gen_tid, queue_tid, handle, rest)
   end
 
   @spec pointer_queues_key(consolidated_table_key() | table_key() | spool_producer_table_key()) ::
@@ -1547,7 +1552,9 @@ defmodule Logflare.Backends.IngestEventQueue do
   @spec delete(source_backend_pid() | queues_key(), LogEvent.t()) ::
           :ok | :noop | {:error, :not_initialized}
 
-  def delete({_, _} = sid_bid, %LogEvent{id: id}) do
+  def delete({_, _} = sid_bid, %LogEvent{} = event) do
+    id = pointer_id(sid_bid, event)
+
     traverse_queues(sid_bid, fn objs, acc ->
       for {_sid_bid_pid, tid} <- objs do
         :ets.delete(tid, id)
@@ -1559,7 +1566,8 @@ defmodule Logflare.Backends.IngestEventQueue do
     :ok
   end
 
-  def delete({_, _, _pid} = sid_bid_pid, %LogEvent{id: id}) do
+  def delete({_, _, _pid} = sid_bid_pid, %LogEvent{} = event) do
+    id = pointer_id(pointer_queues_key(sid_bid_pid), event)
     tid = get_tid(sid_bid_pid)
 
     if tid != nil do
@@ -1584,7 +1592,7 @@ defmodule Logflare.Backends.IngestEventQueue do
   def delete_batch(_sid_bid, []), do: :ok
 
   def delete_batch({_, _} = sid_bid, events) when is_list(events) do
-    ids = Enum.map(events, & &1.id)
+    ids = Enum.map(events, &pointer_id(sid_bid, &1))
 
     traverse_queues(sid_bid, fn objs, acc ->
       for {_sid_bid_pid, tid} <- objs, id <- ids do

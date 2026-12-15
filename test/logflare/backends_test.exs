@@ -2381,6 +2381,36 @@ defmodule Logflare.BackendsTest do
       assert IngestEventQueue.total_pending(startup) == 2
     end
 
+    test "keeps one copy per source when a rule routes to the same queue", %{
+      source: source,
+      backend: backend
+    } do
+      sink = insert(:source, user_id: source.user_id, custom_event_message_keys: "metadata.tag")
+      rule = insert(:rule, lql_string: "testing", sink: sink.token, source_id: source.id)
+      source = Repo.preload(source, :rules, force: true)
+
+      for id <- [source.id, sink.id] do
+        {:ok, _} = Registry.register(Logflare.Backends.SourceRegistry, {id, SourceSup}, nil)
+      end
+
+      key = {:consolidated, backend.id}
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      id = Ecto.UUID.generate()
+      event = %{"id" => id, "message" => "testing original", "metadata" => %{"tag" => "routed"}}
+      assert {:ok, 1} = Backends.ingest_client_logs([event], source)
+      assert IngestEventQueue.total_pending(key) == 2
+      assert {:ok, [_, _] = events} = IngestEventQueue.fetch_events(key, 10)
+      [original, copy] = Enum.sort_by(events, & &1.source_id)
+      assert original.id == id and copy.id == id
+      assert original.source_uuid == source.token and original.source_name == source.name
+      assert original.body["event_message"] == "testing original"
+      assert copy.source_id == sink.id and copy.via_rule_id == rule.id
+      assert copy.source_uuid == sink.token and copy.source_name == sink.name
+      assert copy.body["event_message"] =~ "routed"
+      :ok = IngestEventQueue.delete(key, copy)
+      assert IngestEventQueue.total_pending(key) == 1
+    end
+
     test "sends events only to shared queue", %{
       backend: backend,
       source: source
