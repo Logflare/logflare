@@ -179,19 +179,6 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
       assert RecordUsages.Cache.snapshot() == []
     end
 
-    test "authenticates partners without recording usage", %{conn: conn} do
-      partner = insert(:partner)
-      {:ok, token} = Auth.create_access_token(partner)
-
-      conn =
-        conn
-        |> put_req_header("authorization", "Bearer #{token.token}")
-        |> VerifyApiAccess.call(%{scopes: ["partner"]})
-
-      assert conn.assigns.partner.id == partner.id
-      assert RecordUsages.Cache.snapshot() == []
-    end
-
     test "records legacy key usage on cache misses and hits", %{user: user} do
       before_request = System.system_time(:second)
 
@@ -250,28 +237,13 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
     end
   end
 
-  describe "partner impersonation" do
-    setup do
-      conn = build_conn(:post, "/api/sources", %{"name" => "some name"})
+  describe "partner-scoped tokens" do
+    test "are rejected even with an impersonation header", %{user: user} do
+      token = insert(:access_token, resource_owner: user, scopes: "partner")
 
-      {:ok, conn: conn}
-    end
-
-    test "can impersonate partner-provisioned user", %{conn: conn} do
-      partner = insert(:partner)
-      user = insert(:user, partner: partner)
-
-      conn
+      build_conn(:post, "/api/sources", %{"name" => "some name"})
+      |> put_req_header("authorization", "Bearer #{token.token}")
       |> put_req_header("x-lf-partner-user", user.token)
-      |> add_partner_access_token(partner)
-      |> VerifyApiAccess.call(%{})
-      |> assert_authorized(user)
-
-      partner = insert(:partner)
-
-      conn
-      |> put_req_header("x-lf-partner-user", user.token)
-      |> add_partner_access_token(partner)
       |> VerifyApiAccess.call(%{})
       |> assert_unauthorized()
     end
