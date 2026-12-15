@@ -44,9 +44,56 @@ defmodule Logflare.VercelTest do
       assert Vercel.list_vercel_auths() == [auth]
     end
 
-    test "get_auth!/1 returns the auth with given id" do
+    test "get_auth_by/1 returns the auth matching the given fields" do
       auth = auth_fixture()
-      assert Vercel.get_auth!(auth.id) == auth
+      assert Vercel.get_auth_by(installation_id: auth.installation_id) == auth
+    end
+
+    test "get_user_auth/2 returns the user's auth by id" do
+      user = insert(:user)
+      {:ok, auth} = Vercel.create_auth(user, @valid_attrs)
+
+      assert Vercel.get_user_auth(user, auth.id) == auth
+      assert Vercel.get_user_auth(user, to_string(auth.id)) == auth
+    end
+
+    test "get_user_auth/2 returns nil for ids outside the user's auths" do
+      user = insert(:user)
+      auth = auth_fixture()
+
+      assert Vercel.get_user_auth(user, auth.id) == nil
+    end
+
+    test "get_user_auth/2 returns nil for malformed ids" do
+      user = insert(:user)
+
+      assert Vercel.get_user_auth(user, "not-an-id") == nil
+      assert Vercel.get_user_auth(user, nil) == nil
+      assert Vercel.get_user_auth(user, "") == nil
+      assert Vercel.get_user_auth(user, "9223372036854775808") == nil
+    end
+
+    test "get_user_auth_by_installation/2 returns the user's auth by installation id" do
+      user = insert(:user)
+      {:ok, auth} = Vercel.create_auth(user, @valid_attrs)
+
+      assert Vercel.get_user_auth_by_installation(user, auth.installation_id) == auth
+    end
+
+    test "get_user_auth_by_installation/2 returns nil for installation ids outside the user's auths" do
+      user = insert(:user)
+      auth = auth_fixture()
+
+      assert Vercel.get_user_auth_by_installation(user, auth.installation_id) == nil
+    end
+
+    test "get_user_auth_by_installation/2 returns nil for malformed installation ids" do
+      user = insert(:user)
+
+      assert Vercel.get_user_auth_by_installation(user, nil) == nil
+      assert Vercel.get_user_auth_by_installation(user, "") == nil
+      assert Vercel.get_user_auth_by_installation(user, ["icfg"]) == nil
+      assert Vercel.get_user_auth_by_installation(user, "icfg" <> <<0>>) == nil
     end
 
     test "create_auth/2 with valid data creates a auth" do
@@ -77,13 +124,13 @@ defmodule Logflare.VercelTest do
     test "update_auth/2 with invalid data returns error changeset" do
       auth = auth_fixture()
       assert {:error, %Ecto.Changeset{}} = Vercel.update_auth(auth, @invalid_attrs)
-      assert auth == Vercel.get_auth!(auth.id)
+      assert auth == Vercel.get_auth_by(id: auth.id)
     end
 
     test "delete_auth/1 deletes the auth" do
       auth = auth_fixture()
       assert {:ok, %Auth{}} = Vercel.delete_auth(auth)
-      assert_raise Ecto.NoResultsError, fn -> Vercel.get_auth!(auth.id) end
+      assert Vercel.get_auth_by(id: auth.id) == nil
     end
 
     test "change_auth/1 returns a auth changeset" do
