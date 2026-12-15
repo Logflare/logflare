@@ -86,6 +86,8 @@ When upgrading an existing installation, Oban structures are created in the conf
 
 #### Upcoming release
 
+Before upgrading a single-tenant deployment, check `GOOGLE_SERVICE_ACCOUNT`, `POSTGRES_BACKEND_URL`, and `CLICKHOUSE_BACKEND_URL`. Logflare now refuses to start if more than one has a non-blank value. For example, if you use PostgreSQL for logs, unset `GOOGLE_SERVICE_ACCOUNT` and `CLICKHOUSE_BACKEND_URL`.
+
 Oban is upgraded to 2.24, which requires PostgreSQL 14 or newer. Upgrade PostgreSQL before upgrading Logflare. The new migration brings the Oban tables in the configured schema to Oban schema version 14, which adds a `suspended` job state. Rolling the migration back restores the previous indexes, but the `suspended` value stays in the `oban_job_state` type, because PostgreSQL cannot remove an enum value.
 
 #### Health Checks

@@ -108,7 +108,7 @@ The local URL is typically:
 http://logflare:logflare@localhost:8123/logflare_test
 ```
 
-Logflare raises at startup if more than one of `GOOGLE_SERVICE_ACCOUNT`,
+In single-tenant mode, Logflare raises at startup if more than one of `GOOGLE_SERVICE_ACCOUNT`,
 `POSTGRES_BACKEND_URL`, or `CLICKHOUSE_BACKEND_URL` is set to a non-blank value.
 Unset `GOOGLE_SERVICE_ACCOUNT` and `POSTGRES_BACKEND_URL` when using `make start.st.ch`.
 

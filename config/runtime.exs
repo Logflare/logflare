@@ -419,10 +419,9 @@ clickhouse_backend_url = System.get_env("CLICKHOUSE_BACKEND_URL")
 
 backend_url_set? = fn url -> is_binary(url) and String.trim(url) != "" end
 
-if Enum.count(
-     [bigquery_service_account, postgres_backend_url, clickhouse_backend_url],
-     backend_url_set?
-   ) > 1 do
+backend_settings = [bigquery_service_account, postgres_backend_url, clickhouse_backend_url]
+
+if single_tenant? and Enum.count(backend_settings, backend_url_set?) > 1 do
   raise "Only one of GOOGLE_SERVICE_ACCOUNT, POSTGRES_BACKEND_URL, or CLICKHOUSE_BACKEND_URL may be configured"
 end
 

@@ -109,6 +109,7 @@ defmodule Logflare.RuntimeConfigTest do
 
   test "defaults to BigQuery outside single-tenant mode" do
     System.put_env("LOGFLARE_SINGLE_TENANT", "false")
+    System.put_env("GOOGLE_SERVICE_ACCOUNT", "service-account")
 
     for {configured_env, value, unconfigured_env} <- [
           {"POSTGRES_BACKEND_URL", @postgres_backend_url, "CLICKHOUSE_BACKEND_URL"},
