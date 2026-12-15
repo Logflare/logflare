@@ -32,7 +32,7 @@
       <%= for account <- @accounts do %>
         <li class="list-group-item">
           <div class="float-right">
-            <small>{link("become", to: Routes.admin_path(@conn, :become_account, account.id), class: "btn btn-danger btn-sm")}</small>
+            <small>{link("become", to: Routes.admin_path(@conn, :become_account, account.id), method: :post, data: [confirm: "Become #{account.email}?"], class: "btn btn-danger btn-sm")}</small>
           </div>
           <div>{account.email}</div>
           <div>
