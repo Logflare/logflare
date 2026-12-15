@@ -8,6 +8,7 @@ defmodule Logflare.Logs.Processor do
   """
 
   alias Logflare.Backends
+  alias Logflare.LogEvent
   alias Logflare.Sources.Source
 
   @doc """
@@ -25,19 +26,24 @@ defmodule Logflare.Logs.Processor do
 
   When the source was deleted after the caller loaded it, the function does not ingest and
   returns `{:error, :source_not_found}`.
+
+  Options:
+
+    * `:fields` - `{path, value}` pairs set on every processed event, overriding its values.
+      See `Logflare.Logs.EnrichFields`.
   """
-  @spec ingest([map()], module(), Logflare.Sources.Source.t()) ::
+  @spec ingest([map()], module(), Logflare.Sources.Source.t(), keyword()) ::
           :ok
           | {:ok, count :: pos_integer()}
           | {:error, :source_unavailable | :source_not_found | term()}
-  def ingest(data, processor, %Source{} = source)
+  def ingest(data, processor, %Source{} = source, opts \\ [])
       when is_list(data) and is_atom(processor) do
     with :ok <- Backends.start_for_ingest(source) do
-      process_and_store(data, processor, source)
+      process_and_store(data, processor, source, Keyword.get(opts, :fields, []))
     end
   end
 
-  defp process_and_store(data, processor, source) do
+  defp process_and_store(data, processor, source, fields) do
     metadata = %{
       processor: processor,
       source_token: source.token,
@@ -47,7 +53,7 @@ defmodule Logflare.Logs.Processor do
     :telemetry.span([:logflare, :logs, :processor, :ingest], metadata, fn ->
       batch =
         :telemetry.span([:logflare, :logs, :processor, :ingest, :handle_batch], metadata, fn ->
-          {processor.handle_batch(data, source), metadata}
+          {data |> processor.handle_batch(source) |> put_fields(fields), metadata}
         end)
 
       :telemetry.execute(
@@ -67,4 +73,8 @@ defmodule Logflare.Logs.Processor do
       end)
     end)
   end
+
+  @spec put_fields([map()], [{[String.t()], term()}]) :: [map()]
+  defp put_fields(batch, []), do: batch
+  defp put_fields(batch, fields), do: Enum.map(batch, &LogEvent.put_body_fields(&1, fields))
 end
