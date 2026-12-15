@@ -232,6 +232,13 @@ defmodule Logflare.Users do
     |> update_system_sources(user.system_monitoring)
   end
 
+  @spec set_admin(User.t(), boolean()) :: {:ok, User.t()} | {:error, Ecto.Changeset.t()}
+  def set_admin(%User{} = user, admin) when is_boolean(admin) do
+    user
+    |> User.admin_changeset(admin)
+    |> Repo.update()
+  end
+
   def update_user_allowed(user, params) do
     user
     |> User.user_allowed_changeset(params)

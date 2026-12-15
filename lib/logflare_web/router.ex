@@ -416,6 +416,7 @@ defmodule LogflareWeb.Router do
 
     delete("/accounts/:id", AdminController, :delete_account)
     get("/accounts/:id/become", AdminController, :become_account)
+    put("/accounts/:id/admin", AdminController, :set_admin)
 
     live_dashboard("/livedashboard", ecto_repos: [], metrics: Logflare.Telemetry)
   end

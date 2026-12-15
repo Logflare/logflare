@@ -270,6 +270,64 @@ defmodule LogflareWeb.AdminControllerTest do
       assert html =~ user_team.name
       refute html =~ admin_team.name
     end
+
+    test "accounts page flags admins and offers the matching action", %{
+      conn: conn,
+      admin: admin,
+      user: user
+    } do
+      html =
+        conn
+        |> login_user(admin)
+        |> get(~p"/admin/accounts")
+        |> html_response(200)
+
+      assert html =~ "make admin"
+      assert html =~ "revoke admin"
+      assert html =~ ~s(badge-warning)
+      assert html =~ ~p"/admin/accounts/#{user.id}/admin?admin=true"
+    end
+
+    test "set_admin promotes and demotes another account", %{
+      conn: conn,
+      admin: admin,
+      user: user
+    } do
+      conn = login_user(conn, admin)
+
+      conn = put(conn, ~p"/admin/accounts/#{user.id}/admin", %{"admin" => "true"})
+      assert redirected_to(conn) == ~p"/admin/accounts"
+      assert Logflare.Users.get(user.id).admin
+
+      conn = put(recycle(conn), ~p"/admin/accounts/#{user.id}/admin", %{"admin" => "false"})
+      assert redirected_to(conn) == ~p"/admin/accounts"
+      refute Logflare.Users.get(user.id).admin
+    end
+
+    test "set_admin refuses to change the current admin's own status", %{
+      conn: conn,
+      admin: admin
+    } do
+      conn =
+        conn
+        |> login_user(admin)
+        |> put(~p"/admin/accounts/#{admin.id}/admin", %{"admin" => "false"})
+
+      assert redirected_to(conn) == ~p"/admin/accounts"
+      assert Logflare.Users.get(admin.id).admin
+    end
+
+    test "set_admin is rejected for non-admins", %{conn: conn, user: user} do
+      other = insert(:user)
+
+      conn =
+        conn
+        |> login_user(user)
+        |> put(~p"/admin/accounts/#{other.id}/admin", %{"admin" => "true"})
+
+      assert conn.status == 403
+      refute Logflare.Users.get(other.id).admin
+    end
   end
 
   defp follow_redirect(conn) do

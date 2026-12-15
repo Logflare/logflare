@@ -88,6 +88,41 @@ defmodule LogflareWeb.AdminController do
     end
   end
 
+  def set_admin(%{assigns: %{user: current_user}} = conn, %{"id" => id} = params) do
+    if Integer.to_string(current_user.id) == id do
+      conn
+      |> put_flash(:error, "You cannot change your own admin status!")
+      |> redirect(to: Routes.admin_path(conn, :accounts))
+    else
+      update_admin(conn, current_user, id, params["admin"] == "true")
+    end
+  end
+
+  defp update_admin(conn, current_user, id, admin?) do
+    with %User{} = target <- Users.get(id),
+         {:ok, updated} <- Users.set_admin(target, admin?) do
+      Logger.info("user audit: admin status changed",
+        action: "user.set_admin",
+        user_id: current_user.id,
+        user_email: current_user.email,
+        target_user_id: updated.id,
+        target_user_email: updated.email,
+        admin: admin?
+      )
+
+      status = if admin?, do: "now", else: "no longer"
+
+      conn
+      |> put_flash(:info, "#{updated.email} is #{status} an admin!")
+      |> redirect(to: Routes.admin_path(conn, :accounts))
+    else
+      _ ->
+        conn
+        |> put_flash(:error, "Something went wrong!")
+        |> redirect(to: Routes.admin_path(conn, :accounts))
+    end
+  end
+
   def shutdown_node(conn, params) do
     provided = conn |> get_req_header("lf-shutdown-code") |> List.first()
 

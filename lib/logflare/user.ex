@@ -157,6 +157,11 @@ defmodule Logflare.User do
     |> default_validations(user)
   end
 
+  @spec admin_changeset(t(), boolean()) :: Ecto.Changeset.t()
+  def admin_changeset(user, admin) when is_boolean(admin) do
+    change(user, admin: admin)
+  end
+
   @doc false
   def changeset(user, attrs) do
     user

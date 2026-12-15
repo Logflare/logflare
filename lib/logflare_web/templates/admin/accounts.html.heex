@@ -32,9 +32,16 @@
       <%= for account <- @accounts do %>
         <li class="list-group-item">
           <div class="float-right">
+            <small>
+              <%= if account.admin do %>
+                {link("revoke admin", to: Routes.admin_path(@conn, :set_admin, account.id, admin: false), method: :put, data: [confirm: "Revoke admin from #{account.email}?"], class: "btn btn-secondary btn-sm")}
+              <% else %>
+                {link("make admin", to: Routes.admin_path(@conn, :set_admin, account.id, admin: true), method: :put, data: [confirm: "Grant admin to #{account.email}? Admins can access every account."], class: "btn btn-warning btn-sm")}
+              <% end %>
+            </small>
             <small>{link("become", to: Routes.admin_path(@conn, :become_account, account.id), class: "btn btn-danger btn-sm")}</small>
           </div>
-          <div>{account.email}</div>
+          <div>{account.email}<span :if={account.admin} class="badge badge-warning ml-2">admin</span></div>
           <div>
             <small class="source-details">Inserted at: {account.inserted_at}</small>
             <small class="source-details">Updated at: {account.updated_at}</small>
