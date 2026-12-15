@@ -15,9 +15,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.SingleTenantIngestionTest 
       database: "logflare_test",
       username: "logflare",
       password: "logflare",
-      port: 8123,
-      ingest_pool_size: 5,
-      query_pool_size: 3
+      port: 8123
     ]
   )
 
