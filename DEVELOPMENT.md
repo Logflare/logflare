@@ -95,7 +95,7 @@ make start.st.ch
 
 - `CLICKHOUSE_BACKEND_URL` - the ClickHouse HTTP connection URL, including the database name
 - `CLICKHOUSE_BACKEND_POOL_SIZE` - optional default query read pool size (defaults to 50; does not change ingestion pools)
-- `LOGFLARE_CLICKHOUSE_TABLE_SUFFIX` - suffix for the single-tenant `otel_logs`, `otel_metrics`, and `otel_traces` tables (defaults to `default`)
+- `LOGFLARE_CLICKHOUSE_TABLE_SUFFIX` - suffix for the single-tenant `otel_logs`, `otel_metrics`, and `otel_traces` tables (defaults to `default`; use 1 to 186 ASCII letters, digits, or underscores)
 - `LOGFLARE_PUBLIC_ACCESS_TOKEN` and `LOGFLARE_PRIVATE_ACCESS_TOKEN` - local API tokens
 
 PostgreSQL is still required for Logflare application data. ClickHouse becomes the default
