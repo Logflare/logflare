@@ -55,6 +55,12 @@ defmodule Logflare.SingleTenant do
     "pgbouncer.logs.prod"
   ]
 
+  @customer_analytics_source_names [
+    "customer-analytics.logs",
+    "customer-analytics.traces",
+    "customer-analytics.metrics"
+  ]
+
   defp endpoint_params do
     [
       %{
@@ -240,6 +246,25 @@ defmodule Logflare.SingleTenant do
     else
       {:error, :already_created}
     end
+  end
+
+  @doc """
+  Creates the sources for customer logs, traces and metrics sent through the API gateway's
+  analytics routes. Unlike `create_supabase_sources/0`, it creates whichever are missing, so
+  existing installs get them on their next boot.
+  """
+  @spec create_customer_analytics_sources() :: {:ok, [Source.t()]}
+  def create_customer_analytics_sources do
+    user = get_default_user()
+    existing = user |> Sources.list_sources_by_user() |> MapSet.new(& &1.name)
+
+    sources =
+      for name <- @customer_analytics_source_names, name not in existing do
+        {:ok, source} = Sources.create_source(%{name: name}, user)
+        source
+      end
+
+    {:ok, sources}
   end
 
   @doc """

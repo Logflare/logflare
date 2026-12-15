@@ -264,6 +264,7 @@ defmodule Logflare.Application do
 
     if SingleTenant.supabase_mode?() do
       SingleTenant.create_supabase_sources()
+      SingleTenant.create_customer_analytics_sources()
       SingleTenant.create_supabase_endpoints()
       SingleTenant.ensure_supabase_sources_started()
 

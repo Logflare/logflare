@@ -365,6 +365,41 @@ defmodule Logflare.SingleTenantTest do
       assert Endpoints.list_endpoints_by(user_id: user.id) != []
     end
 
+    test "create_customer_analytics_sources/0 creates the signal sources once" do
+      assert {:ok, created} = SingleTenant.create_customer_analytics_sources()
+
+      assert created |> Enum.map(& &1.name) |> Enum.sort() == [
+               "customer-analytics.logs",
+               "customer-analytics.metrics",
+               "customer-analytics.traces"
+             ]
+
+      assert {:ok, []} = SingleTenant.create_customer_analytics_sources()
+    end
+
+    test "create_customer_analytics_sources/0 adds only missing sources to an existing install" do
+      {:ok, _} = SingleTenant.create_supabase_sources()
+      user = SingleTenant.get_default_user()
+      {:ok, _} = Sources.create_source(%{name: "customer-analytics.logs"}, user)
+
+      assert {:ok, created} = SingleTenant.create_customer_analytics_sources()
+
+      assert created |> Enum.map(& &1.name) |> Enum.sort() == [
+               "customer-analytics.metrics",
+               "customer-analytics.traces"
+             ]
+
+      assert {:error, :already_created} = SingleTenant.create_supabase_sources()
+    end
+
+    test "update_supabase_source_schemas/0 does not seed customer analytics sources" do
+      expect(Schema, :update, 9, fn _source_token, _log_event, _source -> :ok end)
+
+      SingleTenant.create_supabase_sources()
+      SingleTenant.create_customer_analytics_sources()
+      SingleTenant.update_supabase_source_schemas()
+    end
+
     test "supabase_mode_status/0" do
       SingleTenant.create_supabase_sources()
 
