@@ -127,15 +127,35 @@ defmodule Logflare.VercelTest do
       assert auth == Vercel.get_auth_by(id: auth.id)
     end
 
-    test "delete_auth/1 deletes the auth" do
-      auth = auth_fixture()
-      assert {:ok, %Auth{}} = Vercel.delete_auth(auth)
-      assert Vercel.get_auth_by(id: auth.id) == nil
-    end
-
     test "change_auth/1 returns a auth changeset" do
       auth = auth_fixture()
       assert %Ecto.Changeset{} = Vercel.change_auth(auth)
+    end
+
+    for status <- [204, 403] do
+      test "delete_auth/1 deletes the auth when Vercel responds #{status}" do
+        auth = auth_fixture()
+        stub(Tesla, :delete, fn _client, _url -> {:ok, %Tesla.Env{status: unquote(status)}} end)
+
+        assert {:ok, %Auth{}} = Vercel.delete_auth(auth)
+        assert Vercel.get_auth_by(id: auth.id) == nil
+      end
+    end
+
+    test "delete_auth/1 keeps the auth when Vercel returns another status" do
+      auth = auth_fixture()
+      stub(Tesla, :delete, fn _client, _url -> {:ok, %Tesla.Env{status: 500}} end)
+
+      assert {:error, :vercel_api_error} = Vercel.delete_auth(auth)
+      assert Vercel.get_auth_by(id: auth.id) == auth
+    end
+
+    test "delete_auth/1 keeps the auth and returns the error when the Vercel request fails" do
+      auth = auth_fixture()
+      stub(Tesla, :delete, fn _client, _url -> {:error, :timeout} end)
+
+      assert {:error, :timeout} = Vercel.delete_auth(auth)
+      assert Vercel.get_auth_by(id: auth.id) == auth
     end
   end
 end
