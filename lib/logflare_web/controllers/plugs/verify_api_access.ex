@@ -14,8 +14,6 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
   alias Logflare.RecordUsages
   alias Logflare.Users
   alias Logflare.User
-  alias Logflare.Partners.Partner
-  alias Logflare.Partners
   alias LogflareWeb.Api.FallbackController
   alias Logflare.Utils
 
@@ -31,34 +29,7 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
     opts = Enum.into(opts, %{scopes: [], require_token: false})
     resource_type = Map.get(conn.assigns, :resource_type)
 
-    impersonate_user_token = get_req_header(conn, "x-lf-partner-user") |> List.first()
-    # generic access
-    scopes_to_check =
-      if impersonate_user_token != nil do
-        ~w(partner)
-      else
-        opts.scopes
-      end
-
-    case identify_requestor(conn, scopes_to_check) do
-      {:ok, %Partner{} = partner} when impersonate_user_token == nil ->
-        conn
-        |> assign(:partner, partner)
-
-      {:ok, %Partner{} = partner} when impersonate_user_token != nil ->
-        # maybe get the user target
-
-        Partners.Cache.get_user_by_uuid(partner, impersonate_user_token)
-        |> then(fn
-          %User{id: user_id} ->
-            conn
-            |> assign(:partner, partner)
-            |> assign(:user, Users.Cache.get(user_id))
-
-          _ ->
-            FallbackController.call(conn, {:error, :unauthorized})
-        end)
-
+    case identify_requestor(conn, opts.scopes) do
       {:ok, token, %User{} = user} ->
         conn
         |> assign(:user, user)
@@ -99,10 +70,6 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
       RecordUsages.record(OauthAccessToken, token.id)
       {:ok, token, user}
     else
-      # don't preload for partners
-      {:ok, _token, %Partner{} = partner} ->
-        {:ok, partner}
-
       {:error, :no_token} = err ->
         err
 
