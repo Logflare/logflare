@@ -129,6 +129,47 @@ defmodule LogflareWeb.LogControllerTest do
       end)
     end
 
+    for {path, request_module} <- [
+          {:otel_metrics, ExportMetricsServiceRequest},
+          {:otel_traces, ExportTraceServiceRequest},
+          {:otel_logs, ExportLogsServiceRequest}
+        ],
+        {content_type, encode} <- [
+          {"application/x-protobuf", :encode},
+          {"application/json", :json}
+        ],
+        encode == :encode or path == :otel_logs do
+      test "#{path} ingests by ?source_name= with #{content_type}", %{
+        conn: conn,
+        source: source,
+        user: user
+      } do
+        {_pid, ref} = expect_webhook_success()
+
+        request =
+          case unquote(path) do
+            :otel_metrics -> TestUtilsGrpc.random_otel_metrics_request()
+            :otel_traces -> TestUtilsGrpc.random_export_service_request()
+            :otel_logs -> TestUtilsGrpc.random_otel_logs_request()
+          end
+
+        body =
+          case unquote(encode) do
+            :encode -> unquote(request_module).encode(request)
+            :json -> Protobuf.JSON.encode!(request)
+          end
+
+        conn =
+          conn
+          |> put_req_header("x-api-key", user.api_key)
+          |> put_req_header("content-type", unquote(content_type))
+          |> post(Routes.log_path(conn, unquote(path), source_name: source.name), body)
+
+        assert conn.status == 200
+        assert_eventually_received(ref)
+      end
+    end
+
     for {path, request_module, response_module} <- [
           {:otel_metrics, ExportMetricsServiceRequest, ExportMetricsServiceResponse},
           {:otel_traces, ExportTraceServiceRequest, ExportTraceServiceResponse},
