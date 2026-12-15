@@ -11,7 +11,6 @@ defmodule Logflare.User do
   alias Logflare.Billing.BillingAccount
   alias Logflare.Google.BigQuery
   alias Logflare.Google.BigQuery.GCPConfig
-  alias Logflare.Partners.Partner
   alias Logflare.SingleTenant
   alias Logflare.Sources.Source
   alias Logflare.Teams.Team
@@ -40,7 +39,6 @@ defmodule Logflare.User do
              :company,
              :token,
              :metadata,
-             :partner_upgraded,
              :system_monitoring
            ]}
 
@@ -95,7 +93,6 @@ defmodule Logflare.User do
     field :endpoints_beta, :boolean, default: false
     field :metadata, :map
     embeds_one :preferences, UserPreferences
-    field :partner_upgraded, :boolean, default: false
     field :system_monitoring, :boolean, default: false
 
     has_many :sources, Source
@@ -105,7 +102,6 @@ defmodule Logflare.User do
     has_many :vercel_auths, Vercel.Auth
 
     has_one :team, Team
-    belongs_to :partner, Partner
     has_one :billing_account, BillingAccount
 
     timestamps()
@@ -130,7 +126,6 @@ defmodule Logflare.User do
     :valid_google_account,
     :provider_uid,
     :company,
-    :partner_upgraded,
     :system_monitoring
   ]
 
@@ -142,8 +137,7 @@ defmodule Logflare.User do
               :old_api_key,
               :api_quota,
               :billing_enabled,
-              :endpoints_beta,
-              :partner_id
+              :endpoints_beta
             ]
 
   @doc """
