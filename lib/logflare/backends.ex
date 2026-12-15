@@ -1093,8 +1093,9 @@ defmodule Logflare.Backends do
   @spec dispatch_to_backend_path(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
           dispatch_result()
   defp dispatch_to_backend_path(source, backend, log_events) do
-    {kept, rejected} = enrich_route_and_dispatch(source, backend, log_events)
-    {:ok, length(kept), Enum.map(rejected, &rejection_message/1)}
+    with {:ok, kept, rejected} <- enrich_route_and_dispatch(source, backend, log_events) do
+      {:ok, length(kept), Enum.map(rejected, &rejection_message/1)}
+    end
   end
 
   @spec rejection_message(LogEvent.t()) :: String.t()
@@ -1105,13 +1106,18 @@ defmodule Logflare.Backends do
   defp rejection_message(%LogEvent{}), do: "event failed validation"
 
   @spec enrich_route_and_dispatch(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
-          {[LogEvent.t()], [LogEvent.t()]}
+          {:ok, [LogEvent.t()], [LogEvent.t()]} | {:error, :source_unavailable}
   defp enrich_route_and_dispatch(source, backend, log_events) do
     {kept, rejected} = DispatchTransforms.apply_all(log_events, source)
 
-    maybe_broadcast_and_route(source, kept)
-    dispatch_to_backends(source, backend, kept)
-    {kept, rejected}
+    case dispatch_to_backends(source, backend, kept) do
+      {:error, :not_initialized} ->
+        {:error, :source_unavailable}
+
+      :ok ->
+        maybe_broadcast_and_route(source, kept)
+        {:ok, kept, rejected}
+    end
   end
 
   @default_spool_append_timeout 15_000
@@ -1207,9 +1213,10 @@ defmodule Logflare.Backends do
       %{}
     )
 
-    {_kept, rejected} = enrich_route_and_dispatch(source, nil, log_events)
-    Enum.each(rejected, &RejectedLogEvents.ingest/1)
-    {:ok, count}
+    with {:ok, _kept, rejected} <- enrich_route_and_dispatch(source, nil, log_events) do
+      Enum.each(rejected, &RejectedLogEvents.ingest/1)
+      {:ok, count}
+    end
   end
 
   @spec split_valid_events(Source.t(), [log_param()]) :: [LogEvent.t()]
@@ -1335,45 +1342,10 @@ defmodule Logflare.Backends do
     SourceRouter.route_to_sinks_and_ingest(log_events, source)
   end
 
-  # send to a specific backend
-  defp dispatch_to_backends(source, %Backend{consolidated_ingest?: true} = backend, log_events) do
-    telemetry_metadata = %{backend_type: backend.type}
-
-    :telemetry.span([:logflare, :backends, :ingest, :dispatch], telemetry_metadata, fn ->
-      log_events = maybe_pre_ingest(source, backend, log_events)
-      IngestEventQueue.add_to_table({:consolidated, backend.id}, log_events)
-
-      :telemetry.execute(
-        [:logflare, :backends, :ingest, :dispatch],
-        %{count: length(log_events)},
-        %{backend_type: backend.type}
-      )
-
-      {:ok, telemetry_metadata}
-    end)
-  end
+  defp dispatch_to_backends(_source, _backend, []), do: :ok
 
   defp dispatch_to_backends(source, %Backend{} = backend, log_events) do
-    telemetry_metadata = %{backend_type: backend.type}
-
-    :telemetry.span([:logflare, :backends, :ingest, :dispatch], telemetry_metadata, fn ->
-      log_events = maybe_pre_ingest(source, backend, log_events)
-
-      queue_key =
-        if backend.consolidated_ingest?,
-          do: {:consolidated, backend.id},
-          else: {source.id, backend.id}
-
-      IngestEventQueue.add_to_table(queue_key, log_events)
-
-      :telemetry.execute(
-        [:logflare, :backends, :ingest, :dispatch],
-        %{count: length(log_events)},
-        %{backend_type: backend.type}
-      )
-
-      {:ok, telemetry_metadata}
-    end)
+    dispatch_to_default_backend(source, backend, log_events)
   end
 
   defp dispatch_to_backends(source, nil, log_events) do
@@ -1388,16 +1360,17 @@ defmodule Logflare.Backends do
         {flagged, unflagged} = Enum.split_with(log_events, &Sources.directive_set?(path, &1))
         default_backends = Enum.filter(backends, & &1.default_ingest?)
 
-        dispatch_to_all([system_backend | default_backends], source, flagged)
-        dispatch_to_all([system_backend | backends], source, unflagged)
+        with :ok <- dispatch_to_all([system_backend | default_backends], source, flagged) do
+          dispatch_to_all([system_backend | backends], source, unflagged)
+        end
     end
   end
 
   defp dispatch_to_all(_backends, _source, []), do: :ok
 
-  defp dispatch_to_all(backends, source, log_events) do
-    for backend <- backends do
-      dispatch_to_default_backend(source, backend, log_events)
+  defp dispatch_to_all([system_backend | backends], source, log_events) do
+    with :ok <- dispatch_to_default_backend(source, system_backend, log_events) do
+      Enum.each(backends, &dispatch_to_default_backend(source, &1, log_events))
     end
   end
 
@@ -1405,7 +1378,7 @@ defmodule Logflare.Backends do
           source :: Source.t(),
           backend :: Backend.t() | nil,
           log_events :: [LogEvent.t()]
-        ) :: any()
+        ) :: :ok | {:error, :not_initialized}
   defp dispatch_to_default_backend(source, backend, log_events) do
     queue_key = ingest_queue_key(source, backend)
     backend_type = if backend, do: backend.type, else: SingleTenant.backend_type()
@@ -1416,7 +1389,7 @@ defmodule Logflare.Backends do
       log_events =
         if backend, do: maybe_pre_ingest(source, backend, log_events), else: log_events
 
-      IngestEventQueue.add_to_table(queue_key, log_events)
+      result = IngestEventQueue.add_to_table(queue_key, log_events)
 
       :telemetry.execute(
         [:logflare, :backends, :ingest, :dispatch],
@@ -1424,7 +1397,7 @@ defmodule Logflare.Backends do
         %{backend_type: backend_type}
       )
 
-      {:ok, telemetry_metadata}
+      {result, telemetry_metadata}
     end)
   end
 
@@ -1787,7 +1760,8 @@ defmodule Logflare.Backends do
 
   @doc """
   Uses the buffers cache in `PubSubRates.Cache` to determine if a source's pending buffer
-  is full on this node. A buffer is full when every one of its queues is over its limit.
+  is full on this node. All queues must be at capacity for consolidated backends,
+  or over the limit for per-source backends.
 
   For sources with `default_ingest_backend_enabled? = true`, returns true if the system
   default backend buffer is full or the buffer of any `default_ingest?` backend among
@@ -1817,21 +1791,23 @@ defmodule Logflare.Backends do
 
   @spec buffer_full_for_queue?(ingest_queue_key()) :: boolean()
   defp buffer_full_for_queue?({:consolidated, backend_id}) do
+    limit = IngestEventQueue.max_consolidated_queue_size()
+
     :consolidated
     |> PubSubRates.Cache.get_local_buffer(backend_id)
-    |> all_queues_over?(IngestEventQueue.max_consolidated_queue_size())
+    |> all_queues_full?(&(&1 >= limit))
   end
 
   defp buffer_full_for_queue?({source_id, backend_id}) do
     source_id
     |> PubSubRates.Cache.get_local_buffer(backend_id)
-    |> all_queues_over?(@max_pending_buffer_len_per_queue)
+    |> all_queues_full?(&(&1 > @max_pending_buffer_len_per_queue))
   end
 
-  defp all_queues_over?(%{queues: [_ | _] = queues}, limit),
-    do: Enum.all?(queues, fn {_key, count} -> count > limit end)
+  defp all_queues_full?(%{queues: [_ | _] = queues}, full?),
+    do: Enum.all?(queues, fn {_key, count} -> full?.(count) end)
 
-  defp all_queues_over?(_buffer, _limit), do: false
+  defp all_queues_full?(_buffer, _full?), do: false
 
   @doc """
   Returns true if ANY of a source's ingest queues on this node currently exceeds its limit:

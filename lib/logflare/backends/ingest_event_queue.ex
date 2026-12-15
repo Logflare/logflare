@@ -650,45 +650,22 @@ defmodule Logflare.Backends.IngestEventQueue do
         end
       end
 
-    if no_get_tid do
-      with all = [_ | _] <- list_counts_with_tids(key),
-           available_queues = [_ | _] <- Enum.reduce(all, [], reducer) do
-        Logflare.Utils.chunked_round_robin(
-          batch,
-          available_queues,
-          chunk_size,
-          &add_to_target_table/2
-        )
+    targets =
+      if no_get_tid do
+        Enum.reduce(list_counts_with_tids(key), [], reducer)
       else
-        _ ->
-          add_to_table(startup_queue, batch)
-          |> maybe_emit_not_initialized(:clickhouse, batch)
+        key |> list_counts() |> Enum.sort_by(&elem(&1, 1), :desc) |> Enum.reduce([], reducer)
       end
-    else
-      proc_counts =
-        list_counts(key)
-        |> Enum.sort_by(fn {_key, count} -> count end, :asc)
-        |> Enum.filter(fn
-          {{:consolidated, _, nil}, _} -> false
-          {{:consolidated, _, _}, _} -> true
-        end)
 
-      procs = Enum.map(proc_counts, fn {proc_key, _count} -> proc_key end)
-
-      if procs == [] do
-        add_to_table({:consolidated, bid, nil}, batch)
+    case targets do
+      [] ->
+        add_to_table(startup_queue, batch)
         |> maybe_emit_not_initialized(:clickhouse, batch)
-      else
-        Logflare.Utils.chunked_round_robin(
-          batch,
-          procs,
-          chunk_size,
-          &add_to_target_table/2
-        )
-      end
-    end
 
-    :ok
+      targets ->
+        Logflare.Utils.chunked_round_robin(batch, targets, chunk_size, &add_to_target_table/2)
+        |> Enum.find(:ok, &match?({:error, _}, &1))
+    end
   end
 
   def add_to_table({sid, bid} = sid_bid, batch, opts) when is_integer(sid) do

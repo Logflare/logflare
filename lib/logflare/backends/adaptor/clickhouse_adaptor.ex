@@ -1442,13 +1442,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   def init(%Backend{} = backend) do
     backend = Backends.typecast_config_string_map_to_atom_map(backend)
 
-    # create the startup queue and its generation, before any producer/traffic exists
-    # for this queues_key — avoids racing concurrent first-time inserts against each
-
-    # other to lazily create the generation (see IngestEventQueue.current_generation_tid/1)
-
-    # IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
     IngestEventQueue.current_generation_tid({:consolidated, backend.id})
+    IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
 
     children =
       if(Application.get_env(:logflare, :env) != :test,
