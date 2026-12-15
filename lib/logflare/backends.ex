@@ -92,7 +92,10 @@ defmodule Logflare.Backends do
   In single-tenant ClickHouse deployments, uses `ingest_queue_key/2` with the
   source user's default backend. Otherwise, returns `{source_id, nil}`.
   """
-  @spec system_default_ingest_queue_key(Source.t()) :: ingest_queue_key()
+  @spec system_default_ingest_queue_key(Source.t() | pos_integer()) :: ingest_queue_key()
+  def system_default_ingest_queue_key(source_id) when is_pos_integer(source_id),
+    do: system_default_ingest_queue_key(%Source{id: source_id})
+
   def system_default_ingest_queue_key(%Source{} = source) do
     ingest_queue_key(source, SystemBackend.lookup_system_default_backend(source))
   end
