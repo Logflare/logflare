@@ -3,6 +3,7 @@ defmodule Logflare.Alerting.IssuesTest do
 
   alias Logflare.Alerting.Fingerprint
   alias Logflare.Alerting.Issues
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.SingleTenant
   alias Logflare.Sources
@@ -84,6 +85,59 @@ defmodule Logflare.Alerting.IssuesTest do
 
       assert %{"title" => "B", "first_seen" => ^first_seen} =
                List.last(bodies(store, user, "issue", 3))
+    end
+  end
+
+  describe "ClickHouse issue store" do
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      {_source, store} = setup_clickhouse_test(user: user, default_ingest_backend?: true)
+      start_supervised!({ClickHouseAdaptor, store})
+      :ok = ClickHouseAdaptor.provision_ingest_tables(store)
+      :ok = Sources.create_alerts_source(user.id)
+      alert = insert(:alert, [user: user, language: :ch_sql] ++ @rule)
+      %{user: user, store: store, alert: alert}
+    end
+
+    defp ch_events(store, count) do
+      sql =
+        "SELECT log_attributes FROM #{ClickHouseAdaptor.clickhouse_ingest_table_name(store, :log)} " <>
+          "WHERE source_name = 'system.alerts' ORDER BY log_attributes['kind'], timestamp"
+
+      TestUtils.retry_assert([duration: 15_000], fn ->
+        assert {:ok, {rows, _}} = ClickHouseAdaptor.execute_ch_query(store, sql, %{}, [])
+        assert length(rows) == count
+        Enum.map(rows, & &1["log_attributes"])
+      end)
+    end
+
+    test "transition/4 opens an issue once", %{store: store, alert: alert} do
+      checked = Issues.checked_sql(:ch_sql, alert, check([{"p1", "f1", "A"}]))
+
+      assert {:ok, %{"snapshots" => 1, "opened" => 1}} = Issues.transition(store, alert, checked)
+      ch_events(store, 2)
+      assert {:ok, %{"snapshots" => 0, "opened" => 0}} = Issues.transition(store, alert, checked)
+    end
+
+    test "transition/4 reads on a read-only cluster when configured", %{
+      user: user,
+      store: store,
+      alert: alert
+    } do
+      config = %{read_only_urls: %{"ro" => "http://localhost:8123"}}
+      {_source, ro_store} = setup_clickhouse_test(user: user, config: config)
+      :ok = ClickHouseAdaptor.provision_ingest_tables(ro_store)
+      checked = Issues.checked_sql(:ch_sql, alert, check([{"p1", "f1", "A"}]))
+      pid = self()
+      handler = fn _, _, meta, _ -> send(pid, {:read_cluster, meta.read_cluster}) end
+      :telemetry.attach(pid, [:logflare, :clickhouse, :read_pool, :checkout], handler, nil)
+      on_exit(fn -> :telemetry.detach(pid) end)
+
+      for {backend, cluster} <- [{store, "(unlabeled)"}, {ro_store, "ro"}] do
+        assert {:ok, _} = Issues.transition(backend, alert, checked)
+        assert_received {:read_cluster, ^cluster}
+      end
     end
   end
 end
