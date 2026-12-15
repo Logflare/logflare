@@ -442,6 +442,16 @@ defmodule Logflare.SingleTenantTest do
       end
     end
 
+    test "provides both credential keys for ClickHouse provisioning even when omitted" do
+      for {url, username} <- [{"http://localhost", nil}, {"http://default@localhost", "default"}] do
+        opts = SingleTenant.clickhouse_backend_adapter_opts_from_url!(url)
+        Application.put_env(:logflare, :clickhouse_backend_adapter, opts)
+
+        assert %{config: %{username: ^username, password: nil}} =
+                 SingleTenant.get_default_clickhouse_backend(%User{id: 123})
+      end
+    end
+
     test "startup uses a synthetic ClickHouse backend" do
       expect(SingleTenant, :create_supabase_sources, fn -> {:ok, []} end)
       expect(SingleTenant, :create_supabase_endpoints, fn -> {:ok, []} end)

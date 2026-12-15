@@ -135,7 +135,7 @@ defmodule Logflare.SingleTenant do
       %Backend{
         id: @single_tenant_clickhouse_backend_id,
         type: :clickhouse,
-        config: Map.new(clickhouse_backend_adapter_opts()),
+        config: Enum.into(clickhouse_backend_adapter_opts(), %{username: nil, password: nil}),
         user_id: user_id,
         name: "Default ClickHouse backend",
         consolidated_ingest?: true
