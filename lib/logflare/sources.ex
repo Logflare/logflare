@@ -7,6 +7,7 @@ defmodule Logflare.Sources do
   import Logflare.Utils.Guards, only: [is_pos_integer: 1]
 
   alias Logflare.Backends
+  alias Logflare.Backends.IngestEventQueue
   alias Logflare.Billing
   alias Logflare.Billing.Plan
   alias Logflare.Cluster
@@ -680,8 +681,8 @@ defmodule Logflare.Sources do
   @doc """
   Shuts down idle source supervisors across the cluster.
 
-  This function checks all running SourceSup processes and shuts down those that are idle
-  (no ingest activity and no pending items in their backend queues).
+  A source is idle when it has no recent ingest activity and no pending events in
+  its per-source queues. Shared queues continue draining after the source stops.
   """
   @spec shutdown_idle_sources() :: :ok
   def shutdown_idle_sources do
@@ -802,14 +803,13 @@ defmodule Logflare.Sources do
 
   defp source_idle?(source) do
     metrics = get_source_metrics_for_ingest(source)
-    total_pending = calculate_total_pending(source)
-    has_recent_logs = has_recent_logs_within?(source, 5)
 
-    metrics.avg == 0 and total_pending == 0 and not has_recent_logs
+    metrics.avg == 0 and not pending_per_source_events?(source) and
+      not has_recent_logs_within?(source, 5)
   end
 
-  @spec calculate_total_pending(Source.t()) :: non_neg_integer()
-  defp calculate_total_pending(%Source{} = source) do
+  @spec pending_per_source_events?(Source.t()) :: boolean()
+  defp pending_per_source_events?(%Source{} = source) do
     ingest_backends = Backends.list_dispatch_backends(source)
 
     rules_backends =
@@ -822,11 +822,10 @@ defmodule Logflare.Sources do
 
     queue_keys = [Backends.system_default_ingest_queue_key(source) | backend_queue_keys]
 
-    # Sum pending items across all backends
     queue_keys
-    |> Enum.reject(&is_nil/1)
+    |> Enum.reject(&IngestEventQueue.consolidated_key?/1)
     |> Enum.uniq()
-    |> Enum.reduce(0, &(Backends.IngestEventQueue.total_pending(&1) + &2))
+    |> Enum.any?(&(IngestEventQueue.total_pending(&1) > 0))
   end
 
   @spec has_recent_logs_within?(Source.t(), non_neg_integer()) :: boolean()
