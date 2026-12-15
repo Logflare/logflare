@@ -20,7 +20,7 @@ if mode in ["blocked_flush", "late_request"] do
   {:ok, _apps} = Application.ensure_all_started(:ex_unit)
   {:ok, _apps} = Application.ensure_all_started(:mimic)
   Mimic.copy(SpoolAck)
-  Mimic.set_mimic_global()
+  :ok = Mimic.Coordinator.set_global_mode(self())
 end
 
 if mode == "late_request" do

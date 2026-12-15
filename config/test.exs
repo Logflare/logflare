@@ -47,6 +47,9 @@ config :logflare, Logflare.PubSub, pool_size: 10
 
 config :logflare, Logflare.Cache.CachexOps, warmer_refresh_enabled: false
 
+config :logflare, Logflare.Vercel.Client,
+  install_vercel_uri: "https://vercel.com/integrations/logflare-test/new"
+
 config :logflare, :stripe_webhook_secret, "whsec_test_only_secret_for_testing"
 
 defmodule LogflareTest.LogFilters do
@@ -83,6 +86,8 @@ config :tesla, GoogleApi.PubSub.V1.Connection, adapter: Logflare.Tesla.GoogleApi
 config :logflare, Oban, testing: :manual
 
 config :phoenix_test, otp_app: :logflare, endpoint: LogflareWeb.Endpoint
+
+config :phoenix_live_view, :test_warnings, missing_form_id: :raise
 
 config :opentelemetry,
   sdk_disabled: false,

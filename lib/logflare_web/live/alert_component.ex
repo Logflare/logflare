@@ -1,6 +1,9 @@
 defmodule LogflareWeb.AlertComponent do
   @moduledoc false
   use Phoenix.LiveComponent
+
+  import Logflare.Utils.Guards, only: [is_non_empty_binary: 1]
+
   attr(:alert_class, :string, required: true)
   attr(:key, :string, required: true)
   attr(:id, :string, required: true)
@@ -21,9 +24,11 @@ defmodule LogflareWeb.AlertComponent do
     """
   end
 
-  def handle_event("close", %{"flash_key" => key}, socket) do
-    send(self(), {:clear_flash, String.to_atom(key)})
+  def handle_event("close", %{"flash_key" => key}, socket) when is_non_empty_binary(key) do
+    send(self(), {:clear_flash, key})
 
     {:noreply, socket}
   end
+
+  def handle_event("close", _params, socket), do: {:noreply, socket}
 end

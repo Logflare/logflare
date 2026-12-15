@@ -2,6 +2,8 @@ defmodule LogflareWeb.SourceChannel do
   @moduledoc false
   use LogflareWeb, :channel
 
+  import Logflare.Utils.Guards, only: [is_non_empty_binary: 1]
+
   alias Logflare.Sources.Cache, as: SourcesCache
   alias Logflare.Sources.Source
 
@@ -19,20 +21,19 @@ defmodule LogflareWeb.SourceChannel do
         false
 
       socket.assigns[:public_token] ->
-        case SourcesCache.get_by(token: source_token) do
-          %Source{public_token: pt} when is_binary(pt) ->
-            Plug.Crypto.secure_compare(pt, socket.assigns.public_token)
-
-          _ ->
-            false
+        with {:ok, ^source_token} <- Ecto.UUID.cast(source_token),
+             %Source{public_token: pt} when is_non_empty_binary(pt) <-
+               SourcesCache.get_by(token: source_token) do
+          Plug.Crypto.secure_compare(pt, socket.assigns.public_token)
+        else
+          _ -> false
         end
 
       socket.assigns[:user] && socket.assigns[:user].admin ->
         true
 
       socket.assigns[:user] ->
-        Enum.map(socket.assigns[:user].sources, & &1.token)
-        |> Enum.member?(String.to_existing_atom(source_token))
+        Enum.any?(socket.assigns[:user].sources, &(to_string(&1.token) == source_token))
 
       true ->
         false

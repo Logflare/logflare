@@ -467,7 +467,7 @@ defmodule Logflare.Telemetry do
         measurement: :ready_conn_count,
         tags: [:backend_id, :read_cluster],
         description:
-          "Idle, checked-in connections in a ClickHouse read pool on this node, sampled from `DBConnection.get_connection_metrics/1` every #{div(@metrics_interval, 1000)}s. Reads 0 whenever no connection is immediately available: every connection is checked out, or none is established because the pool is still starting or every connection is reconnecting. 0 here with 0 `checkout_queue_length` means no connection is immediately available and no caller is queued, not necessarily full utilization; `connected`/`disconnected` moving at the same time points to connectivity loss rather than saturation. A missing sample means the pool was idle-stopped or the poll failed; `poll_failure` tells the two apart. Pools are per node; view per instance"
+          "Idle, checked-in connections in a ClickHouse read pool on this node, sampled from `DBConnection.get_connection_metrics/1` every #{div(@metrics_interval, 1000)}s. Reads 0 whenever no connection is immediately available: every connection is checked out, or none is established because the pool is still starting or every connection is reconnecting. 0 here with 0 `checkout_queue_length` means no connection is immediately available and no caller is queued, not necessarily full utilization; `connected`/`disconnected` moving at the same time points to connectivity loss rather than saturation. A missing sample means the pool was idle-stopped or the poll failed; `poll_failure` tells the two apart. Only the pool serving new queries is sampled, not one draining after a config change. Pools are per node; view per instance"
       ),
       last_value("logflare.clickhouse.read_pool.checkout_queue_length",
         event_name: @ch_read_pool_status_event,
@@ -508,6 +508,12 @@ defmodule Logflare.Telemetry do
         event_name: [:logflare, :logs, :ingest_logs, :drop_future],
         measurement: :count,
         description: "Sum of events dropped (timestamp more than 1h in the future)"
+      ),
+      sum("logflare.enrichment_rules.unavailable.count",
+        event_name: [:logflare, :enrichment_rules, :unavailable],
+        measurement: :count,
+        description:
+          "Count of events dispatched without enrichment rules because the source's rules could not be loaded from the database"
       ),
       sum("logflare.sources.source_router.dropped.count",
         event_name: [:logflare, :sources, :source_router, :dropped],
@@ -766,6 +772,10 @@ defmodule Logflare.Telemetry do
         tags: [:cache, :action],
         unit: {:native, :millisecond},
         description: "Latency of processing an incoming cache gossip cast"
+      ),
+      counter("logflare.key_values.cache.db_lookup.count",
+        event_name: [:logflare, :key_values, :cache, :db_lookup],
+        description: "Count of key value cache misses that query the database"
       ),
       counter("logflare.ingest_event_queue.stale_table.count",
         event_name: [:logflare, :ingest_event_queue, :stale_table],

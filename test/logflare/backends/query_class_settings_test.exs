@@ -3,6 +3,7 @@ defmodule Logflare.Backends.QueryClassSettingsTest do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassSettings
   alias Logflare.Backends.Backend
   alias Logflare.Cluster.Utils, as: ClusterUtils
   alias Logflare.ContextCache
@@ -30,6 +31,31 @@ defmodule Logflare.Backends.QueryClassSettingsTest do
     %{owner: owner, admin: admin, backend: backend}
   end
 
+  test "quarantine settings can tighten but cannot relax the built-in policy", context do
+    settings = Map.put(@policy, "quarantine", %{"priority" => 30, "max_threads" => 1})
+
+    assert {:ok, backend} =
+             Backends.configure_query_class_settings(context.admin, context.backend, settings)
+
+    assert {:ok, %{"priority" => 30, "max_threads" => 1, "max_execution_time" => 10.0}} =
+             QueryClassSettings.resolve(backend.config.query_class_settings, "quarantine", %{})
+
+    assert {:ok, %{"priority" => 20, "max_threads" => 2, "max_bytes_to_read" => 1_073_741_824}} =
+             QueryClassSettings.resolve(%{}, "quarantine", %{"priority" => 1, "max_threads" => 8})
+
+    assert {:ok, %{}} = QueryClassSettings.resolve(%{}, "api_paid", %{})
+  end
+
+  test "quarantine keeps its built-in timeout when stored timeouts are invalid" do
+    classes = %{
+      "default" => %{"priority" => 5, "max_execution_time" => 0.0000005},
+      "quarantine" => %{"max_threads" => 1, "max_execution_time" => 0.0000005}
+    }
+
+    assert {:ok, %{"priority" => 20, "max_threads" => 1, "max_execution_time" => 10.0}} =
+             QueryClassSettings.resolve(classes, "quarantine", %{})
+  end
+
   test "policy updates multicast fenced query-context evictions", context do
     %{admin: admin, backend: backend, owner: owner} = context
     refute Map.has_key?(QueryContext.get_backend(backend.id).config, :query_class_settings)
@@ -50,7 +76,9 @@ defmodule Logflare.Backends.QueryClassSettingsTest do
              end)
 
     assert_received {:policy_evictions, keys}
-    assert {QueryContext, [backend_id: backend.id, owner_id: owner.id]} in keys
+
+    assert {QueryContext, [backend_id: backend.id, owner_id: owner.id, keep_backend_type: true]} in keys
+
     assert QueryContext.get_backend(backend.id).config.query_class_settings == @policy
     assert [cached] = QueryContext.list_backends(owner.id)
     assert cached.config.query_class_settings == @policy

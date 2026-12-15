@@ -108,6 +108,10 @@ defmodule Logflare.Rules do
     end
   end
 
+  @doc """
+  Creates a routing rule on the given source. Ignores any `source_id` in the params, so the
+  rule always belongs to the source that the caller checked.
+  """
   @spec create_rule(map(), Source.t()) :: {:ok, Rule.t()} | {:error, Ecto.Changeset.t() | binary}
   def create_rule(params, %Source{} = source) when is_map(params) do
     bq_schema =
@@ -116,7 +120,10 @@ defmodule Logflare.Rules do
     lql_string = params["lql_string"]
 
     with {:ok, lql_filters} <- Lql.Parser.parse(lql_string, bq_schema),
-         params = Map.put(params, "lql_filters", lql_filters),
+         params =
+           params
+           |> Map.drop(["source_id", :source_id])
+           |> Map.put("lql_filters", lql_filters),
          {:ok, rule} <- Rule.changeset(%Rule{source_id: source.id}, params) |> Repo.insert() do
       {:ok, rule}
     else

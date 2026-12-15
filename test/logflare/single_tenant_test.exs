@@ -9,6 +9,7 @@ defmodule Logflare.SingleTenantTest do
   alias Logflare.Billing.Plan
   alias Logflare.Sources
   alias Logflare.Endpoints
+  alias Logflare.Endpoints.EndpointQuery
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.Sources.Source
   alias Logflare.Auth
@@ -148,6 +149,25 @@ defmodule Logflare.SingleTenantTest do
       :ok
     end
 
+    test "PostgreSQL backends don't accept BigQuery SQL" do
+      refute SingleTenant.bigquery_sql_on_postgres?()
+      assert EndpointQuery.default_language() == :bq_sql
+    end
+
+    test "every seeded source has an ingest sample" do
+      assert {:ok, [_ | _] = seeded} = SingleTenant.create_supabase_sources()
+      samples_dir = Application.app_dir(:logflare, "priv/supabase/ingest_samples")
+
+      for %{name: name} <- seeded do
+        path = Path.join(samples_dir, "#{name}.json")
+
+        assert File.regular?(path), "missing sample for #{name}"
+
+        assert match?({:ok, %{}}, path |> File.read!() |> Jason.decode()),
+               "invalid sample for #{name}"
+      end
+    end
+
     test "create_supabase_sources/0, create_supabase_endpoints/0" do
       assert {:ok, [_ | _]} = SingleTenant.create_supabase_sources()
       assert {:error, :already_created} = SingleTenant.create_supabase_sources()
@@ -171,6 +191,73 @@ defmodule Logflare.SingleTenantTest do
       assert Endpoints.list_endpoints_by(user_id: user.id) != []
     end
 
+    test "update_supabase_source_schemas/0 updates every seeded source and skips other sources" do
+      test_pid = self()
+
+      stub(Schema, :update, fn _pid, _log_event, source ->
+        send(test_pid, {:schema_updated, source.name})
+        :ok
+      end)
+
+      {:ok, seeded} = SingleTenant.create_supabase_sources()
+      {:ok, _} = Sources.create_source(%{name: "custom.logs"}, SingleTenant.get_default_user())
+
+      SingleTenant.update_supabase_source_schemas()
+
+      for %{name: name} <- seeded do
+        assert_received {:schema_updated, ^name}
+      end
+
+      refute_received {:schema_updated, "custom.logs"}
+    end
+
+    test "update_supabase_source_schemas/0 logs skipped sources" do
+      SingleTenant.create_supabase_sources()
+
+      seeded_only_log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          SingleTenant.update_supabase_source_schemas()
+        end)
+
+      refute seeded_only_log =~ "Skipping schema samples"
+
+      {:ok, _} = Sources.create_source(%{name: "custom.logs"}, SingleTenant.get_default_user())
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          SingleTenant.update_supabase_source_schemas()
+        end)
+
+      assert log =~ "Skipping schema samples for sources outside the seeded set"
+      assert log =~ ~s("custom.logs")
+    end
+
+    @tag :tmp_dir
+    test "update_supabase_source_schemas/0 does not read sample files outside ingest_samples",
+         %{tmp_dir: tmp_dir} do
+      test_pid = self()
+
+      stub(Schema, :update, fn _pid, log_event, _source ->
+        send(test_pid, {:schema_body, log_event.body})
+        :ok
+      end)
+
+      outside = Path.join(tmp_dir, "outside.json")
+      File.write!(outside, ~s({"outside_marker": true, "event_message": "outside"}))
+
+      samples_dir = Application.app_dir(:logflare, "priv/supabase/ingest_samples")
+      parent_hops = String.duplicate("../", length(Path.split(samples_dir)) - 1)
+      relative_name = parent_hops <> String.trim_leading(Path.rootname(outside), "/")
+
+      SingleTenant.create_supabase_sources()
+      {:ok, _} = Sources.create_source(%{name: relative_name}, SingleTenant.get_default_user())
+
+      SingleTenant.update_supabase_source_schemas()
+
+      assert_received {:schema_body, _seeded_body}
+      refute_received {:schema_body, %{"outside_marker" => true}}
+    end
+
     test "supabase_mode_status/0" do
       SingleTenant.create_supabase_sources()
 
@@ -186,6 +273,11 @@ defmodule Logflare.SingleTenantTest do
 
   describe "single tenant mode using Postgres" do
     TestUtils.setup_single_tenant(backend_type: :postgres)
+
+    test "the default backend runs PostgreSQL SQL only" do
+      refute SingleTenant.bigquery_sql_on_postgres?()
+      assert EndpointQuery.default_language() == :pg_sql
+    end
 
     test "create_default_plan/0 creates default enterprise plan if not present" do
       assert {:ok, plan} = SingleTenant.create_default_plan()
@@ -243,6 +335,11 @@ defmodule Logflare.SingleTenantTest do
     setup do
       stub(Schema, :update, fn _token, _le, _source -> :ok end)
       :ok
+    end
+
+    test "the default backend accepts BigQuery SQL" do
+      assert SingleTenant.bigquery_sql_on_postgres?()
+      assert EndpointQuery.default_language() == :bq_sql
     end
 
     test "create_supabase_sources/0, create_supabase_endpoints/0" do

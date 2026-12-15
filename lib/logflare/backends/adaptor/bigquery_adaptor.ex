@@ -424,15 +424,21 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   end
 
   @doc """
-  Returns a Goth child spec for a given service account key. If `sub` is provided, the tokens generated will be impersonated by the `sub` service account.
+  Returns a Goth child spec for a given service account key. If `impersonate_service_account` is provided, the tokens generated will be impersonated by that service account.
 
     iex> goth_child_spec(json)
     {Goth, ...}
   """
-  @spec goth_child_spec(String.t(), String.t()) :: Supervisor.child_spec()
-  def goth_child_spec(json, sub \\ nil) do
+  @spec goth_child_spec(String.t(), String.t() | nil) :: Supervisor.child_spec()
+  def goth_child_spec(json, impersonate_service_account \\ nil) do
     credentials = Jason.decode!(json)
-    source = {:service_account, credentials, if(sub, do: [sub: sub], else: [])}
+
+    source_opts =
+      if impersonate_service_account,
+        do: [impersonate_service_account: impersonate_service_account],
+        else: []
+
+    source = {:service_account, credentials, source_opts}
 
     {
       Goth,

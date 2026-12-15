@@ -102,23 +102,6 @@ defmodule Logflare.Alerting do
     |> Repo.one()
   end
 
-  @doc """
-  Fetches a single alert query by arbitrary conditions, scoped to the
-  alert queries the user has team access to.
-  """
-  @spec fetch_alert_query_by_user_access(User.t() | TeamUser.t(), keyword()) ::
-          {:ok, AlertQuery.t()} | {:error, :not_found}
-  def fetch_alert_query_by_user_access(user_or_team_user, kw) when is_list(kw) do
-    AlertQuery
-    |> Teams.filter_by_user_access(user_or_team_user)
-    |> where([alert_query], ^kw)
-    |> Repo.one()
-    |> case do
-      nil -> {:error, :not_found}
-      alert_query -> {:ok, alert_query}
-    end
-  end
-
   def preload_alert_query(alert) do
     alert
     |> Repo.preload([:user, :backends])
@@ -242,9 +225,11 @@ defmodule Logflare.Alerting do
 
   @doc """
   Schedules the next 5 runs for an alert query based on its cron expression.
-  Inserts AlertWorker jobs into Oban.
+  Inserts AlertWorker jobs into Oban. Disabled alert queries are not scheduled.
   """
   @spec schedule_alert(AlertQuery.t()) :: :ok
+  def schedule_alert(%AlertQuery{enabled: false}), do: :ok
+
   def schedule_alert(%AlertQuery{} = alert_query) do
     case CronParser.parse(alert_query.cron) do
       {:ok, cron_expr} ->
@@ -459,7 +444,12 @@ defmodule Logflare.Alerting do
   """
   @spec execute_alert_query(AlertQuery.t(), use_query_cache: boolean) ::
           {:ok, QueryResult.t()} | {:error, any()}
-  def execute_alert_query(%AlertQuery{user: %User{}} = alert_query, opts \\ []) do
+  def execute_alert_query(alert_query, opts \\ [])
+
+  def execute_alert_query(%AlertQuery{language: language}, _opts) when language != :bq_sql,
+    do: {:error, "Only BigQuery SQL alerts can run"}
+
+  def execute_alert_query(%AlertQuery{user: %User{}} = alert_query, opts) do
     LoggerMetadata.with_metadata(alert_query_logger_metadata(alert_query), fn ->
       Logger.debug("Executing AlertQuery | #{alert_query.name} | #{alert_query.id}")
 

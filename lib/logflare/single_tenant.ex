@@ -307,18 +307,32 @@ defmodule Logflare.SingleTenant do
   end
 
   @doc """
-  Adds ingestion samples for supabase sources, so that schema is built and stored correctly.
+  Adds ingestion samples for the default user's seeded supabase sources, so that schema is built and stored correctly.
+  Sources outside the seeded set are skipped.
   """
   @spec update_supabase_source_schemas :: nil
   def update_supabase_source_schemas do
     if supabase_mode?() do
-      tasks =
+      {seeded, skipped} =
         get_default_user()
         |> Sources.list_sources_by_user()
-        |> Enum.map(&async_update_source_schema/1)
+        |> Enum.split_with(&(&1.name in @source_names))
 
-      Task.await_many(tasks)
+      log_skipped_sources(skipped)
+
+      seeded
+      |> Enum.map(&async_update_source_schema/1)
+      |> Task.await_many()
     end
+  end
+
+  @spec log_skipped_sources([Source.t()]) :: :ok
+  defp log_skipped_sources([]), do: :ok
+
+  defp log_skipped_sources(sources) do
+    Logger.info(
+      "Skipping schema samples for sources outside the seeded set: #{inspect(Enum.map(sources, & &1.name))}"
+    )
   end
 
   defp async_update_source_schema(source) do
@@ -329,7 +343,12 @@ defmodule Logflare.SingleTenant do
     source = Sources.refresh_source_metrics_for_ingest(source)
     Logger.info("Updating schemas for #{source.name}")
     event = read_ingest_sample_json(source.name)
-    log_event = LogEvent.make(event, %{source: source})
+
+    log_event =
+      event
+      |> LogEvent.make(%{source: source})
+      |> LogEvent.apply_copy_fields(source)
+      |> LogEvent.transform(source, nil)
 
     source
     |> Backends.via_source(Schema)
@@ -384,6 +403,12 @@ defmodule Logflare.SingleTenant do
     url = Keyword.get(opts, :url)
     single_tenant?() && url != nil
   end
+
+  @doc """
+  Whether PostgreSQL backends accept BigQuery SQL, translated before it runs.
+  """
+  @spec bigquery_sql_on_postgres?() :: boolean()
+  def bigquery_sql_on_postgres?, do: supabase_mode?() and postgres_backend?()
 
   @doc """
   Returns the type of the default backend

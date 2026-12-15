@@ -11,7 +11,7 @@ defmodule LogflareWeb.Endpoints.RunQuery do
 
   def query_form(assigns) do
     ~H"""
-    <.form :let={f} for={@form} phx-change="validate" phx-submit="run-query" class="tw-min-h-[80px]">
+    <.form :let={f} for={@form} id="run" phx-change="validate" phx-submit="run-query" class="tw-min-h-[80px]">
       {hidden_input(f, :query)}
 
       <.inputs_for :let={params_f} field={f[:params]}>
