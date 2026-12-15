@@ -1,6 +1,8 @@
 defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManagerTest do
   use Logflare.DataCase, async: false
 
+  import ExUnit.CaptureLog
+
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
@@ -255,9 +257,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManagerTest do
       backend = save_backend_config!(backend, %{read_pool_size: 2})
 
       for _applied <- 1..2, do: assert(:ok == ConnectionManager.refresh_pool(backend))
-      refute ConnectionManager.pool_active?(backend)
 
-      assert :ok == ConnectionManager.ensure_pool_started(backend)
+      assert %{nil => 2} == TestUtils.clickhouse_read_pool_sizes(backend)
       next_pool = ConnectionManager.get_pool_pid(backend)
       await_connected(next_pool, 2)
       second_holder = hold_connection(next_pool)
@@ -316,21 +317,68 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManagerTest do
       backend: backend
     } do
       stub(Backends.Cache, :get_backend, fn _backend_id -> backend end)
-      saved = save_backend_config!(backend, %{read_pool_size: 2})
+      save_backend_config!(backend, %{read_pool_size: 2})
 
-      assert :ok == ConnectionManager.refresh_pool(saved)
-      refute ConnectionManager.pool_active?(saved)
+      assert :ok == ConnectionManager.refresh_pool(backend)
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
+
+      assert %{nil => 2} == TestUtils.clickhouse_read_pool_sizes(backend)
     end
 
-    test "backend loaded without its config", %{backend: backend} do
+    for {scenario, read} <- [
+          {"failing",
+           quote(do: fn _id -> {:error, %DBConnection.ConnectionError{message: "down"}} end)},
+          {"crashing", quote(do: fn _id -> raise "unexpected" end)}
+        ] do
+      test "primary database #{scenario} the backend read", %{backend: backend} do
+        pool_pid = ConnectionManager.get_pool_pid(backend)
+        save_backend_config!(backend, %{read_pool_size: 2})
+        stub(Backends, :read_backend_from_primary, unquote(read))
+
+        capture_log(fn -> assert :ok == ConnectionManager.refresh_pool(backend) end)
+
+        assert ^pool_pid = ConnectionManager.get_pool_pid(backend)
+        assert Process.alive?(pool_pid)
+      end
+    end
+
+    test "query during a hanging backend read", %{backend: backend} do
+      pool_pid = ConnectionManager.get_pool_pid(backend)
+      save_backend_config!(backend, %{read_pool_size: 2})
+      {refresh, reader} = start_hanging_refresh(backend)
+
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
+      assert ^pool_pid = ConnectionManager.get_pool_pid(backend)
+
+      send(reader, :resume)
+      assert :ok == Task.await(refresh)
+      assert %{nil => 2} == TestUtils.clickhouse_read_pool_sizes(backend)
+    end
+
+    test "pool stopped during a hanging backend read", %{backend: backend} do
+      {refresh, reader} = start_hanging_refresh(backend)
+      GenServer.stop(ConnectionManager.get_pool_pid(backend))
+
+      send(reader, :resume)
+
+      assert :ok == Task.await(refresh)
+      refute ConnectionManager.pool_active?(backend)
+    end
+
+    test "pool restarted with a newer config during a hanging backend read", %{backend: backend} do
+      save_backend_config!(backend, %{read_pool_size: 2})
+      {refresh, reader} = start_hanging_refresh(backend)
+      newer = save_backend_config!(backend, %{read_pool_size: 3})
+      stub(Backends.Cache, :get_backend, fn _backend_id -> newer end)
+      GenServer.stop(ConnectionManager.get_pool_pid(backend))
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
       pool_pid = ConnectionManager.get_pool_pid(backend)
 
-      assert_raise FunctionClauseError, fn ->
-        ConnectionManager.refresh_pool(%{backend | config: nil})
-      end
+      send(reader, :resume)
 
+      assert :ok == Task.await(refresh)
       assert ^pool_pid = ConnectionManager.get_pool_pid(backend)
-      assert Process.alive?(pool_pid)
+      assert %{nil => 3} == TestUtils.clickhouse_read_pool_sizes(backend)
     end
 
     test "backend whose batch size changed since the pool started", %{backend: backend} do
@@ -571,5 +619,21 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManagerTest do
     assert_receive {:ch_opts, opts}
 
     opts
+  end
+
+  defp start_hanging_refresh(backend) do
+    test_pid = self()
+    read = &Mimic.call_original(Backends, :read_backend_from_primary, [&1])
+    stub(Backends, :read_backend_from_primary, read)
+
+    expect(Backends, :read_backend_from_primary, fn backend_id ->
+      saved = read.(backend_id)
+      send(test_pid, {:reading, self()})
+      receive do: (:resume -> saved)
+    end)
+
+    refresh = Task.async(fn -> ConnectionManager.refresh_pool(backend) end)
+    assert_receive {:reading, reader}, 5_000
+    {refresh, reader}
   end
 end
