@@ -44,6 +44,7 @@ defmodule LogflareWeb.AdminController do
 
     conn
     |> assign(:accounts, accounts)
+    |> assign(:current_email, get_session(conn, :current_email))
     |> assign(:sort_options, @accounts_sort_options)
     |> render("accounts.html")
   end
@@ -95,6 +96,25 @@ defmodule LogflareWeb.AdminController do
     |> put_flash(kind, message)
     |> redirect(to: Routes.admin_path(conn, :accounts))
   end
+
+  def grant_admin(conn, %{"id" => id}) do
+    case Admin.grant_admin(session_admin(conn), Users.get(id)) do
+      {:ok, _user} -> redirect_to_accounts(conn, :info, "Admin access granted!")
+      {:error, reason} -> redirect_to_accounts(conn, :error, admin_error_message(reason))
+    end
+  end
+
+  def revoke_admin(conn, %{"id" => id}) do
+    case Admin.revoke_admin(session_admin(conn), Users.get(id)) do
+      {:ok, _user} -> redirect_to_accounts(conn, :info, "Admin access revoked.")
+      {:error, reason} -> redirect_to_accounts(conn, :error, admin_error_message(reason))
+    end
+  end
+
+  defp admin_error_message(:not_found), do: "Account not found."
+  defp admin_error_message(:self_revocation), do: "Cannot revoke your own admin access."
+  defp admin_error_message(:last_admin), do: "Cannot revoke the last admin account."
+  defp admin_error_message(_reason), do: "Something went wrong!"
 
   def delete_account(conn, %{"id" => user_id}) do
     user = Users.get(user_id)
