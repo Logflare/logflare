@@ -292,6 +292,9 @@ defmodule Logflare.Auth do
     token_scopes = String.split(access_token.scopes || "")
 
     cond do
+      "partner" in token_scopes and "partner" not in required_scopes ->
+        {:error, :unauthorized}
+
       "private" in token_scopes ->
         :ok
 

@@ -231,6 +231,12 @@ defmodule Logflare.AuthTest do
     assert {:ok, _, _} = Auth.verify_access_token(key.token, ~w(private))
   end
 
+  test "verify_access_token/2 rejects partner-scoped tokens on scope-less routes", %{user: user} do
+    token = insert(:access_token, resource_owner: user, scopes: "partner")
+
+    assert {:error, :unauthorized} = Auth.verify_access_token(token.token)
+  end
+
   test "verify_access_token/2 partner scope", %{partner: partner} do
     key = access_token_fixture(partner)
     assert {:ok, key, %Partner{}} = Auth.verify_access_token(key, ~w(partner))
