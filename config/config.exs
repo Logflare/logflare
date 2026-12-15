@@ -122,15 +122,6 @@ oauth_common = [
 
 config :logflare, ExOauth2Provider, [resource_owner: Logflare.User] ++ oauth_common
 
-config :logflare,
-       ExOauth2ProviderPartner,
-       [
-         resource_owner: Logflare.Partners.Partner,
-         application: Logflare.OauthApplications.PartnerOauthApplication,
-         access_token: Logflare.OauthAccessTokens.PartnerOauthAccessToken,
-         default_scopes: ~w(partner)
-       ] ++ oauth_common
-
 config :logflare, PhoenixOauth2Provider,
   current_resource_owner: :user,
   web_module: LogflareWeb,
