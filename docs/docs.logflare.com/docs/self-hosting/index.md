@@ -2,10 +2,11 @@
 
 Logflare can be self-hosted. As of now, only a single machine setup is supported.
 
-Two different backends are supported:
+Choose one backend for single-tenant deployments:
 
 - BigQuery
 - PostgreSQL (experimental)
+- [ClickHouse](#clickhouse-backend-configuration) (ingestion only; queries not yet supported)
 
 Docker-compose is the recommended way to manage single node deployments.
 
@@ -201,6 +202,18 @@ Queue gauges under `logflare.bigquery.schema.queues` report `observed_process_co
 | ------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `POSTGRES_BACKEND_URL`    | string, required                       | PostgreSQL connection string, for connecting to the database. User must have sufficient permissions to manage the schema. |
 | `POSTGRES_BACKEND_SCHEMA` | string, optional, defaults to `public` | Specifies the database schema to scope all operations.                                                                   |
+
+### ClickHouse Backend Configuration
+
+Set `LOGFLARE_SINGLE_TENANT=true` and `CLICKHOUSE_BACKEND_URL` to ingest logs, metrics, and traces into ClickHouse. Unset `GOOGLE_SERVICE_ACCOUNT` and `POSTGRES_BACKEND_URL`. Logflare still requires PostgreSQL for application data. Search and alerts in the UI are not yet supported for this backend.
+
+Create the ClickHouse database before starting Logflare. Logflare creates the tables in that database and checks that the ClickHouse user has `CREATE TABLE`, `ALTER TABLE`, `INSERT`, `SELECT`, `DROP TABLE`, `CREATE VIEW`, and `DROP VIEW` privileges.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CLICKHOUSE_BACKEND_URL` | Required for ClickHouse | HTTP or HTTPS URL including the database, for example `http://clickhouse:8123/logflare` without credentials or `https://username:password@clickhouse:8443/logflare` with credentials. If you omit the port, reads and writes use `8123` for HTTP or `8443` for HTTPS. |
+| `CLICKHOUSE_BACKEND_POOL_SIZE` | `50` | Size of the default read pool. This does not change ingestion pools. |
+| `LOGFLARE_CLICKHOUSE_TABLE_SUFFIX` | `default` | Suffix shared by `otel_logs_default`, `otel_metrics_default`, and `otel_traces_default`. Use 1 to 186 ASCII letters, digits, or underscores. Invalid suffixes prevent startup. |
 
 ## Primary Database URL
 
