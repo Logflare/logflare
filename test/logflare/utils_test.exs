@@ -192,7 +192,6 @@ defmodule Logflare.UtilsSyncTest do
 
   alias Logflare.Backends.Backend
   alias Logflare.OauthAccessTokens.OauthAccessToken
-  alias Logflare.OauthAccessTokens.PartnerOauthAccessToken
   alias Logflare.User
   import ExUnit.CaptureLog
   require Logger
@@ -300,28 +299,6 @@ defmodule Logflare.UtilsSyncTest do
         capture_log(fn ->
           try do
             raise RuntimeError, message: inspect(oauth_access_token)
-          rescue
-            error ->
-              Logger.error(error)
-          end
-        end)
-
-      refute log =~ "some token"
-      assert log =~ "token: nil"
-    end
-
-    test "nilifies partner oauth access token token field" do
-      partner_oauth_access_token = %PartnerOauthAccessToken{token: "some token"}
-
-      assert Logflare.Utils.stringify(partner_oauth_access_token) =~ "token: nil"
-      refute Logflare.Utils.stringify(partner_oauth_access_token) =~ "some token"
-      assert inspect(partner_oauth_access_token) =~ "token: nil"
-      refute inspect(partner_oauth_access_token) =~ "some token"
-
-      log =
-        capture_log(fn ->
-          try do
-            raise RuntimeError, message: inspect(partner_oauth_access_token)
           rescue
             error ->
               Logger.error(error)
@@ -495,9 +472,6 @@ defmodule Logflare.UtilsSyncTest do
           end),
           bind(positive_integer(), fn id ->
             constant(%OauthAccessToken{token: @secret, resource_owner_id: id})
-          end),
-          bind(positive_integer(), fn id ->
-            constant(%PartnerOauthAccessToken{token: @secret, resource_owner_id: id})
           end),
           constant(%Backend{config: %{token: @secret}, config_encrypted: %{token: @secret}})
         ])

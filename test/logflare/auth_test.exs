@@ -4,30 +4,22 @@ defmodule Logflare.AuthTest do
   alias Logflare.Auth
   alias Logflare.Factory
   alias Logflare.OauthAccessTokens.OauthAccessToken
-  alias Logflare.OauthAccessTokens.PartnerOauthAccessToken
-  alias Logflare.Partners.Partner
   alias Logflare.User
 
   setup do
     user = Factory.insert(:user)
-    [user: user, team: Factory.insert(:team, user: user), partner: Factory.insert(:partner)]
+    [user: user, team: Factory.insert(:team, user: user)]
   end
 
   describe "api access tokens" do
-    test "can create api key", %{user: user, team: team, partner: partner} do
+    test "can create api key", %{user: user, team: team} do
       assert {:ok, %OauthAccessToken{}} = Auth.create_access_token(user)
       assert {:ok, %OauthAccessToken{}} = Auth.create_access_token(team)
-      assert {:ok, %PartnerOauthAccessToken{scopes: scopes}} = Auth.create_access_token(partner)
-      assert scopes =~ "partner"
 
       {:ok, %OauthAccessToken{description: "some test"}} =
         Auth.create_access_token(user, %{description: "some test"})
 
-      assert {:ok, %PartnerOauthAccessToken{}} =
-               Auth.create_access_token(partner, %{description: "some test"})
-
       assert Auth.list_valid_access_tokens(user) |> length() == 3
-      assert Auth.list_valid_access_tokens(partner) |> length() == 2
     end
 
     test "new tokens have unknown usage and ignore caller-supplied usage", context do
@@ -60,16 +52,6 @@ defmodule Logflare.AuthTest do
       assert token_string.token != attacker
     end
 
-    test "create_access_token/2 ignores caller-supplied :token for partners", %{partner: partner} do
-      attacker = "attacker-chosen-#{Logflare.TestUtils.random_string(12)}"
-
-      {:ok, token_atom} = Auth.create_access_token(partner, %{token: attacker})
-      assert token_atom.token != attacker
-
-      {:ok, token_string} = Auth.create_access_token(partner, %{"token" => attacker})
-      assert token_string.token != attacker
-    end
-
     test "create_access_token_with_token/2 honors caller-supplied :token", %{user: user} do
       explicit = "server-controlled-#{Logflare.TestUtils.random_string(12)}"
 
@@ -86,14 +68,6 @@ defmodule Logflare.AuthTest do
       assert_scope_error(Auth.create_access_token(user, %{scopes: "ingest  partner"}))
     end
 
-    test "partner token always receives partner scope regardless of attrs", %{partner: partner} do
-      {:ok, token} = Auth.create_access_token(partner, %{})
-      assert token.scopes == "partner"
-
-      {:ok, token} = Auth.create_access_token(partner, %{scopes: "ingest"})
-      assert token.scopes == "partner"
-    end
-
     test "team-owned token forwards attrs to the underlying user", %{team: team} do
       {:ok, token} = Auth.create_access_token(team, %{scopes: "private"})
       assert token.scopes == "private"
@@ -105,23 +79,14 @@ defmodule Logflare.AuthTest do
       assert %OauthAccessToken{token: ^token_str} = Auth.get_access_token(user, token_str)
     end
 
-    test "get_access_token/2 retrieves a partner token", %{partner: partner} do
-      assert {:ok, %PartnerOauthAccessToken{token: token_str}} = Auth.create_access_token(partner)
-
-      assert %PartnerOauthAccessToken{token: ^token_str} =
-               Auth.get_access_token(partner, token_str)
-    end
-
-    test "get_valid_access_token/2 retrieves non-revoked tokens for user and partner", %{
-      user: user,
-      partner: partner
-    } do
+    test "user token lookups exclude legacy partner-scoped tokens", %{user: user} do
       {:ok, %OauthAccessToken{token: user_token}} = Auth.create_access_token(user)
-      {:ok, %PartnerOauthAccessToken{token: partner_token}} = Auth.create_access_token(partner)
+      partner_token = insert(:access_token, resource_owner: user, scopes: "partner")
 
       assert %OauthAccessToken{token: ^user_token} = Auth.get_valid_access_token(user, user_token)
-      assert %{token: ^partner_token} = Auth.get_valid_access_token(partner, partner_token)
+      refute Auth.get_valid_access_token(user, partner_token.token)
       refute Auth.get_valid_access_token(user, "missing")
+      assert [%OauthAccessToken{token: ^user_token}] = Auth.list_valid_access_tokens(user)
     end
 
     test "can revoke access tokens", %{user: user} do
@@ -237,17 +202,8 @@ defmodule Logflare.AuthTest do
     assert {:error, :unauthorized} = Auth.verify_access_token(token.token)
   end
 
-  test "verify_access_token/2 partner scope", %{partner: partner} do
-    key = access_token_fixture(partner)
-    assert {:ok, key, %Partner{}} = Auth.verify_access_token(key, ~w(partner))
-    assert {:ok, _token, %Partner{}} = Auth.verify_access_token(key.token, ~w(partner))
-
-    # If scope is missing, should be unauthorized
-    assert {:error, :unauthorized} = Auth.verify_access_token(key)
-  end
-
-  defp access_token_fixture(user_or_team_or_partner) do
-    {:ok, key} = Auth.create_access_token(user_or_team_or_partner)
+  defp access_token_fixture(user_or_team) do
+    {:ok, key} = Auth.create_access_token(user_or_team)
     key
   end
 
