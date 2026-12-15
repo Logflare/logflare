@@ -33,14 +33,22 @@ defmodule Logflare.SingleTenantTest do
             },
             {
               "https://localhost/logs",
-              [url: "https://localhost", database: "logs", port: 8443]
+              [url: "https://localhost:8443", database: "logs", port: 8443]
             },
             {
               "http://localhost",
-              [url: "http://localhost", database: "default", port: 8123]
+              [url: "http://localhost:8123", database: "default", port: 8123]
             }
           ] do
         assert SingleTenant.clickhouse_backend_adapter_opts_from_url!(url) == expected
+      end
+    end
+
+    test "preserves explicit standard ports for reads and ingestion" do
+      for {url, port} <- [{"http://localhost:80", 80}, {"https://localhost:443", 443}] do
+        opts = SingleTenant.clickhouse_backend_adapter_opts_from_url!(url)
+        assert URI.new!(opts[:url]).port == port
+        assert opts[:port] == port
       end
     end
 

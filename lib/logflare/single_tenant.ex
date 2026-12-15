@@ -13,6 +13,7 @@ defmodule Logflare.SingleTenant do
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.LogEvent
   alias Logflare.Backends
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.EndpointUtils
   alias Logflare.Backends.Backend
   alias Logflare.User
   alias Logflare.Auth
@@ -344,10 +345,11 @@ defmodule Logflare.SingleTenant do
   def clickhouse_backend_adapter_opts_from_url!(url) when is_binary(url) do
     uri = parse_clickhouse_backend_url!(url)
     {username, password} = clickhouse_credentials(uri)
+    {_, _, port} = EndpointUtils.origin(url, nil)
 
     sanitized_url =
       uri
-      |> Map.merge(%{userinfo: nil, path: nil, query: nil, fragment: nil})
+      |> Map.merge(%{userinfo: nil, path: nil, query: nil, fragment: nil, port: port})
       |> URI.to_string()
 
     [
@@ -355,7 +357,7 @@ defmodule Logflare.SingleTenant do
       username: username,
       password: password,
       database: clickhouse_database(uri),
-      port: clickhouse_port(url, uri.scheme)
+      port: port
     ]
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
   end
@@ -549,14 +551,6 @@ defmodule Logflare.SingleTenant do
     case String.split(userinfo, ":", parts: 2) do
       [username, password] -> {URI.decode(username), URI.decode(password)}
       [username] -> {URI.decode(username), nil}
-    end
-  end
-
-  defp clickhouse_port(url, scheme) do
-    case :uri_string.parse(url) do
-      %{port: port} -> port
-      _uri when scheme == "https" -> 8443
-      _uri -> 8123
     end
   end
 

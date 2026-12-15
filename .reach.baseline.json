@@ -773,10 +773,10 @@
     {
       "source": "smells",
       "kind": "redundant_computation",
-      "fingerprint": "sha256:e1fc77e4555fc7a2bcc635332ef746cc7b5f97e5f545bad9e18ab44a9aeac1f6",
-      "message": "Logflare.Auth.list_valid_access_tokens called twice with same args (line 183 and 213)",
+      "fingerprint": "sha256:7d07e5ae48875ecf59b8a35e46a1c6272824b922909fa977be3e690a0ba2ec1b",
+      "message": "Logflare.Auth.list_valid_access_tokens called twice with same args (line 184 and 214)",
       "file": "lib/logflare/single_tenant.ex",
-      "line": 213
+      "line": 214
     },
     {
       "source": "smells",
