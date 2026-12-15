@@ -336,14 +336,13 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     user: user,
     plan: plan
   } do
-    enterprise = insert(:plan, name: "Enterprise")
     other_user = insert(:user)
     Billing.Cache.get_plan_by_user(other_user)
-    upgraded_user = Repo.update!(Ecto.Changeset.change(user, partner_upgraded: true))
-    assert Billing.Cache.get_plan_by_user(upgraded_user) == enterprise
+    legacy_user = Repo.update!(Ecto.Changeset.change(user, billing_enabled: false))
+    assert Billing.Cache.get_plan_by_user(legacy_user).name == "Legacy"
     Users.Cache.get(user.id)
 
-    current_user = Repo.update!(Ecto.Changeset.change(upgraded_user, partner_upgraded: false))
+    current_user = Repo.update!(Ecto.Changeset.change(legacy_user, billing_enabled: true))
 
     bust_records(%UpdatedRecord{
       relation: {"public", "users"},
@@ -351,7 +350,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     })
 
     assert Cachex.get!(Users.Cache, {:get, [user.id]}) == nil
-    assert Billing.Cache.get_plan_by_user(upgraded_user) == plan
+    assert Billing.Cache.get_plan_by_user(legacy_user) == plan
     assert Billing.Cache.get_plan_by_user(current_user) == plan
 
     Repo.update!(Ecto.Changeset.change(current_user, billing_enabled: false))
@@ -378,13 +377,12 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     user: user,
     plan: plan
   } do
-    enterprise = insert(:plan, name: "Enterprise")
     Billing.Cache.get_plan_by_user(user)
 
-    {:ok, user} = Users.update_user_all_fields(user, %{partner_upgraded: true})
-    assert Billing.Cache.get_plan_by_user(user) == enterprise
+    {:ok, user} = Users.update_user_all_fields(user, %{billing_enabled: false})
+    assert Billing.Cache.get_plan_by_user(user).name == "Legacy"
 
-    {:ok, user} = Users.update_user_allowed(user, %{"partner_upgraded" => false})
+    {:ok, user} = Users.update_user_all_fields(user, %{billing_enabled: true})
     assert Billing.Cache.get_plan_by_user(user) == plan
 
     {:ok_found_user, user} =
@@ -510,11 +508,14 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
   test "plan writes invalidate every user of that plan", %{user: user, plan: plan} do
     other_user = insert(:user)
-    enterprise = insert(:plan, name: "Enterprise")
-    upgraded_user = insert(:user, partner_upgraded: true)
+    lifetime = insert(:plan, name: "Lifetime")
+
+    lifetime_user =
+      insert(:billing_account, lifetime_plan: true) |> Repo.preload(:user) |> Map.fetch!(:user)
+
     assert Billing.Cache.get_plan_by_user(user) == plan
     assert Billing.Cache.get_plan_by_user(other_user) == plan
-    assert Billing.Cache.get_plan_by_user(upgraded_user) == enterprise
+    assert Billing.Cache.get_plan_by_user(lifetime_user) == lifetime
 
     plan = Repo.update!(Ecto.Changeset.change(plan, limit_source_ttl: 123_456))
 
@@ -526,8 +527,8 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     assert Billing.Cache.get_plan_by_user(user).limit_source_ttl == 123_456
     assert Billing.Cache.get_plan_by_user(other_user).limit_source_ttl == 123_456
 
-    assert Cachex.get!(Billing.Cache, {:get_plan_by_user, [upgraded_user.id]}) ==
-             {:cached, enterprise}
+    assert Cachex.get!(Billing.Cache, {:get_plan_by_user, [lifetime_user.id]}) ==
+             {:cached, lifetime}
 
     Repo.delete!(plan)
 
