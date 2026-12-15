@@ -951,11 +951,17 @@ defmodule Logflare.SourcesTest do
       {:ok, source: source, backend: backend}
     end
 
-    test "does not shut down a source while the consolidated default has pending events", %{
+    test "shuts down idle sources without removing their pending ClickHouse events", %{
       source: source,
       backend: backend
     } do
-      event = build(:log_event, source: source)
+      idle = insert(:source, user_id: source.user_id)
+      Sources.Cache.get_by_id(idle.id)
+      :ok = Backends.start_source_sup(idle)
+
+      event =
+        build(:log_event, source: source, ingested_at: DateTime.add(DateTime.utc_now(), -600))
+
       queue_key = {:consolidated, backend.id}
       Backends.IngestEventQueue.upsert_tid({:consolidated, backend.id, self()})
       Backends.IngestEventQueue.add_to_table(queue_key, [event])
@@ -963,8 +969,15 @@ defmodule Logflare.SourcesTest do
       assert Backends.system_default_ingest_queue_key(source) == queue_key
       assert Backends.IngestEventQueue.total_pending(queue_key) == 1
       TestUtils.retry_assert(fn -> assert Backends.source_sup_started?(source) end)
+      assert Backends.source_sup_started?(idle)
       :ok = Sources.shutdown_idle_sources()
-      assert Backends.source_sup_started?(source)
+
+      TestUtils.retry_assert(fn ->
+        refute Backends.source_sup_registered?(source)
+        refute Backends.source_sup_registered?(idle)
+      end)
+
+      assert Backends.IngestEventQueue.total_pending(queue_key) == 1
     end
   end
 

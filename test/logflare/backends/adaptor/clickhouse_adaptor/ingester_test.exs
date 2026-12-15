@@ -616,6 +616,28 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.IngesterTest do
       :ok
     end
 
+    test "omits authorization when no username is configured" do
+      {backend, table} = ingest_target(%{username: nil, password: nil})
+
+      expect(Finch, :request, fn request, _pool, _opts ->
+        refute List.keymember?(request.headers, "authorization", 0)
+        {:ok, %Finch.Response{status: 200, body: ""}}
+      end)
+
+      assert :ok = Ingester.insert_compressed(backend, table, :log, :zlib.gzip(""))
+    end
+
+    test "sends basic authorization for a username without a password" do
+      {backend, table} = ingest_target(%{username: "default", password: nil})
+
+      expect(Finch, :request, fn request, _pool, _opts ->
+        assert {"authorization", "Basic " <> Base.encode64("default:")} in request.headers
+        {:ok, %Finch.Response{status: 200, body: ""}}
+      end)
+
+      assert :ok = Ingester.insert_compressed(backend, table, :log, :zlib.gzip(""))
+    end
+
     test "sync insert uses the primary URL, port, and primary Finch pool" do
       {backend, table} =
         ingest_target(%{async_insert_cluster_url: "http://async-cluster.local:9000"})

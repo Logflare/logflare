@@ -1,12 +1,14 @@
 defmodule Logflare.RuntimeConfigTest do
   use ExUnit.Case, async: false
 
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.SingleTenant
 
   @backend_env_vars [
     "GOOGLE_SERVICE_ACCOUNT",
     "POSTGRES_BACKEND_URL",
     "CLICKHOUSE_BACKEND_URL",
+    "CLICKHOUSE_BACKEND_POOL_SIZE",
     "LOGFLARE_CLICKHOUSE_TABLE_SUFFIX"
   ]
   @clickhouse_backend_url "http://localhost:8123/logflare"
@@ -40,11 +42,36 @@ defmodule Logflare.RuntimeConfigTest do
   end
 
   test "configures the ClickHouse table suffix" do
+    System.put_env("CLICKHOUSE_BACKEND_URL", @clickhouse_backend_url)
     assert get_in(runtime_config(), [:logflare, :clickhouse_table_suffix]) == "default"
 
-    System.put_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", "custom")
+    suffix = "2_East" <> String.duplicate("a", 180)
+    System.put_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", suffix)
 
-    assert get_in(runtime_config(), [:logflare, :clickhouse_table_suffix]) == "custom"
+    assert get_in(runtime_config(), [:logflare, :clickhouse_table_suffix]) == suffix
+  end
+
+  test "rejects invalid table suffixes only for the single-tenant ClickHouse backend" do
+    System.put_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", "my-project")
+    assert runtime_backend_type() == :bigquery
+
+    System.put_env("CLICKHOUSE_BACKEND_URL", @clickhouse_backend_url)
+
+    for suffix <- ["my-project", "", "east\n", String.duplicate("a", 187)] do
+      System.put_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", suffix)
+      assert_raise RuntimeError, ~r/LOGFLARE_CLICKHOUSE_TABLE_SUFFIX/, &runtime_config/0
+    end
+  end
+
+  test "configures the default ClickHouse read pool size" do
+    System.put_env("CLICKHOUSE_BACKEND_URL", @clickhouse_backend_url)
+
+    config = runtime_config() |> get_in([:logflare, :clickhouse_backend_adapter]) |> Map.new()
+    assert ConnectionManager.read_pool_size(config, nil) == 50
+
+    System.put_env("CLICKHOUSE_BACKEND_POOL_SIZE", "3")
+    config = runtime_config() |> get_in([:logflare, :clickhouse_backend_adapter]) |> Map.new()
+    assert ConnectionManager.read_pool_size(config, nil) == 3
   end
 
   test "selects the configured backend" do
@@ -96,6 +123,7 @@ defmodule Logflare.RuntimeConfigTest do
 
   test "defaults to BigQuery outside single-tenant mode" do
     System.put_env("LOGFLARE_SINGLE_TENANT", "false")
+    System.put_env("GOOGLE_SERVICE_ACCOUNT", "service-account")
 
     for {configured_env, value, unconfigured_env} <- [
           {"POSTGRES_BACKEND_URL", @postgres_backend_url, "CLICKHOUSE_BACKEND_URL"},
@@ -115,6 +143,6 @@ defmodule Logflare.RuntimeConfigTest do
   end
 
   defp runtime_config do
-    Config.Reader.read!("config/runtime.exs", env: :test)
+    Config.Reader.read!("config/runtime.exs", env: :prod)
   end
 end

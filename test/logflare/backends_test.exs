@@ -7,6 +7,7 @@ defmodule Logflare.BackendsTest do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
@@ -1099,7 +1100,7 @@ defmodule Logflare.BackendsTest do
 
       stub(IngestEventQueue, :add_to_table, fn key, events ->
         send(pid, {:queued, key, Enum.map(events, & &1.body["event_message"])})
-        {:ok, length(events)}
+        :ok
       end)
 
       {:ok, source: source, default: default, linked: linked}
@@ -2013,7 +2014,11 @@ defmodule Logflare.BackendsTest do
     } do
       source = with_kv_and_drop_fields(source)
       pid = self()
-      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      stub(IngestEventQueue, :add_to_table, fn _key, events ->
+        send(pid, {:queued, events})
+        :ok
+      end)
 
       assert {:ok, 1} = Backends.ingest_logs([%{"service" => "router", "msg" => "x"}], source)
 
@@ -2027,7 +2032,11 @@ defmodule Logflare.BackendsTest do
     } do
       source = with_kv_and_drop_fields(source)
       pid = self()
-      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      stub(IngestEventQueue, :add_to_table, fn _key, events ->
+        send(pid, {:queued, events})
+        :ok
+      end)
 
       record = %{
         "id" => Ecto.UUID.generate(),
@@ -2057,7 +2066,11 @@ defmodule Logflare.BackendsTest do
         |> Source.parse_copy_fields_config()
 
       pid = self()
-      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      stub(IngestEventQueue, :add_to_table, fn _key, events ->
+        send(pid, {:queued, events})
+        :ok
+      end)
 
       assert {:ok, 1} =
                Backends.ingest_logs([%{"service" => "router"}, %{"service" => "other"}], source)
@@ -2340,6 +2353,62 @@ defmodule Logflare.BackendsTest do
       start_supervised!({SourceSup, source})
 
       refute SourceSup.backend_child_started?(backend.id, source.id)
+    end
+
+    test "returns a retryable error before the shared backend starts", %{source: source} do
+      {:ok, _} = Registry.register(Logflare.Backends.SourceRegistry, {source.id, SourceSup}, nil)
+
+      assert {:error, :source_unavailable} =
+               Backends.ingest_client_logs([%{"message" => "early"}], source)
+    end
+
+    test "buffers events before producers start and when they reach capacity", %{
+      source: source,
+      backend: backend
+    } do
+      {:ok, _} = Registry.register(Logflare.Backends.SourceRegistry, {source.id, SourceSup}, nil)
+      {:ok, _} = ClickHouseAdaptor.init(backend)
+      startup = {:consolidated, backend.id, nil}
+      assert {:ok, 1} = Backends.ingest_logs([%{"message" => "early"}], source)
+      assert IngestEventQueue.total_pending(startup) == 1
+
+      {:ok, tid} = IngestEventQueue.upsert_tid({:consolidated, backend.id, self()})
+
+      for id <- 1..IngestEventQueue.max_consolidated_queue_size(),
+          do: :ets.insert(tid, {id, :pending})
+
+      assert {:ok, 1} = Backends.ingest_client_logs([%{"message" => "overflow"}], source)
+      assert IngestEventQueue.total_pending(startup) == 2
+    end
+
+    test "keeps one copy per source when a rule routes to the same queue", %{
+      source: source,
+      backend: backend
+    } do
+      sink = insert(:source, user_id: source.user_id, custom_event_message_keys: "metadata.tag")
+      rule = insert(:rule, lql_string: "testing", sink: sink.token, source_id: source.id)
+      source = Repo.preload(source, :rules, force: true)
+
+      for id <- [source.id, sink.id] do
+        {:ok, _} = Registry.register(Logflare.Backends.SourceRegistry, {id, SourceSup}, nil)
+      end
+
+      key = {:consolidated, backend.id}
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      id = Ecto.UUID.generate()
+      event = %{"id" => id, "message" => "testing original", "metadata" => %{"tag" => "routed"}}
+      assert {:ok, 1} = Backends.ingest_client_logs([event], source)
+      assert IngestEventQueue.total_pending(key) == 2
+      assert {:ok, [_, _] = events} = IngestEventQueue.fetch_events(key, 10)
+      [original, copy] = Enum.sort_by(events, & &1.source_id)
+      assert original.id == id and copy.id == id
+      assert original.source_uuid == source.token and original.source_name == source.name
+      assert original.body["event_message"] == "testing original"
+      assert copy.source_id == sink.id and copy.via_rule_id == rule.id
+      assert copy.source_uuid == sink.token and copy.source_name == sink.name
+      assert copy.body["event_message"] =~ "routed"
+      :ok = IngestEventQueue.delete(key, copy)
+      assert IngestEventQueue.total_pending(key) == 1
     end
 
     test "sends events only to shared queue", %{

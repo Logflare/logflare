@@ -216,7 +216,13 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
       assert Backends.system_default_ingest_queue_key(source) == {:consolidated, backend.id}
 
       Logflare.PubSubRates.Cache.cache_buffers(:consolidated, backend.id, %{
-        Node.self() => %{len: 50, queues: [{{:consolidated, backend.id, self()}, 50}]}
+        Node.self() => %{
+          len: 99,
+          queues: [
+            {{:consolidated, backend.id, self()}, 50},
+            {{:consolidated, backend.id, nil}, 49}
+          ]
+        }
       })
 
       conn = conn |> recycle() |> assign(:source, source) |> BufferLimiter.call(%{})
@@ -224,8 +230,11 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
 
       Logflare.PubSubRates.Cache.cache_buffers(:consolidated, backend.id, %{
         Node.self() => %{
-          len: 51,
-          queues: [{{:consolidated, backend.id, self()}, 51}]
+          len: 101,
+          queues: [
+            {{:consolidated, backend.id, self()}, 50},
+            {{:consolidated, backend.id, nil}, 51}
+          ]
         }
       })
 
@@ -612,7 +621,7 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
       stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
       source = insert(:source, user: user, default_ingest_backend_enabled?: true)
 
-      fill_consolidated_queue(backend, source, 50)
+      fill_consolidated_queue(backend, source, 49)
 
       conn =
         conn

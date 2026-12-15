@@ -94,8 +94,8 @@ make start.st.ch
 `make start.st.ch` loads `.single_tenant_ch.env`. The main settings are:
 
 - `CLICKHOUSE_BACKEND_URL` - the ClickHouse HTTP connection URL, including the database name
-- `CLICKHOUSE_BACKEND_POOL_SIZE` - optional connection pool size
-- `LOGFLARE_CLICKHOUSE_TABLE_SUFFIX` - suffix for the single-tenant `otel_logs`, `otel_metrics`, and `otel_traces` tables (defaults to `default`)
+- `CLICKHOUSE_BACKEND_POOL_SIZE` - optional default query read pool size (defaults to 50; does not change ingestion pools)
+- `LOGFLARE_CLICKHOUSE_TABLE_SUFFIX` - suffix for the single-tenant `otel_logs`, `otel_metrics`, and `otel_traces` tables (defaults to `default`; use 1 to 186 ASCII letters, digits, or underscores)
 - `LOGFLARE_PUBLIC_ACCESS_TOKEN` and `LOGFLARE_PRIVATE_ACCESS_TOKEN` - local API tokens
 
 PostgreSQL is still required for Logflare application data. ClickHouse becomes the default
@@ -108,9 +108,9 @@ The local URL is typically:
 http://logflare:logflare@localhost:8123/logflare_test
 ```
 
-If both `POSTGRES_BACKEND_URL` and `CLICKHOUSE_BACKEND_URL` are present in the effective
-environment, PostgreSQL takes precedence. Unset `POSTGRES_BACKEND_URL` when using
-`make start.st.ch`.
+In single-tenant mode, Logflare raises at startup if more than one of `GOOGLE_SERVICE_ACCOUNT`,
+`POSTGRES_BACKEND_URL`, or `CLICKHOUSE_BACKEND_URL` is set to a non-blank value.
+Unset `GOOGLE_SERVICE_ACCOUNT` and `POSTGRES_BACKEND_URL` when using `make start.st.ch`.
 
 To develop with Supabase mode:
 

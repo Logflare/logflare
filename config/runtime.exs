@@ -160,13 +160,16 @@ case Env.parse_broadway_message_sample_denominator(
   denominator -> config :logflare, broadway_message_sample_denominator: denominator
 end
 
+clickhouse_table_suffix =
+  if config_env() != :test, do: System.get_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", "default")
+
 config :logflare,
        [
          node_shutdown_code: System.get_env("LOGFLARE_NODE_SHUTDOWN_CODE"),
          recaptcha_secret: System.get_env("LOGFLARE_RECAPTCHA_SECRET"),
          config_cat_sdk_key: System.get_env("LOGFLARE_CONFIG_CAT_SDK_KEY"),
          single_tenant: Env.get_boolean("LOGFLARE_SINGLE_TENANT"),
-         clickhouse_table_suffix: System.get_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", "default"),
+         clickhouse_table_suffix: clickhouse_table_suffix,
          supabase_mode: Env.get_boolean("LOGFLARE_SUPABASE_MODE"),
          unsafe_disable_ssrf_s3_endpoint_check:
            Env.get_boolean("LOGFLARE_UNSAFE_DISABLE_SSRF_S3_ENDPOINT_CHECK"),
@@ -419,10 +422,9 @@ clickhouse_backend_url = System.get_env("CLICKHOUSE_BACKEND_URL")
 
 backend_url_set? = fn url -> is_binary(url) and String.trim(url) != "" end
 
-if Enum.count(
-     [bigquery_service_account, postgres_backend_url, clickhouse_backend_url],
-     backend_url_set?
-   ) > 1 do
+backend_settings = [bigquery_service_account, postgres_backend_url, clickhouse_backend_url]
+
+if single_tenant? and Enum.count(backend_settings, backend_url_set?) > 1 do
   raise "Only one of GOOGLE_SERVICE_ACCOUNT, POSTGRES_BACKEND_URL, or CLICKHOUSE_BACKEND_URL may be configured"
 end
 
@@ -446,6 +448,11 @@ cond do
            )
 
   single_tenant? and single_tenant_backend == :clickhouse ->
+    if clickhouse_table_suffix &&
+         !Regex.match?(~r/\A[A-Za-z0-9_]{1,186}\z/, clickhouse_table_suffix) do
+      raise "LOGFLARE_CLICKHOUSE_TABLE_SUFFIX must contain 1 to 186 ASCII letters, digits, or underscores"
+    end
+
     clickhouse_backend_config =
       SingleTenant.clickhouse_backend_adapter_opts_from_url!(clickhouse_backend_url)
 
@@ -454,7 +461,7 @@ cond do
            filter_nil_kv_pairs.(
              clickhouse_backend_config ++
                [
-                 pool_size:
+                 read_pool_size:
                    case System.get_env("CLICKHOUSE_BACKEND_POOL_SIZE") do
                      nil -> nil
                      value -> String.to_integer(value)

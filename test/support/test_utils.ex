@@ -27,6 +27,7 @@ defmodule Logflare.TestUtils do
   - :seed_user - boolean - enable to seed default plan and user
   - :supabase_mode - enable to seed supabase data
   - :backend_type - the selected single-tenant backend
+  - :clickhouse_backend_adapter_opts - ClickHouse connection options
   """
   defmacro setup_single_tenant(opts \\ []) do
     opts =
@@ -35,7 +36,8 @@ defmodule Logflare.TestUtils do
         supabase_mode: false,
         bigquery_project_id: random_string(),
         backend_type: :bigquery,
-        pg_schema: nil
+        pg_schema: nil,
+        clickhouse_backend_adapter_opts: []
       })
 
     quote do
@@ -133,7 +135,10 @@ defmodule Logflare.TestUtils do
     end
   end
 
-  defp setup_single_tenant_backend(%{backend_type: :clickhouse}) do
+  defp setup_single_tenant_backend(%{
+         backend_type: :clickhouse,
+         clickhouse_backend_adapter_opts: opts
+       }) do
     quote do
       setup do
         previous = Application.get_env(:logflare, :clickhouse_backend_adapter)
@@ -141,7 +146,7 @@ defmodule Logflare.TestUtils do
         Application.put_env(
           :logflare,
           :clickhouse_backend_adapter,
-          Map.to_list(Logflare.TestUtils.clickhouse_config())
+          Keyword.merge(Map.to_list(Logflare.TestUtils.clickhouse_config()), unquote(opts))
         )
 
         on_exit(fn -> Application.put_env(:logflare, :clickhouse_backend_adapter, previous) end)

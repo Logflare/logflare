@@ -4,7 +4,6 @@ defmodule Logflare.Networking do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient
   alias Logflare.Backends.Adaptor.DatadogAdaptor
-  alias Logflare.Backends
 
   # Finch bounds only connect and receive. Without `send_timeout` a peer that accepts
   # the connection and then stops reading blocks the insert inside `:gen_tcp.send`

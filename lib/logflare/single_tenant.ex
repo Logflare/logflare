@@ -13,6 +13,7 @@ defmodule Logflare.SingleTenant do
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.LogEvent
   alias Logflare.Backends
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.EndpointUtils
   alias Logflare.Backends.Backend
   alias Logflare.User
   alias Logflare.Auth
@@ -124,7 +125,9 @@ defmodule Logflare.SingleTenant do
   """
   @spec get_default_clickhouse_backend(User.t() | nil) :: Backend.t() | nil
   @spec get_default_clickhouse_backend() :: Backend.t() | nil
-  def get_default_clickhouse_backend(user \\ get_default_user())
+  def get_default_clickhouse_backend do
+    if clickhouse_backend?(), do: get_default_clickhouse_backend(get_default_user())
+  end
 
   def get_default_clickhouse_backend(nil), do: nil
 
@@ -133,7 +136,7 @@ defmodule Logflare.SingleTenant do
       %Backend{
         id: @single_tenant_clickhouse_backend_id,
         type: :clickhouse,
-        config: Map.new(clickhouse_backend_adapter_opts()),
+        config: Enum.into(clickhouse_backend_adapter_opts(), %{username: nil, password: nil}),
         user_id: user_id,
         name: "Default ClickHouse backend",
         consolidated_ingest?: true
@@ -342,10 +345,11 @@ defmodule Logflare.SingleTenant do
   def clickhouse_backend_adapter_opts_from_url!(url) when is_binary(url) do
     uri = parse_clickhouse_backend_url!(url)
     {username, password} = clickhouse_credentials(uri)
+    {_, _, port} = EndpointUtils.origin(url, nil)
 
     sanitized_url =
       uri
-      |> Map.merge(%{userinfo: nil, path: nil, query: nil, fragment: nil})
+      |> Map.merge(%{userinfo: nil, path: nil, query: nil, fragment: nil, port: port})
       |> URI.to_string()
 
     [
@@ -353,7 +357,7 @@ defmodule Logflare.SingleTenant do
       username: username,
       password: password,
       database: clickhouse_database(uri),
-      port: clickhouse_port(url, uri.scheme)
+      port: port
     ]
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
   end
@@ -379,18 +383,32 @@ defmodule Logflare.SingleTenant do
   end
 
   @doc """
-  Adds ingestion samples for supabase sources, so that schema is built and stored correctly.
+  Adds ingestion samples for the default user's seeded supabase sources, so that schema is built and stored correctly.
+  Sources outside the seeded set are skipped.
   """
   @spec update_supabase_source_schemas :: nil
   def update_supabase_source_schemas do
     if supabase_mode?() do
-      tasks =
+      {seeded, skipped} =
         get_default_user()
         |> Sources.list_sources_by_user()
-        |> Enum.map(&async_update_source_schema/1)
+        |> Enum.split_with(&(&1.name in @source_names))
 
-      Task.await_many(tasks)
+      log_skipped_sources(skipped)
+
+      seeded
+      |> Enum.map(&async_update_source_schema/1)
+      |> Task.await_many()
     end
+  end
+
+  @spec log_skipped_sources([Source.t()]) :: :ok
+  defp log_skipped_sources([]), do: :ok
+
+  defp log_skipped_sources(sources) do
+    Logger.info(
+      "Skipping schema samples for sources outside the seeded set: #{inspect(Enum.map(sources, & &1.name))}"
+    )
   end
 
   defp async_update_source_schema(source) do
@@ -533,14 +551,6 @@ defmodule Logflare.SingleTenant do
     case String.split(userinfo, ":", parts: 2) do
       [username, password] -> {URI.decode(username), URI.decode(password)}
       [username] -> {URI.decode(username), nil}
-    end
-  end
-
-  defp clickhouse_port(url, scheme) do
-    case :uri_string.parse(url) do
-      %{port: port} -> port
-      _uri when scheme == "https" -> 8443
-      _uri -> 8123
     end
   end
 

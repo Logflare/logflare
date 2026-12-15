@@ -2,6 +2,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.SingleTenantIngestionTest 
   use Logflare.DataCase, async: false
 
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Provisioner
   alias Logflare.SingleTenant
   alias Logflare.SystemMetrics.AllLogsLogged
@@ -15,8 +16,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.SingleTenantIngestionTest 
     source = insert(:source, user: user)
     backend = Logflare.Backends.get_default_backend(user)
 
+    assert ClickHouseAdaptor.clickhouse_ingest_table_name(backend, :log) == "otel_logs_test"
     drop_clickhouse_tables_on_exit(backend)
     start_supervised!(AllLogsLogged)
+    start_supervised!({ConnectionManager, backend})
     start_supervised!({ClickHouseAdaptor, backend})
 
     [source: source, backend: backend]
