@@ -10,7 +10,6 @@ require Phoenix.ConnTest
 Mimic.copy(Broadway)
 Mimic.copy(Logflare.Backends)
 Mimic.copy(Goth)
-Mimic.copy(Logflare.Partners)
 Mimic.copy(Logflare.Sources.Source.Data)
 
 # RateCounterServer boots in SourceSup and calls Goth / Data.get_log_count; private-mode
