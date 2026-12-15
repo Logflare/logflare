@@ -409,7 +409,6 @@ defmodule LogflareWeb.Router do
 
     live_session :admin, on_mount: @common_on_mount_hooks ++ @admin_hooks do
       live("/cluster", Admin.ClusterLive, :index)
-      live("/partner", Admin.PartnerLive, :index)
     end
 
     get("/plans", AdminPlanController, :index)
