@@ -3,7 +3,6 @@ require Phoenix.ConnTest
 Mimic.copy(Broadway)
 Mimic.copy(Logflare.Backends)
 Mimic.copy(Logflare.Logs)
-Mimic.copy(Logflare.Partners)
 alias Logflare.Backends.IngestEventQueue
 
 Mimic.stub(Logflare.Backends, :ingest_client_logs, fn _, _ -> :ok end)

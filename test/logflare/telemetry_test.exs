@@ -1088,7 +1088,6 @@ defmodule Logflare.TelemetryTest do
         :pub_sub_rates,
         :record_usages,
         :team_users,
-        :partners,
         :users,
         :backends,
         :sources,

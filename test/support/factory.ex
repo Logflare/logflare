@@ -13,7 +13,6 @@ defmodule Logflare.Factory do
   alias Logflare.LogEvent
   alias Logflare.Lql
   alias Logflare.OauthAccessTokens.OauthAccessToken
-  alias Logflare.Partners.Partner
   alias Logflare.Rules.Rule
   alias Logflare.Sources.Source
   alias Logflare.SourceSchemas.SourceSchema
@@ -413,12 +412,6 @@ defmodule Logflare.Factory do
         ),
       team: insert(:team)
     )
-  end
-
-  def partner_factory do
-    %Partner{
-      name: TestUtils.random_string()
-    }
   end
 
   def alert_factory do

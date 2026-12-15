@@ -3,6 +3,7 @@ defmodule LogflareWeb.UserControllerTest do
 
   import ExUnit.CaptureLog
 
+  alias Logflare.Repo
   alias Logflare.Users
 
   setup do
@@ -414,14 +415,18 @@ defmodule LogflareWeb.UserControllerTest do
     end
   end
 
-  describe "partner-provisioned user" do
+  describe "user with legacy partner rows" do
     setup %{conn: conn} do
       user = insert(:user)
-      insert(:partner, users: [user])
+
+      {1, [%{id: partner_id}]} =
+        Repo.insert_all("partners", [%{name: "legacy"}], returning: [:id])
+
+      Repo.insert_all("partner_users", [%{partner_id: partner_id, user_id: user.id}])
       [conn: login_user(conn, user)]
     end
 
-    test "bug: should be able to delete a partner-provisioned account", %{conn: conn} do
+    test "bug: should be able to delete an account with legacy partner rows", %{conn: conn} do
       expect(
         GoogleApi.CloudResourceManager.V1.Api.Projects,
         :cloudresourcemanager_projects_set_iam_policy,
