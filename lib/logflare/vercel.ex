@@ -93,7 +93,9 @@ defmodule Logflare.Vercel do
   end
 
   @doc """
-  Deletes a auth.
+  Removes the integration configuration on Vercel, then deletes the auth.
+
+  The auth is kept when Vercel returns an unexpected status or the request fails.
 
   ## Examples
 
@@ -101,23 +103,20 @@ defmodule Logflare.Vercel do
       {:ok, %Auth{}}
 
       iex> delete_auth(auth)
-      {:error, %Ecto.Changeset{}}
+      {:error, :vercel_api_error}
 
   """
+  @spec delete_auth(Auth.t()) :: {:ok, Auth.t()} | {:error, term()}
   def delete_auth(%Auth{} = auth) do
-    {:ok, resp} =
-      Vercel.Client.new(auth)
+    resp =
+      auth
+      |> Vercel.Client.new()
       |> Vercel.Client.delete_configuration(auth.installation_id)
 
     case resp do
-      %Tesla.Env{status: 204} ->
-        Repo.delete(auth)
-
-      %Tesla.Env{status: 403} ->
-        Repo.delete(auth)
-
-      _resp ->
-        {:error, :vercel_api_error}
+      {:ok, %Tesla.Env{status: status}} when status in [204, 403] -> Repo.delete(auth)
+      {:ok, %Tesla.Env{}} -> {:error, :vercel_api_error}
+      {:error, _reason} = error -> error
     end
   end
 
