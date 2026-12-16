@@ -1459,6 +1459,38 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       refute Map.has_key?(read_metadata, :outcome)
     end
 
+    test "reports a decode failure without emitting read stats", %{backend: backend} do
+      expect(Ch, :query, fn _pool, _statement, _params, _opts ->
+        {:ok,
+         %Ch.Result{
+           data: <<>>,
+           headers: [
+             {"x-clickhouse-format", "RowBinaryWithNamesAndTypes"},
+             {"x-clickhouse-summary", ~s({"read_bytes":"8","read_rows":"1"})}
+           ]
+         }}
+      end)
+
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
+      TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :read])
+      backend_id = backend.id
+
+      assert_raise FunctionClauseError, fn ->
+        ClickHouseAdaptor.execute_ch_query(backend, "SELECT 1 AS test", [],
+          read_cluster: "api_paid"
+        )
+      end
+
+      assert_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], %{count: 1},
+                       %{backend_id: ^backend_id, class: "api_paid", outcome: :other_error}}
+
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :query, :stop], _,
+                       %{backend_id: ^backend_id}}
+
+      refute_received {:telemetry_event, [:logflare, :clickhouse, :query, :read], _,
+                       %{backend_id: ^backend_id}}
+    end
+
     test "unusable summary stats do not affect successful reads", %{backend: backend} do
       TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :stop])
       TestUtils.attach_forwarder([:logflare, :clickhouse, :query, :read])

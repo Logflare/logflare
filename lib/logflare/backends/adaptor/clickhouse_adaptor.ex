@@ -113,6 +113,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @typep read_attempt :: read_result() | {:pre_send_error, QueryError.t()}
   @typep query_context :: %{class: String.t(), log_comment: String.t() | nil}
   @typep query_read_count :: non_neg_integer() | :not_supported
+  @typep pool_failure :: {:error, Exception.t()} | {:pre_send_error, term()}
 
   @spec async_insert_flush_bounds() :: %{
           async_insert_busy_timeout_max_ms: %{min: pos_integer(), max: pos_integer()},
@@ -1034,17 +1035,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       read_cluster: read_cluster_tag(label)
     }
 
-    :telemetry.execute(
-      [:logflare, :clickhouse, :query, :stop],
-      %{duration: duration, count: 1},
-      Map.put(metadata, :outcome, query_outcome(pool_result))
-    )
+    decoded_result = decode_pool_result(pool_result, duration, metadata)
+    emit_query_stop(duration, metadata, query_outcome(decoded_result))
 
-    case pool_result do
-      {:ok, %Ch.Result{} = result} ->
-        {read_bytes, read_rows} = parse_summary_read_stats(result.headers)
+    case decoded_result do
+      {:ok, {rows, headers}} ->
+        {read_bytes, read_rows} = parse_summary_read_stats(headers)
         emit_query_read_telemetry(read_bytes, read_rows, metadata)
-        {:ok, {decode_ch_result(result), read_bytes}}
+        {:ok, {rows, read_bytes}}
 
       {:error, error} ->
         {:error, error |> to_query_error() |> log_query_error(backend, label)}
@@ -1060,7 +1058,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
           String.t() | nil,
           (pid() -> {:ok, Ch.Result.t()} | {:error, Exception.t()}),
           boolean()
-        ) :: {:ok, Ch.Result.t()} | {:error, Exception.t()} | {:pre_send_error, term()}
+        ) :: {:ok, Ch.Result.t()} | pool_failure()
   defp query_pool(%Backend{} = backend, label, query, retry? \\ true) do
     with {:pool, {:ok, pool}} <- {:pool, ensure_query_connection_manager_started(backend, label)},
          {:ok, _result} = result <- query.(pool) do
@@ -1737,6 +1735,18 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     end
   end
 
+  @spec decode_pool_result({:ok, Ch.Result.t()} | pool_failure(), integer(), map()) ::
+          {:ok, {[map()], MintTypes.headers()}} | pool_failure()
+  defp decode_pool_result({:ok, %Ch.Result{} = result}, duration, metadata) do
+    {:ok, {decode_ch_result(result), result.headers}}
+  rescue
+    error ->
+      emit_query_stop(duration, metadata, :other_error)
+      reraise error, __STACKTRACE__
+  end
+
+  defp decode_pool_result(failure, _duration, _metadata), do: failure
+
   @spec decode_ch_result(Ch.Result.t()) :: [map()]
   defp decode_ch_result(%Ch.Result{} = result) do
     format = get_response_header(result.headers, "x-clickhouse-format")
@@ -1812,6 +1822,15 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
   defp put_query_log_comment(opts, comment),
     do: Keyword.put(opts, :settings, log_comment: comment)
+
+  @spec emit_query_stop(integer(), map(), atom()) :: :ok
+  defp emit_query_stop(duration, metadata, outcome) do
+    :telemetry.execute(
+      [:logflare, :clickhouse, :query, :stop],
+      %{duration: duration, count: 1},
+      Map.put(metadata, :outcome, outcome)
+    )
+  end
 
   @spec emit_query_read_telemetry(query_read_count(), query_read_count(), map()) :: :ok
   defp emit_query_read_telemetry(read_bytes, read_rows, metadata)
