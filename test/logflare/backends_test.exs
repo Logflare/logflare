@@ -7,6 +7,7 @@ defmodule Logflare.BackendsTest do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
@@ -1099,7 +1100,7 @@ defmodule Logflare.BackendsTest do
 
       stub(IngestEventQueue, :add_to_table, fn key, events ->
         send(pid, {:queued, key, Enum.map(events, & &1.body["event_message"])})
-        {:ok, length(events)}
+        :ok
       end)
 
       {:ok, source: source, default: default, linked: linked}
@@ -1828,6 +1829,22 @@ defmodule Logflare.BackendsTest do
       end)
     end
 
+    test "starts a non-shared default backend for the source", %{
+      source: source,
+      user: user
+    } do
+      default_backend = insert(:backend, type: :webhook, user: user)
+      default_backend = Backends.get_backend(default_backend.id)
+
+      stub(Backends, :get_default_backend, fn %User{id: user_id} when user_id == user.id ->
+        default_backend
+      end)
+
+      start_supervised!({SourceSup, source})
+
+      assert SourceSup.backend_child_started?(default_backend.id, source.id)
+    end
+
     test "SourceSup filters out consolidated backends", %{source: source, user: user} do
       consolidated_backend =
         insert(:backend,
@@ -1997,7 +2014,11 @@ defmodule Logflare.BackendsTest do
     } do
       source = with_kv_and_drop_fields(source)
       pid = self()
-      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      stub(IngestEventQueue, :add_to_table, fn _key, events ->
+        send(pid, {:queued, events})
+        :ok
+      end)
 
       assert {:ok, 1} = Backends.ingest_logs([%{"service" => "router", "msg" => "x"}], source)
 
@@ -2011,7 +2032,11 @@ defmodule Logflare.BackendsTest do
     } do
       source = with_kv_and_drop_fields(source)
       pid = self()
-      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      stub(IngestEventQueue, :add_to_table, fn _key, events ->
+        send(pid, {:queued, events})
+        :ok
+      end)
 
       record = %{
         "id" => Ecto.UUID.generate(),
@@ -2041,7 +2066,11 @@ defmodule Logflare.BackendsTest do
         |> Source.parse_copy_fields_config()
 
       pid = self()
-      stub(IngestEventQueue, :add_to_table, fn _key, events -> send(pid, {:queued, events}) end)
+
+      stub(IngestEventQueue, :add_to_table, fn _key, events ->
+        send(pid, {:queued, events})
+        :ok
+      end)
 
       assert {:ok, 1} =
                Backends.ingest_logs([%{"service" => "router"}, %{"service" => "other"}], source)
@@ -2302,6 +2331,151 @@ defmodule Logflare.BackendsTest do
 
       assert_receive {:telemetry_event, [:logflare, :backends, :ingest, :dispatch],
                       %{count: ^log_count}, %{backend_type: :clickhouse}}
+    end
+  end
+
+  describe "single-tenant ClickHouse default backend" do
+    TestUtils.setup_single_tenant(backend_type: :clickhouse)
+
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      source = insert(:source, user: user)
+      backend = Backends.get_default_backend(user)
+
+      [backend: backend, source: source]
+    end
+
+    test "does not start ingestion separately for each source", %{
+      backend: backend,
+      source: source
+    } do
+      start_supervised!({SourceSup, source})
+
+      refute SourceSup.backend_child_started?(backend.id, source.id)
+    end
+
+    test "returns a retryable error before the shared backend starts", %{source: source} do
+      {:ok, _} = Registry.register(Logflare.Backends.SourceRegistry, {source.id, SourceSup}, nil)
+
+      assert {:error, :source_unavailable} =
+               Backends.ingest_client_logs([%{"message" => "early"}], source)
+    end
+
+    test "buffers events before producers start and when they reach capacity", %{
+      source: source,
+      backend: backend
+    } do
+      {:ok, _} = Registry.register(Logflare.Backends.SourceRegistry, {source.id, SourceSup}, nil)
+      {:ok, _} = ClickHouseAdaptor.init(backend)
+      startup = {:consolidated, backend.id, nil}
+      assert {:ok, 1} = Backends.ingest_logs([%{"message" => "early"}], source)
+      assert IngestEventQueue.total_pending(startup) == 1
+
+      {:ok, tid} = IngestEventQueue.upsert_tid({:consolidated, backend.id, self()})
+
+      for id <- 1..IngestEventQueue.max_consolidated_queue_size(),
+          do: :ets.insert(tid, {id, :pending})
+
+      assert {:ok, 1} = Backends.ingest_client_logs([%{"message" => "overflow"}], source)
+      assert IngestEventQueue.total_pending(startup) == 2
+    end
+
+    test "keeps one copy per source when a rule routes to the same queue", %{
+      source: source,
+      backend: backend
+    } do
+      sink = insert(:source, user_id: source.user_id, custom_event_message_keys: "metadata.tag")
+      rule = insert(:rule, lql_string: "testing", sink: sink.token, source_id: source.id)
+      source = Repo.preload(source, :rules, force: true)
+
+      for id <- [source.id, sink.id] do
+        {:ok, _} = Registry.register(Logflare.Backends.SourceRegistry, {id, SourceSup}, nil)
+      end
+
+      key = {:consolidated, backend.id}
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      id = Ecto.UUID.generate()
+      event = %{"id" => id, "message" => "testing original", "metadata" => %{"tag" => "routed"}}
+      assert {:ok, 1} = Backends.ingest_client_logs([event], source)
+      assert IngestEventQueue.total_pending(key) == 2
+      assert {:ok, [_, _] = events} = IngestEventQueue.fetch_events(key, 10)
+      [original, copy] = Enum.sort_by(events, & &1.source_id)
+      assert original.id == id and copy.id == id
+      assert original.source_uuid == source.token and original.source_name == source.name
+      assert original.body["event_message"] == "testing original"
+      assert copy.source_id == sink.id and copy.via_rule_id == rule.id
+      assert copy.source_uuid == sink.token and copy.source_name == sink.name
+      assert copy.body["event_message"] =~ "routed"
+      :ok = IngestEventQueue.delete(key, copy)
+      assert IngestEventQueue.total_pending(key) == 1
+    end
+
+    test "sends events only to shared queue", %{
+      backend: backend,
+      source: source
+    } do
+      {:ok, _} = Registry.register(Logflare.Backends.SourceRegistry, {source.id, SourceSup}, nil)
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      IngestEventQueue.upsert_tid({source.id, nil, nil})
+
+      assert {:ok, 1} = Backends.ingest_logs([build(:log_event, source: source)], source)
+
+      assert {:ok, [_]} = IngestEventQueue.fetch_events({:consolidated, backend.id}, 10)
+
+      assert {:ok, []} = IngestEventQueue.fetch_events({source.id, nil}, 10)
+    end
+
+    test "the default-only directive keeps flagged events on the shared ClickHouse queue", %{
+      backend: backend,
+      source: source
+    } do
+      source = %{source | labels: "__LF_ONLY_DEFAULT_BACKENDS=default_only"}
+
+      linked =
+        insert(:backend,
+          type: :clickhouse,
+          user_id: source.user_id,
+          sources: [source],
+          config: %{url: "http://localhost", database: "test", port: 8123}
+        )
+
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      IngestEventQueue.upsert_tid({:consolidated, linked.id, nil})
+      IngestEventQueue.upsert_tid({source.id, nil, nil})
+
+      flagged = build(:log_event, source: source, message: "flagged", default_only: true)
+      plain = build(:log_event, source: source, message: "plain")
+
+      assert {:ok, 2} = Backends.ingest_logs([flagged, plain], source)
+
+      assert {:ok, shared} = IngestEventQueue.fetch_events({:consolidated, backend.id}, 10)
+      assert Enum.sort(Enum.map(shared, & &1.id)) == Enum.sort([flagged.id, plain.id])
+      assert {:ok, [linked_event]} = IngestEventQueue.fetch_events({:consolidated, linked.id}, 10)
+      assert linked_event.id == plain.id
+      assert {:ok, []} = IngestEventQueue.fetch_events({source.id, nil}, 10)
+    end
+
+    test "checks only shared queue for overflow", %{
+      backend: backend,
+      source: source
+    } do
+      stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
+      legacy_table_key = {source.id, nil, self()}
+      IngestEventQueue.upsert_tid(legacy_table_key)
+      fill_queue_over_limit(legacy_table_key)
+
+      refute Backends.any_ingest_queue_over_limit?(source.id)
+
+      consolidated_table_key = {:consolidated, backend.id, self()}
+      IngestEventQueue.upsert_tid(consolidated_table_key)
+      IngestEventQueue.add_to_table(consolidated_table_key, build_queue_saturation_events(50))
+
+      refute Backends.any_ingest_queue_over_limit?(source.id)
+
+      IngestEventQueue.add_to_table(consolidated_table_key, build_queue_saturation_events(1))
+
+      assert Backends.any_ingest_queue_over_limit?(source.id)
     end
   end
 
