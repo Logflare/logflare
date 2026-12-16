@@ -7,6 +7,7 @@ defmodule Logflare.Sources do
   import Logflare.Utils.Guards, only: [is_pos_integer: 1]
 
   alias Logflare.Backends
+  alias Logflare.Backends.IngestEventQueue
   alias Logflare.Billing
   alias Logflare.Billing.Plan
   alias Logflare.Cluster
@@ -17,7 +18,6 @@ defmodule Logflare.Sources do
   alias Logflare.Logs.RejectedLogEvents
   alias Logflare.PubSubRates
   alias Logflare.Repo
-  alias Logflare.SingleTenant
   alias Logflare.SourceSchemas
   alias Logflare.Sources
   alias Logflare.Sources.Source
@@ -158,7 +158,7 @@ defmodule Logflare.Sources do
       |> Source.update_by_user_changeset(source_params)
 
     with {:ok, source} <- write_with(&Repo.insert/1, changeset, in_transaction) do
-      if !SingleTenant.postgres_backend?() do
+      if Backends.bigquery_default_backend?() do
         create_big_query_schema_and_start_source(source)
       end
 
@@ -275,7 +275,8 @@ defmodule Logflare.Sources do
     source = put_retention_days(source)
     updated = put_retention_days(updated)
 
-    if source.retention_days != updated.retention_days and not SingleTenant.postgres_backend?() do
+    if source.retention_days != updated.retention_days and
+         Backends.bigquery_default_backend?() do
       user = Users.Cache.get(updated.user_id)
 
       BigQuery.patch_table_ttl(
@@ -287,7 +288,7 @@ defmodule Logflare.Sources do
     end
 
     if source.bigquery_clustering_fields != updated.bigquery_clustering_fields and
-         not SingleTenant.postgres_backend?() do
+         Backends.bigquery_default_backend?() do
       user = Users.Cache.get(updated.user_id)
 
       fields = String.split(updated.bigquery_clustering_fields || "", ",") ++ ["timestamp"]
@@ -680,8 +681,8 @@ defmodule Logflare.Sources do
   @doc """
   Shuts down idle source supervisors across the cluster.
 
-  This function checks all running SourceSup processes and shuts down those that are idle
-  (no ingest activity and no pending items in their backend queues).
+  A source is idle when it has no recent ingest activity and no pending events in
+  its per-source queues. Shared queues continue draining after the source stops.
   """
   @spec shutdown_idle_sources() :: :ok
   def shutdown_idle_sources do
@@ -802,33 +803,29 @@ defmodule Logflare.Sources do
 
   defp source_idle?(source) do
     metrics = get_source_metrics_for_ingest(source)
-    total_pending = calculate_total_pending(source)
-    has_recent_logs = has_recent_logs_within?(source, 5)
 
-    metrics.avg == 0 and total_pending == 0 and not has_recent_logs
+    metrics.avg == 0 and not pending_per_source_events?(source) and
+      not has_recent_logs_within?(source, 5)
   end
 
-  @spec calculate_total_pending(Source.t()) :: non_neg_integer()
-  defp calculate_total_pending(%Source{id: source_id} = source) do
-    # Get all backends for this source, including default backend
-    user = Users.Cache.get(source.user_id)
-    default_backend = Backends.get_default_backend(user)
-
+  @spec pending_per_source_events?(Source.t()) :: boolean()
+  defp pending_per_source_events?(%Source{} = source) do
     ingest_backends = Backends.list_dispatch_backends(source)
 
     rules_backends =
       Backends.Cache.list_backends(rules_source_id: source.id)
       |> Enum.map(&%{&1 | register_for_ingest: false})
 
-    all_backends = [default_backend | ingest_backends] ++ rules_backends
+    backend_queue_keys =
+      (ingest_backends ++ rules_backends)
+      |> Enum.map(&Backends.ingest_queue_key(source, &1))
 
-    # Sum pending items across all backends
-    all_backends
-    |> Enum.reduce(0, fn backend, acc ->
-      case Backends.IngestEventQueue.total_pending({source_id, backend.id}) do
-        count -> acc + count
-      end
-    end)
+    queue_keys = [Backends.system_default_ingest_queue_key(source) | backend_queue_keys]
+
+    queue_keys
+    |> Enum.reject(&IngestEventQueue.consolidated_key?/1)
+    |> Enum.uniq()
+    |> Enum.any?(&(IngestEventQueue.total_pending(&1) > 0))
   end
 
   @spec has_recent_logs_within?(Source.t(), non_neg_integer()) :: boolean()
