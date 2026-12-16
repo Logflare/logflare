@@ -10,6 +10,7 @@ defmodule Logflare.Sources.Source do
   alias Logflare.ManagedBy
   alias Logflare.Users
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.KeyValues
 
   @default_source_api_quota 25
   @derive {Jason.Encoder,
@@ -517,7 +518,7 @@ defmodule Logflare.Sources.Source do
               %{
                 from_path: String.split(lookup_key, "."),
                 to_path: String.split(dest_key, "."),
-                accessor_path: String.trim(accessor_path)
+                accessor_path: accessor_path |> String.trim() |> KeyValues.prepare_accessor()
               }
             ]
 
