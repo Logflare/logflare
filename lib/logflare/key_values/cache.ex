@@ -13,16 +13,27 @@ defmodule Logflare.KeyValues.Cache do
 
   @usage_touch_window :timer.minutes(20)
   @usage_touch_chunk 1_000
+  @lookup_ttl to_timeout(day: 1)
+  @lookup_ttl_jitter to_timeout(hour: 12)
+  @prefetch_chunk 1_000
 
   def child_spec(_) do
     CachexOps.child_spec(__MODULE__,
       limit: 10_000_000,
-      ttl: to_timeout(day: 1),
+      ttl: @lookup_ttl,
       purge_interval: to_timeout(hour: 1),
       compressed: true,
+      transactions: true,
       warmer: {KeyValues.CacheWarmer, interval: :timer.hours(1)}
     )
   end
+
+  @doc """
+  A time-to-live for a cached lookup: one day plus a random part of up to 12 hours, so lookups
+  cached together do not expire together.
+  """
+  @spec lookup_ttl() :: pos_integer()
+  def lookup_ttl, do: @lookup_ttl + :rand.uniform(@lookup_ttl_jitter)
 
   @spec count(integer()) :: non_neg_integer()
   def count(user_id) do
@@ -71,6 +82,97 @@ defmodule Logflare.KeyValues.Cache do
     end
   end
 
+  @doc """
+  Like `lookup/3`, but never queries the database. Returns `:miss` for a key the `KeyFilter`
+  reports may exist and whose full value is not cached.
+  """
+  @spec lookup_cached(integer(), String.t(), String.t() | nil) :: {:ok, term()} | :miss
+  def lookup_cached(user_id, key, accessor_path) do
+    case Cachex.get(__MODULE__, {:lookup, [user_id, key, accessor_path]}) do
+      {:ok, {:cached, value}} -> {:ok, value}
+      {:ok, nil} -> lookup_uncached(user_id, key, accessor_path)
+    end
+  end
+
+  defp lookup_uncached(user_id, key, accessor_path) do
+    if KeyFilter.maybe_exists?(user_id, key),
+      do: extract_cached(user_id, key, accessor_path),
+      else: {:ok, nil}
+  end
+
+  defp extract_cached(_user_id, _key, nil), do: :miss
+
+  defp extract_cached(user_id, key, accessor_path) do
+    tombstoned_before_read? = tombstoned?(user_id, key)
+
+    case Cachex.get(__MODULE__, {:lookup, [user_id, key, nil]}) do
+      {:ok, {:cached, full_value}} ->
+        value = KeyValues.extract_value(full_value, accessor_path)
+        if not tombstoned_before_read?, do: put_extracted(user_id, key, accessor_path, value)
+        {:ok, value}
+
+      {:ok, nil} ->
+        :miss
+    end
+  end
+
+  defp put_extracted(user_id, key, accessor_path, value) do
+    cache_key = {:lookup, [user_id, key, accessor_path]}
+    {:ok, true} = Cachex.put(__MODULE__, cache_key, {:cached, value}, expire: lookup_ttl())
+    drop_if_tombstoned(__MODULE__, cache_key)
+  end
+
+  @doc """
+  Caches the full values of the given keys, for the keys the `KeyFilter` reports may exist and
+  that are not cached yet, with one database query per 1,000 keys. A key without a row is cached
+  as `nil`. A key cached by another lookup while the query runs keeps that value, and a key
+  tombstoned before or after the write is not kept. Each query's keys share one TTL.
+  """
+  @spec prefetch(integer(), [String.t()]) :: :ok
+  def prefetch(user_id, keys) do
+    keys
+    |> Enum.uniq()
+    |> Enum.filter(&(KeyFilter.maybe_exists?(user_id, &1) and not cached?(user_id, &1)))
+    |> Enum.chunk_every(@prefetch_chunk)
+    |> Enum.each(&fetch_many(user_id, &1))
+  end
+
+  defp fetch_many(user_id, keys) do
+    emit_db_lookup(length(keys))
+    found = Repo.apply_with_replica(KeyValues, :lookup_many, [user_id, keys])
+    entries = for key <- keys, do: {{:lookup, [user_id, key, nil]}, {:cached, found[key]}}
+    cache_keys = Enum.map(entries, &elem(&1, 0))
+
+    {:ok, written} =
+      Cachex.transaction(__MODULE__, cache_keys, fn worker ->
+        entries
+        |> Enum.reject(fn {{:lookup, [user_id, key, nil]} = cache_key, _value} ->
+          tombstoned?(user_id, key) or Cachex.exists?(worker, cache_key) == {:ok, true}
+        end)
+        |> put_missing(worker)
+      end)
+
+    Enum.each(written, fn {cache_key, _value} -> drop_if_tombstoned(__MODULE__, cache_key) end)
+  end
+
+  defp put_missing([], _worker), do: []
+
+  defp put_missing(entries, worker) do
+    {:ok, true} = Cachex.put_many(worker, entries, expire: lookup_ttl())
+    entries
+  end
+
+  defp emit_db_lookup(key_count) do
+    :telemetry.execute(
+      [:logflare, :key_values, :cache, :db_lookup],
+      %{count: key_count, queries: 1},
+      %{}
+    )
+  end
+
+  defp cached?(user_id, key),
+    do: Cachex.exists?(__MODULE__, {:lookup, [user_id, key, nil]}) == {:ok, true}
+
   defp get_or_fetch(worker, cache_key, [user_id, key, _accessor_path] = key_args) do
     with {:ok, nil} <- Cachex.get(worker, cache_key),
          true <- KeyFilter.maybe_exists?(user_id, key) do
@@ -87,26 +189,44 @@ defmodule Logflare.KeyValues.Cache do
           KeyValues.extract_value(full_value, accessor_path)
 
         {:ok, nil} ->
-          :telemetry.execute([:logflare, :key_values, :cache, :db_lookup], %{count: 1}, %{})
+          emit_db_lookup(1)
           Repo.apply_with_replica(KeyValues, :lookup, key_args)
       end
 
-    if not tombstoned_before_read? do
-      cache_key = {:lookup, key_args}
-      Cachex.put(worker, cache_key, {:cached, value})
-      drop_if_tombstoned(worker, cache_key)
-    end
+    if tombstoned_before_read?,
+      do: {:ignore, {:cached, value}},
+      else: {:ignore, keep_unless_tombstoned({:lookup, key_args}, {:cached, value})}
+  end
 
-    {:ignore, {:cached, value}}
+  defp keep_unless_tombstoned(cache_key, cached) do
+    kept = keep_cached(cache_key, cached)
+    drop_if_tombstoned(__MODULE__, cache_key)
+    kept
+  end
+
+  defp keep_cached(cache_key, cached) do
+    {:ok, kept} =
+      Cachex.transaction(__MODULE__, [cache_key], fn worker ->
+        case Cachex.get(worker, cache_key) do
+          {:ok, nil} ->
+            {:ok, true} = Cachex.put(worker, cache_key, cached, expire: lookup_ttl())
+            cached
+
+          {:ok, existing} ->
+            existing
+        end
+      end)
+
+    kept
   end
 
   @doc """
   Writes lookup entries, then deletes those whose key-value is tombstoned by then, so a change
   busted between reading the values and this write leaves no stale entry.
   """
-  @spec put_unless_tombstoned([{{:lookup, list()}, {:cached, term()}}]) :: :ok
-  def put_unless_tombstoned(entries) do
-    Cachex.put_many(__MODULE__, entries)
+  @spec put_unless_tombstoned([{{:lookup, list()}, {:cached, term()}}], keyword()) :: :ok
+  def put_unless_tombstoned(entries, opts \\ []) do
+    Cachex.put_many(__MODULE__, entries, opts)
     Enum.each(entries, fn {cache_key, _value} -> drop_if_tombstoned(__MODULE__, cache_key) end)
   end
 

@@ -2,6 +2,8 @@ defmodule Logflare.KeyValues.CacheTest do
   @moduledoc false
   use Logflare.DataCase, async: false
 
+  import Cachex.Spec, only: [entry: 1]
+
   alias Logflare.ContextCache
   alias Logflare.ContextCache.CacheBusterWorker
   alias Logflare.KeyValues
@@ -92,6 +94,29 @@ defmodule Logflare.KeyValues.CacheTest do
     assert %{"org" => %{"id" => "abc"}} = KeyValues.Cache.lookup(user.id, "proj1")
     assert "abc" = KeyValues.Cache.lookup(user.id, "proj1", "org.id")
     refute_received {:db_lookup, _}
+  end
+
+  test "a per-key read keeps a value cached while it ran", %{user: user} do
+    KeyFilter.add(user.id, "k1")
+    test_pid = self()
+
+    stub(KeyValues, :lookup, fn _user_id, _key, _accessor_path ->
+      send(test_pid, {:reading, self()})
+
+      receive do
+        :continue -> %{"v" => "old"}
+      end
+    end)
+
+    task = Task.async(fn -> KeyValues.Cache.lookup(user.id, "k1") end)
+    assert_receive {:reading, reader}
+    Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]}, {:cached, %{"v" => "new"}})
+    send(reader, :continue)
+
+    assert Task.await(task) == %{"v" => "new"}
+
+    assert {:cached, %{"v" => "new"}} =
+             Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]})
   end
 
   test "lookup/3 on a warmed entry", %{user: user} do
@@ -211,6 +236,144 @@ defmodule Logflare.KeyValues.CacheTest do
     assert @new_value = KeyValues.Cache.lookup(user.id, "proj1")
   end
 
+  describe "lookup_cached/3" do
+    test "never queries the database", %{user: user} do
+      insert(:key_value, user: user, key: "k1", value: %{"org" => "a"})
+      KeyFilter.add(user.id, "k1")
+      reject(&KeyValues.lookup/2)
+      reject(&KeyValues.lookup/3)
+
+      assert KeyValues.Cache.lookup_cached(user.id, "k1", nil) == :miss
+      assert KeyValues.Cache.lookup_cached(user.id, "k1", "org") == :miss
+      assert KeyValues.Cache.lookup_cached(user.id, "absent", "org") == {:ok, nil}
+    end
+
+    test "an extracted value of a tombstoned key is returned but not kept", %{user: user} do
+      insert(:key_value, user: user, key: "proj1", value: @old_value)
+      KeyFilter.add(user.id, "proj1")
+      bust(user.id, "proj1")
+      Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "proj1", nil]}, {:cached, @old_value})
+
+      assert KeyValues.Cache.lookup_cached(user.id, "proj1", "org.id") == {:ok, "old"}
+      assert Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "proj1", "org.id"]}) == nil
+    end
+
+    test "reads a cached value and builds an extracted value from it", %{user: user} do
+      KeyFilter.add(user.id, "k1")
+      Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]}, {:cached, %{"org" => "a"}})
+      reject(&KeyValues.lookup/2)
+      reject(&KeyValues.lookup/3)
+
+      assert KeyValues.Cache.lookup_cached(user.id, "k1", nil) == {:ok, %{"org" => "a"}}
+      assert KeyValues.Cache.lookup_cached(user.id, "k1", "org") == {:ok, "a"}
+      assert {:cached, "a"} = Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "k1", "org"]})
+    end
+  end
+
+  describe "prefetch/2" do
+    test "caches found values and nil for keys without a row with one query", %{user: user} do
+      insert(:key_value, user: user, key: "k1", value: %{"org" => "a"})
+      insert(:key_value, user: user, key: "k2", value: %{"org" => "b"})
+      for key <- ["k1", "k2", "gone"], do: KeyFilter.add(user.id, key)
+
+      expect(KeyValues, :lookup_many, fn user_id, keys ->
+        call_original(KeyValues, :lookup_many, [user_id, keys])
+      end)
+
+      assert KeyValues.Cache.prefetch(user.id, ["k1", "k2", "gone", "k1"]) == :ok
+
+      reject(&KeyValues.lookup/2)
+      reject(&KeyValues.lookup/3)
+      assert KeyValues.Cache.lookup(user.id, "k1") == %{"org" => "a"}
+      assert KeyValues.Cache.lookup(user.id, "k2", "org") == "b"
+      assert KeyValues.Cache.lookup(user.id, "gone") == nil
+    end
+
+    test "queries 1,000 keys at a time and reports keys and queries", %{user: user} do
+      keys = for i <- 1..1001, do: "key#{i}"
+      Enum.each(keys, &KeyFilter.add(user.id, &1))
+      handler_id = "kv-prefetch-#{inspect(make_ref())}"
+
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :key_values, :cache, :db_lookup],
+        fn _event, measurements, _meta, pid -> send(pid, {:db_lookup, measurements}) end,
+        self()
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      expect(KeyValues, :lookup_many, 2, fn user_id, keys ->
+        call_original(KeyValues, :lookup_many, [user_id, keys])
+      end)
+
+      assert KeyValues.Cache.prefetch(user.id, keys) == :ok
+
+      assert_received {:db_lookup, %{count: 1000, queries: 1}}
+      assert_received {:db_lookup, %{count: 1, queries: 1}}
+      assert KeyValues.Cache.lookup_cached(user.id, "key1001", nil) == {:ok, nil}
+    end
+
+    test "a slower read keeps a value cached while it ran", %{user: user} do
+      KeyFilter.add(user.id, "k1")
+      test_pid = self()
+
+      stub(KeyValues, :lookup_many, fn _user_id, _keys ->
+        send(test_pid, {:reading, self()})
+
+        receive do
+          :continue -> %{"k1" => %{"v" => "old"}}
+        end
+      end)
+
+      task = Task.async(fn -> KeyValues.Cache.prefetch(user.id, ["k1"]) end)
+      assert_receive {:reading, reader}
+      Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]}, {:cached, %{"v" => "new"}})
+      send(reader, :continue)
+
+      assert Task.await(task) == :ok
+
+      assert {:cached, %{"v" => "new"}} =
+               Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]})
+    end
+
+    test "a key changed while the query runs is not kept", %{user: user} do
+      insert(:key_value, user: user, key: "proj1", value: @old_value)
+      KeyFilter.add(user.id, "proj1")
+
+      expect(KeyValues, :lookup_many, fn user_id, keys ->
+        found = call_original(KeyValues, :lookup_many, [user_id, keys])
+        apply_change(user, "proj1", :update)
+        bust(user_id, "proj1")
+        found
+      end)
+
+      assert KeyValues.Cache.prefetch(user.id, ["proj1"]) == :ok
+
+      assert Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "proj1", nil]}) == nil
+      assert KeyValues.Cache.lookup(user.id, "proj1") == @new_value
+    end
+
+    test "a key tombstoned before the query is not kept", %{user: user} do
+      insert(:key_value, user: user, key: "proj1", value: @old_value)
+      KeyFilter.add(user.id, "proj1")
+      bust(user.id, "proj1")
+
+      assert KeyValues.Cache.prefetch(user.id, ["proj1"]) == :ok
+
+      assert Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "proj1", nil]}) == nil
+    end
+
+    test "skips keys missing from the filter and keys already cached", %{user: user} do
+      KeyFilter.add(user.id, "k1")
+      Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]}, {:cached, %{"org" => "a"}})
+      reject(&KeyValues.lookup_many/2)
+
+      assert KeyValues.Cache.prefetch(user.id, ["k1", "absent"]) == :ok
+      assert Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "absent", nil]}) == nil
+    end
+  end
+
   describe "WAL changes" do
     setup %{user: user} do
       kv = insert(:key_value, user: user, key: "proj", value: %{"org" => "a"})
@@ -297,6 +460,45 @@ defmodule Logflare.KeyValues.CacheTest do
 
       assert KeyValues.Cache.lookup(user.id, "proj") == nil
       assert KeyValues.Cache.lookup(user.id, "proj", "org") == nil
+    end
+  end
+
+  describe "lookup TTL" do
+    @min_ttl to_timeout(day: 1)
+    @max_ttl to_timeout(day: 1, hour: 12)
+
+    test "lookup_ttl/0 is one day plus a random part of up to 12 hours" do
+      ttls = for _ <- 1..50, do: KeyValues.Cache.lookup_ttl()
+
+      assert Enum.all?(ttls, &(&1 > @min_ttl and &1 <= @max_ttl))
+      assert ttls |> Enum.uniq() |> length() > 1
+    end
+
+    test "a lookup read from the database gets a jittered TTL", %{user: user} do
+      insert(:key_value, user: user, key: "proj1", value: %{"org" => "a"})
+      KeyFilter.add(user.id, "proj1")
+
+      assert %{"org" => "a"} = KeyValues.Cache.lookup(user.id, "proj1")
+
+      assert_jittered_ttl({:lookup, [user.id, "proj1", nil]})
+    end
+
+    test "an extracted value built from a cached lookup gets a jittered TTL", %{user: user} do
+      insert(:key_value, user: user, key: "proj1", value: %{"org" => "a"})
+      CacheWarmer.warm_recent()
+      reject(&KeyValues.lookup/3)
+
+      assert "a" = KeyValues.Cache.lookup(user.id, "proj1", "org")
+
+      assert_jittered_ttl({:lookup, [user.id, "proj1", "org"]})
+    end
+
+    test "a key without a row caches nil with a jittered TTL", %{user: user} do
+      KeyFilter.add(user.id, "gone")
+
+      assert KeyValues.Cache.lookup(user.id, "gone") == nil
+
+      assert_jittered_ttl({:lookup, [user.id, "gone", nil]})
     end
   end
 
@@ -423,6 +625,11 @@ defmodule Logflare.KeyValues.CacheTest do
   defp apply_change(user, key, :delete) do
     {:ok, kv} = KeyValues.fetch_key_value_by(user_id: user.id, key: key)
     {:ok, _kv} = KeyValues.delete_key_value(kv)
+  end
+
+  defp assert_jittered_ttl(cache_key) do
+    {:ok, entry(expiration: ttl)} = Cachex.inspect(KeyValues.Cache, {:entry, cache_key})
+    assert ttl > to_timeout(day: 1) and ttl <= to_timeout(day: 1, hour: 12)
   end
 
   defp wal_bust(user_id, key, opts) do

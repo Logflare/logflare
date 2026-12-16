@@ -23,13 +23,14 @@ defmodule Logflare.KeyValues.CacheWarmer do
   @replica_lag_overlap to_timeout(minute: 5)
   @retry_base_delay to_timeout(second: 1)
   @retry_max_delay to_timeout(minute: 5)
+  @put_chunk 500
 
   @impl true
   def execute(_state) do
     if filter_due?() and not filter_retrying?(), do: refresh_filter_or_retry()
 
     if initialized?() do
-      Repo.apply_with_replica(__MODULE__, :warm_recent, [])
+      warm_recent_or_log()
     else
       warm_on_startup()
     end
@@ -67,6 +68,14 @@ defmodule Logflare.KeyValues.CacheWarmer do
     e ->
       Logger.error("Error rebuilding the KeyValues filter: #{inspect(e)}")
       :error
+  end
+
+  @spec warm_recent_or_log() :: :ok
+  defp warm_recent_or_log do
+    Repo.apply_with_replica(__MODULE__, :warm_recent, [])
+  rescue
+    e in [DBConnection.ConnectionError, Postgrex.Error] ->
+      Logger.error("Error warming recent KeyValues: #{Exception.message(e)}")
   end
 
   defp warm_on_startup do
@@ -178,9 +187,9 @@ defmodule Logflare.KeyValues.CacheWarmer do
   defp put_all(query) do
     query
     |> Repo.stream()
-    |> Stream.chunk_every(500)
+    |> Stream.chunk_every(@put_chunk)
     |> Enum.reduce(0, fn chunk, count ->
-      chunk |> Enum.map(&to_cache_entry/1) |> Cache.put_unless_tombstoned()
+      put_entries(chunk)
       count + length(chunk)
     end)
   end
@@ -201,11 +210,15 @@ defmodule Logflare.KeyValues.CacheWarmer do
     key_values = KeyValue |> where([kv], kv.updated_at >= ^since) |> Repo.all()
 
     Enum.each(key_values, &KeyFilter.add(&1.user_id, &1.key))
-
-    if key_values != [],
-      do: key_values |> Enum.map(&to_cache_entry/1) |> Cache.put_unless_tombstoned()
-
+    key_values |> Enum.chunk_every(@put_chunk) |> Enum.each(&put_entries/1)
     :persistent_term.put(@pt_recent_since, started_at)
+  end
+
+  @spec put_entries([KeyValue.t()]) :: :ok
+  defp put_entries(key_values) do
+    key_values
+    |> Enum.map(&to_cache_entry/1)
+    |> Cache.put_unless_tombstoned(expire: Cache.lookup_ttl())
   end
 
   defp to_cache_entry(%KeyValue{} = kv) do

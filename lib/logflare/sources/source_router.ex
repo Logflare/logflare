@@ -90,7 +90,13 @@ defmodule Logflare.Sources.SourceRouter do
     |> Sources.refresh_source_metrics_for_ingest()
     |> case do
       %Source{} = sink_source ->
-        le = %{le | source_id: sink_source.id, via_rule_id: rule.id}
+        le = %{
+          le
+          | source_id: sink_source.id,
+            source_uuid: sink_source.token,
+            source_name: sink_source.name,
+            via_rule_id: rule.id
+        }
 
         Backends.ingest_logs([le], sink_source)
 
