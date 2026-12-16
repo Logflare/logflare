@@ -268,6 +268,18 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
   end
 
   describe "subsequent warm (recent records only)" do
+    test "a database error is logged and the run still returns :ignore" do
+      mark_warmed()
+
+      stub(CacheWarmer, :warm_recent, fn ->
+        raise DBConnection.ConnectionError, "connection not available"
+      end)
+
+      log = capture_log(fn -> assert CacheWarmer.execute(nil) == :ignore end)
+
+      assert log =~ "Error warming recent KeyValues: connection not available"
+    end
+
     test "caches only recently inserted records", %{user: user} do
       old_time = DateTime.add(DateTime.utc_now(), -2, :hour)
 

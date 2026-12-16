@@ -30,7 +30,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
     if filter_due?() and not filter_retrying?(), do: refresh_filter_or_retry()
 
     if initialized?() do
-      Repo.apply_with_replica(__MODULE__, :warm_recent, [])
+      warm_recent_or_log()
     else
       warm_on_startup()
     end
@@ -68,6 +68,14 @@ defmodule Logflare.KeyValues.CacheWarmer do
     e ->
       Logger.error("Error rebuilding the KeyValues filter: #{inspect(e)}")
       :error
+  end
+
+  @spec warm_recent_or_log() :: :ok
+  defp warm_recent_or_log do
+    Repo.apply_with_replica(__MODULE__, :warm_recent, [])
+  rescue
+    e in [DBConnection.ConnectionError, Postgrex.Error] ->
+      Logger.error("Error warming recent KeyValues: #{Exception.message(e)}")
   end
 
   defp warm_on_startup do
