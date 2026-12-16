@@ -308,9 +308,83 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
     end
   end
 
+  describe "refresh_expiring/0" do
+    setup %{user: user} do
+      kv = insert(:key_value, user: user, key: "k1", value: %{"v" => "old"})
+
+      kv
+      |> Ecto.Changeset.change(value: %{"v" => "new"}, updated_at: minutes_ago(30))
+      |> Repo.update!()
+
+      [kv: kv]
+    end
+
+    test "re-reads an entry that expires within two hours", %{user: user} do
+      put_cached(user.id, "k1", nil, %{"v" => "old"}, to_timeout(hour: 1))
+
+      assert CacheWarmer.refresh_expiring() == 1
+
+      assert {:cached, %{"v" => "new"}} == Cachex.get!(Cache, {:lookup, [user.id, "k1", nil]})
+      assert_jittered_ttl({:lookup, [user.id, "k1", nil]})
+    end
+
+    test "leaves an entry that expires later", %{user: user} do
+      put_cached(user.id, "k1", nil, %{"v" => "old"}, to_timeout(hour: 3))
+      reject(&Repo.all/1)
+
+      assert CacheWarmer.refresh_expiring() == 0
+
+      assert {:cached, %{"v" => "old"}} == Cachex.get!(Cache, {:lookup, [user.id, "k1", nil]})
+    end
+
+    test "deletes an expiring entry whose key no longer exists", %{user: user, kv: kv} do
+      Repo.delete!(kv)
+      put_cached(user.id, "k1", nil, %{"v" => "old"}, to_timeout(hour: 1))
+
+      assert CacheWarmer.refresh_expiring() == 1
+
+      assert Cachex.get!(Cache, {:lookup, [user.id, "k1", nil]}) == nil
+    end
+
+    test "leaves extracted values and counts to expire", %{user: user} do
+      put_cached(user.id, "k1", "v", "old", to_timeout(hour: 1))
+      Cachex.put!(Cache, {:count, user.id}, {:cached, 1}, expire: to_timeout(hour: 1))
+
+      assert CacheWarmer.refresh_expiring() == 0
+
+      assert {:cached, "old"} == Cachex.get!(Cache, {:lookup, [user.id, "k1", "v"]})
+    end
+
+    test "refreshes keys of several users in one run", %{user: user} do
+      other = insert(:user)
+      insert(:key_value, user: other, key: "k1", value: %{"v" => "other"})
+      put_cached(user.id, "k1", nil, %{"v" => "old"}, to_timeout(hour: 1))
+      put_cached(other.id, "k1", nil, %{"v" => "stale"}, to_timeout(hour: 1))
+
+      assert CacheWarmer.refresh_expiring() == 2
+
+      assert {:cached, %{"v" => "new"}} == Cachex.get!(Cache, {:lookup, [user.id, "k1", nil]})
+      assert {:cached, %{"v" => "other"}} == Cachex.get!(Cache, {:lookup, [other.id, "k1", nil]})
+    end
+
+    test "the hourly run refreshes expiring entries", %{user: user} do
+      mark_warmed()
+      put_cached(user.id, "k1", nil, %{"v" => "old"}, to_timeout(hour: 1))
+      :persistent_term.put(@pt_recent_since, DateTime.utc_now())
+
+      CacheWarmer.execute(nil)
+
+      assert {:cached, %{"v" => "new"}} == Cachex.get!(Cache, {:lookup, [user.id, "k1", nil]})
+    end
+  end
+
   defp assert_jittered_ttl(cache_key) do
     {:ok, entry(expiration: ttl)} = Cachex.inspect(Cache, {:entry, cache_key})
     assert ttl > to_timeout(day: 1) and ttl <= to_timeout(day: 1, hour: 12)
+  end
+
+  defp put_cached(user_id, key, accessor_path, value, expire) do
+    Cachex.put!(Cache, {:lookup, [user_id, key, accessor_path]}, {:cached, value}, expire: expire)
   end
 
   defp insert_keys(user, keys) do
