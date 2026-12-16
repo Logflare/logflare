@@ -855,9 +855,21 @@ defmodule Logflare.Telemetry do
         unit: {:native, :millisecond},
         description: "Latency of processing an incoming cache gossip cast"
       ),
-      counter("logflare.key_values.cache.db_lookup.count",
+      sum("logflare.key_values.cache.db_lookup.count",
         event_name: [:logflare, :key_values, :cache, :db_lookup],
+        measurement: :count,
         description: "Count of key value cache misses that query the database"
+      ),
+      sum("logflare.key_values.cache.db_lookup.queries",
+        event_name: [:logflare, :key_values, :cache, :db_lookup],
+        measurement: :queries,
+        description: "Count of database queries made for key value cache misses"
+      ),
+      sum("logflare.key_values.dispatch.deferred.count",
+        event_name: [:logflare, :key_values, :dispatch, :deferred],
+        measurement: :count,
+        description:
+          "Count of events whose key values were fetched after a cache miss at dispatch"
       ),
       counter("logflare.ingest_event_queue.stale_table.count",
         event_name: [:logflare, :ingest_event_queue, :stale_table],
