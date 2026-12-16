@@ -247,6 +247,12 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
         end
 
       Repo.insert_all(KeyValue, rows)
+      first_ttl = to_timeout(day: 1, hour: 1)
+      second_ttl = to_timeout(day: 1, hour: 2)
+
+      Cache
+      |> expect(:lookup_ttl, fn -> first_ttl end)
+      |> expect(:lookup_ttl, fn -> second_ttl end)
 
       CacheWarmer.warm_recent()
 
@@ -257,7 +263,7 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
           ttl
         end
 
-      assert ttls |> Enum.frequencies() |> Map.values() |> Enum.sort() == [500, 500]
+      assert Enum.frequencies(ttls) == %{first_ttl => 500, second_ttl => 500}
     end
   end
 
