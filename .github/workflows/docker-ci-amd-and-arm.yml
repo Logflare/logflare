@@ -109,13 +109,51 @@ jobs:
             echo "current=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # supabase/gh-org-manager/actions/mint-token does this, but GitHub does not let a public
+      # repository use an action of a private or internal one, so the exchange is done here: this
+      # job's OIDC token for a short-lived token of the logflare-dev-deploy-dispatch app, which can
+      # only start workflows in supabase/k8s-observability. The Credential Server checks that this
+      # workflow, on main, is trusted for that app (policy/apps/logflare-dev-deploy-dispatch.toml
+      # in supabase/gh-org-manager). Keep in step with that action if its request changes.
       - name: Mint token to start the release workflow
         id: token
         if: steps.tip.outputs.current == 'true'
-        uses: supabase/gh-org-manager/actions/mint-token@main
-        with:
-          app: logflare-dev-deploy-dispatch
-          repositories: k8s-observability
+        env:
+          # A secret, not a variable: this repository and its logs are public, and only a secret is
+          # masked in them. The Credential Server's URL, from supabase/gh-org-manager.
+          SERVER_URL: ${{ secrets.CREDENTIAL_SERVER_URL }}
+          AUDIENCE: oidc-gh.supabase.internal
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$SERVER_URL" ]]; then
+            echo "::error title=No Credential Server::set the CREDENTIAL_SERVER_URL repository secret to the Credential Server URL of supabase/gh-org-manager"
+            exit 1
+          fi
+          # Masked already as a secret; this covers a value that is derived or copied elsewhere.
+          echo "::add-mask::${SERVER_URL}"
+
+          oidc_token=$(curl -sSf \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" | jq -r .value)
+          echo "::add-mask::${oidc_token}"
+
+          response=$(curl -sS -w '\n%{http_code}' -X POST \
+            -H "Authorization: Bearer ${oidc_token}" \
+            -H "Content-Type: application/json" \
+            --data '{"app": "logflare-dev-deploy-dispatch", "repositories": ["k8s-observability"]}' \
+            "$SERVER_URL")
+          status="${response##*$'\n'}"
+          response="${response%$'\n'*}"
+          if [[ "$status" != 200 ]]; then
+            echo "::error title=Credential request failed::${status}: $(jq -r '.error // .' <<< "$response" 2>/dev/null || echo "$response")"
+            exit 1
+          fi
+
+          token=$(jq -r .token <<< "$response")
+          echo "::add-mask::${token}"
+          echo "token=${token}" >> "$GITHUB_OUTPUT"
+          echo "Token expires at $(jq -r .expires_at <<< "$response"), repositories: $(jq -c .repositories <<< "$response"), permissions: $(jq -c .permissions <<< "$response")"
 
       - name: Start the dev release in k8s-observability
         if: steps.tip.outputs.current == 'true'
