@@ -6,8 +6,9 @@ defmodule Logflare.Logs.DispatchTransforms do
   drop LQL filter. Keeping the filter here means a dropped event is never counted, rate limited,
   billed or written to the spool.
 
-  `apply_all/2` runs at dispatch, in one pass over the events: key-value enrichment, enrichment
-  rules, drop fields, validation and the custom event message.
+  `apply_all/2` runs at dispatch: key-value enrichment, enrichment rules, drop fields, validation
+  and the custom event message. Events whose key values are not cached wait for one batched
+  lookup of their keys.
   """
 
   alias Logflare.EnrichmentRules
@@ -65,7 +66,7 @@ defmodule Logflare.Logs.DispatchTransforms do
     {kept, rejected, tally} =
       Enum.reduce(first_pass, {[], [], %{}}, fn
         {:done, event}, acc -> classify(event, acc)
-        {:miss, event, _key}, acc -> event |> apply_one(source, compiled) |> classify(acc)
+        {:miss, event, _keys}, acc -> event |> apply_one(source, compiled) |> classify(acc)
       end)
 
     emit_telemetry(tally, source)
@@ -73,30 +74,36 @@ defmodule Logflare.Logs.DispatchTransforms do
   end
 
   @spec apply_cached(LogEvent.t(), Source.t(), EnrichmentRules.compiled() | nil) ::
-          {:done, LogEvent.t()} | {:miss, LogEvent.t(), String.t()}
+          {:done, LogEvent.t()} | {:miss, LogEvent.t(), [String.t()]}
   defp apply_cached(%LogEvent{via_rule_id: id} = event, source, _compiled) when id != nil,
     do: {:done, LogEvent.apply_custom_event_message(event, source)}
 
   defp apply_cached(%LogEvent{} = event, source, compiled) do
     case LogEvent.transform_cached(event, source, compiled) do
       {:ok, transformed} -> {:done, finish(transformed, source)}
-      {:miss, key} -> {:miss, event, key}
+      {:miss, keys} -> {:miss, event, keys}
     end
   end
 
-  @spec fetch_missed([{:done, LogEvent.t()} | {:miss, LogEvent.t(), String.t()}], Source.t()) ::
+  @spec fetch_missed([{:done, LogEvent.t()} | {:miss, LogEvent.t(), [String.t()]}], Source.t()) ::
           :ok
   defp fetch_missed(first_pass, %Source{user_id: user_id}) do
-    case for({:miss, _event, key} <- first_pass, uniq: true, do: key) do
-      [] -> :ok
-      keys -> KeyValues.Cache.prefetch(user_id, keys)
+    case for({:miss, _event, keys} <- first_pass, do: keys) do
+      [] ->
+        :ok
+
+      missed ->
+        :telemetry.execute(
+          [:logflare, :key_values, :dispatch, :deferred],
+          %{count: length(missed)},
+          %{}
+        )
+
+        KeyValues.Cache.prefetch(user_id, Enum.concat(missed))
     end
   end
 
   @spec apply_one(LogEvent.t(), Source.t(), EnrichmentRules.compiled() | nil) :: LogEvent.t()
-  defp apply_one(%LogEvent{via_rule_id: id} = event, source, _compiled) when id != nil,
-    do: LogEvent.apply_custom_event_message(event, source)
-
   defp apply_one(%LogEvent{} = event, source, compiled) do
     event
     |> LogEvent.transform(source, compiled)

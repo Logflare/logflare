@@ -187,6 +187,31 @@ defmodule Logflare.KeyValues.CacheTest do
       assert KeyValues.Cache.lookup(user.id, "gone") == nil
     end
 
+    test "queries 1,000 keys at a time and reports keys and queries", %{user: user} do
+      keys = for i <- 1..1001, do: "key#{i}"
+      Enum.each(keys, &KeyFilter.add(user.id, &1))
+      handler_id = "kv-prefetch-#{inspect(make_ref())}"
+
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :key_values, :cache, :db_lookup],
+        fn _event, measurements, _meta, pid -> send(pid, {:db_lookup, measurements}) end,
+        self()
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      expect(KeyValues, :lookup_many, 2, fn user_id, keys ->
+        call_original(KeyValues, :lookup_many, [user_id, keys])
+      end)
+
+      assert KeyValues.Cache.prefetch(user.id, keys) == :ok
+
+      assert_received {:db_lookup, %{count: 1000, queries: 1}}
+      assert_received {:db_lookup, %{count: 1, queries: 1}}
+      assert KeyValues.Cache.lookup_cached(user.id, "key1001", nil) == {:ok, nil}
+    end
+
     test "skips keys missing from the filter and keys already cached", %{user: user} do
       KeyFilter.add(user.id, "k1")
       Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]}, {:cached, %{"org" => "a"}})

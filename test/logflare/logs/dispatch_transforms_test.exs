@@ -155,6 +155,54 @@ defmodule Logflare.Logs.DispatchTransformsTest do
       assert orgs |> Enum.frequencies() == %{"a" => 10, "b" => 10, "c" => 10}
     end
 
+    test "fetches the uncached keys of every key-value rule in one query",
+         %{source: source, user: user} do
+      put_key_value(user, "router", %{"org_id" => "acme"})
+      put_key_value(user, "eu", %{"name" => "Europe"})
+      source = configure(source, "service:enriched\nregion:region_info", nil)
+
+      events =
+        for _ <- 1..4, do: build(:log_event, source: source, service: "router", region: "eu")
+
+      expect(KeyValues, :lookup_many, fn user_id, keys ->
+        assert Enum.sort(keys) == ["eu", "router"]
+        call_original(KeyValues, :lookup_many, [user_id, keys])
+      end)
+
+      reject(&KeyValues.lookup/2)
+      reject(&KeyValues.lookup/3)
+
+      for %LogEvent{body: body} <- dispatch(events, source) do
+        assert body["enriched"] == %{"org_id" => "acme"}
+        assert body["region_info"] == %{"name" => "Europe"}
+      end
+    end
+
+    test "reports the events that waited for a lookup", %{source: source, user: user} do
+      for service <- ["a", "b"], do: put_key_value(user, service, %{"org_id" => service})
+      source = configure(source, "service:enriched", "service")
+      dispatch([build(:log_event, source: source, service: "a")], source)
+      handler_id = "kv-deferred-#{inspect(make_ref())}"
+
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :key_values, :dispatch, :deferred],
+        fn _event, measurements, _meta, pid -> send(pid, {:deferred, measurements}) end,
+        self()
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      events =
+        for service <- ~w(a b b a b), do: build(:log_event, source: source, service: service)
+
+      dispatch(events, source)
+
+      assert_received {:deferred, %{count: 3}}
+      dispatch(events, source)
+      refute_received {:deferred, _}
+    end
+
     test "makes no query when every key is cached", %{source: source, user: user} do
       put_key_value(user, "a", %{"org_id" => "a"})
       source = configure(source, "service:enriched", "service")

@@ -14,6 +14,7 @@ defmodule Logflare.KeyValues.Cache do
   @usage_touch_chunk 1_000
   @lookup_ttl to_timeout(day: 1)
   @lookup_ttl_jitter to_timeout(hour: 12)
+  @prefetch_chunk 1_000
 
   def child_spec(_) do
     CachexOps.child_spec(__MODULE__,
@@ -82,33 +83,53 @@ defmodule Logflare.KeyValues.Cache do
   end
 
   defp lookup_uncached(user_id, key, accessor_path) do
-    cond do
-      not KeyFilter.maybe_exists?(user_id, key) -> {:ok, nil}
-      cached?(user_id, key) -> {:ok, lookup(user_id, key, accessor_path)}
-      true -> :miss
+    if KeyFilter.maybe_exists?(user_id, key),
+      do: extract_cached(user_id, key, accessor_path),
+      else: {:ok, nil}
+  end
+
+  defp extract_cached(_user_id, _key, nil), do: :miss
+
+  defp extract_cached(user_id, key, accessor_path) do
+    case Cachex.get(__MODULE__, {:lookup, [user_id, key, nil]}) do
+      {:ok, {:cached, full_value}} ->
+        value = KeyValues.extract_value(full_value, accessor_path)
+        cache_key = {:lookup, [user_id, key, accessor_path]}
+        {:ok, true} = Cachex.put(__MODULE__, cache_key, {:cached, value}, expire: lookup_ttl())
+        {:ok, value}
+
+      {:ok, nil} ->
+        :miss
     end
   end
 
   @doc """
-  Caches the full values of the given keys with one database query, for the keys the `KeyFilter`
-  reports may exist and that are not cached yet. A key without a row is cached as `nil`.
+  Caches the full values of the given keys, for the keys the `KeyFilter` reports may exist and
+  that are not cached yet, with one database query per 1,000 keys. A key without a row is cached
+  as `nil`. Each query's keys share one TTL.
   """
   @spec prefetch(integer(), [String.t()]) :: :ok
   def prefetch(user_id, keys) do
-    missing =
-      keys
-      |> Enum.uniq()
-      |> Enum.filter(&(KeyFilter.maybe_exists?(user_id, &1) and not cached?(user_id, &1)))
-
-    if missing != [], do: fetch_many(user_id, missing)
-    :ok
+    keys
+    |> Enum.uniq()
+    |> Enum.filter(&(KeyFilter.maybe_exists?(user_id, &1) and not cached?(user_id, &1)))
+    |> Enum.chunk_every(@prefetch_chunk)
+    |> Enum.each(&fetch_many(user_id, &1))
   end
 
   defp fetch_many(user_id, keys) do
-    :telemetry.execute([:logflare, :key_values, :cache, :db_lookup], %{count: 1}, %{})
+    emit_db_lookup(length(keys))
     found = Repo.apply_with_replica(KeyValues, :lookup_many, [user_id, keys])
     entries = for key <- keys, do: {{:lookup, [user_id, key, nil]}, {:cached, found[key]}}
     {:ok, true} = Cachex.put_many(__MODULE__, entries, expire: lookup_ttl())
+  end
+
+  defp emit_db_lookup(key_count) do
+    :telemetry.execute(
+      [:logflare, :key_values, :cache, :db_lookup],
+      %{count: key_count, queries: 1},
+      %{}
+    )
   end
 
   defp cached?(user_id, key),
@@ -128,7 +149,7 @@ defmodule Logflare.KeyValues.Cache do
          expire: lookup_ttl()}
 
       {:ok, nil} ->
-        :telemetry.execute([:logflare, :key_values, :cache, :db_lookup], %{count: 1}, %{})
+        emit_db_lookup(1)
 
         {:commit, {:cached, Repo.apply_with_replica(KeyValues, :lookup, key_args)},
          expire: lookup_ttl()}
