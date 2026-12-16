@@ -630,7 +630,7 @@ defmodule LogflareWeb.EndpointsLive do
       nil ->
         EndpointQuery.map_backend_to_language(
           assigns.default_backend,
-          SingleTenant.supabase_mode?()
+          SingleTenant.bigquery_sql_on_postgres?()
         )
 
       backend_id ->

@@ -284,14 +284,6 @@
     },
     {
       "source": "smells",
-      "kind": "redundant_computation",
-      "fingerprint": "sha256:620d65ee0bd0c3ef927c09c8c7471ee14aa4190e518f91c88b96710a1f60ed0f",
-      "message": "Exception.message called twice with same args (line 101 and 104)",
-      "file": "lib/logflare/ecto/clickhouse.ex",
-      "line": 104
-    },
-    {
-      "source": "smells",
       "kind": "suboptimal",
       "fingerprint": "sha256:b3025f24cb933e321186afb31047f13bb61d1e2004504c304f7faec7db85f6d3",
       "message": "guard compares parameter to literal with ==; use pattern matching in the function head",
@@ -781,10 +773,10 @@
     {
       "source": "smells",
       "kind": "redundant_computation",
-      "fingerprint": "sha256:def6b8334cb5e0de59e58e669a16f009f819b7a3f280e81d65b6cf75216d3646",
-      "message": "Logflare.Auth.list_valid_access_tokens called twice with same args (line 138 and 168)",
+      "fingerprint": "sha256:7d07e5ae48875ecf59b8a35e46a1c6272824b922909fa977be3e690a0ba2ec1b",
+      "message": "Logflare.Auth.list_valid_access_tokens called twice with same args (line 184 and 214)",
       "file": "lib/logflare/single_tenant.ex",
-      "line": 168
+      "line": 214
     },
     {
       "source": "smells",

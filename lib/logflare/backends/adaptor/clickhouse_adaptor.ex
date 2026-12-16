@@ -40,6 +40,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias Logflare.Endpoints.ClickHouseSqlSettings
   alias Logflare.LogEvent
   alias Logflare.LogEvent.TypeDetection
+  alias Logflare.SingleTenant
   alias Logflare.Sources.Source
   alias Logflare.Sql.DialectTransformer.ClickHouse, as: ClickHouseSqlTransformer
   alias Mint.Types, as: MintTypes
@@ -94,6 +95,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @replica_tag_max_bytes 256
   @replica_tag_value_pattern ~r/\A[\x21-\x7E]+\z/
   @param_name_pattern ~r/\A\w+\z/
+  @query_param_pattern ~r/'(?:[^'\\]++|\\.|'')*+'|"(?:[^"\\]++|\\.|"")*+"|`(?:[^`\\]++|\\.|``)*+`|\$(\w*)\$.*?\$\1\$|--[^\n]*+|#[^\n]*+|\/\/[^\n]*+|(?<block_comment>\/\*(?:[^*\/]++|\*(?!\/)|\/(?!\*)|(?&block_comment))*+(?:\*\/|\z))|@(\w+)/s
 
   @spec async_insert_flush_bounds() :: %{
           async_insert_busy_timeout_max_ms: %{min: pos_integer(), max: pos_integer()},
@@ -236,7 +238,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       )
       when is_non_empty_binary(query_string) and is_list(declared_params) and is_map(input_params) and
              is_list(opts) do
-    with {:ok, {limited_query, max_rows}} <- limit_endpoint_query(query_string, endpoint_query) do
+    with {:ok, {limited_query, max_rows}} <-
+           limit_endpoint_query(query_string, endpoint_query, opts) do
       execute_query_with_params(
         backend,
         limited_query,
@@ -766,16 +769,23 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   - `:log`    -> `otel_logs_<token>`
   - `:metric` -> `otel_metrics_<token>`
   - `:trace`  -> `otel_traces_<token>`
+
+  Single-tenant defaults use the configured table suffix in place of `_<token>`.
   """
   @spec clickhouse_ingest_table_name(Backend.t(), TypeDetection.event_type()) :: String.t()
-  def clickhouse_ingest_table_name(%Backend{} = backend, :log),
-    do: build_otel_table_name(backend, "otel_logs")
+  def clickhouse_ingest_table_name(%Backend{} = backend, event_type)
+      when event_type in [:log, :metric, :trace] do
+    prefix = "otel_" <> to_string(event_type) <> "s"
 
-  def clickhouse_ingest_table_name(%Backend{} = backend, :metric),
-    do: build_otel_table_name(backend, "otel_metrics")
+    if SingleTenant.default_clickhouse_backend?(backend) do
+      prefix <> "_" <> clickhouse_table_suffix()
+    else
+      build_otel_table_name(backend, prefix)
+    end
+  end
 
-  def clickhouse_ingest_table_name(%Backend{} = backend, :trace),
-    do: build_otel_table_name(backend, "otel_traces")
+  @spec clickhouse_table_suffix() :: String.t()
+  defp clickhouse_table_suffix, do: Application.fetch_env!(:logflare, :clickhouse_table_suffix)
 
   @spec build_otel_table_name(Backend.t(), String.t()) :: String.t()
   defp build_otel_table_name(%Backend{token: token}, prefix) do
@@ -902,10 +912,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
           ClickHouseSqlSettings.enforce(statement, settings, opts)
 
         Keyword.get(opts, :validated_clickhouse_sql, false) ->
-          ClickHouseSettings.enforce_validated(statement, settings)
+          ClickHouseSettings.enforce_validated(statement, settings, opts)
 
         true ->
-          ClickHouseSettings.enforce(statement, settings)
+          ClickHouseSettings.enforce(statement, settings, opts)
       end
     end
   end
@@ -1432,13 +1442,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   def init(%Backend{} = backend) do
     backend = Backends.typecast_config_string_map_to_atom_map(backend)
 
-    # create the startup queue and its generation, before any producer/traffic exists
-    # for this queues_key — avoids racing concurrent first-time inserts against each
-
-    # other to lazily create the generation (see IngestEventQueue.current_generation_tid/1)
-
-    # IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
     IngestEventQueue.current_generation_tid({:consolidated, backend.id})
+    IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
 
     children =
       if(Application.get_env(:logflare, :env) != :test,
@@ -1806,16 +1811,17 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     end
   end
 
-  @spec limit_endpoint_query(String.t(), term()) ::
+  @spec limit_endpoint_query(String.t(), term(), keyword()) ::
           {:ok, {String.t(), pos_integer() | nil}} | {:error, String.t()}
-  defp limit_endpoint_query(query_string, %{max_limit: max_limit})
+  defp limit_endpoint_query(query_string, %{max_limit: max_limit}, opts)
        when is_pos_integer(max_limit) do
-    with {:ok, limited_query} <- ClickHouseSqlTransformer.apply_limit(query_string, max_limit) do
+    with {:ok, limited_query} <-
+           ClickHouseSqlTransformer.apply_limit(query_string, max_limit, opts) do
       {:ok, {limited_query, max_limit}}
     end
   end
 
-  defp limit_endpoint_query(query_string, _endpoint_query), do: {:ok, {query_string, nil}}
+  defp limit_endpoint_query(query_string, _endpoint_query, _opts), do: {:ok, {query_string, nil}}
 
   @spec convert_query_params(sql_statement :: String.t(), allowed_params :: [String.t()]) ::
           String.t()
@@ -1823,12 +1829,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
        when is_non_empty_binary(sql_statement) and is_list(allowed_params) do
     allowed_set = MapSet.new(allowed_params)
 
-    Regex.replace(~r/@(\w+)/, sql_statement, fn match, param ->
-      if MapSet.member?(allowed_set, param) do
-        "{#{param}:String}"
-      else
-        match
-      end
+    Regex.replace(@query_param_pattern, sql_statement, fn match, _heredoc_tag, _comment, param ->
+      if MapSet.member?(allowed_set, param), do: "{#{param}:String}", else: match
     end)
   end
 
@@ -1846,10 +1848,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     end
   end
 
-  @spec maybe_start_query_connection_manager(pid() | nil, pos_integer(), String.t() | nil) ::
+  @spec maybe_start_query_connection_manager(pid() | nil, non_neg_integer(), String.t() | nil) ::
           :ok | {:error, term()}
   defp maybe_start_query_connection_manager(nil, backend_id, label)
-       when is_pos_integer(backend_id) do
+       when is_non_negative_integer(backend_id) do
     backend = Backends.Cache.get_backend(backend_id)
 
     with child_spec <- ConnectionManager.child_spec(backend, label),
@@ -1877,7 +1879,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
     end
   end
 
-  defp maybe_start_query_connection_manager(_pid, _backend_id, _label), do: :ok
+  defp maybe_start_query_connection_manager(pid, _backend_id, _label) when is_pid(pid), do: :ok
 
   @spec ensure_pool_and_notify(Backend.t(), String.t() | nil) :: {:ok, pid()} | {:error, term()}
   defp ensure_pool_and_notify(%Backend{} = backend, label) do
