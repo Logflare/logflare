@@ -1177,6 +1177,44 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "system sources" do
+    setup do
+      insert(:plan)
+      %{user: insert(:user)}
+    end
+
+    test "type unknown to this release", %{user: user} do
+      before = insert_system_sources(user, ["retired"])
+      [id] = Map.keys(before)
+
+      assert %Source{system_source_type: {:unknown, "retired"}} = source = Sources.get(id)
+      assert [%Source{id: ^id}] = Sources.list_system_sources_by_user(user.id)
+      assert {:ok, _} = Sources.update_source(source, %{description: "x"})
+      assert ^before = raw_system_source_types(user)
+    end
+  end
+
+  defp insert_system_sources(user, types) do
+    for type <- types do
+      {1, _} =
+        :source
+        |> insert(user: user, system_source: true, system_source_type: nil)
+        |> then(&Ecto.Query.from(s in "sources", where: s.id == ^&1.id))
+        |> Logflare.Repo.update_all(set: [system_source_type: to_string(type)])
+    end
+
+    raw_system_source_types(user)
+  end
+
+  defp raw_system_source_types(user) do
+    Ecto.Query.from(s in "sources",
+      where: s.user_id == ^user.id and s.system_source,
+      select: {s.id, s.system_source_type}
+    )
+    |> Logflare.Repo.all()
+    |> Map.new()
+  end
+
   describe "labels validation and normalization" do
     setup do
       insert(:plan)

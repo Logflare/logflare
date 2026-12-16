@@ -6,6 +6,7 @@ defmodule Logflare.Sources.Source do
   import Logflare.Utils.Guards, only: [is_non_empty_binary: 1]
 
   alias Logflare.Billing
+  alias Logflare.Ecto.OpenEnum
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.ManagedBy
   alias Logflare.Users
@@ -163,7 +164,7 @@ defmodule Logflare.Sources.Source do
     field :transform_drop_fields_parsed, {:array, {:array, :string}}, virtual: true
     field :bigquery_clustering_fields, :string
     field :system_source, :boolean, default: false
-    field :system_source_type, Ecto.Enum, values: @system_source_type_values
+    field :system_source_type, OpenEnum, values: @system_source_type_values
     field :labels, :string
     field :managed_by, :string
     field :managed_by_url, :string
