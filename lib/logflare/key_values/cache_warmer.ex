@@ -23,6 +23,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
   @replica_lag_overlap to_timeout(minute: 5)
   @retry_base_delay to_timeout(second: 1)
   @retry_max_delay to_timeout(minute: 5)
+  @put_chunk 500
 
   @impl true
   def execute(_state) do
@@ -178,7 +179,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
   defp put_all(query) do
     query
     |> Repo.stream()
-    |> Stream.chunk_every(500)
+    |> Stream.chunk_every(@put_chunk)
     |> Enum.reduce(0, fn chunk, count ->
       put_entries(chunk)
       count + length(chunk)
@@ -201,7 +202,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
     key_values = KeyValue |> where([kv], kv.updated_at >= ^since) |> Repo.all()
 
     Enum.each(key_values, &KeyFilter.add(&1.user_id, &1.key))
-    if key_values != [], do: put_entries(key_values)
+    key_values |> Enum.chunk_every(@put_chunk) |> Enum.each(&put_entries/1)
     :persistent_term.put(@pt_recent_since, started_at)
   end
 

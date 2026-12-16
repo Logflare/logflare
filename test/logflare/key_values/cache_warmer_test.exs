@@ -237,6 +237,28 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
 
       assert_jittered_ttl({:lookup, [user.id, "k1", nil]})
     end
+
+    test "a recent warm gives each 500-entry chunk its own TTL", %{user: user} do
+      now = DateTime.utc_now()
+
+      rows =
+        for i <- 1..1000 do
+          %{user_id: user.id, key: "k#{i}", value: %{"v" => i}, inserted_at: now, updated_at: now}
+        end
+
+      Repo.insert_all(KeyValue, rows)
+
+      CacheWarmer.warm_recent()
+
+      ttls =
+        for i <- 1..1000 do
+          cache_key = {:lookup, [user.id, "k#{i}", nil]}
+          {:ok, entry(expiration: ttl)} = Cachex.inspect(Cache, {:entry, cache_key})
+          ttl
+        end
+
+      assert ttls |> Enum.frequencies() |> Map.values() |> Enum.sort() == [500, 500]
+    end
   end
 
   describe "subsequent warm (recent records only)" do
