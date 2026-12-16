@@ -2,6 +2,8 @@ defmodule Logflare.KeyValues.CacheTest do
   @moduledoc false
   use Logflare.DataCase, async: false
 
+  import Cachex.Spec, only: [entry: 1]
+
   alias Logflare.ContextCache
   alias Logflare.KeyValues
   alias Logflare.KeyValues.CacheWarmer
@@ -231,6 +233,45 @@ defmodule Logflare.KeyValues.CacheTest do
     end
   end
 
+  describe "lookup TTL" do
+    @min_ttl to_timeout(day: 1)
+    @max_ttl to_timeout(day: 1, hour: 12)
+
+    test "lookup_ttl/0 is one day plus a random part of up to 12 hours" do
+      ttls = for _ <- 1..50, do: KeyValues.Cache.lookup_ttl()
+
+      assert Enum.all?(ttls, &(&1 > @min_ttl and &1 <= @max_ttl))
+      assert ttls |> Enum.uniq() |> length() > 1
+    end
+
+    test "a lookup read from the database gets a jittered TTL", %{user: user} do
+      insert(:key_value, user: user, key: "proj1", value: %{"org" => "a"})
+      KeyFilter.add(user.id, "proj1")
+
+      assert %{"org" => "a"} = KeyValues.Cache.lookup(user.id, "proj1")
+
+      assert_jittered_ttl({:lookup, [user.id, "proj1", nil]})
+    end
+
+    test "an extracted value built from a cached lookup gets a jittered TTL", %{user: user} do
+      insert(:key_value, user: user, key: "proj1", value: %{"org" => "a"})
+      CacheWarmer.warm_recent()
+      reject(&KeyValues.lookup/3)
+
+      assert "a" = KeyValues.Cache.lookup(user.id, "proj1", "org")
+
+      assert_jittered_ttl({:lookup, [user.id, "proj1", "org"]})
+    end
+
+    test "a key without a row caches nil with a jittered TTL", %{user: user} do
+      KeyFilter.add(user.id, "gone")
+
+      assert KeyValues.Cache.lookup(user.id, "gone") == nil
+
+      assert_jittered_ttl({:lookup, [user.id, "gone", nil]})
+    end
+  end
+
   describe "touch_recent_usages/1" do
     alias Logflare.KeyValues.KeyValueUsage
 
@@ -315,6 +356,11 @@ defmodule Logflare.KeyValues.CacheTest do
       cache_key = {:count, user.id}
       assert is_nil(Cachex.get!(KeyValues.Cache, cache_key))
     end
+  end
+
+  defp assert_jittered_ttl(cache_key) do
+    {:ok, entry(expiration: ttl)} = Cachex.inspect(KeyValues.Cache, {:entry, cache_key})
+    assert ttl > to_timeout(day: 1) and ttl <= to_timeout(day: 1, hour: 12)
   end
 
   defp wal_bust(user_id, key, opts) do
