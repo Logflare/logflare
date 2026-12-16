@@ -2,10 +2,11 @@
 
 Logflare can be self-hosted. As of now, only a single machine setup is supported.
 
-Two different backends are supported:
+Choose one backend for single-tenant deployments:
 
 - BigQuery
 - PostgreSQL (experimental)
+- [ClickHouse](#clickhouse-backend-configuration) (ingestion only; queries not yet supported)
 
 Docker-compose is the recommended way to manage single node deployments.
 
@@ -28,6 +29,7 @@ All browser authentication will be disabled when in single-tenant mode.
 | `LOGFLARE_PUBLIC_ACCESS_TOKEN`                 | string, defaults to `nil`                                               | If set, creates a public access token for the provisioned user, for ingestion or querying usage. Single-tenant mode only.                                                                                                                                            |
 | `LOGFLARE_PRIVATE_ACCESS_TOKEN`                | string, defaults to `nil`                                               | If set, creates a private access token for the provisioned user, for management API usage. Single-tenant mode only.                                                                                                                                                  |
 | `LOGFLARE_SUPABASE_MODE`                       | Boolean, defaults to `false`                                            | A special mode for Logflare, where Supabase-specific resources will be seeded. Intended for Supabase self-hosted usage.                                                                                                                                              |
+| `LOGFLARE_SHOW_COMMIT_SHA` | Boolean, defaults to `false` | Show the build commit hash next to the version in the UI. Requires the image to be built with `COMMIT_SHA`. Intended for development deployments. |
 | `PHX_HTTP_IP`                                  | String, defaults to `nil`                                               | Allows configuration of the HTTP server IP to bind to. Specifying an IPv6 like `::` will enable IPv6.                                                                                                                                                                |
 | `PHX_HTTP_PORT`                                | Integer, defaults to `4000`                                             | Allows configuration of the HTTP server port.                                                                                                                                                                                                                        |
 | `DB_DATABASE`                                  | String, defaults to `nil`                                               | Database name for Logflare's internal PostgreSQL database connection.                                                                                                                                                                                                |
@@ -85,6 +87,8 @@ Set `LOGFLARE_SCALE_TO_ZERO_ADAPTORS=webhook,http_based` to enable scale-to-zero
 When upgrading an existing installation, Oban structures are created in the configured schema. Existing jobs and Oban objects in `public` are not copied or removed automatically. Stop all Logflare nodes before manually migrating jobs that must be preserved.
 
 #### Upcoming release
+
+Before upgrading a single-tenant deployment, check `GOOGLE_SERVICE_ACCOUNT`, `POSTGRES_BACKEND_URL`, and `CLICKHOUSE_BACKEND_URL`. Logflare now refuses to start if more than one has a non-blank value. For example, if you use PostgreSQL for logs, unset `GOOGLE_SERVICE_ACCOUNT` and `CLICKHOUSE_BACKEND_URL`.
 
 Oban is upgraded to 2.24, which requires PostgreSQL 14 or newer. Upgrade PostgreSQL before upgrading Logflare. The new migration brings the Oban tables in the configured schema to Oban schema version 14, which adds a `suspended` job state. Rolling the migration back restores the previous indexes, but the `suspended` value stays in the `oban_job_state` type, because PostgreSQL cannot remove an enum value.
 
@@ -199,6 +203,18 @@ Queue gauges under `logflare.bigquery.schema.queues` report `observed_process_co
 | ------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `POSTGRES_BACKEND_URL`    | string, required                       | PostgreSQL connection string, for connecting to the database. User must have sufficient permissions to manage the schema. |
 | `POSTGRES_BACKEND_SCHEMA` | string, optional, defaults to `public` | Specifies the database schema to scope all operations.                                                                   |
+
+### ClickHouse Backend Configuration
+
+Set `LOGFLARE_SINGLE_TENANT=true` and `CLICKHOUSE_BACKEND_URL` to ingest logs, metrics, and traces into ClickHouse. Unset `GOOGLE_SERVICE_ACCOUNT` and `POSTGRES_BACKEND_URL`. Logflare still requires PostgreSQL for application data. Search and alerts in the UI are not yet supported for this backend.
+
+Create the ClickHouse database before starting Logflare. Logflare creates the tables in that database and checks that the ClickHouse user has `CREATE TABLE`, `ALTER TABLE`, `INSERT`, `SELECT`, `DROP TABLE`, `CREATE VIEW`, and `DROP VIEW` privileges.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CLICKHOUSE_BACKEND_URL` | Required for ClickHouse | HTTP or HTTPS URL including the database, for example `http://clickhouse:8123/logflare` without credentials or `https://username:password@clickhouse:8443/logflare` with credentials. If you omit the port, reads and writes use `8123` for HTTP or `8443` for HTTPS. |
+| `CLICKHOUSE_BACKEND_POOL_SIZE` | `50` | Size of the default read pool. This does not change ingestion pools. |
+| `LOGFLARE_CLICKHOUSE_TABLE_SUFFIX` | `default` | Suffix shared by `otel_logs_default`, `otel_metrics_default`, and `otel_traces_default`. Use 1 to 186 ASCII letters, digits, or underscores. Invalid suffixes prevent startup. |
 
 ## Primary Database URL
 

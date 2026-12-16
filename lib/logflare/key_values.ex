@@ -82,6 +82,19 @@ defmodule Logflare.KeyValues do
     |> Repo.one()
   end
 
+  @doc """
+  The values of the given keys that have a row, by key.
+  """
+  @spec lookup_many(integer(), [String.t()]) :: %{String.t() => map()}
+  def lookup_many(user_id, keys) do
+    KeyValue
+    |> where(user_id: ^user_id)
+    |> where([kv], kv.key in ^keys)
+    |> select([kv], {kv.key, kv.value})
+    |> Repo.all()
+    |> Map.new()
+  end
+
   @spec lookup(integer(), String.t(), String.t() | nil) :: term() | nil
   def lookup(user_id, key, nil), do: lookup(user_id, key)
 

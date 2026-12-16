@@ -3,6 +3,7 @@ defmodule Logflare.Logs.DispatchTransformsTest do
 
   alias Logflare.EnrichmentRules
   alias Logflare.EnrichmentRules.Cache
+  alias Logflare.KeyValues
   alias Logflare.KeyValues.CacheWarmer
   alias Logflare.KeyValues.KeyFilter
   alias Logflare.LogEvent
@@ -132,6 +133,121 @@ defmodule Logflare.Logs.DispatchTransformsTest do
         assert body["enriched"] == %{"org_id" => "acme"}
         refute Map.has_key?(body, "service")
       end
+    end
+
+    test "looks up the key values of a batch with one query", %{source: source, user: user} do
+      for service <- ["a", "b", "c"], do: put_key_value(user, service, %{"org_id" => service})
+      source = configure(source, "service:enriched", "service")
+
+      events =
+        for i <- 1..30,
+            do: build(:log_event, source: source, service: Enum.at(~w(a b c), rem(i, 3)))
+
+      expect(KeyValues, :lookup_many, fn user_id, keys ->
+        call_original(KeyValues, :lookup_many, [user_id, keys])
+      end)
+
+      reject(&KeyValues.lookup/2)
+      reject(&KeyValues.lookup/3)
+
+      orgs = for %LogEvent{body: body} <- dispatch(events, source), do: body["enriched"]["org_id"]
+
+      assert orgs |> Enum.frequencies() == %{"a" => 10, "b" => 10, "c" => 10}
+    end
+
+    test "fetches the uncached keys of every key-value rule in one query",
+         %{source: source, user: user} do
+      put_key_value(user, "router", %{"org_id" => "acme"})
+      put_key_value(user, "eu", %{"name" => "Europe"})
+      source = configure(source, "service:enriched\nregion:region_info", nil)
+
+      events =
+        for _ <- 1..4, do: build(:log_event, source: source, service: "router", region: "eu")
+
+      expect(KeyValues, :lookup_many, fn user_id, keys ->
+        assert Enum.sort(keys) == ["eu", "router"]
+        call_original(KeyValues, :lookup_many, [user_id, keys])
+      end)
+
+      reject(&KeyValues.lookup/2)
+      reject(&KeyValues.lookup/3)
+
+      for %LogEvent{body: body} <- dispatch(events, source) do
+        assert body["enriched"] == %{"org_id" => "acme"}
+        assert body["region_info"] == %{"name" => "Europe"}
+      end
+    end
+
+    test "a rule that reads an earlier rule's output gives the same result cold and warm",
+         %{source: source, user: user} do
+      put_key_value(user, "router", %{"region" => "eu"})
+      put_key_value(user, "eu", %{"name" => "Europe"})
+      source = configure(source, "service:context\ncontext.region:region_info", nil)
+      event = build(:log_event, source: source, service: "router", context: "legacy")
+
+      [cold] = dispatch([event], source)
+      [warm] = dispatch([event], source)
+
+      assert cold.body["context"] == %{"region" => "eu"}
+      assert cold.body["region_info"] == %{"name" => "Europe"}
+
+      assert Map.take(warm.body, ["context", "region_info"]) ==
+               Map.take(cold.body, ["context", "region_info"])
+    end
+
+    test "reports the events that waited for a lookup", %{source: source, user: user} do
+      for service <- ["a", "b"], do: put_key_value(user, service, %{"org_id" => service})
+      source = configure(source, "service:enriched", "service")
+      dispatch([build(:log_event, source: source, service: "a")], source)
+      handler_id = "kv-deferred-#{inspect(make_ref())}"
+
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :key_values, :dispatch, :deferred],
+        fn _event, measurements, _meta, pid -> send(pid, {:deferred, measurements}) end,
+        self()
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      events =
+        for service <- ~w(a b b a b), do: build(:log_event, source: source, service: service)
+
+      dispatch(events, source)
+
+      assert_received {:deferred, %{count: 3}}
+      dispatch(events, source)
+      refute_received {:deferred, _}
+    end
+
+    test "makes no query when every key is cached", %{source: source, user: user} do
+      put_key_value(user, "a", %{"org_id" => "a"})
+      source = configure(source, "service:enriched", "service")
+      events = for _ <- 1..5, do: build(:log_event, source: source, service: "a")
+      dispatch(events, source)
+
+      reject(&KeyValues.lookup_many/2)
+      reject(&KeyValues.lookup/2)
+      reject(&KeyValues.lookup/3)
+
+      for %LogEvent{body: body} <- dispatch(events, source) do
+        assert body["enriched"] == %{"org_id" => "a"}
+      end
+    end
+
+    test "keeps the order of events when only some keys are cached", %{source: source, user: user} do
+      for service <- ["a", "b"], do: put_key_value(user, service, %{"org_id" => service})
+      source = configure(source, "service:enriched", "service")
+      dispatch([build(:log_event, source: source, service: "a")], source)
+
+      events =
+        for {service, i} <- Enum.with_index(~w(b a b a a b)),
+            do: build(:log_event, source: source, service: service, n: i)
+
+      kept = dispatch(events, source)
+
+      assert Enum.map(kept, & &1.body["n"]) == Enum.to_list(0..5)
+      assert Enum.map(kept, & &1.body["enriched"]["org_id"]) == ~w(b a b a a b)
     end
 
     test "caches the sizes of each kept event's final body", %{source: source, user: user} do

@@ -571,6 +571,44 @@ defmodule LogflareWeb.Api.BackendControllerTest do
              }
     end
 
+    test "enables and disables ClickHouse read query comments without replacing config", %{
+      conn: conn,
+      user: user
+    } do
+      backend =
+        insert(:backend,
+          type: :clickhouse,
+          user: user,
+          config: %{
+            url: "http://localhost:8123",
+            port: 8123,
+            database: "logflare_test",
+            read_pool_size: 5
+          }
+        )
+
+      conn = add_access_token(conn, user, "private")
+      path = "/api/backends/#{backend.token}"
+
+      refute get(conn, path)
+             |> json_response(200)
+             |> get_in(["config", "log_read_query_comments"])
+
+      for enabled <- [true, false] do
+        conn
+        |> patch(path, %{config: %{log_read_query_comments: enabled}})
+        |> response(204)
+
+        assert %{
+                 "config" => %{
+                   "log_read_query_comments" => ^enabled,
+                   "database" => "logflare_test",
+                   "read_pool_size" => 5
+                 }
+               } = conn |> get(path) |> json_response(200)
+      end
+    end
+
     test "ClickHouse flush settings round-trip, preserve omitted values, and clear with null", %{
       conn: conn,
       user: user
