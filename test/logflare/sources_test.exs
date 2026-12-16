@@ -1145,14 +1145,15 @@ defmodule Logflare.SourcesTest do
     end
   end
 
-  describe "create_user_system_sources/1" do
+  describe "system sources" do
     setup do
       insert(:plan)
-      user = insert(:user)
-      %{user: user}
+      %{user: insert(:user)}
     end
 
-    test "creates system sources with correct partition type", %{user: user} do
+    test "create_user_system_sources/1 creates system sources with correct partition type", %{
+      user: user
+    } do
       sources = Sources.create_user_system_sources(user.id)
 
       assert length(sources) == length(Source.system_source_types())
@@ -1167,20 +1168,52 @@ defmodule Logflare.SourcesTest do
       end
     end
 
-    test "loads a traces system source without creating one", %{user: user} do
-      traces = insert(:source, user: user, system_source: true, system_source_type: :traces)
+    for existing <- [[:logs], [:traces, "retired"]] do
+      test "create_user_system_sources/1 with existing system sources #{inspect(existing)}", %{
+        user: user
+      } do
+        before = insert_system_sources(user, unquote(existing))
+        types = Enum.sort(Source.system_source_types())
 
-      sources = Sources.create_user_system_sources(user.id)
+        assert ^types =
+                 user.id
+                 |> Sources.create_user_system_sources()
+                 |> Enum.map(& &1.system_source_type)
+                 |> Enum.sort()
 
-      assert Sources.get(traces.id).system_source_type == :traces
-      assert Enum.count(sources, &(&1.system_source_type == :traces)) == 1
+        assert ^before = Map.take(raw_system_source_types(user), Map.keys(before))
+      end
     end
-  end
 
-  describe "system sources" do
-    setup do
-      insert(:plan)
-      %{user: insert(:user)}
+    test "create_missing_system_sources/0 with users in different states" do
+      test_pid = self()
+
+      stub(Source.Supervisor, :reset_source, fn token ->
+        send(test_pid, {:reset_source, token})
+        {:ok, token}
+      end)
+
+      users =
+        for {monitoring?, existing} <- [
+              {true, []},
+              {true, [:logs]},
+              {true, [:traces, "retired"]},
+              {false, []}
+            ] do
+          user = insert(:user, system_monitoring: monitoring?)
+          missing = if monitoring?, do: Source.system_source_types() -- existing, else: []
+          {user, Enum.sort(missing), insert_system_sources(user, existing)}
+        end
+
+      created = Sources.create_missing_system_sources()
+
+      for %Source{token: token} <- created, do: assert_received({:reset_source, ^token})
+      created_types = Enum.group_by(created, & &1.user_id, & &1.system_source_type)
+
+      for {user, missing, before} <- users do
+        assert ^missing = created_types |> Map.get(user.id, []) |> Enum.sort()
+        assert ^before = Map.take(raw_system_source_types(user), Map.keys(before))
+      end
     end
 
     test "type unknown to this release", %{user: user} do

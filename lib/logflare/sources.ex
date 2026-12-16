@@ -80,7 +80,7 @@ defmodule Logflare.Sources do
     )
   end
 
-  @spec list_system_sources_by_user(User.t()) :: [Source.t()]
+  @spec list_system_sources_by_user(User.t() | pos_integer()) :: [Source.t()]
   def list_system_sources_by_user(%User{id: user_id}), do: list_system_sources_by_user(user_id)
 
   def list_system_sources_by_user(user_id) do
@@ -187,28 +187,84 @@ defmodule Logflare.Sources do
     {:ok, source}
   end
 
-  @doc "
-  Create system sources for the user, if they don't exist yet
-  "
+  @doc """
+  Creates the user's missing system sources of `Source.system_source_types/0`.
+
+  Returns the user's system sources of those types. Other system sources, including those of
+  types this release doesn't know, are left as they are.
+  """
+  @spec create_user_system_sources(pos_integer()) :: [Source.t()]
   def create_user_system_sources(user_id) do
-    user = Users.get(user_id)
+    insert_missing_system_sources(user_id)
 
-    for type <- Source.system_source_types() do
-      attrs = %{
-        name: "system.#{type}",
-        system_source: true,
-        system_source_type: type,
-        favorite: true
-      }
-
-      user
-      |> Ecto.build_assoc(:sources, default_ingest_backend_enabled?: false)
-      |> Source.changeset(attrs)
-      |> Repo.insert(on_conflict: :nothing, conflict_target: [:user_id, :system_source_type])
-    end
-
-    list_system_sources_by_user(user_id)
+    user_id
+    |> list_monitoring_sources_by_user()
     |> warn_missing_system_sources(user_id)
+  end
+
+  @doc """
+  Lists the user's system sources created by system monitoring,
+  i.e. of `Source.system_source_types/0` types.
+  """
+  @spec list_monitoring_sources_by_user(pos_integer()) :: [Source.t()]
+  def list_monitoring_sources_by_user(user_id) do
+    types = Source.system_source_types()
+
+    user_id
+    |> list_system_sources_by_user()
+    |> Enum.filter(&(&1.system_source_type in types))
+  end
+
+  @doc """
+  Creates and starts the missing system sources of `Source.system_source_types/0` for every user
+  with system monitoring on.
+
+  Returns the created sources.
+  """
+  @spec create_missing_system_sources() :: [Source.t()]
+  def create_missing_system_sources do
+    types = Source.system_source_types()
+
+    user_ids =
+      from(u in User,
+        left_join: s in Source,
+        on: s.user_id == u.id and s.system_source_type in ^types,
+        where: u.system_monitoring,
+        group_by: u.id,
+        having: count(s.id) < ^length(types),
+        select: u.id
+      )
+      |> Repo.all()
+
+    for user_id <- user_ids, source <- insert_missing_system_sources(user_id) do
+      Source.Supervisor.reset_source(source.token)
+      source
+    end
+  end
+
+  @spec insert_missing_system_sources(pos_integer()) :: [Source.t()]
+  defp insert_missing_system_sources(user_id) do
+    existing_types = Enum.map(list_system_sources_by_user(user_id), & &1.system_source_type)
+
+    Source.system_source_types()
+    |> Kernel.--(existing_types)
+    |> Enum.map(&insert_system_source(user_id, &1))
+    |> Enum.flat_map(fn
+      {:ok, %Source{id: id} = source} when is_integer(id) -> [source]
+      _conflict_or_error -> []
+    end)
+  end
+
+  defp insert_system_source(user_id, type) do
+    %Source{user_id: user_id}
+    |> Source.changeset(%{
+      name: "system.#{type}",
+      system_source: true,
+      system_source_type: type,
+      favorite: true,
+      default_ingest_backend_enabled?: false
+    })
+    |> Repo.insert(on_conflict: :nothing, conflict_target: [:user_id, :system_source_type])
   end
 
   defp warn_missing_system_sources(sources, user_id) do
