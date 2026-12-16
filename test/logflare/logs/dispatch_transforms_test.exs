@@ -178,6 +178,23 @@ defmodule Logflare.Logs.DispatchTransformsTest do
       end
     end
 
+    test "a rule that reads an earlier rule's output gives the same result cold and warm",
+         %{source: source, user: user} do
+      put_key_value(user, "router", %{"region" => "eu"})
+      put_key_value(user, "eu", %{"name" => "Europe"})
+      source = configure(source, "service:context\ncontext.region:region_info", nil)
+      event = build(:log_event, source: source, service: "router", context: "legacy")
+
+      [cold] = dispatch([event], source)
+      [warm] = dispatch([event], source)
+
+      assert cold.body["context"] == %{"region" => "eu"}
+      assert cold.body["region_info"] == %{"name" => "Europe"}
+
+      assert Map.take(warm.body, ["context", "region_info"]) ==
+               Map.take(cold.body, ["context", "region_info"])
+    end
+
     test "reports the events that waited for a lookup", %{source: source, user: user} do
       for service <- ["a", "b"], do: put_key_value(user, service, %{"org_id" => service})
       source = configure(source, "service:enriched", "service")

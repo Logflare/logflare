@@ -22,6 +22,7 @@ defmodule Logflare.KeyValues.Cache do
       ttl: @lookup_ttl,
       purge_interval: to_timeout(hour: 1),
       compressed: true,
+      transactions: true,
       warmer: {KeyValues.CacheWarmer, interval: :timer.hours(1)}
     )
   end
@@ -106,7 +107,8 @@ defmodule Logflare.KeyValues.Cache do
   @doc """
   Caches the full values of the given keys, for the keys the `KeyFilter` reports may exist and
   that are not cached yet, with one database query per 1,000 keys. A key without a row is cached
-  as `nil`. Each query's keys share one TTL.
+  as `nil`. A key cached by another lookup while the query runs keeps that value. Each query's
+  keys share one TTL.
   """
   @spec prefetch(integer(), [String.t()]) :: :ok
   def prefetch(user_id, keys) do
@@ -121,8 +123,20 @@ defmodule Logflare.KeyValues.Cache do
     emit_db_lookup(length(keys))
     found = Repo.apply_with_replica(KeyValues, :lookup_many, [user_id, keys])
     entries = for key <- keys, do: {{:lookup, [user_id, key, nil]}, {:cached, found[key]}}
-    {:ok, true} = Cachex.put_many(__MODULE__, entries, expire: lookup_ttl())
+    cache_keys = Enum.map(entries, &elem(&1, 0))
+
+    {:ok, _} =
+      Cachex.transaction(__MODULE__, cache_keys, fn worker ->
+        entries
+        |> Enum.reject(fn {cache_key, _value} ->
+          Cachex.exists?(worker, cache_key) == {:ok, true}
+        end)
+        |> put_missing(worker)
+      end)
   end
+
+  defp put_missing([], _worker), do: {:ok, false}
+  defp put_missing(entries, worker), do: Cachex.put_many(worker, entries, expire: lookup_ttl())
 
   defp emit_db_lookup(key_count) do
     :telemetry.execute(

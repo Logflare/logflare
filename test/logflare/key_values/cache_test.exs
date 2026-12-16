@@ -212,6 +212,29 @@ defmodule Logflare.KeyValues.CacheTest do
       assert KeyValues.Cache.lookup_cached(user.id, "key1001", nil) == {:ok, nil}
     end
 
+    test "a slower read keeps a value cached while it ran", %{user: user} do
+      KeyFilter.add(user.id, "k1")
+      test_pid = self()
+
+      stub(KeyValues, :lookup_many, fn _user_id, _keys ->
+        send(test_pid, {:reading, self()})
+
+        receive do
+          :continue -> %{"k1" => %{"v" => "old"}}
+        end
+      end)
+
+      task = Task.async(fn -> KeyValues.Cache.prefetch(user.id, ["k1"]) end)
+      assert_receive {:reading, reader}
+      Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]}, {:cached, %{"v" => "new"}})
+      send(reader, :continue)
+
+      assert Task.await(task) == :ok
+
+      assert {:cached, %{"v" => "new"}} =
+               Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]})
+    end
+
     test "skips keys missing from the filter and keys already cached", %{user: user} do
       KeyFilter.add(user.id, "k1")
       Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]}, {:cached, %{"org" => "a"}})

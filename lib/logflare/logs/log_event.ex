@@ -333,15 +333,10 @@ defmodule Logflare.LogEvent do
        )
        when is_list(parsed) do
     parsed
-    |> Enum.reduce({le.body, []}, fn instruction, {body, missed} ->
-      case apply_kv_instruction(body, instruction, user_id, lookup) do
-        {:ok, body} -> {body, missed}
-        {:miss, key} -> {body, [key | missed]}
-      end
-    end)
+    |> Enum.reduce({le.body, [], []}, &enrich_step(&1, &2, user_id, lookup))
     |> case do
-      {new_body, []} -> {:ok, replace_body(le, new_body)}
-      {_body, missed} -> {:miss, Enum.reverse(missed)}
+      {new_body, [], _unresolved} -> {:ok, replace_body(le, new_body)}
+      {_body, missed, _unresolved} -> {:miss, Enum.reverse(missed)}
     end
   end
 
@@ -349,6 +344,27 @@ defmodule Logflare.LogEvent do
   defp kv_enrich(%LE{} = le, %Source{} = source, lookup) do
     kv_enrich(le, Source.parse_key_values_config(source), lookup)
   end
+
+  @spec enrich_step(map(), {map(), [String.t()], [[String.t()]]}, integer(), function()) ::
+          {map(), [String.t()], [[String.t()]]}
+  defp enrich_step(instruction, {body, missed, unresolved}, user_id, lookup) do
+    if reads_unresolved?(instruction, unresolved) do
+      {body, missed, [instruction.to_path | unresolved]}
+    else
+      case apply_kv_instruction(body, instruction, user_id, lookup) do
+        {:ok, body} -> {body, missed, unresolved}
+        {:miss, key} -> {body, [key | missed], [instruction.to_path | unresolved]}
+      end
+    end
+  end
+
+  @spec reads_unresolved?(map(), [[String.t()]]) :: boolean()
+  defp reads_unresolved?(%{from_path: from_path}, unresolved),
+    do:
+      Enum.any?(
+        unresolved,
+        &(List.starts_with?(from_path, &1) or List.starts_with?(&1, from_path))
+      )
 
   @spec apply_kv_instruction(map(), map(), integer(), function()) ::
           {:ok, map()} | {:miss, String.t()}
