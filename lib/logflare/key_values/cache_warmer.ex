@@ -23,6 +23,8 @@ defmodule Logflare.KeyValues.CacheWarmer do
   @replica_lag_overlap to_timeout(minute: 5)
   @retry_base_delay to_timeout(second: 1)
   @retry_max_delay to_timeout(minute: 5)
+  @refresh_window to_timeout(hour: 2)
+  @refresh_chunk 500
 
   @impl true
   def execute(_state) do
@@ -30,6 +32,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
 
     if initialized?() do
       Repo.apply_with_replica(__MODULE__, :warm_recent, [])
+      Repo.apply_with_replica(__MODULE__, :refresh_expiring, [])
     else
       warm_on_startup()
     end
@@ -203,6 +206,56 @@ defmodule Logflare.KeyValues.CacheWarmer do
     Enum.each(key_values, &KeyFilter.add(&1.user_id, &1.key))
     if key_values != [], do: put_entries(key_values)
     :persistent_term.put(@pt_recent_since, started_at)
+  end
+
+  @doc """
+  Reads again each cached key whose entry expires within two hours, then caches its value, or
+  deletes the entry when the key no longer exists. Returns the number of keys read.
+  """
+  @spec refresh_expiring() :: non_neg_integer()
+  def refresh_expiring do
+    deadline = Cachex.Spec.now() + @refresh_window
+    query = Cachex.Query.build(where: {:<, {:+, :modified, :expiration}, deadline}, output: :key)
+
+    Cache
+    |> Cachex.stream!(query)
+    |> Stream.flat_map(fn
+      {:lookup, [user_id, key, nil]} -> [{user_id, key}]
+      _key -> []
+    end)
+    |> Stream.chunk_every(@refresh_chunk)
+    |> Enum.reduce(0, fn pairs, count ->
+      refresh(pairs)
+      count + length(pairs)
+    end)
+  end
+
+  @spec refresh([{integer(), String.t()}]) :: :ok
+  defp refresh(pairs) do
+    {user_ids, keys} = Enum.unzip(pairs)
+
+    key_values =
+      KeyValue
+      |> where(
+        [kv],
+        fragment(
+          "(?, ?) IN (SELECT * FROM unnest(?::bigint[], ?::text[]))",
+          kv.user_id,
+          kv.key,
+          type(^user_ids, {:array, :integer}),
+          type(^keys, {:array, :string})
+        )
+      )
+      |> Repo.all()
+
+    if key_values != [], do: put_entries(key_values)
+    found = MapSet.new(key_values, &{&1.user_id, &1.key})
+
+    for {user_id, key} = pair <- pairs, not MapSet.member?(found, pair) do
+      {:ok, _} = Cachex.del(Cache, {:lookup, [user_id, key, nil]})
+    end
+
+    :ok
   end
 
   @spec put_entries([KeyValue.t()]) :: {:ok, boolean()}
