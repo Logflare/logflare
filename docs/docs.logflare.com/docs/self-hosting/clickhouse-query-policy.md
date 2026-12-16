@@ -123,3 +123,11 @@ If an endpoint-owned policy is not cached and its primary read fails, or a curre
 4. Load-test competing workloads in staging, then monitor latency, timeouts, query errors, memory, and connections during rollout. Lower-priority queries can retain resources while paused; priority does not provide tenant isolation or aggregate throttling.
 
 To roll back class policy, pass `%{}` to `Logflare.Backends.configure_query_class_settings/3`. Endpoint-owned limits remain active. Coordinate any profile rollback with requests and instances still using class policy.
+
+## Query-class observability
+
+To record the class and routing information in ClickHouse's `system.query_log.log_comment`, send `{"config":{"log_read_query_comments":true}}` to `PATCH /api/backends/{token}`. New backends have comments off unless enabled. Set the field to `false` to disable comments; omitting it from an update preserves the existing value. Before enabling it, verify that the backend's actual query credentials can set `log_comment` on every read pool, including the default failover target. A profile with `readonly = 1` normally rejects this setting. Do not relax the profile's read-only protection to enable annotations. The query-class metrics do not require this option.
+
+- `logflare.clickhouse.query.duration` and `.count` measure Logflare read-pool calls by class and cluster. Failover adds a call on the default cluster; any retries inside the driver are included in the same call. Outcomes reflect what Logflare receives: ClickHouse may log a timeout while Logflare records `connection_error` because the server closed the socket. Use `system.query_log.exception_code` for server-side timeout counts.
+- The current OTLP exporter sends interval counts labeled as cumulative. Verify that your metrics pipeline handles those intervals correctly before using the counters in rate-based alerts.
+- `logflare.clickhouse.query.read_bytes`, `.read_bytes.total`, and `.read_rows.total` use `X-ClickHouse-Summary` from successful responses that report both counts. For streamed results, ClickHouse can send this header before the query finishes. The histogram and totals can therefore undercount. Use finished-query records in `system.query_log` for final `read_bytes` and `read_rows`.
