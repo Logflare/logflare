@@ -5,6 +5,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
+  alias Logflare.ClickHouseRequests
   alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
 
@@ -190,7 +191,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
         user: owner,
         backend: original,
         language: :ch_sql,
-        query: "SELECT toUInt64(getSetting('max_threads')) AS threads"
+        query: "SELECT 0 AS threads"
       )
 
     rules = [put_in(@rule, ["match", "endpoint_id"], endpoint.id)]
@@ -212,6 +213,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
 
     start_supervised!({ClickHouseAdaptor, backend})
     TestUtils.attach_forwarder([:logflare, :clickhouse, :read_cluster_override])
+    read_settings_in_clickhouse()
 
     assert {:ok, %{rows: [%{"threads" => 2}]}} =
              Endpoints.run_query(%{endpoint | parsed_labels: %{"project" => "example"}}, %{},
@@ -246,10 +248,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
         user: owner,
         backend: backend,
         language: :ch_sql,
-        query: "SELECT toUInt64(getSetting('max_threads')) AS threads"
+        query: "SELECT 0 AS threads"
       )
 
     start_supervised!({ClickHouseAdaptor, backend})
+    read_settings_in_clickhouse()
 
     assert {:ok, %{rows: [%{"threads" => 2}]}} =
              Endpoints.run_cached_query(endpoint, %{}, read_cluster: "quarantine")
@@ -274,7 +277,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
                  default_read_cluster: "general",
                  read_only_urls: %{
                    "general" => "http://localhost:8123",
-                   "quarantine" => "http://localhost:8123"
+                   "quarantine" => "http://127.0.0.1:8123"
                  }
                }
              })
@@ -292,14 +295,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
         backend: backend,
         language: :ch_sql,
         name: "routed",
-        query: "SELECT toUInt64(getSetting('priority')) AS priority"
+        query: "SELECT 0 AS priority"
       )
 
     test_pid = self()
 
     stub(Ch, :query, fn pool, sql, params, opts ->
       send(test_pid, {:queried, pool})
-      Mimic.call_original(Ch, :query, [pool, sql, params, opts])
+      Mimic.call_original(Ch, :query, [pool, with_setting_columns(sql), params, opts])
     end)
 
     assert {:ok, %{rows: [%{"priority" => 20}]}} =
@@ -309,22 +312,31 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
     assert_received {:queried, ^target}
     refute_received {:queried, _other_pool}
 
-    backend_id = backend.id
-
-    stub(ConnectionManager, :fetch_pool, fn
-      %{id: ^backend_id}, "quarantine" ->
-        send(test_pid, :target_failed)
-        {:error, :pool_start_failed}
-
-      backend, label ->
-        Mimic.call_original(ConnectionManager, :fetch_pool, [backend, label])
-    end)
+    ClickHouseRequests.stub_closed_queries("127.0.0.1", "getSetting('priority')")
 
     assert {:ok, %{rows: [%{"priority" => 20}]}} =
              Endpoints.run_query(endpoint, %{}, read_cluster: "general")
 
     default = ConnectionManager.get_pool_pid(backend, "general")
-    assert_received :target_failed
+    assert_received {:closed_before_query, "127.0.0.1"}
+    assert_received {:closed_before_query, "127.0.0.1"}
+    refute_received {:closed_before_query, _host}
+    assert_received {:queried, ^target}
+    assert_received {:queried, ^target}
     assert_received {:queried, ^default}
+    refute_received {:queried, _other_pool}
+  end
+
+  defp read_settings_in_clickhouse do
+    stub(Ch, :query, fn pool, sql, params, opts ->
+      Mimic.call_original(Ch, :query, [pool, with_setting_columns(sql), params, opts])
+    end)
+  end
+
+  defp with_setting_columns(sql) do
+    Regex.replace(~r/\b0 AS (threads|priority)\b/, sql, fn _match, column ->
+      setting = if column == "threads", do: "max_threads", else: "priority"
+      "toUInt64(getSetting('#{setting}')) AS #{column}"
+    end)
   end
 end

@@ -195,4 +195,30 @@ defmodule LogflareWeb.SourceEnrichmentRulesLiveTest do
     assert EnrichmentRules.get(rule.id) == nil
     refute render(view) =~ "enrichment-rule-#{rule.id}"
   end
+
+  test "a managed source hides the form and refuses rule changes", %{conn: conn, user: user} do
+    source = insert(:source, user_id: user.id, managed_by: "logflare-iac")
+
+    {:ok, rule} =
+      EnrichmentRules.create(source, %{
+        "match" => "all",
+        "conditions" => [%{"path" => "m.level", "predicate" => "exists"}],
+        "set_fields" => %{"alert" => true}
+      })
+
+    {view, _html} = render_view(conn, source)
+
+    refute has_element?(view, "#enrichment-rule-form")
+    refute has_element?(view, "button", "Delete")
+
+    assert render_hook(view, "delete", %{"id" => to_string(rule.id)}) =~
+             "Managed by logflare-iac"
+
+    assert render_hook(view, "create", %{
+             "rule" => %{"match" => "all", "conditions" => "m.a exists", "set_fields" => "b=1"}
+           }) =~ "Managed by logflare-iac"
+
+    assert [%{id: id}] = EnrichmentRules.list_by_source_id(source.id)
+    assert id == rule.id
+  end
 end

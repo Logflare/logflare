@@ -66,7 +66,7 @@ ClickHouse backends support SQL querying through Logflare Endpoints and Alerts. 
 
 ### Sandboxed Queries
 
-ClickHouse backends fully support [sandboxed queries](/concepts/endpoints#query-sandboxing) within Endpoints, allowing you to create secure, parameterized API endpoints where consumers can provide custom SQL while being restricted to pre-defined data subsets.
+ClickHouse endpoints with sandboxing enabled accept `sql` and `lql` overrides. The endpoint definition provides the CTEs for the consumer query. See [query sandboxing](/concepts/endpoints#query-sandboxing) for input restrictions.
 
 Example sandboxed ClickHouse endpoint:
 
@@ -188,11 +188,15 @@ Logflare logs a warning when the effective label is not configured, unless the l
 
 ### Failover
 
-Logflare allows one retry per read cluster before sending the query. A pooled HTTP connection already marked closed and a pool that stops normally or disappears during checkout share that retry. If the retry hits either failure, Logflare can fail over to the default read cluster even if the two failures were different.
+Logflare can retry a connection once per read cluster if it knows the query wasn't sent. It can fall back to the configured default read cluster only if the query wasn't sent to the selected cluster.
 
-Failover can also occur if pool startup returns an error or the selected pool exits unexpectedly during connection checkout. A connection manager shutting down before checkout is not a failover trigger. There is no failover if the selected cluster is already the default or no default is configured.
+Logflare doesn't retry or fail over a query when:
 
-Logflare does not retry if it cannot tell whether the query was sent. This includes a connection that drops during the response or an idle socket closed by the server without notice. ClickHouse query errors, query timeouts, and connection checkout timeouts are returned without a retry. A checkout can time out when all connections are busy or when a pool starts but cannot connect to ClickHouse.
+- The connection drops and Logflare can't confirm the query wasn't sent, such as when the connection closes mid-response.
+- ClickHouse returns a query error or the query times out.
+- Checkout from the connection pool times out, or the backend is shut down.
+
+If ClickHouse closes the connection during a proactive endpoint-cache refresh, Logflare can keep serving a warm result until its original expiry. If there is no cached result, Logflare returns the connection error.
 
 ### Modifying Read Clusters
 

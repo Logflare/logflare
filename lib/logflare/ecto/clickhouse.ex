@@ -76,15 +76,10 @@ defmodule Logflare.Ecto.ClickHouse do
         |> Enum.sort_by(fn {ix, _val} -> ix end)
         |> Enum.map(fn {_ix, val} -> val end)
 
-      sql_iodata = all(query, params)
-      sql = IO.iodata_to_binary(sql_iodata)
+      {sql_params, params} =
+        if inline_params?, do: {Params.inline_values(params), []}, else: {params, params}
 
-      {sql, params} =
-        if inline_params? and not Enum.empty?(params) do
-          {inline_parameters_in_sql(sql, params), []}
-        else
-          {sql, params}
-        end
+      sql = query |> all(sql_params) |> IO.iodata_to_binary()
 
       {:ok, {sql, params}}
     rescue
@@ -97,11 +92,13 @@ defmodule Logflare.Ecto.ClickHouse do
       e ->
         require Logger
 
+        message = Exception.message(e)
+
         Logger.error(
-          "ClickHouse SQL conversion error: #{Exception.message(e)}\n#{Exception.format_stacktrace(__STACKTRACE__)}"
+          "ClickHouse SQL conversion error: #{message}\n#{Exception.format_stacktrace(__STACKTRACE__)}"
         )
 
-        {:error, Exception.message(e)}
+        {:error, message}
     end
   end
 
@@ -1074,17 +1071,5 @@ defmodule Logflare.Ecto.ClickHouse do
       {%{aliases: %{^as => ix}}, sources} -> {ix, sources}
       {%{} = parent, _sources} -> get_parent_sources_ix(parent, as)
     end
-  end
-
-  @spec inline_parameters_in_sql(sql :: String.t(), params :: list()) :: String.t()
-  defp inline_parameters_in_sql(sql, params) when is_binary(sql) and is_list(params) do
-    params
-    |> Enum.with_index()
-    |> Enum.reduce(sql, fn {param_value, index}, acc_sql ->
-      # Match {$N:Type} pattern (case-insensitive for type)
-      pattern = ~r/\{\$#{index}:[^}]+\}/i
-      replacement = Params.inline_param(param_value) |> IO.iodata_to_binary()
-      String.replace(acc_sql, pattern, replacement, global: false)
-    end)
   end
 end
