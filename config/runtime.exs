@@ -171,6 +171,7 @@ config :logflare,
          single_tenant: Env.get_boolean("LOGFLARE_SINGLE_TENANT"),
          clickhouse_table_suffix: clickhouse_table_suffix,
          supabase_mode: Env.get_boolean("LOGFLARE_SUPABASE_MODE"),
+         show_commit_sha: Env.get_boolean("LOGFLARE_SHOW_COMMIT_SHA"),
          unsafe_disable_ssrf_s3_endpoint_check:
            Env.get_boolean("LOGFLARE_UNSAFE_DISABLE_SSRF_S3_ENDPOINT_CHECK"),
          public_access_token:
