@@ -284,7 +284,7 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     refute_received {:executed, _cluster}
   end
 
-  test "ClickHouse routing uses the backend, not the SQL dialect, on cold and warm caches",
+  test "a BigQuery SQL endpoint on a routed ClickHouse backend is refused on cold and warm caches",
        context do
     endpoint = cached_endpoint(context, language: :bq_sql)
     rules = [%{"match" => %{"label" => "api_paid"}, "read_cluster" => "quarantine"}]
@@ -292,27 +292,12 @@ defmodule Logflare.Endpoints.ResultsCacheRefreshTest do
     assert {:ok, _} =
              Backends.configure_read_cluster_overrides(context.user, context.backend, rules)
 
-    expect(ClickHouseAdaptor, :execute_query, 2, fn _, _, opts ->
-      n = if opts[:read_cluster] == "quarantine", do: 2, else: 1
-      {:ok, QueryResult.new([%{"n" => n}], %{total_bytes_processed: 0})}
-    end)
+    reject(ClickHouseAdaptor, :execute_query, 3)
 
-    assert {:ok, %{rows: [%{"n" => 2}]}} =
-             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "api_paid")
-
-    assert [routed_cache] = Resolver.list_caches(endpoint)
-
-    assert {:ok, %{rows: [%{"n" => 1}]}} =
-             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "default")
-
-    assert {:ok, %{rows: [%{"n" => 2}]}} =
-             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "api_paid")
-
-    assert {:ok, %{rows: [%{"n" => 1}]}} =
-             Endpoints.run_cached_query(endpoint, %{}, read_cluster: "default")
-
-    assert [ordinary_cache] = Resolver.list_caches(endpoint) -- [routed_cache]
-    assert ordinary_cache == GenServer.whereis(ResultsCache.name(endpoint, %{}))
+    for read_cluster <- ["api_paid", "default", "api_paid", "default"] do
+      assert {:error, "Only ClickHouse SQL can run on a ClickHouse backend"} =
+               Endpoints.run_cached_query(endpoint, %{}, read_cluster: read_cluster)
+    end
   end
 
   test "unavailable backend metadata does not allow a warm cache hit", context do

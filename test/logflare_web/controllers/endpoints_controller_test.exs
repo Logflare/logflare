@@ -115,6 +115,59 @@ defmodule LogflareWeb.EndpointsControllerTest do
       assert get_resp_header(conn, "retry-after") == ["5"]
     end
 
+    test "a ClickHouse consumer quoting policy error is returned to the caller", %{
+      conn: conn,
+      user: user
+    } do
+      reject(&ClickHouseAdaptor.execute_query/3)
+      backend = insert(:backend, type: :clickhouse, user: user)
+
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          enable_auth: false,
+          sandboxable: true,
+          query: "WITH rows AS (SELECT 'a' AS value) SELECT value FROM rows"
+        )
+
+      conn =
+        get(conn, ~p"/endpoints/query/#{endpoint.token}", %{
+          "sql" => ~S|SELECT value FROM rows WHERE value = 'a\\b'|
+        })
+
+      assert %{
+               "error" =>
+                 "String literals in sandboxed ClickHouse SQL cannot contain backslashes, NUL bytes, or consecutive apostrophes"
+             } = json_response(conn, 200)
+    end
+
+    test "a saved endpoint in another language that resolves to BigQuery returns the reason", %{
+      conn: conn,
+      user: user
+    } do
+      reject(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, 3)
+
+      for language <- [:ch_sql, :pg_sql] do
+        endpoint =
+          insert(:endpoint,
+            user: user,
+            language: language,
+            enable_auth: false,
+            query: "select 1 as a"
+          )
+
+        response =
+          conn
+          |> recycle()
+          |> get(~p"/endpoints/query/#{endpoint.token}")
+          |> json_response(200)
+
+        assert %{"error" => "Only BigQuery SQL can run on a BigQuery backend"} = response
+      end
+    end
+
     test "a referenced endpoint's lower-only settings return an actionable error", %{
       conn: conn,
       user: user
@@ -851,11 +904,11 @@ defmodule LogflareWeb.EndpointsControllerTest do
       assert String.downcase(sql) =~ "select 2"
     end
 
-    test "sql referencing a table not in the endpoint's CTE returns a specific error", %{
+    test "ClickHouse rejects out-of-scope relations and IN operands before execution", %{
       conn: conn,
       user: user
     } do
-      reject(&BigQueryJobs.bigquery_jobs_query/3)
+      reject(&ClickHouseAdaptor.execute_query/3)
 
       backend = insert(:backend, type: :clickhouse, user: user)
 
@@ -869,13 +922,21 @@ defmodule LogflareWeb.EndpointsControllerTest do
           query: "with a as (select 1 as b) select b from a"
         )
 
-      conn =
-        conn
-        |> put_req_header("x-api-key", user.api_key)
-        |> get(~p"/api/endpoints/query/#{endpoint.name}", %{sql: "select b from function_logs"})
+      conn = put_req_header(conn, "x-api-key", user.api_key)
 
-      assert json_response(conn, 200)["error"] == ~s(Table "function_logs" does not exist.)
-      refute json_response(conn, 200)["result"]
+      for {sql, error_prefix} <- [
+            {"SELECT b FROM unpublished", ~s(Table "unpublished" does not exist.)},
+            {"SELECT a.b FROM a CROSS JOIN unpublished", ~s(Table "unpublished" does not exist.)},
+            {"SELECT b FROM a WHERE b IN (unpublished)", ~s(Table "unpublished" does not exist.)},
+            {"SELECT b FROM a WHERE in(b, unpublished)", ~s(Table "unpublished" does not exist.)},
+            {"SELECT b FROM a WHERE b IN (1, a)",
+             "Unsupported right operand for sandboxed ClickHouse IN"}
+          ] do
+        response = get(conn, ~p"/api/endpoints/query/#{endpoint.name}", %{sql: sql})
+        assert %{"error" => error} = json_response(response, 200)
+        assert String.starts_with?(error, error_prefix)
+        refute json_response(response, 200)["result"]
+      end
     end
 
     test "unsupported ClickHouse settings return the sandbox validation message", %{
