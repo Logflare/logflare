@@ -156,6 +156,9 @@ start.green: __start__
 start.sb.bq: LOGFLARE_SUPABASE_MODE = true
 start.sb.bq: start.st.bq
 
+start.sb.ch: LOGFLARE_SUPABASE_MODE = true
+start.sb.ch: start.st.ch
+
 # SPOOL_MODE (producer|consumer|both), SPOOL_PROVIDER (aws|gcp), and related
 # SPOOL_* vars pass straight through to the app via __start__ (see config/runtime.exs).
 # To run a producer + consumer pair side by side, override PORT/ERL_NAME/LOGFLARE_GRPC_PORT
@@ -200,7 +203,7 @@ migrate:
 stripe:
 	stripe listen --forward-to localhost:4000/webhooks/stripe
 
-.PHONY: __start__ migrate stripe start.sb.pg start.sb.bq start.st.pg start.st.ch start.st.bq start.orange start.pink
+.PHONY: __start__ migrate stripe start.sb.pg start.sb.ch start.sb.bq start.st.pg start.st.ch start.st.bq start.orange start.pink
 
 # Encryption and decryption of secrets
 # Usage:

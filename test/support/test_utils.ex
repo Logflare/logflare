@@ -37,11 +37,7 @@ defmodule Logflare.TestUtils do
         bigquery_project_id: random_string(),
         backend_type: :bigquery,
         pg_schema: nil,
-        clickhouse_backend_adapter_opts: [
-          url: "http://localhost:8123",
-          database: "logflare_test",
-          port: 8123
-        ]
+        clickhouse_backend_adapter_opts: []
       })
 
     quote do
@@ -146,12 +142,28 @@ defmodule Logflare.TestUtils do
     quote do
       setup do
         previous = Application.get_env(:logflare, :clickhouse_backend_adapter)
-        Application.put_env(:logflare, :clickhouse_backend_adapter, unquote(opts))
+
+        Application.put_env(
+          :logflare,
+          :clickhouse_backend_adapter,
+          Keyword.merge(Map.to_list(Logflare.TestUtils.clickhouse_config()), unquote(opts))
+        )
 
         on_exit(fn -> Application.put_env(:logflare, :clickhouse_backend_adapter, previous) end)
         :ok
       end
     end
+  end
+
+  @spec clickhouse_config() :: map()
+  def clickhouse_config do
+    %{
+      url: "http://localhost:8123",
+      database: "logflare_test",
+      username: "logflare",
+      password: "logflare",
+      port: 8123
+    }
   end
 
   def default_bq_schema, do: SchemaBuilder.initial_table_schema()

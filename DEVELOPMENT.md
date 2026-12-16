@@ -116,6 +116,7 @@ To develop with Supabase mode:
 
 ```bash
 make start.sb.bq
+make start.sb.ch
 make start.sb.pg
 ```
 
