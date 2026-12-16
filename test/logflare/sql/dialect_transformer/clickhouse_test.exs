@@ -29,6 +29,22 @@ defmodule Logflare.Sql.DialectTransformer.ClickHouseTest do
                ClickHouse.apply_limit("SELECT number FROM numbers(100)", 10)
     end
 
+    test "direct and wrapped limits propagate the sandboxed literal policy" do
+      query = ~S(SELECT 'workspace\\folder' AS label)
+
+      for statement <- [query, query <> " UNION ALL SELECT 'other' AS label"] do
+        assert {:error, "String literals in sandboxed ClickHouse SQL" <> _} =
+                 ClickHouse.apply_limit(statement, 10, sandboxed_clickhouse_sql: true)
+      end
+    end
+
+    test "sandboxed limits keep negation that serializes unchanged" do
+      assert {:ok, "SELECT -(-a) AS n FROM t LIMIT 10"} =
+               ClickHouse.apply_limit("SELECT -(-a) AS n FROM t", 10,
+                 sandboxed_clickhouse_sql: true
+               )
+    end
+
     test "preserves a stricter existing limit and its offset" do
       assert {:ok, "SELECT number FROM numbers(100) LIMIT least(5, 10) OFFSET 2"} =
                ClickHouse.apply_limit(

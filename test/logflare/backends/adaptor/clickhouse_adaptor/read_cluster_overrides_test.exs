@@ -190,7 +190,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
         user: owner,
         backend: original,
         language: :ch_sql,
-        query: "SELECT toUInt64(getSetting('max_threads')) AS threads"
+        query: "SELECT 0 AS threads"
       )
 
     rules = [put_in(@rule, ["match", "endpoint_id"], endpoint.id)]
@@ -212,6 +212,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
 
     start_supervised!({ClickHouseAdaptor, backend})
     TestUtils.attach_forwarder([:logflare, :clickhouse, :read_cluster_override])
+    read_settings_in_clickhouse()
 
     assert {:ok, %{rows: [%{"threads" => 2}]}} =
              Endpoints.run_query(%{endpoint | parsed_labels: %{"project" => "example"}}, %{},
@@ -246,10 +247,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
         user: owner,
         backend: backend,
         language: :ch_sql,
-        query: "SELECT toUInt64(getSetting('max_threads')) AS threads"
+        query: "SELECT 0 AS threads"
       )
 
     start_supervised!({ClickHouseAdaptor, backend})
+    read_settings_in_clickhouse()
 
     assert {:ok, %{rows: [%{"threads" => 2}]}} =
              Endpoints.run_cached_query(endpoint, %{}, read_cluster: "quarantine")
@@ -292,14 +294,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
         backend: backend,
         language: :ch_sql,
         name: "routed",
-        query: "SELECT toUInt64(getSetting('priority')) AS priority"
+        query: "SELECT 0 AS priority"
       )
 
     test_pid = self()
 
     stub(Ch, :query, fn pool, sql, params, opts ->
       send(test_pid, {:queried, pool})
-      Mimic.call_original(Ch, :query, [pool, sql, params, opts])
+      Mimic.call_original(Ch, :query, [pool, with_setting_columns(sql), params, opts])
     end)
 
     assert {:ok, %{rows: [%{"priority" => 20}]}} =
@@ -316,7 +318,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
 
       pool, sql, params, opts ->
         send(test_pid, {:queried, pool})
-        Mimic.call_original(Ch, :query, [pool, sql, params, opts])
+        Mimic.call_original(Ch, :query, [pool, with_setting_columns(sql), params, opts])
     end)
 
     assert {:ok, %{rows: [%{"priority" => 20}]}} =
@@ -325,5 +327,18 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
     default = ConnectionManager.get_pool_pid(backend, "general")
     assert_received :target_failed
     assert_received {:queried, ^default}
+  end
+
+  defp read_settings_in_clickhouse do
+    stub(Ch, :query, fn pool, sql, params, opts ->
+      Mimic.call_original(Ch, :query, [pool, with_setting_columns(sql), params, opts])
+    end)
+  end
+
+  defp with_setting_columns(sql) do
+    Regex.replace(~r/\b0 AS (threads|priority)\b/, sql, fn _match, column ->
+      setting = if column == "threads", do: "max_threads", else: "priority"
+      "toUInt64(getSetting('#{setting}')) AS #{column}"
+    end)
   end
 end
