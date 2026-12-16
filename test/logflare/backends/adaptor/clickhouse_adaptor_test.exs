@@ -1820,6 +1820,34 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       assert_received {:telemetry_event, [:logflare, :clickhouse, :read_pool, :query_error],
                        %{count: 1}, %{read_cluster: "api", error_kind: :connection_error}}
     end
+
+    test "returns a truncated response error without replaying a cold cached endpoint query" do
+      api_url = start_clickhouse_http_server(4, &serve_truncated_clickhouse_response/2)
+      backend = start_read_failover_backend(api_url, %{labeled_read_pool_size: 4})
+
+      endpoint =
+        insert(:endpoint,
+          user: backend.user,
+          backend: backend,
+          language: :ch_sql,
+          query: "SELECT 'cold_cache_failure' AS value",
+          cache_duration_seconds: 60,
+          proactive_requerying_seconds: 30
+        )
+
+      assert {:error,
+              %QueryError{
+                kind: :connection_error,
+                raw_error: %Mint.TransportError{reason: :closed}
+              }} = Endpoints.run_cached_query(endpoint, %{}, read_cluster: "api")
+
+      assert_received {:query_post, statement}
+      assert statement =~ "cold_cache_failure"
+      refute_received {:query_post, _}
+      refute ConnectionManager.pool_active?(backend, "dashboard_logs")
+
+      TestUtils.retry_assert(fn -> assert Resolver.list_caches(endpoint) == [] end)
+    end
   end
 
   describe "test_connection/1 with dual cluster config" do

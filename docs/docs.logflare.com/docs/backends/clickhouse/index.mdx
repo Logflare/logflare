@@ -194,7 +194,7 @@ Logflare doesn't retry or fail over a query when:
 
 - The connection drops and Logflare can't confirm the query wasn't sent, such as when the connection closes mid-response.
 - ClickHouse returns a query error or the query times out.
-- Checkout from the connection pool times out, or the backend is shut down.
+- Checkout from the connection pool times out, or the backend is shut down. A cluster that refuses connections can surface as a checkout timeout, just like a busy pool.
 
 If ClickHouse closes the connection during a proactive endpoint-cache refresh, Logflare can keep serving a warm result until its original expiry. If there is no cached result, Logflare returns the connection error.
 
