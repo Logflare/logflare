@@ -12,6 +12,7 @@ defmodule Logflare.Logs.DispatchTransforms do
 
   alias Logflare.EnrichmentRules
   alias Logflare.EnrichmentRules.Cache
+  alias Logflare.KeyValues
   alias Logflare.LogEvent
   alias Logflare.Rules.Rule
   alias Logflare.Sources.Source
@@ -58,14 +59,38 @@ defmodule Logflare.Logs.DispatchTransforms do
   def apply_all(events, %Source{} = source) do
     source = parse_transforms(source)
     compiled = compiled_rules(events, source)
+    first_pass = Enum.map(events, &apply_cached(&1, source, compiled))
+    fetch_missed(first_pass, source)
 
     {kept, rejected, tally} =
-      Enum.reduce(events, {[], [], %{}}, fn event, acc ->
-        event |> apply_one(source, compiled) |> classify(acc)
+      Enum.reduce(first_pass, {[], [], %{}}, fn
+        {:done, event}, acc -> classify(event, acc)
+        {:miss, event, _key}, acc -> event |> apply_one(source, compiled) |> classify(acc)
       end)
 
     emit_telemetry(tally, source)
     {Enum.reverse(kept), Enum.reverse(rejected)}
+  end
+
+  @spec apply_cached(LogEvent.t(), Source.t(), EnrichmentRules.compiled() | nil) ::
+          {:done, LogEvent.t()} | {:miss, LogEvent.t(), String.t()}
+  defp apply_cached(%LogEvent{via_rule_id: id} = event, source, _compiled) when id != nil,
+    do: {:done, LogEvent.apply_custom_event_message(event, source)}
+
+  defp apply_cached(%LogEvent{} = event, source, compiled) do
+    case LogEvent.transform_cached(event, source, compiled) do
+      {:ok, transformed} -> {:done, finish(transformed, source)}
+      {:miss, key} -> {:miss, event, key}
+    end
+  end
+
+  @spec fetch_missed([{:done, LogEvent.t()} | {:miss, LogEvent.t(), String.t()}], Source.t()) ::
+          :ok
+  defp fetch_missed(first_pass, %Source{user_id: user_id}) do
+    case for({:miss, _event, key} <- first_pass, uniq: true, do: key) do
+      [] -> :ok
+      keys -> KeyValues.Cache.prefetch(user_id, keys)
+    end
   end
 
   @spec apply_one(LogEvent.t(), Source.t(), EnrichmentRules.compiled() | nil) :: LogEvent.t()
@@ -75,6 +100,12 @@ defmodule Logflare.Logs.DispatchTransforms do
   defp apply_one(%LogEvent{} = event, source, compiled) do
     event
     |> LogEvent.transform(source, compiled)
+    |> finish(source)
+  end
+
+  @spec finish(LogEvent.t(), Source.t()) :: LogEvent.t()
+  defp finish(event, source) do
+    event
     |> LogEvent.validate(source)
     |> LogEvent.apply_custom_event_message(source)
   end

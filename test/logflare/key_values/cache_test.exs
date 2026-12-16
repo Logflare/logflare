@@ -144,6 +144,59 @@ defmodule Logflare.KeyValues.CacheTest do
     assert {:ok, 0} = ContextCache.bust_keys([{KeyValues, user_id: user.id, key: "nonexistent"}])
   end
 
+  describe "lookup_cached/3" do
+    test "never queries the database", %{user: user} do
+      insert(:key_value, user: user, key: "k1", value: %{"org" => "a"})
+      KeyFilter.add(user.id, "k1")
+      reject(&KeyValues.lookup/2)
+      reject(&KeyValues.lookup/3)
+
+      assert KeyValues.Cache.lookup_cached(user.id, "k1", nil) == :miss
+      assert KeyValues.Cache.lookup_cached(user.id, "k1", "org") == :miss
+      assert KeyValues.Cache.lookup_cached(user.id, "absent", "org") == {:ok, nil}
+    end
+
+    test "reads a cached value and builds an extracted value from it", %{user: user} do
+      KeyFilter.add(user.id, "k1")
+      Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]}, {:cached, %{"org" => "a"}})
+      reject(&KeyValues.lookup/2)
+      reject(&KeyValues.lookup/3)
+
+      assert KeyValues.Cache.lookup_cached(user.id, "k1", nil) == {:ok, %{"org" => "a"}}
+      assert KeyValues.Cache.lookup_cached(user.id, "k1", "org") == {:ok, "a"}
+      assert {:cached, "a"} = Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "k1", "org"]})
+    end
+  end
+
+  describe "prefetch/2" do
+    test "caches found values and nil for keys without a row with one query", %{user: user} do
+      insert(:key_value, user: user, key: "k1", value: %{"org" => "a"})
+      insert(:key_value, user: user, key: "k2", value: %{"org" => "b"})
+      for key <- ["k1", "k2", "gone"], do: KeyFilter.add(user.id, key)
+
+      expect(KeyValues, :lookup_many, fn user_id, keys ->
+        call_original(KeyValues, :lookup_many, [user_id, keys])
+      end)
+
+      assert KeyValues.Cache.prefetch(user.id, ["k1", "k2", "gone", "k1"]) == :ok
+
+      reject(&KeyValues.lookup/2)
+      reject(&KeyValues.lookup/3)
+      assert KeyValues.Cache.lookup(user.id, "k1") == %{"org" => "a"}
+      assert KeyValues.Cache.lookup(user.id, "k2", "org") == "b"
+      assert KeyValues.Cache.lookup(user.id, "gone") == nil
+    end
+
+    test "skips keys missing from the filter and keys already cached", %{user: user} do
+      KeyFilter.add(user.id, "k1")
+      Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]}, {:cached, %{"org" => "a"}})
+      reject(&KeyValues.lookup_many/2)
+
+      assert KeyValues.Cache.prefetch(user.id, ["k1", "absent"]) == :ok
+      assert Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "absent", nil]}) == nil
+    end
+  end
+
   describe "WAL changes" do
     setup %{user: user} do
       kv = insert(:key_value, user: user, key: "proj", value: %{"org" => "a"})

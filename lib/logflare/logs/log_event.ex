@@ -261,12 +261,29 @@ defmodule Logflare.LogEvent do
   """
   @spec transform(LE.t(), Source.t(), EnrichmentRules.compiled() | nil) :: LE.t()
   def transform(%LE{} = le, %Source{} = source, compiled_rules) do
-    with {:ok, le} <- kv_enrich(le, source),
+    {:ok, le} = transform_with(le, source, compiled_rules, &lookup_key_value/3)
+    le
+  end
+
+  @doc """
+  Like `transform/3`, but reads key values from the cache only. Returns `{:miss, key}` for the
+  first key that may exist and is not cached, without transforming the event.
+  """
+  @spec transform_cached(LE.t(), Source.t(), EnrichmentRules.compiled() | nil) ::
+          {:ok, LE.t()} | {:miss, String.t()}
+  def transform_cached(%LE{} = le, %Source{} = source, compiled_rules),
+    do: transform_with(le, source, compiled_rules, &KeyValues.Cache.lookup_cached/3)
+
+  defp transform_with(le, source, compiled_rules, lookup) do
+    with {:ok, le} <- kv_enrich(le, source, lookup),
          le = EnrichmentRules.apply_compiled(le, compiled_rules),
          {:ok, le} <- drop_fields(le, source) do
-      le
+      {:ok, le}
     end
   end
+
+  defp lookup_key_value(user_id, key, accessor_path),
+    do: {:ok, KeyValues.Cache.lookup(user_id, key, accessor_path)}
 
   @doc """
   Applies the source's copy fields. Runs at ingest, so a copied field reaches the spool and is
@@ -299,43 +316,58 @@ defmodule Logflare.LogEvent do
     apply_copy_fields(le, Source.parse_copy_fields_config(source))
   end
 
-  @spec kv_enrich(LE.t(), Source.t()) :: {:ok, LE.t()}
-  defp kv_enrich(%LE{} = le, %Source{transform_key_values: nil, transform_key_values_parsed: nil}),
+  @spec kv_enrich(LE.t(), Source.t(), function()) :: {:ok, LE.t()} | {:miss, String.t()}
+  defp kv_enrich(
+         %LE{} = le,
+         %Source{transform_key_values: nil, transform_key_values_parsed: nil},
+         _lookup
+       ),
        do: {:ok, le}
 
-  defp kv_enrich(%LE{} = le, %Source{transform_key_values_parsed: []}), do: {:ok, le}
+  defp kv_enrich(%LE{} = le, %Source{transform_key_values_parsed: []}, _lookup), do: {:ok, le}
 
-  defp kv_enrich(%LE{} = le, %Source{transform_key_values_parsed: parsed, user_id: user_id})
+  defp kv_enrich(
+         %LE{} = le,
+         %Source{transform_key_values_parsed: parsed, user_id: user_id},
+         lookup
+       )
        when is_list(parsed) do
-    new_body =
-      Enum.reduce(parsed, le.body, fn instruction, acc ->
-        apply_kv_instruction(acc, instruction, user_id)
-      end)
-
-    {:ok, replace_body(le, new_body)}
+    parsed
+    |> Enum.reduce_while({:ok, le.body}, fn instruction, {:ok, acc} ->
+      case apply_kv_instruction(acc, instruction, user_id, lookup) do
+        {:ok, body} -> {:cont, {:ok, body}}
+        {:miss, key} -> {:halt, {:miss, key}}
+      end
+    end)
+    |> case do
+      {:ok, new_body} -> {:ok, replace_body(le, new_body)}
+      {:miss, key} -> {:miss, key}
+    end
   end
 
   # Fallback: parse at ingestion time when parsed field is not populated
-  defp kv_enrich(%LE{} = le, %Source{} = source) do
-    kv_enrich(le, Source.parse_key_values_config(source))
+  defp kv_enrich(%LE{} = le, %Source{} = source, lookup) do
+    kv_enrich(le, Source.parse_key_values_config(source), lookup)
   end
 
-  @spec apply_kv_instruction(map(), map(), integer()) :: map()
+  @spec apply_kv_instruction(map(), map(), integer(), function()) ::
+          {:ok, map()} | {:miss, String.t()}
   defp apply_kv_instruction(
          body,
          %{from_path: from_path, to_path: to_path} = instruction,
-         user_id
+         user_id,
+         lookup
        ) do
     accessor_path = Map.get(instruction, :accessor_path)
 
     with raw when is_binary(raw) or is_number(raw) or is_boolean(raw) <- get_in(body, from_path),
          raw_string = to_string(raw),
          true <- Utils.flag("key_values", raw_string),
-         value when not is_nil(value) <-
-           KeyValues.Cache.lookup(user_id, raw_string, accessor_path) do
-      put_at_path(body, to_path, value) |> unwrap_put(body)
+         {:ok, value} when not is_nil(value) <- lookup.(user_id, raw_string, accessor_path) do
+      {:ok, put_at_path(body, to_path, value) |> unwrap_put(body)}
     else
-      _ -> body
+      :miss -> {:miss, to_string(get_in(body, from_path))}
+      _ -> {:ok, body}
     end
   end
 

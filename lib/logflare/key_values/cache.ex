@@ -69,6 +69,51 @@ defmodule Logflare.KeyValues.Cache do
     end
   end
 
+  @doc """
+  Like `lookup/3`, but never queries the database. Returns `:miss` for a key the `KeyFilter`
+  reports may exist and whose full value is not cached.
+  """
+  @spec lookup_cached(integer(), String.t(), String.t() | nil) :: {:ok, term()} | :miss
+  def lookup_cached(user_id, key, accessor_path) do
+    case Cachex.get(__MODULE__, {:lookup, [user_id, key, accessor_path]}) do
+      {:ok, {:cached, value}} -> {:ok, value}
+      {:ok, nil} -> lookup_uncached(user_id, key, accessor_path)
+    end
+  end
+
+  defp lookup_uncached(user_id, key, accessor_path) do
+    cond do
+      not KeyFilter.maybe_exists?(user_id, key) -> {:ok, nil}
+      cached?(user_id, key) -> {:ok, lookup(user_id, key, accessor_path)}
+      true -> :miss
+    end
+  end
+
+  @doc """
+  Caches the full values of the given keys with one database query, for the keys the `KeyFilter`
+  reports may exist and that are not cached yet. A key without a row is cached as `nil`.
+  """
+  @spec prefetch(integer(), [String.t()]) :: :ok
+  def prefetch(user_id, keys) do
+    missing =
+      keys
+      |> Enum.uniq()
+      |> Enum.filter(&(KeyFilter.maybe_exists?(user_id, &1) and not cached?(user_id, &1)))
+
+    if missing != [], do: fetch_many(user_id, missing)
+    :ok
+  end
+
+  defp fetch_many(user_id, keys) do
+    :telemetry.execute([:logflare, :key_values, :cache, :db_lookup], %{count: 1}, %{})
+    found = Repo.apply_with_replica(KeyValues, :lookup_many, [user_id, keys])
+    entries = for key <- keys, do: {{:lookup, [user_id, key, nil]}, {:cached, found[key]}}
+    {:ok, true} = Cachex.put_many(__MODULE__, entries, expire: lookup_ttl())
+  end
+
+  defp cached?(user_id, key),
+    do: Cachex.exists?(__MODULE__, {:lookup, [user_id, key, nil]}) == {:ok, true}
+
   defp get_or_fetch(worker, cache_key, [user_id, key, _accessor_path] = key_args) do
     with {:ok, nil} <- Cachex.get(worker, cache_key),
          true <- KeyFilter.maybe_exists?(user_id, key) do
