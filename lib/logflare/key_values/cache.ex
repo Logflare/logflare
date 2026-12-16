@@ -12,16 +12,25 @@ defmodule Logflare.KeyValues.Cache do
 
   @usage_touch_window :timer.minutes(20)
   @usage_touch_chunk 1_000
+  @lookup_ttl to_timeout(day: 1)
+  @lookup_ttl_jitter to_timeout(hour: 12)
 
   def child_spec(_) do
     CachexOps.child_spec(__MODULE__,
       limit: 10_000_000,
-      ttl: to_timeout(day: 1),
+      ttl: @lookup_ttl,
       purge_interval: to_timeout(hour: 1),
       compressed: true,
       warmer: {KeyValues.CacheWarmer, interval: :timer.hours(1)}
     )
   end
+
+  @doc """
+  A time-to-live for a cached lookup: one day plus a random part of up to 12 hours, so lookups
+  cached together do not expire together.
+  """
+  @spec lookup_ttl() :: pos_integer()
+  def lookup_ttl, do: @lookup_ttl + :rand.uniform(@lookup_ttl_jitter)
 
   @spec count(integer()) :: non_neg_integer()
   def count(user_id) do
@@ -70,11 +79,14 @@ defmodule Logflare.KeyValues.Cache do
   defp lookup_fallback(worker, [user_id, key, accessor_path] = key_args) do
     case Cachex.get(worker, {:lookup, [user_id, key, nil]}) do
       {:ok, {:cached, full_value}} ->
-        {:commit, {:cached, KeyValues.extract_value(full_value, accessor_path)}}
+        {:commit, {:cached, KeyValues.extract_value(full_value, accessor_path)},
+         expire: lookup_ttl()}
 
       {:ok, nil} ->
         :telemetry.execute([:logflare, :key_values, :cache, :db_lookup], %{count: 1}, %{})
-        {:commit, {:cached, Repo.apply_with_replica(KeyValues, :lookup, key_args)}}
+
+        {:commit, {:cached, Repo.apply_with_replica(KeyValues, :lookup, key_args)},
+         expire: lookup_ttl()}
     end
   end
 
