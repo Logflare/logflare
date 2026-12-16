@@ -1502,7 +1502,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
             {~s({"read_bytes":"8","read_rows":{}}), 8},
             {~s({"read_bytes":"8","read_rows":"1x"}), 8},
             {~s({"read_bytes":"8","read_rows":-1}), 8},
-            {~s({"read_bytes":[],"read_rows":"1"}), :not_supported}
+            {~s({"read_bytes":[],"read_rows":"1"}), :not_supported},
+            {~s({"read_bytes":9223372036854775808,"read_rows":"1"}), :not_supported},
+            {~s({"read_bytes":"8","read_rows":"9223372036854775808"}), 8}
           ] do
         stub(Ch, :query, fn pool, statement, params, opts ->
           {:ok, result} = Mimic.call_original(Ch, :query, [pool, statement, params, opts])

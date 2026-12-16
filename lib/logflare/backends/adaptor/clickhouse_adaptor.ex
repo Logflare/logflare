@@ -94,6 +94,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   @unlabeled_read_cluster_tag "(unlabeled)"
   @other_query_class_tag "other"
   @max_log_comment_label_bytes 64
+  @max_otlp_count 9_223_372_036_854_775_807
   # ClickHouse error codes reported as their own query outcome; every other error is
   # `other_error` or `connection_error`.
   @query_outcome_codes %{
@@ -1869,11 +1870,13 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   @spec parse_summary_count(term()) :: query_read_count()
-  defp parse_summary_count(count) when is_integer(count) and count >= 0, do: count
+  defp parse_summary_count(count)
+       when is_integer(count) and count >= 0 and count <= @max_otlp_count,
+       do: count
 
   defp parse_summary_count(count) when is_binary(count) do
     case Integer.parse(count) do
-      {value, ""} when value >= 0 -> value
+      {value, ""} -> parse_summary_count(value)
       _ -> :not_supported
     end
   end
