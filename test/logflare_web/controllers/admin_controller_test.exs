@@ -6,6 +6,8 @@ defmodule LogflareWeb.AdminControllerTest do
 
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Google.BigQuery
+  alias Logflare.Repo
+  alias Logflare.Test.LogEventCapture
 
   setup do
     prior = Application.get_env(:logflare, :node_shutdown_code)
@@ -138,6 +140,42 @@ defmodule LogflareWeb.AdminControllerTest do
       refute html =~ admin.email
     end
 
+    test "live dashboard connected mount rechecks admin after revocation", %{
+      conn: conn,
+      admin: admin
+    } do
+      conn = conn |> login_user(admin) |> get(~p"/admin/livedashboard/home")
+      assert html_response(conn, 200)
+
+      Repo.update!(Ecto.Changeset.change(admin, admin: false))
+
+      assert {:error, {:redirect, %{to: "/"}}} = live(conn)
+    end
+
+    test "become_account audit log uses session admin identity, not SetTeamContext user", %{
+      conn: conn,
+      admin: admin
+    } do
+      non_admin_owner = insert(:user, admin: false)
+      team = insert(:team, user: non_admin_owner)
+      insert(:team_user, email: admin.email, team: team, valid_google_account: true)
+
+      stub(BigQueryAdaptor, :update_iam_policy, fn _user -> :ok end)
+      target = insert(:user, provider_uid: "google-audit-test")
+
+      LogEventCapture.attach()
+
+      conn
+      |> login_user(admin)
+      |> Plug.Test.init_test_session(%{last_switched_team_id: team.id})
+      |> post(~p"/admin/accounts/#{target.id}/become")
+
+      target_id = target.id
+      assert_receive {:log_event, %{meta: %{audit: %{target_user_id: ^target_id} = audit}}}
+      assert audit.admin_user_id == admin.id
+      assert audit.admin_email == admin.email
+    end
+
     test "become functionality lets an admin turn into a google user", %{conn: conn, admin: admin} do
       # Avoid real Google IAM updates during impersonation.
       stub(BigQueryAdaptor, :update_iam_policy, fn _user -> :ok end)
@@ -147,7 +185,7 @@ defmodule LogflareWeb.AdminControllerTest do
       conn =
         conn
         |> login_user(admin)
-        |> get(~p"/admin/accounts/#{user.id}/become")
+        |> post(~p"/admin/accounts/#{user.id}/become")
         |> follow_redirect()
 
       assert redir_path = redirected_to(conn)
@@ -191,7 +229,7 @@ defmodule LogflareWeb.AdminControllerTest do
         |> login_user(admin)
         |> put_resp_cookie("_logflare_user_id", inspect(admin.id), max_age: 2_592_000)
         |> put_resp_cookie("_logflare_team_user_id", inspect(user_team.id), max_age: 2_592_000)
-        |> get(~p"/admin/accounts/#{user.id}/become")
+        |> post(~p"/admin/accounts/#{user.id}/become")
         |> follow_redirect()
 
       assert redir_path = redirected_to(conn)
@@ -203,6 +241,19 @@ defmodule LogflareWeb.AdminControllerTest do
       assert html =~ user_team.name
       refute html =~ admin.name
       refute html =~ admin_team.name
+    end
+
+    test "become_account redirects with error flash for a non-existent user ID", %{
+      conn: conn,
+      admin: admin
+    } do
+      conn =
+        conn
+        |> login_user(admin)
+        |> post(~p"/admin/accounts/0/become")
+
+      assert redirected_to(conn) == ~p"/admin/accounts"
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) == "Account not found."
     end
 
     test "admin can delete an account", %{conn: conn, admin: admin} do
@@ -252,7 +303,7 @@ defmodule LogflareWeb.AdminControllerTest do
         conn
         |> login_user(admin)
         |> Plug.Test.init_test_session(%{last_switched_team_id: admin_team.id})
-        |> get(~p"/admin/accounts/#{user.id}/become")
+        |> post(~p"/admin/accounts/#{user.id}/become")
 
       assert redir_path = redirected_to(conn)
       assert ~p"/dashboard" == redir_path
