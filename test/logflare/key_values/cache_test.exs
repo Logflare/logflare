@@ -92,6 +92,29 @@ defmodule Logflare.KeyValues.CacheTest do
     refute_received {:db_lookup, _}
   end
 
+  test "a per-key read keeps a value cached while it ran", %{user: user} do
+    KeyFilter.add(user.id, "k1")
+    test_pid = self()
+
+    stub(KeyValues, :lookup, fn _user_id, _key, _accessor_path ->
+      send(test_pid, {:reading, self()})
+
+      receive do
+        :continue -> %{"v" => "old"}
+      end
+    end)
+
+    task = Task.async(fn -> KeyValues.Cache.lookup(user.id, "k1") end)
+    assert_receive {:reading, reader}
+    Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]}, {:cached, %{"v" => "new"}})
+    send(reader, :continue)
+
+    assert Task.await(task) == %{"v" => "new"}
+
+    assert {:cached, %{"v" => "new"}} =
+             Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]})
+  end
+
   test "lookup/3 on a warmed entry", %{user: user} do
     value = %{"org" => %{"id" => "abc", "name" => "Acme"}}
     insert(:key_value, user: user, key: "proj1", value: value)

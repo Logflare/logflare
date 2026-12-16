@@ -66,6 +66,7 @@ defmodule Logflare.KeyValues.Cache do
     Cachex.execute!(__MODULE__, &get_or_fetch(&1, cache_key, key_args))
     |> case do
       {:commit, {:cached, v}} -> v
+      {:ignore, {:cached, v}} -> v
       {:ok, {:cached, v}} -> v
       false -> nil
     end
@@ -159,15 +160,30 @@ defmodule Logflare.KeyValues.Cache do
   defp lookup_fallback(worker, [user_id, key, accessor_path] = key_args) do
     case Cachex.get(worker, {:lookup, [user_id, key, nil]}) do
       {:ok, {:cached, full_value}} ->
-        {:commit, {:cached, KeyValues.extract_value(full_value, accessor_path)},
-         expire: lookup_ttl()}
+        value = KeyValues.extract_value(full_value, accessor_path)
+        {:ignore, keep_cached({:lookup, key_args}, {:cached, value})}
 
       {:ok, nil} ->
         emit_db_lookup(1)
-
-        {:commit, {:cached, Repo.apply_with_replica(KeyValues, :lookup, key_args)},
-         expire: lookup_ttl()}
+        value = Repo.apply_with_replica(KeyValues, :lookup, key_args)
+        {:ignore, keep_cached({:lookup, key_args}, {:cached, value})}
     end
+  end
+
+  defp keep_cached(cache_key, cached) do
+    {:ok, kept} =
+      Cachex.transaction(__MODULE__, [cache_key], fn worker ->
+        case Cachex.get(worker, cache_key) do
+          {:ok, nil} ->
+            {:ok, true} = Cachex.put(worker, cache_key, cached, expire: lookup_ttl())
+            cached
+
+          {:ok, existing} ->
+            existing
+        end
+      end)
+
+    kept
   end
 
   @doc """
