@@ -268,16 +268,28 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
   end
 
   describe "subsequent warm (recent records only)" do
-    test "a database error is logged and the run still returns :ignore" do
+    test "a database error is logged and the next run warms the records it missed",
+         %{user: user} do
       mark_warmed()
+      :persistent_term.put(@pt_recent_since, minutes_ago(10))
+      KeyFilter.rebuild(0, fn _filter -> :ok end)
+      insert(:key_value, user: user, key: "missed", updated_at: minutes_ago(8))
 
-      stub(CacheWarmer, :warm_recent, fn ->
+      stub(Repo, :all, fn query -> call_original(Repo, :all, [query]) end)
+
+      expect(Repo, :all, fn _query ->
         raise DBConnection.ConnectionError, "connection not available"
       end)
 
       log = capture_log(fn -> assert CacheWarmer.execute(nil) == :ignore end)
 
       assert log =~ "Error warming recent KeyValues: connection not available"
+      refute KeyFilter.maybe_exists?(user.id, "missed")
+
+      assert CacheWarmer.execute(nil) == :ignore
+
+      assert KeyFilter.maybe_exists?(user.id, "missed")
+      assert {:cached, _value} = Cachex.get!(Cache, {:lookup, [user.id, "missed", nil]})
     end
 
     test "caches only recently inserted records", %{user: user} do
