@@ -201,7 +201,7 @@ defmodule Logflare.KeyValuesTest do
     assert_received {:telemetry, [:logflare, :key_values, :upsert],
                      %{inserted: 2, updated: 0, unchanged: 0}}
 
-    assert {2, _} =
+    assert {2, nil} =
              KeyValues.bulk_upsert_key_values(user.id, [
                %{key: "a", value: %{"v" => "2"}},
                %{key: "b", value: %{"v" => "1"}},

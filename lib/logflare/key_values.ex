@@ -126,7 +126,7 @@ defmodule Logflare.KeyValues do
   A row whose value is unchanged is not written, so it emits no WAL change and its cache
   entries are not busted.
   """
-  @spec bulk_upsert_key_values(integer(), [map()]) :: {non_neg_integer(), nil | [KeyValue.t()]}
+  @spec bulk_upsert_key_values(integer(), [map()]) :: {non_neg_integer(), nil}
   def bulk_upsert_key_values(user_id, entries) do
     now = DateTime.utc_now()
 
@@ -156,6 +156,8 @@ defmodule Logflare.KeyValues do
         returning: [:inserted_at]
       )
 
+    # Every row in the batch is stamped with the same `now`, and the conflict update leaves
+    # `inserted_at` alone, so only newly inserted rows come back with `inserted_at == now`.
     inserted = Enum.count(written, &(DateTime.compare(&1.inserted_at, now) == :eq))
 
     :telemetry.execute(
@@ -164,7 +166,7 @@ defmodule Logflare.KeyValues do
       %{}
     )
 
-    {count, written}
+    {count, nil}
   end
 
   @spec bump_usages([{integer(), String.t()}], DateTime.t()) :: :ok
