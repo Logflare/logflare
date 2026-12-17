@@ -121,6 +121,7 @@ defmodule Logflare.KeyValues do
 
   @doc """
   Inserts or updates key-values by key and returns the number of rows inserted or changed.
+  Emits `[:logflare, :key_values, :upsert]` with the inserted, updated and unchanged counts.
 
   A row whose value is unchanged is not written, so it emits no WAL change and its cache
   entries are not busted.
@@ -148,7 +149,22 @@ defmodule Logflare.KeyValues do
         where: fragment("? IS DISTINCT FROM EXCLUDED.value", kv.value)
       )
 
-    Repo.insert_all(KeyValue, rows, on_conflict: on_conflict, conflict_target: [:user_id, :key])
+    {count, written} =
+      Repo.insert_all(KeyValue, rows,
+        on_conflict: on_conflict,
+        conflict_target: [:user_id, :key],
+        returning: [:inserted_at]
+      )
+
+    inserted = Enum.count(written, &(DateTime.compare(&1.inserted_at, now) == :eq))
+
+    :telemetry.execute(
+      [:logflare, :key_values, :upsert],
+      %{inserted: inserted, updated: count - inserted, unchanged: length(rows) - count},
+      %{}
+    )
+
+    {count, written}
   end
 
   @spec bump_usages([{integer(), String.t()}], DateTime.t()) :: :ok
@@ -183,6 +199,7 @@ defmodule Logflare.KeyValues do
     |> where(user_id: ^user_id)
     |> where([kv], kv.key in ^keys)
     |> Repo.delete_all()
+    |> emit_delete()
   end
 
   @spec bulk_delete_by_values(integer(), String.t(), [String.t()]) :: {non_neg_integer(), nil}
@@ -193,6 +210,12 @@ defmodule Logflare.KeyValues do
     |> where(user_id: ^user_id)
     |> where([kv], fragment("?#>>? = ANY(?)", kv.value, ^jsonb_keys, ^values))
     |> Repo.delete_all()
+    |> emit_delete()
+  end
+
+  defp emit_delete({count, _} = result) do
+    :telemetry.execute([:logflare, :key_values, :delete], %{count: count}, %{})
+    result
   end
 
   defp build_jsonb_accessor_keys(accessor_path) do
