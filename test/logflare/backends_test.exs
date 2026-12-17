@@ -2238,6 +2238,58 @@ defmodule Logflare.BackendsTest do
       assert Backends.any_ingest_queue_over_limit?(opted_in.id)
     end
 
+    test "any_ingest_queue_over_limit?/1 is false when the source lookup cannot reach the database",
+         %{source: source} do
+      stub(Sources.Cache, :get_by_id, fn _id -> {:error, :database_unavailable} end)
+
+      refute Backends.any_ingest_queue_over_limit?(source.id)
+    end
+
+    test "any_ingest_queue_over_limit?/1 is false when the backend lookup cannot reach the database",
+         %{source: source} do
+      stub(Backends.Cache, :list_backends, fn _arg -> {:error, :database_unavailable} end)
+
+      refute Backends.any_ingest_queue_over_limit?(source.id)
+    end
+
+    test "any_ingest_queue_over_limit?/1 is false when an uncached source's backend lookup cannot reach the database" do
+      stub(Sources.Cache, :get_by_id, fn _id -> nil end)
+      stub(Backends.Cache, :list_backends, fn _arg -> {:error, :database_unavailable} end)
+
+      refute Backends.any_ingest_queue_over_limit?(999_999_999)
+    end
+
+    test "fetch_dispatch_backends/1 returns the source's linked backends", %{source: source} do
+      user = Repo.get(User, source.user_id)
+      backend = insert(:backend, user: user, type: :webhook, config: %{url: "http://example.com"})
+      {:ok, _} = Backends.update_source_backends(source, [backend])
+
+      assert {:ok, [%Backend{id: backend_id}]} = Backends.fetch_dispatch_backends(source)
+      assert backend_id == backend.id
+    end
+
+    test "fetch_dispatch_backends/1 returns an error when a lookup cannot reach the database", %{
+      source: source
+    } do
+      stub(Backends.Cache, :list_backends, fn _arg -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Backends.fetch_dispatch_backends(source)
+    end
+
+    test "fetch_dispatch_backends/1 returns an error when the cached source lookup cannot reach the database",
+         %{source: source} do
+      stub(Sources.Cache, :get_by_id, fn _id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Backends.fetch_dispatch_backends(source)
+    end
+
+    test "list_dispatch_backends/1 raises a connection error when a lookup cannot reach the database",
+         %{source: source} do
+      stub(Backends.Cache, :list_backends, fn _arg -> {:error, :database_unavailable} end)
+
+      assert_raise DBConnection.ConnectionError, fn -> Backends.list_dispatch_backends(source) end
+    end
+
     test "any_ingest_queue_over_limit?/1 ignores the account default's consolidated queue for an opted-out source",
          %{source: source} do
       stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)

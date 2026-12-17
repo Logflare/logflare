@@ -349,14 +349,29 @@ defmodule Logflare.Backends do
   holders of a source struct follow opt in and opt out changes.
   """
   @spec list_dispatch_backends(Source.t()) :: [Backend.t()]
-  def list_dispatch_backends(%Source{id: source_id, user_id: user_id} = source) do
-    explicit = __MODULE__.Cache.list_backends(source_id: source_id)
+  def list_dispatch_backends(%Source{} = source) do
+    case fetch_dispatch_backends(source) do
+      {:ok, backends} ->
+        backends
 
-    source
-    |> cached_or_given_source()
-    |> default_ingest_backends_for(user_id)
-    |> Enum.concat(explicit)
-    |> Enum.uniq_by(& &1.id)
+      {:error, :database_unavailable} ->
+        raise DBConnection.ConnectionError,
+              "database unavailable while listing dispatch backends for source #{source.id}"
+    end
+  end
+
+  @doc """
+  Same as `list_dispatch_backends/1`, but returns `{:error, :database_unavailable}` when a
+  cached lookup cannot reach the database.
+  """
+  @spec fetch_dispatch_backends(Source.t()) ::
+          {:ok, [Backend.t()]} | {:error, :database_unavailable}
+  def fetch_dispatch_backends(%Source{id: source_id, user_id: user_id} = source) do
+    with explicit when is_list(explicit) <- __MODULE__.Cache.list_backends(source_id: source_id),
+         %Source{} = current <- cached_or_given_source(source),
+         defaults when is_list(defaults) <- default_ingest_backends_for(current, user_id) do
+      {:ok, defaults |> Enum.concat(explicit) |> Enum.uniq_by(& &1.id)}
+    end
   end
 
   defp default_ingest_backends_for(%Source{default_ingest_backend_enabled?: true}, user_id),
@@ -368,6 +383,7 @@ defmodule Logflare.Backends do
     case Sources.Cache.get_by_id(source_id) do
       %Source{} = cached -> cached
       nil -> source
+      {:error, :database_unavailable} = error -> error
     end
   end
 
@@ -1827,29 +1843,40 @@ defmodule Logflare.Backends do
   """
   @spec any_ingest_queue_over_limit?(pos_integer()) :: boolean()
   def any_ingest_queue_over_limit?(source_id) when is_pos_integer(source_id) do
-    source = Sources.Cache.get_by_id(source_id)
+    case backlog_queue_keys(source_id) do
+      {:ok, queue_keys} -> Enum.any?(queue_keys, &any_queue_over_limit?/1)
+      {:error, :database_unavailable} -> false
+    end
+  end
 
-    queue_keys =
-      case source do
-        %Source{} ->
-          backend_queue_keys =
-            list_dispatch_backends(source)
-            |> Enum.map(&ingest_queue_key(source, &1))
+  defp backlog_queue_keys(source_id) do
+    case Sources.Cache.get_by_id(source_id) do
+      %Source{} = source -> cached_source_backlog_queue_keys(source)
+      nil -> uncached_source_backlog_queue_keys(source_id)
+      {:error, :database_unavailable} = error -> error
+    end
+  end
 
-          [system_default_ingest_queue_key(source) | backend_queue_keys]
+  defp cached_source_backlog_queue_keys(%Source{} = source) do
+    with {:ok, backends} <- fetch_dispatch_backends(source) do
+      backend_queue_keys = Enum.map(backends, &ingest_queue_key(source, &1))
+      {:ok, [system_default_ingest_queue_key(source) | backend_queue_keys]}
+    end
+  end
 
-        nil ->
-          backend_queue_keys =
-            __MODULE__.Cache.list_backends(source_id: source_id)
-            |> Enum.map(&ingest_queue_key(%Source{id: source_id}, &1))
+  defp uncached_source_backlog_queue_keys(source_id) do
+    case __MODULE__.Cache.list_backends(source_id: source_id) do
+      backends when is_list(backends) ->
+        backend_queue_keys = Enum.map(backends, &ingest_queue_key(%Source{id: source_id}, &1))
 
-          system_queue_keys =
-            if SingleTenant.clickhouse_backend?(), do: [], else: [{source_id, nil}]
+        system_queue_keys =
+          if SingleTenant.clickhouse_backend?(), do: [], else: [{source_id, nil}]
 
-          system_queue_keys ++ backend_queue_keys
-      end
+        {:ok, system_queue_keys ++ backend_queue_keys}
 
-    Enum.any?(queue_keys, &any_queue_over_limit?/1)
+      {:error, :database_unavailable} = error ->
+        error
+    end
   end
 
   defp any_queue_over_limit?({:consolidated, _backend_id} = queue_key),

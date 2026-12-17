@@ -3,11 +3,17 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
   Tracks system memory pressure and destination-backlog status for the
   spool producer and consumer. A GenServer refreshes a read-optimized ETS
   cache on a timer; hot-path readers just read the cache.
+
+  The consumer also reports when it cannot reach the database. Until a probe
+  query succeeds, `consumer_throttled?/0` stays true, so the producer stops
+  receiving and queued messages keep their delivery attempts instead of being
+  failed towards the dead-letter queue.
   """
 
   use GenServer
 
   alias Logflare.Backends
+  alias Logflare.Repo
 
   @table __MODULE__
   @seen_sources_table __MODULE__.SeenSources
@@ -18,6 +24,7 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
   @refresh_interval 1_000
   @default_memory_limit_percent 0.70
   @default_max_ets_percent 0.25
+  @database_probe_timeout 1_000
 
   @type stats :: %{
           throttled?: boolean(),
@@ -25,7 +32,8 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
           total_limit_percent: float(),
           ets_percent: float(),
           ets_limit_percent: float(),
-          consumer_throttled?: boolean()
+          consumer_throttled?: boolean(),
+          database_unavailable?: boolean()
         }
 
   @doc "Whether the spool should be treated as under memory pressure right now."
@@ -33,7 +41,7 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
   def throttled? do
     :ets.lookup_element(@table, @cache_key, @throttled_position)
   rescue
-    ArgumentError -> compute_stats(MapSet.new()).throttled?
+    ArgumentError -> compute_stats(MapSet.new(), false).throttled?
   end
 
   @doc "Whether any registered spool consumer source has a backed-up destination ingest buffer right now."
@@ -41,7 +49,7 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
   def consumer_throttled? do
     :ets.lookup_element(@table, @cache_key, @consumer_throttled_position)
   rescue
-    ArgumentError -> compute_stats(MapSet.new()).consumer_throttled?
+    ArgumentError -> compute_stats(MapSet.new(), false).consumer_throttled?
   end
 
   @doc "The full stats map behind `throttled?/0` and `consumer_throttled?/0`."
@@ -49,7 +57,17 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
   def stats do
     :ets.lookup_element(@table, @cache_key, @stats_position)
   rescue
-    ArgumentError -> compute_stats(MapSet.new())
+    ArgumentError -> compute_stats(MapSet.new(), false)
+  end
+
+  @doc """
+  Reports that the spool consumer could not reach the database. Throttles the
+  consumer until a probe query succeeds. Does nothing when the monitor is not
+  started.
+  """
+  @spec report_database_unavailable() :: :ok
+  def report_database_unavailable do
+    GenServer.cast(__MODULE__, :database_unavailable)
   end
 
   @doc """
@@ -84,28 +102,51 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
       read_concurrency: true
     ])
 
-    {:ok, %{}, {:continue, :refresh}}
+    {:ok, %{database_unavailable?: false}, {:continue, :refresh}}
   end
 
   @impl GenServer
   def handle_continue(:refresh, state) do
-    refresh()
+    state = refresh(state)
     schedule_refresh()
     {:noreply, state}
   end
 
   @impl GenServer
   def handle_info(:refresh, state) do
-    refresh()
+    state = refresh(state)
     schedule_refresh()
     {:noreply, state}
   end
 
-  defp refresh do
+  @impl GenServer
+  def handle_cast(:database_unavailable, %{database_unavailable?: true} = state) do
+    {:noreply, state}
+  end
+
+  def handle_cast(:database_unavailable, state) do
+    state = %{state | database_unavailable?: true}
+    insert_stats(state)
+    {:noreply, state}
+  end
+
+  defp refresh(state) do
+    state = %{state | database_unavailable?: database_unavailable?(state)}
+    insert_stats(state)
+    state
+  end
+
+  defp database_unavailable?(%{database_unavailable?: false}), do: false
+
+  defp database_unavailable?(%{database_unavailable?: true}) do
+    not match?({:ok, _result}, Repo.query("SELECT 1", [], timeout: @database_probe_timeout))
+  end
+
+  defp insert_stats(state) do
     registered_sources =
       Enum.map(:ets.tab2list(@seen_sources_table), fn {source_id} -> source_id end)
 
-    stats = compute_stats(registered_sources)
+    stats = compute_stats(registered_sources, state.database_unavailable?)
 
     :telemetry.execute(
       [:logflare, :backends, :spool, :throttled],
@@ -113,7 +154,8 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
         throttled: if(stats.throttled?, do: 1, else: 0),
         total_percent: stats.total_percent,
         ets_percent: stats.ets_percent,
-        consumer_throttled: if(stats.consumer_throttled?, do: 1, else: 0)
+        consumer_throttled: if(stats.consumer_throttled?, do: 1, else: 0),
+        database_unavailable: if(stats.database_unavailable?, do: 1, else: 0)
       },
       %{}
     )
@@ -124,7 +166,7 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
     )
   end
 
-  defp compute_stats(registered_sources) do
+  defp compute_stats(registered_sources, database_unavailable?) do
     spool_config = Application.get_env(:logflare, :spool, [])
 
     memory_limit_percent =
@@ -133,7 +175,7 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
     ets_limit_percent =
       Keyword.get(spool_config, :spool_max_ets_percent, @default_max_ets_percent)
 
-    consumer_throttled? = any_source_backlogged?(registered_sources)
+    consumer_throttled? = database_unavailable? or any_source_backlogged?(registered_sources)
 
     case Logflare.System.total_memory_bytes() do
       nil ->
@@ -143,7 +185,8 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
           total_limit_percent: memory_limit_percent,
           ets_percent: 0.0,
           ets_limit_percent: ets_limit_percent,
-          consumer_throttled?: consumer_throttled?
+          consumer_throttled?: consumer_throttled?,
+          database_unavailable?: database_unavailable?
         }
 
       total ->
@@ -156,7 +199,8 @@ defmodule Logflare.Backends.Spool.MemoryMonitor do
           total_limit_percent: memory_limit_percent,
           ets_percent: ets_ratio,
           ets_limit_percent: ets_limit_percent,
-          consumer_throttled?: consumer_throttled?
+          consumer_throttled?: consumer_throttled?,
+          database_unavailable?: database_unavailable?
         }
     end
   end

@@ -4,6 +4,7 @@ defmodule Logflare.Backends.Spool.MemoryMonitorTest do
   alias Logflare.Backends
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.Spool.MemoryMonitor
+  alias Logflare.Sources
   alias Logflare.TestUtils
 
   setup do
@@ -243,6 +244,71 @@ defmodule Logflare.Backends.Spool.MemoryMonitorTest do
       force_refresh(pid)
 
       assert MemoryMonitor.consumer_throttled?() == true
+    end
+  end
+
+  describe "report_database_unavailable/0" do
+    setup :set_mimic_global
+
+    setup do
+      Application.put_env(:logflare, :spool,
+        spool_memory_limit_percent: 1.0,
+        spool_max_ets_percent: 1.0
+      )
+
+      pid = start_supervised!(MemoryMonitor)
+      :sys.get_state(pid)
+
+      {:ok, pid: pid}
+    end
+
+    test "throttles the consumer until a database probe succeeds", %{pid: pid} do
+      stub(Repo, :query, fn "SELECT 1", [], _opts ->
+        {:error, DBConnection.ConnectionError.exception("connection not available")}
+      end)
+
+      refute MemoryMonitor.consumer_throttled?()
+
+      MemoryMonitor.report_database_unavailable()
+      :sys.get_state(pid)
+
+      assert MemoryMonitor.consumer_throttled?()
+      assert MemoryMonitor.stats().database_unavailable?
+
+      TestUtils.send_and_wait_for_handling(pid, :refresh)
+      assert MemoryMonitor.consumer_throttled?()
+
+      stub(Repo, :query, fn "SELECT 1", [], _opts -> {:ok, %Postgrex.Result{rows: [[1]]}} end)
+      TestUtils.send_and_wait_for_handling(pid, :refresh)
+
+      refute MemoryMonitor.consumer_throttled?()
+      refute MemoryMonitor.stats().database_unavailable?
+    end
+
+    test "does not probe the database while it is available", %{pid: pid} do
+      reject(Repo, :query, 3)
+
+      TestUtils.send_and_wait_for_handling(pid, :refresh)
+
+      refute MemoryMonitor.stats().database_unavailable?
+    end
+
+    test "a registered source whose lookup cannot reach the database does not crash the refresh cycle",
+         %{pid: pid} do
+      stub(Sources.Cache, :get_by_id, fn _id -> {:error, :database_unavailable} end)
+
+      MemoryMonitor.register_source(999_999_998)
+      TestUtils.send_and_wait_for_handling(pid, :refresh)
+
+      assert Process.alive?(pid)
+      assert GenServer.whereis(MemoryMonitor) == pid
+      refute MemoryMonitor.consumer_throttled?()
+    end
+
+    test "is a no-op when the monitor is not started" do
+      stop_supervised!(MemoryMonitor)
+
+      assert MemoryMonitor.report_database_unavailable() == :ok
     end
   end
 end

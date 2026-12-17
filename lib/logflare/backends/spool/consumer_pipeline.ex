@@ -236,10 +236,16 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
 
         []
 
+      {:error, :database_unavailable} ->
+        fail_database_unavailable(source_id, lines)
+
       source ->
         dispatch_source(source_id, source, lines, handle)
     end
   rescue
+    DBConnection.ConnectionError ->
+      fail_database_unavailable(source_id, lines)
+
     exception ->
       emit_skipped_telemetry(:dispatch_error, length(lines))
 
@@ -272,6 +278,19 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
 
         [source_id]
     end
+  end
+
+  defp fail_database_unavailable(source_id, lines) do
+    count = length(lines)
+    emit_skipped_telemetry(:database_unavailable, count)
+    MemoryMonitor.report_database_unavailable()
+
+    Logger.warning(
+      "spool_consumer: database unavailable for source_id=#{source_id}, " <>
+        "failing #{count} events for redelivery"
+    )
+
+    [source_id]
   end
 
   defp emit_skipped_telemetry(reason, count) do

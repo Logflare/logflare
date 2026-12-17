@@ -343,6 +343,70 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
                       %{count: 1}, %{reason: :source_unavailable}}
     end
 
+    test "fails a message for redelivery and throttles the consumer when its source lookup cannot reach the database",
+         %{source: source} do
+      TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
+      message = line_message(source.id, Ecto.UUID.generate())
+
+      stub(Logflare.Sources.Cache, :get_by, fn _kw -> {:error, :database_unavailable} end)
+      reject(Logflare.Backends, :dispatch_from_spool, 3)
+      expect(MemoryMonitor, :report_database_unavailable, fn -> :ok end)
+
+      assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+      assert returned.status == {:failed, :dispatch_error}
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
+                      %{count: 1}, %{reason: :database_unavailable}}
+    end
+
+    test "fails a message for redelivery and throttles the consumer when its source's user lookup cannot reach the database",
+         %{source: source} do
+      TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
+      message = line_message(source.id, Ecto.UUID.generate())
+
+      stub(Logflare.Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
+      reject(Logflare.Backends, :dispatch_from_spool, 3)
+      expect(MemoryMonitor, :report_database_unavailable, fn -> :ok end)
+
+      assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+      assert returned.status == {:failed, :dispatch_error}
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
+                      %{count: 1}, %{reason: :database_unavailable}}
+    end
+
+    test "fails a message for redelivery and throttles the consumer when dispatch raises a database connection error",
+         %{source: source} do
+      TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
+      message = line_message(source.id, Ecto.UUID.generate())
+
+      stub(Logflare.Backends, :dispatch_from_spool, fn _params, _source, _handle ->
+        raise DBConnection.ConnectionError, "connection not available"
+      end)
+
+      expect(MemoryMonitor, :report_database_unavailable, fn -> :ok end)
+
+      assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+      assert returned.status == {:failed, :dispatch_error}
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
+                      %{count: 1}, %{reason: :database_unavailable}}
+    end
+
+    test "does not throttle the consumer when dispatch fails for a reason other than the database",
+         %{source: source} do
+      message = line_message(source.id, Ecto.UUID.generate())
+
+      stub(Logflare.Backends, :dispatch_from_spool, fn _params, _source, _handle ->
+        raise FunctionClauseError
+      end)
+
+      reject(MemoryMonitor, :report_database_unavailable, 0)
+
+      assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+      assert returned.status == {:failed, :dispatch_error}
+    end
+
     test "skips a message without redelivery when its source was deleted", %{source: source} do
       TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
       message = line_message(source.id, Ecto.UUID.generate())
