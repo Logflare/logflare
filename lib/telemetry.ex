@@ -871,6 +871,26 @@ defmodule Logflare.Telemetry do
         description:
           "Count of events whose key values were fetched after a cache miss at dispatch"
       ),
+      sum("logflare.key_values.upsert.inserted",
+        event_name: [:logflare, :key_values, :upsert],
+        measurement: :inserted,
+        description: "Count of key values inserted through the bulk upsert"
+      ),
+      sum("logflare.key_values.upsert.updated",
+        event_name: [:logflare, :key_values, :upsert],
+        measurement: :updated,
+        description: "Count of key values whose value changed through the bulk upsert"
+      ),
+      sum("logflare.key_values.upsert.unchanged",
+        event_name: [:logflare, :key_values, :upsert],
+        measurement: :unchanged,
+        description: "Count of key values sent to the bulk upsert with an unchanged value"
+      ),
+      sum("logflare.key_values.delete.count",
+        event_name: [:logflare, :key_values, :delete],
+        measurement: :count,
+        description: "Count of key values deleted through the bulk deletes"
+      ),
       counter("logflare.ingest_event_queue.stale_table.count",
         event_name: [:logflare, :ingest_event_queue, :stale_table],
         description: "Count of ack operations on a stale (already deleted) ETS table"
