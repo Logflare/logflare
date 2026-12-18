@@ -329,8 +329,11 @@ defmodule Logflare.Alerting do
           )
         end
 
-        with {:ok, _} <- Issues.ingest(alert_query, results),
-             do: {:ok, result |> Map.from_struct() |> Map.put(:fired, true)}
+        with {:error, reason} <- Issues.ingest(alert_query, results) do
+          Logger.error("Failed to ingest issues of alert #{alert_query.id}: #{inspect(reason)}")
+        end
+
+        {:ok, result |> Map.from_struct() |> Map.put(:fired, true)}
 
       {:ok, %QueryResult{rows: rows} = result} when rows == [] or rows == nil ->
         {:ok, result |> Map.from_struct() |> Map.put(:fired, false)}
