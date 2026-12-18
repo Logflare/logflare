@@ -64,6 +64,7 @@ defmodule Logflare.Logs.Vercel do
       ua =
         event["proxy"]["userAgent"]
         |> List.wrap()
+        |> Enum.reject(&is_nil/1)
         |> Enum.join(",")
 
       put_in(event["proxy"]["userAgent"], ua)

@@ -52,18 +52,41 @@ defmodule Logflare.Logs.VercelTest do
       assert result["metadata"]["proxy"]["userAgent"] == "a,b"
     end
 
+    test "nil entries are dropped from a mixed userAgent list" do
+      [result] = Vercel.handle_batch([proxy_event([nil, "Mozilla/5.0"])], %{})
+
+      assert result["message"] ==
+               "edge | 200 | example.vercel.app | /api/hello | 203.0.113.7 | Mozilla/5.0"
+
+      assert result["metadata"]["proxy"]["userAgent"] == "Mozilla/5.0"
+    end
+
+    test "nil entries are dropped from any position in the userAgent list" do
+      [result] = Vercel.handle_batch([proxy_event(["a", nil, "b"])], %{})
+
+      assert result["message"] =~ ~r/\| a,b$/
+      assert result["metadata"]["proxy"]["userAgent"] == "a,b"
+    end
+
     test "a lambda event with a [nil] userAgent keeps its parsed lambda message" do
+      lambda_message = """
+      START RequestId: 026080a5-4157-4f7d-8256-0b61aa0fb167 Version: $LATEST
+      END RequestId: 026080a5-4157-4f7d-8256-0b61aa0fb167
+      REPORT RequestId: 026080a5-4157-4f7d-8256-0b61aa0fb167\tDuration: 17.99 ms\tBilled Duration: 100 ms\tMemory Size: 1024 MB\tMax Memory Used: 78 MB\tInit Duration: 185.18 ms\t\n
+      """
+
       event =
         [nil]
         |> proxy_event()
-        |> Map.merge(%{"source" => "lambda", "message" => "hello from lambda"})
+        |> Map.merge(%{"source" => "lambda", "message" => lambda_message})
 
       [result] = Vercel.handle_batch([event], %{})
 
       assert result["message"] ==
                "lambda | 200 | example.vercel.app | /api/hello | 203.0.113.7 | "
 
-      assert Map.has_key?(result["metadata"], "parsedLambdaMessage")
+      assert result["metadata"]["parsedLambdaMessage"]["request_id"] ==
+               "026080a5-4157-4f7d-8256-0b61aa0fb167"
     end
 
     test "an event without proxy renders empty proxy fields" do
