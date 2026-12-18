@@ -274,8 +274,8 @@ defmodule Logflare.Users do
   end
 
   defp toggle_system_monitoring(%{system_monitoring: false} = user) do
-    [user_id: user.id, system_source: true]
-    |> Sources.list_sources()
+    user.id
+    |> Sources.list_monitoring_sources_by_user()
     |> Enum.each(&Supervisor.stop_source(&1.token))
   end
 

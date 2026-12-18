@@ -1145,14 +1145,15 @@ defmodule Logflare.SourcesTest do
     end
   end
 
-  describe "create_user_system_sources/1" do
+  describe "system sources" do
     setup do
       insert(:plan)
-      user = insert(:user)
-      %{user: user}
+      %{user: insert(:user)}
     end
 
-    test "creates system sources with correct partition type", %{user: user} do
+    test "create_user_system_sources/1 creates system sources with correct partition type", %{
+      user: user
+    } do
       sources = Sources.create_user_system_sources(user.id)
 
       assert length(sources) == length(Source.system_source_types())
@@ -1167,14 +1168,84 @@ defmodule Logflare.SourcesTest do
       end
     end
 
-    test "loads a traces system source without creating one", %{user: user} do
-      traces = insert(:source, user: user, system_source: true, system_source_type: :traces)
+    for existing <- [[:logs], [:traces, "retired"]] do
+      test "create_user_system_sources/1 with existing system sources #{inspect(existing)}", %{
+        user: user
+      } do
+        before = insert_system_sources(user, unquote(existing))
+        types = Enum.sort(Source.system_source_types())
 
-      sources = Sources.create_user_system_sources(user.id)
+        assert ^types =
+                 user.id
+                 |> Sources.create_user_system_sources()
+                 |> Enum.map(& &1.system_source_type)
+                 |> Enum.sort()
 
-      assert Sources.get(traces.id).system_source_type == :traces
-      assert Enum.count(sources, &(&1.system_source_type == :traces)) == 1
+        assert ^before = Map.take(raw_system_source_types(user), Map.keys(before))
+      end
     end
+
+    test "create_missing_system_sources/0 with users in different states" do
+      test_pid = self()
+
+      stub(Source.Supervisor, :reset_source, fn token ->
+        send(test_pid, {:reset_source, token})
+        {:ok, token}
+      end)
+
+      users =
+        for {monitoring?, existing} <- [
+              {true, []},
+              {true, [:logs]},
+              {true, [:traces, "retired"]},
+              {false, []}
+            ] do
+          user = insert(:user, system_monitoring: monitoring?)
+          missing = if monitoring?, do: Source.system_source_types() -- existing, else: []
+          {user, Enum.sort(missing), insert_system_sources(user, existing)}
+        end
+
+      created = Sources.create_missing_system_sources()
+
+      for %Source{token: token} <- created, do: assert_received({:reset_source, ^token})
+      created_types = Enum.group_by(created, & &1.user_id, & &1.system_source_type)
+
+      for {user, missing, before} <- users do
+        assert ^missing = created_types |> Map.get(user.id, []) |> Enum.sort()
+        assert ^before = Map.take(raw_system_source_types(user), Map.keys(before))
+      end
+    end
+
+    test "type unknown to this release", %{user: user} do
+      before = insert_system_sources(user, ["retired"])
+      [id] = Map.keys(before)
+
+      assert %Source{system_source_type: {:unknown, "retired"}} = source = Sources.get(id)
+      assert [%Source{id: ^id}] = Sources.list_system_sources_by_user(user.id)
+      assert {:ok, _} = Sources.update_source(source, %{description: "x"})
+      assert ^before = raw_system_source_types(user)
+    end
+  end
+
+  defp insert_system_sources(user, types) do
+    for type <- types do
+      {1, _} =
+        :source
+        |> insert(user: user, system_source: true, system_source_type: nil)
+        |> then(&Ecto.Query.from(s in "sources", where: s.id == ^&1.id))
+        |> Logflare.Repo.update_all(set: [system_source_type: to_string(type)])
+    end
+
+    raw_system_source_types(user)
+  end
+
+  defp raw_system_source_types(user) do
+    Ecto.Query.from(s in "sources",
+      where: s.user_id == ^user.id and s.system_source,
+      select: {s.id, s.system_source_type}
+    )
+    |> Logflare.Repo.all()
+    |> Map.new()
   end
 
   describe "labels validation and normalization" do
