@@ -1414,13 +1414,17 @@ defmodule Logflare.Backends do
 
   defp dispatch_to_all([system_backend | backends], source, log_events, status) do
     with :ok <- dispatch_to_default_backend(source, system_backend, log_events) do
-      Enum.reduce(backends, status, fn backend, result ->
-        case dispatch_to_default_backend(source, backend, log_events) do
-          :ok -> result
-          {:error, _} -> :partial
-        end
-      end)
+      dispatch_to_attached(backends, source, log_events, status)
     end
+  end
+
+  defp dispatch_to_attached(backends, source, log_events, status) do
+    Enum.reduce(backends, status, fn backend, result ->
+      case dispatch_to_default_backend(source, backend, log_events) do
+        :ok -> result
+        {:error, _} -> :partial
+      end
+    end)
   end
 
   @spec dispatch_to_default_backend(
