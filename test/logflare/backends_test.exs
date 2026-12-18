@@ -2887,8 +2887,12 @@ defmodule Logflare.BackendsTest do
       IngestEventQueue.upsert_tid({source.id, nil, nil})
 
       stub(IngestEventQueue, :add_to_table, fn
-        {:consolidated, ^backend_id}, _batch -> send(pid, :consolidated_dispatch)
-        key, batch -> call_original(IngestEventQueue, :add_to_table, [key, batch])
+        {:consolidated, ^backend_id}, _batch ->
+          send(pid, :consolidated_dispatch)
+          :ok
+
+        key, batch ->
+          call_original(IngestEventQueue, :add_to_table, [key, batch])
       end)
 
       assert {:ok, 1} = Backends.ingest_logs([build(:log_event, source: source)], source)
