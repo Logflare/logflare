@@ -41,7 +41,7 @@ defmodule Logflare.Logs.Vercel do
         message = event["message"]
 
         %{
-          "message" => if(message, do: "#{source} | ", else: source),
+          "message" => if(message, do: "#{source} | #{message}", else: source),
           "metadata" => user_agent_to_string(event),
           "timestamp" => event["timestamp"]
         }
@@ -59,18 +59,26 @@ defmodule Logflare.Logs.Vercel do
 
   defp user_agent_to_string(event) when is_map(event) do
     if event["proxy"]["userAgent"] do
-      ua =
-        event["proxy"]["userAgent"]
-        |> List.wrap()
-        |> Enum.join(",")
-
-      put_in(event["proxy"]["userAgent"], ua)
+      put_in(event["proxy"]["userAgent"], field_to_string(event["proxy"]["userAgent"]))
     else
       event
     end
   end
 
   defp custom_message(event) do
-    "#{event["proxy"]["statusCode"]} | #{event["proxy"]["host"]} | #{event["proxy"]["path"]} | #{event["proxy"]["clientIp"]} | #{event["proxy"]["userAgent"]}"
+    proxy = event["proxy"] || %{}
+
+    [proxy["statusCode"], proxy["host"], proxy["path"], proxy["clientIp"], proxy["userAgent"]]
+    |> Enum.map_join(" | ", &field_to_string/1)
   end
+
+  # Vercel sends some proxy fields, such as `userAgent`, as lists that can hold `nil` (`[null]` in
+  # the JSON). Interpolating such a list raises in `List.to_string/1` and fails the whole request.
+  defp field_to_string(value) when is_list(value) do
+    value
+    |> Enum.reject(&is_nil/1)
+    |> Enum.map_join(",", &to_string/1)
+  end
+
+  defp field_to_string(value), do: to_string(value)
 end
