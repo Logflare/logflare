@@ -362,10 +362,10 @@ defmodule Logflare.Users do
 
   defp do_delete_user_and_backends(user) do
     Backends.delete_user_backends(user)
-    tokens = user |> Ecto.assoc(:sources) |> select([s], s.token) |> Repo.all()
+    sources = user |> Ecto.assoc(:sources) |> Repo.all()
 
     with {:ok, deleted} <- Repo.delete(user) do
-      Repo.after_commit(fn -> Enum.each(tokens, &Supervisor.stop_source/1) end)
+      Repo.after_commit(fn -> Enum.each(sources, &Supervisor.stop_source/1) end)
       {:ok, deleted}
     end
   end
