@@ -59,11 +59,16 @@ defmodule Logflare.Sources.SourceRouter do
   end
 
   defp route_event(le, source, match_rules, path, {_, failures} = batch) do
-    only_default? = Sources.directive_set?(path, le)
-
     case match_rules.(le) do
-      {:error, :database_unavailable} = error -> {error, failures}
-      rules -> Enum.reduce(rules, batch, &route_rule(&1, le, source, only_default?, &2))
+      [] ->
+        batch
+
+      {:error, :database_unavailable} = error ->
+        {error, failures}
+
+      rules ->
+        only_default? = Sources.directive_set?(path, le)
+        Enum.reduce(rules, batch, &route_rule(&1, le, source, only_default?, &2))
     end
   end
 
@@ -133,8 +138,15 @@ defmodule Logflare.Sources.SourceRouter do
   defp lookup_backend(id) do
     with nil <- Backends.Cache.get_backend(id) do
       case Backends.read_backend_from_primary(id) do
-        {:ok, backend} -> backend
-        {:error, _reason} -> {:error, :database_unavailable}
+        {:ok, %Backend{} = backend} ->
+          Backends.Cache.update({:get_backend, [id]}, backend)
+          backend
+
+        {:ok, nil} ->
+          nil
+
+        {:error, _reason} ->
+          {:error, :database_unavailable}
       end
     end
   end

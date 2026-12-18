@@ -148,7 +148,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
           %{}
         )
 
-        Enum.each(records, &maybe_register_source/1)
+        register_sources(records)
         %{message | data: records}
 
       {:error, reason} ->
@@ -165,11 +165,14 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  defp maybe_register_source(record) do
-    case record_source_id(record) do
-      nil -> :ok
-      source_id -> MemoryMonitor.register_source(source_id)
-    end
+  # Register before batching so a slow dispatch cannot hide a source's backlog.
+  # A segment normally contains one source, but mixed segments are valid.
+  defp register_sources(records) do
+    Enum.reduce(records, nil, fn record, previous ->
+      id = record_source_id(record)
+      if id != nil and id !== previous, do: MemoryMonitor.register_source(id)
+      id
+    end)
   end
 
   @impl Broadway

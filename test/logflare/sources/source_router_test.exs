@@ -781,6 +781,7 @@ defmodule Logflare.Sources.SourceRouterTest do
       event = build(:log_event, source: source, message: "unrelated")
       assert [_ | _] = Rules.Cache.rules_tree_by_source_id(source.id)
       hits = Cachex.stats!(Rules.Cache).hits
+      reject(&Sources.directive_set?/2)
 
       assert :ok = SourceRouter.route([event, event], source)
       assert Cachex.stats!(Rules.Cache).hits == hits + 1
@@ -800,7 +801,7 @@ defmodule Logflare.Sources.SourceRouterTest do
       assert :ok = SourceRouter.route([event], source)
     end
 
-    test "starts a rule child with the backend recovered from the primary", %{
+    test "starts a rule child and repairs the backend cache with one primary read", %{
       user: user,
       backend: backend
     } do
@@ -810,11 +811,17 @@ defmodule Logflare.Sources.SourceRouterTest do
 
       event = build(:log_event, source: source, message: "testing")
       id = backend.id
-      expect(Backends.Cache, :get_backend, fn ^id -> nil end)
-      expect(Backends, :ingest_logs, fn [_event], ^source, %{id: ^id} -> {:ok, 1} end)
+      Cachex.put!(Backends.Cache, {:get_backend, [id]}, {:cached, nil})
 
-      assert :ok = SourceRouter.route([event], source)
+      expect(Backends, :read_backend_from_primary, fn ^id ->
+        Mimic.call_original(Backends, :read_backend_from_primary, [id])
+      end)
+
+      expect(Backends, :ingest_logs, 2, fn [_event], ^source, %{id: ^id} -> {:ok, 1} end)
+
+      assert :ok = SourceRouter.route([event, event], source)
       assert SourceSup.backend_child_started?(id, source.id)
+      assert %{id: ^id} = Backends.Cache.get_backend(id)
     end
   end
 

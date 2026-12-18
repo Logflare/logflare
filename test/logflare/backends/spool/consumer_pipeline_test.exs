@@ -136,21 +136,25 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
                       %{segment_count: 1, event_count: 3, duration: _}, %{}}
     end
 
-    test "registers each parsed record's source with MemoryMonitor" do
+    test "registers each run of the same source once before batching" do
       test_pid = self()
       stub(MemoryMonitor, :register_source, fn sid -> send(test_pid, {:registered, sid}) end)
 
       records = [
         %{"id" => "e1", "source_id" => 1},
-        %{"id" => "e2", "source_id" => 2}
+        %{id: "e2", source_id: 1},
+        %{"id" => "e3", "source_id" => 2},
+        %{id: "e4", source_id: 2}
       ]
 
       message = unparsed_message(:erlang.term_to_binary(records))
 
-      ConsumerPipeline.handle_message(:default, message, %{})
-
-      assert_receive {:registered, 1}
-      assert_receive {:registered, 2}
+      for _ <- 1..2 do
+        assert %{data: ^records} = ConsumerPipeline.handle_message(:default, message, %{})
+        assert_received {:registered, 1}
+        assert_received {:registered, 2}
+        refute_received {:registered, _}
+      end
     end
 
     test "does not register anything for records with no source_id" do
