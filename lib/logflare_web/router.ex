@@ -514,6 +514,7 @@ defmodule LogflareWeb.Router do
         only: [:index, :show, :create, :update, :delete]
       )
 
+      post("/test", Api.BackendController, :test_unsaved_connection)
       post("/:token/test", Api.BackendController, :test_connection)
     end
 
