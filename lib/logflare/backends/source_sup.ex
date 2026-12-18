@@ -2,6 +2,8 @@ defmodule Logflare.Backends.SourceSup do
   @moduledoc false
   use Supervisor
 
+  import Logflare.Utils.Guards, only: [is_non_empty_binary: 1]
+
   require Logger
 
   alias Logflare.Backends.Backend
@@ -116,7 +118,12 @@ defmodule Logflare.Backends.SourceSup do
   end
 
   defp init_children(source, plan, backends, rule_backends) do
-    rule_backends = Enum.map(rule_backends, &%{&1 | register_for_ingest: false})
+    # A malformed legacy rule must not prevent the source itself from starting.
+    # The router confirms the failure against the primary when the rule matches.
+    rule_backends =
+      for backend <- rule_backends, rule_configured?(backend) do
+        %{backend | register_for_ingest: false}
+      end
 
     specs =
       backends
@@ -205,8 +212,22 @@ defmodule Logflare.Backends.SourceSup do
   def start_rule_child(%Source{}, %Backend{consolidated_ingest?: true}), do: :noop
 
   def start_rule_child(%Source{} = source, %Backend{} = backend) do
-    start_child(source, %{backend | register_for_ingest: false})
+    if rule_configured?(backend) do
+      start_child(source, %{backend | register_for_ingest: false})
+    else
+      {:error, :invalid_backend_config}
+    end
   end
+
+  defp rule_configured?(%Backend{type: :bigquery, config: config}) do
+    match?(
+      %{project_id: project, dataset_id: dataset}
+      when is_non_empty_binary(project) and is_non_empty_binary(dataset),
+      config
+    )
+  end
+
+  defp rule_configured?(%Backend{}), do: true
 
   @doc """
   Starts a backend child spec for the given backend id and source id.

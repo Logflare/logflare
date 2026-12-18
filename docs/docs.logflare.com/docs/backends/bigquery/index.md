@@ -7,6 +7,8 @@ sidebar_position: 1
 
 Logflare natively supports the storage of log events to BigQuery. Ingested logs are **streamed** into BigQuery, and each source is mapped to a BigQuery table.
 
+When configuring an explicit BigQuery backend, provide both the Google Cloud project ID and the dataset ID. This does not change the defaults for Logflare-managed BigQuery.
+
 ## Behavior and Configuration
 
 On table initialization, Logflare sets optimal configuration automatically to ensure that tables are optimized.

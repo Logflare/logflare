@@ -1106,6 +1106,70 @@ defmodule Logflare.BackendsTest do
       {:ok, source: source, default: default, linked: linked}
     end
 
+    test "direct ingestion keeps going after an attached backend fails", %{
+      source: source,
+      default: default,
+      linked: linked
+    } do
+      failing = {:consolidated, default.id}
+      later = {:consolidated, linked.id}
+      pid = self()
+
+      stub(IngestEventQueue, :add_to_table, fn key, _events ->
+        send(pid, {:attempted, key})
+        if key == failing, do: {:error, :not_initialized}, else: :ok
+      end)
+
+      assert {:ok, 1} = Backends.ingest_logs([%{"message" => "plain"}], source)
+      assert_received {:attempted, {_, nil}}
+      assert_received {:attempted, ^failing}
+      assert_received {:attempted, ^later}
+
+      routed = %{build(:log_event, source: source) | via_rule_id: 1}
+      assert {:error, :partial_delivery} = Backends.ingest_logs([routed], source)
+      assert_received {:attempted, ^later}
+    end
+
+    test "spool retries a partial handoff after attempting both directive groups", %{
+      source: source,
+      default: default,
+      linked: linked
+    } do
+      failing = {:consolidated, default.id}
+      later = {:consolidated, linked.id}
+      pid = self()
+
+      stub(IngestEventQueue, :add_to_table, fn key, [event] ->
+        flagged? = event.body["excluded_by_user_config"]
+        send(pid, {:attempted, key, flagged?})
+        if key == failing and flagged?, do: {:error, :not_initialized}, else: :ok
+      end)
+
+      records =
+        for flagged? <- [true, false] do
+          now = System.system_time(:microsecond)
+
+          %{
+            id: Ecto.UUID.generate(),
+            event_type: :log,
+            ingested_at: now,
+            body: %{"timestamp" => now, "excluded_by_user_config" => flagged?}
+          }
+        end
+
+      assert {:error, :source_unavailable} = Backends.dispatch_from_spool(records, source)
+      assert_received {:attempted, ^failing, true}
+      assert_received {:attempted, ^failing, false}
+      assert_received {:attempted, ^later, false}
+      refute_received {:attempted, ^later, true}
+    end
+
+    test "system handoff failure still stops dispatch before attached backends", %{source: source} do
+      expect(IngestEventQueue, :add_to_table, fn {_, nil}, _ -> {:error, :not_initialized} end)
+
+      assert {:error, :source_unavailable} = Backends.ingest_logs([%{"message" => "x"}], source)
+    end
+
     test "flagged events skip linked backends that are not default", %{
       source: source,
       default: default,

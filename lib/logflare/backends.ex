@@ -1112,10 +1112,19 @@ defmodule Logflare.Backends do
   @spec dispatch_to_backend_path(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
           dispatch_result()
   defp dispatch_to_backend_path(source, backend, log_events) do
-    with {:ok, kept, rejected} <- enrich_and_dispatch(source, backend, log_events) do
-      # Direct writes already handed off the originals. Routed copies are best effort.
-      maybe_broadcast_and_route(source, kept)
-      {:ok, length(kept), Enum.map(rejected, &rejection_message/1)}
+    case enrich_and_dispatch(source, backend, log_events) do
+      # Return a sink's partial handoff to the router. Its caller decides whether
+      # routed copies are best effort (direct) or required (spool).
+      {:partial, [%LogEvent{via_rule_id: id} | _], _rejected} when not is_nil(id) ->
+        {:error, :partial_delivery}
+
+      {_status, kept, rejected} ->
+        # Retrying a direct write would duplicate the successful system handoff.
+        maybe_broadcast_and_route(source, kept)
+        {:ok, length(kept), Enum.map(rejected, &rejection_message/1)}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
@@ -1127,12 +1136,12 @@ defmodule Logflare.Backends do
   defp rejection_message(%LogEvent{}), do: "event failed validation"
 
   @spec enrich_and_dispatch(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
-          {:ok, [LogEvent.t()], [LogEvent.t()]} | {:error, :source_unavailable}
+          {:ok | :partial, [LogEvent.t()], [LogEvent.t()]} | {:error, :source_unavailable}
   defp enrich_and_dispatch(source, backend, log_events) do
     {kept, rejected} = DispatchTransforms.apply_all(log_events, source)
 
     case dispatch_to_backends(source, backend, kept) do
-      :ok -> {:ok, kept, rejected}
+      status when status in [:ok, :partial] -> {status, kept, rejected}
       {:error, :not_initialized} -> {:error, :source_unavailable}
       {:error, :database_unavailable} -> {:error, :source_unavailable}
     end
@@ -1232,10 +1241,16 @@ defmodule Logflare.Backends do
       %{}
     )
 
-    with {:ok, kept, rejected} <- enrich_and_dispatch(source, nil, log_events),
+    with {status, kept, rejected} <- enrich_and_dispatch(source, nil, log_events),
          :ok <- maybe_broadcast_and_route(source, kept) do
-      Enum.each(rejected, &RejectedLogEvents.ingest/1)
-      {:ok, count}
+      case status do
+        :ok ->
+          Enum.each(rejected, &RejectedLogEvents.ingest/1)
+          {:ok, count}
+
+        :partial ->
+          {:error, :source_unavailable}
+      end
     end
   end
 
@@ -1385,21 +1400,27 @@ defmodule Logflare.Backends do
         {flagged, unflagged} = Enum.split_with(log_events, &Sources.directive_set?(path, &1))
         default_backends = Enum.filter(backends, & &1.default_ingest?)
 
-        with :ok <- dispatch_to_all([system_backend | default_backends], source, flagged) do
-          dispatch_to_all([system_backend | backends], source, unflagged)
+        case dispatch_to_all([system_backend | default_backends], source, flagged) do
+          {:error, _} = error -> error
+          status -> dispatch_to_all([system_backend | backends], source, unflagged, status)
         end
     end
   end
 
-  defp dispatch_to_all(_backends, _source, []), do: :ok
+  # Only a failed system handoff stops dispatch. Carry partial delivery through
+  # both directive groups so the spool caller can retry after all copies run.
+  defp dispatch_to_all(backends, source, log_events, status \\ :ok)
+  defp dispatch_to_all(_backends, _source, [], status), do: status
 
-  defp dispatch_to_all(backends, source, log_events) do
-    Enum.reduce_while(backends, :ok, fn backend, :ok ->
-      case dispatch_to_default_backend(source, backend, log_events) do
-        :ok -> {:cont, :ok}
-        {:error, _} = error -> {:halt, error}
-      end
-    end)
+  defp dispatch_to_all([system_backend | backends], source, log_events, status) do
+    with :ok <- dispatch_to_default_backend(source, system_backend, log_events) do
+      Enum.reduce(backends, status, fn backend, result ->
+        case dispatch_to_default_backend(source, backend, log_events) do
+          :ok -> result
+          {:error, _} -> :partial
+        end
+      end)
+    end
   end
 
   @spec dispatch_to_default_backend(

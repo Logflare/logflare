@@ -602,7 +602,7 @@ defmodule Logflare.Telemetry do
         measurement: :count,
         tags: [:reason],
         description:
-          "Count of routed event copies that a rule could not write, because the SourceSup of the target did not start. These are copies of user logs; the original event is written to its own source. Tagged `:source_unavailable` when the start failed or timed out, or `:source_not_found` when the target was deleted"
+          "Count of routed copies that could not be handed off, by reason. `:invalid_backend_config` means the primary confirmed an incomplete rule destination. Unavailable destinations may be retried on spool redelivery."
       ),
       sum("logflare.user_monitoring.system_logs.dropped.count",
         event_name: [:logflare, :user_monitoring, :system_logs, :dropped],

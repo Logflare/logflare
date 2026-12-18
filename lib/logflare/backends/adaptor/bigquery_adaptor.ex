@@ -309,6 +309,7 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor do
   @impl Logflare.Backends.Adaptor
   def validate_config(changeset) do
     changeset
+    |> Changeset.validate_required([:project_id, :dataset_id])
     |> Changeset.validate_format(:dataset_id, @bq_identifier_pattern,
       message: "must contain only letters, numbers, and underscores"
     )

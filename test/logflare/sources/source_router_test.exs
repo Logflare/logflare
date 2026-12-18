@@ -825,6 +825,56 @@ defmodule Logflare.Sources.SourceRouterTest do
     end
   end
 
+  describe "rule backend startup failures" do
+    setup %{user: user} do
+      backend =
+        insert(:backend, user: user, type: :bigquery, config: %{project_id: "test-project"})
+
+      source = insert(:source, user: user, rules: [build(:rule, backend: backend)])
+      start_supervised!({SourceSup, source})
+      refute SourceSup.backend_child_started?(backend.id, source.id)
+      event = build(:log_event, source: source, message: "testing")
+      [source: source, backend: backend, events: [event, event]]
+    end
+
+    test "drops only the copies with primary-confirmed incomplete config", ctx do
+      TestUtils.attach_forwarder([:logflare, :sources, :source_router, :dropped])
+      id = ctx.backend.id
+      expect(Backends, :read_backend_from_primary, fn ^id -> {:ok, ctx.backend} end)
+      reject(&Backends.ingest_logs/3)
+
+      assert :ok = SourceRouter.route(ctx.events, ctx.source)
+
+      for _ <- ctx.events do
+        assert_received {:telemetry_event, [:logflare, :sources, :source_router, :dropped],
+                         %{count: 1}, %{reason: :invalid_backend_config}}
+      end
+    end
+
+    test "retries when the primary is unavailable and uses a corrected config next batch", ctx do
+      id = ctx.backend.id
+      expect(Backends, :read_backend_from_primary, fn ^id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+
+      repaired = %{ctx.backend | config: %{project_id: "test-project", dataset_id: "logs"}}
+      expect(Backends, :read_backend_from_primary, fn ^id -> {:ok, repaired} end)
+      expect(Backends, :ingest_logs, 2, fn [_event], _source, ^repaired -> {:ok, 1} end)
+
+      assert :ok = SourceRouter.route(ctx.events, ctx.source)
+      assert SourceSup.backend_child_started?(id, ctx.source.id)
+    end
+
+    test "an unclassified child startup error stays retryable", ctx do
+      backend = %{ctx.backend | config: %{project_id: "test-project", dataset_id: "logs"}}
+      stub(Backends.Cache, :get_backend, fn _id -> backend end)
+      expect(SourceSup, :start_rule_child, fn _source, ^backend -> {:error, :timeout} end)
+      reject(&Backends.read_backend_from_primary/1)
+
+      assert {:error, :source_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+    end
+  end
+
   describe "RulesTree with an unresolvable rule id" do
     test "does not raise when a matched rule no longer exists", %{user: user, backend: backend} do
       rule = build(:rule, backend: backend, lql_string: "testing")
@@ -888,6 +938,14 @@ defmodule Logflare.Sources.SourceRouterTest do
       end)
 
       assert {:error, :database_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+    end
+
+    test "an attached queue failure does not suppress later copies to a healthy sink", ctx do
+      expect(Backends, :ingest_logs, 4, fn [_event], target ->
+        if target.id == ctx.sink.id, do: {:error, :partial_delivery}, else: {:ok, 1}
+      end)
+
+      assert {:error, :source_unavailable} = SourceRouter.route(ctx.events, ctx.source)
     end
 
     test "a validation rejection does not suppress the next event", ctx do

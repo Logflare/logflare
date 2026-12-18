@@ -87,6 +87,11 @@ defmodule Logflare.Sources.SourceRouter do
           nil ->
             {result, Map.put(failures, destination, nil)}
 
+          {:error, :partial_delivery} ->
+            # The sink itself is healthy. Later events must still reach it.
+            report_drop(:partial_delivery, rule, source)
+            {{:error, :source_unavailable}, failures}
+
           {:error, reason} when not is_list(reason) ->
             report_drop(reason, rule, source)
             {delivery_result(reason, result), Map.put(failures, destination, reason)}
@@ -98,6 +103,7 @@ defmodule Logflare.Sources.SourceRouter do
   end
 
   defp delivery_result(:source_not_found, result), do: result
+  defp delivery_result(:invalid_backend_config, result), do: result
   defp delivery_result(:database_unavailable, _result), do: {:error, :database_unavailable}
   defp delivery_result(_reason, _result), do: {:error, :source_unavailable}
 
@@ -112,10 +118,14 @@ defmodule Logflare.Sources.SourceRouter do
   end
 
   defp deliver(%Rule{backend_id: id} = rule, le, source, only_default?) when id != nil do
-    with %Backend{} = backend <- lookup_backend(id),
-         true <- not only_default? or backend.default_ingest?,
-         :ok <- ensure_rule_child(source, backend) do
-      Backends.ingest_logs([%{le | via_rule_id: rule.id}], source, backend)
+    cached = Backends.Cache.get_backend(id)
+
+    case deliver_backend(cached, rule, le, source, only_default?) do
+      result when result in [nil, {:error, :invalid_backend_config}] ->
+        deliver_backend(primary_backend(id), rule, le, source, only_default?)
+
+      result ->
+        result
     end
   end
 
@@ -135,19 +145,25 @@ defmodule Logflare.Sources.SourceRouter do
 
   defp deliver(%Rule{}, _le, _source, _only_default?), do: :ok
 
-  defp lookup_backend(id) do
-    with nil <- Backends.Cache.get_backend(id) do
-      case Backends.read_backend_from_primary(id) do
-        {:ok, %Backend{} = backend} ->
-          Backends.Cache.update({:get_backend, [id]}, backend)
-          backend
+  defp deliver_backend(backend, rule, le, source, only_default?) do
+    with %Backend{} <- backend,
+         true <- not only_default? or backend.default_ingest?,
+         :ok <- ensure_rule_child(source, backend) do
+      Backends.ingest_logs([%{le | via_rule_id: rule.id}], source, backend)
+    end
+  end
 
-        {:ok, nil} ->
-          nil
+  defp primary_backend(id) do
+    case Backends.read_backend_from_primary(id) do
+      {:ok, %Backend{} = backend} ->
+        Backends.Cache.update({:get_backend, [id]}, backend)
+        backend
 
-        {:error, _reason} ->
-          {:error, :database_unavailable}
-      end
+      {:ok, nil} ->
+        nil
+
+      {:error, _reason} ->
+        {:error, :database_unavailable}
     end
   end
 
@@ -161,6 +177,7 @@ defmodule Logflare.Sources.SourceRouter do
         {:ok, _pid} -> :ok
         {:ok, _pid, _info} -> :ok
         {:error, {:already_started, _pid}} -> :ok
+        {:error, :invalid_backend_config} = error -> error
         _other -> {:error, :source_unavailable}
       end
     end
