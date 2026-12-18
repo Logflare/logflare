@@ -1029,11 +1029,7 @@ defmodule Logflare.Backends do
   @spec ingest_logs([log_param()], Source.t(), Backend.t() | nil) ::
           {:ok, count :: pos_integer()} | {:error, term()}
   def ingest_logs(event_params, source, backend \\ nil) do
-    ingest(event_params, source, fn events ->
-      source
-      |> dispatch_to_backend_path(backend, events)
-      |> count_dispatched(source)
-    end)
+    ingest(event_params, source, &dispatch_to_backend_path(source, backend, &1))
   end
 
   @doc """
@@ -1045,11 +1041,7 @@ defmodule Logflare.Backends do
           {:ok, non_neg_integer()} | {:error, term()}
   def ingest_client_logs(event_params, source) do
     ingest(event_params, source, fn events ->
-      IngressGate.with_write(fn ->
-        source
-        |> dispatch_client_logs(events)
-        |> count_dispatched(source)
-      end)
+      IngressGate.with_write(fn -> dispatch_client_logs(source, events) end)
     end)
   end
 
@@ -1079,19 +1071,11 @@ defmodule Logflare.Backends do
     end
   end
 
-  @spec count_dispatched(dispatch_result(), Source.t()) :: dispatch_result()
-  defp count_dispatched({:ok, count, _errors} = result, source) do
-    increment_counters(source, count)
-    result
-  end
-
-  defp count_dispatched(error, _source), do: error
-
   @spec dispatch_client_logs(Source.t(), [LogEvent.t()]) :: dispatch_result()
   defp dispatch_client_logs(source, log_events) do
     if spoolable?(log_events, source) do
       case dispatch_to_spool_producer(log_events) do
-        :ok -> {:ok, length(log_events), []}
+        :ok -> {:ok, count_dispatched(source, log_events), []}
         {:error, reason} -> handle_spool_dispatch_error(source, log_events, reason)
       end
     else
@@ -1112,19 +1096,19 @@ defmodule Logflare.Backends do
   @spec dispatch_to_backend_path(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
           dispatch_result()
   defp dispatch_to_backend_path(source, backend, log_events) do
-    case enrich_and_dispatch(source, backend, log_events) do
-      # Return a sink's partial handoff to the router. Its caller decides whether
-      # routed copies are best effort (direct) or required (spool).
-      {:partial, [%LogEvent{via_rule_id: id} | _], _rejected} when not is_nil(id) ->
-        {:error, :partial_delivery}
+    with {status, kept, rejected} <- enrich_and_dispatch(source, backend, log_events) do
+      # The system backend accepted these events even if an attached backend failed.
+      maybe_broadcast_and_route(source, kept)
+      count = count_dispatched(source, kept)
 
-      {_status, kept, rejected} ->
-        # Retrying a direct write would duplicate the successful system handoff.
-        maybe_broadcast_and_route(source, kept)
-        {:ok, length(kept), Enum.map(rejected, &rejection_message/1)}
+      case {status, kept} do
+        # Only the router needs the partial result so spool delivery can retry.
+        {:partial, [%LogEvent{via_rule_id: id} | _]} when not is_nil(id) ->
+          {:error, :partial_delivery}
 
-      {:error, _reason} = error ->
-        error
+        _ ->
+          {:ok, count, Enum.map(rejected, &rejection_message/1)}
+      end
     end
   end
 
@@ -1299,10 +1283,12 @@ defmodule Logflare.Backends do
   defp param_to_log_event(%LogEvent{} = le, _source), do: le
   defp param_to_log_event(param, source), do: LogEvent.make(param, %{source: source})
 
-  defp increment_counters(source, count) do
+  @spec count_dispatched(Source.t(), [LogEvent.t()]) :: non_neg_integer()
+  defp count_dispatched(source, events) do
+    count = length(events)
     Sources.Counters.increment(source.token, count)
     SystemMetrics.AllLogsLogged.increment(:total_logs_logged, count)
-    :ok
+    count
   end
 
   @spec spool_producer_mode?() :: boolean()

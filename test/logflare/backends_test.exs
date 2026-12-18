@@ -1124,10 +1124,25 @@ defmodule Logflare.BackendsTest do
       assert_received {:attempted, {_, nil}}
       assert_received {:attempted, ^failing}
       assert_received {:attempted, ^later}
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+    end
 
+    test "a partial sink handoff counts and broadcasts the accepted copy before returning an error",
+         %{source: source, default: default, linked: linked} do
+      failing = {:consolidated, default.id}
+      later = {:consolidated, linked.id}
+
+      expect(IngestEventQueue, :add_to_table, 3, fn
+        {_, nil}, _ -> :ok
+        ^failing, _ -> {:error, :not_initialized}
+        ^later, _ -> :ok
+      end)
+
+      expect(ChannelTopics, :broadcast_new, fn [%LogEvent{via_rule_id: 1}] -> :ok end)
       routed = %{build(:log_event, source: source) | via_rule_id: 1}
       assert {:error, :partial_delivery} = Backends.ingest_logs([routed], source)
-      assert_received {:attempted, ^later}
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+      assert {:ok, %{inserts_since_init: 1}} = AllLogsLogged.all_metrics(:total_logs_logged)
     end
 
     test "spool retries a partial handoff after attempting both directive groups", %{
@@ -1166,8 +1181,11 @@ defmodule Logflare.BackendsTest do
 
     test "system handoff failure still stops dispatch before attached backends", %{source: source} do
       expect(IngestEventQueue, :add_to_table, fn {_, nil}, _ -> {:error, :not_initialized} end)
+      reject(&ChannelTopics.broadcast_new/1)
 
       assert {:error, :source_unavailable} = Backends.ingest_logs([%{"message" => "x"}], source)
+      assert {:ok, 0} = Counters.get_inserts(source.token)
+      assert {:ok, %{inserts_since_init: 0}} = AllLogsLogged.all_metrics(:total_logs_logged)
     end
 
     test "flagged events skip linked backends that are not default", %{
@@ -4149,7 +4167,10 @@ defmodule Logflare.BackendsTest do
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
       assert {:ok, 1} = Backends.ingest_logs(params, source)
 
-      assert_receive {:broadcast, [_event]}
+      assert_received {:broadcast, [_event]}
+      refute_received {:broadcast, _}
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+      assert {:ok, %{inserts_since_init: 1}} = AllLogsLogged.all_metrics(:total_logs_logged)
     end
 
     test "suppresses broadcasts once the source's local rate reaches the ceiling", %{
