@@ -105,7 +105,9 @@ defmodule Logflare.KeyValues do
     end
   end
 
-  @spec extract_value(map(), String.t()) :: term() | nil
+  @spec extract_value(map() | nil, String.t() | nil) :: term() | nil
+  def extract_value(value, nil), do: value
+
   def extract_value(value, "$" <> _ = jsonpath) when is_map(value) do
     case Warpath.query(value, jsonpath) do
       {:ok, result} -> result

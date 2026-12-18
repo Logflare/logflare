@@ -119,15 +119,12 @@ defmodule Logflare.KeyValues.Cache do
 
     case Cachex.get(cache, full_key) do
       {:ok, {:cached, full_value}} ->
-        {:ok, extract(full_value, accessor_path), derived_ttl(cache, full_key)}
+        {:ok, KeyValues.extract_value(full_value, accessor_path), derived_ttl(cache, full_key)}
 
       {:ok, nil} ->
         :miss
     end
   end
-
-  defp extract(full_value, nil), do: full_value
-  defp extract(full_value, accessor_path), do: KeyValues.extract_value(full_value, accessor_path)
 
   # A full value that expires within `:provisional_ttl` may have been read before a change, so
   # a value built from it must expire with it. Longer-lived full values were read after any
