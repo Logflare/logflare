@@ -9,142 +9,111 @@ defmodule Logflare.Sources.SourceRouter do
 
   @default_router Logflare.Sources.SourceRouter.RulesTree
 
-  @doc """
-  An algorithm returning Rules that match provided LogEvent
-  """
+  @typep result :: :ok | {:error, :source_unavailable | :database_unavailable}
+
   @callback matching_rules(LE.t(), Source.t()) :: [Rule.t()] | {:error, :database_unavailable}
 
+  @doc "Routes best-effort and returns the original input."
   @spec route_to_sinks_and_ingest(LE.t() | [LE.t()], Source.t(), module()) :: LE.t() | [LE.t()]
-  def route_to_sinks_and_ingest(events, source, router \\ @default_router)
-
-  def route_to_sinks_and_ingest(events, source, router) when is_list(events) do
-    if Enum.any?(events, &routable?/1) do
-      path = only_default_path(source)
-      Enum.each(events, &route(&1, source, router, path, :direct))
-    end
-
+  def route_to_sinks_and_ingest(events, source, router \\ @default_router) do
+    route(List.wrap(events), source, router)
     events
   end
 
-  def route_to_sinks_and_ingest(%LE{via_rule_id: id} = le, _source, _router) when id != nil,
-    do: le
+  @doc """
+  Attempts every matching route and reports transient failures to the caller.
+  Deleted sinks and routes excluded by a directive are not failed deliveries.
+  """
+  @spec route([LE.t()], Source.t(), module()) :: result()
+  def route(events, source, router \\ @default_router) do
+    if Enum.any?(events, &is_nil(&1.via_rule_id)) do
+      path = Sources.get_directive_path(source, Sources.only_default_backends_directive())
 
-  def route_to_sinks_and_ingest(%LE{} = le, source, router) do
-    route(le, source, router, only_default_path(source), :direct)
-    le
-  end
-
-  @spec route_from_spool([LE.t()], Source.t()) :: :ok | {:error, :database_unavailable}
-  def route_from_spool(events, source) do
-    if Enum.any?(events, &routable?/1) do
-      path = only_default_path(source)
-
-      Enum.reduce_while(events, :ok, fn le, :ok ->
-        route_step(route(le, source, @default_router, path, :spool), :spool)
+      Enum.reduce(events, :ok, fn
+        %LE{via_rule_id: nil} = le, result -> route_event(le, source, router, path, result)
+        %LE{}, result -> result
       end)
     else
       :ok
     end
   end
 
-  @spec routable?(LE.t()) :: boolean()
-  defp routable?(%LE{via_rule_id: nil}), do: true
-  defp routable?(%LE{}), do: false
-
-  @spec only_default_path(Source.t()) :: [String.t()] | nil
-  defp only_default_path(source),
-    do: Sources.get_directive_path(source, Sources.only_default_backends_directive())
-
-  @spec route(LE.t(), Source.t(), module(), [String.t()] | nil, :direct | :spool) ::
-          :ok | {:error, :database_unavailable}
-  defp route(%LE{via_rule_id: id}, _source, _router, _path, _mode) when id != nil, do: :ok
-
-  defp route(%LE{} = le, source, router, path, mode) do
+  defp route_event(le, source, router, path, result) do
     only_default? = Sources.directive_set?(path, le)
 
-    case router.matching_rules(le, source) do
-      {:error, :database_unavailable} when mode == :direct ->
-        raise DBConnection.ConnectionError, "database unavailable while reading routing rules"
-
-      {:error, :database_unavailable} = error ->
-        error
-
-      rules ->
-        Enum.reduce_while(rules, :ok, fn %Rule{} = rule, :ok ->
-          result = do_routing(rule, le, source, only_default?, mode)
-          maybe_emit_dropped(result, rule, source)
-          route_step(result, mode)
-        end)
+    with rules when is_list(rules) <- router.matching_rules(le, source) do
+      Enum.reduce(rules, result, fn rule, acc ->
+        rule
+        |> deliver(le, source, only_default?)
+        |> record_result(rule, source, acc)
+      end)
     end
   end
 
-  defp route_step({:error, :database_unavailable} = error, :spool), do: {:halt, error}
-  defp route_step(_result, _mode), do: {:cont, :ok}
+  # Validation rejections are terminal, not a reason to replay a queue message.
+  defp record_result({:error, errors}, _rule, _source, acc) when is_list(errors), do: acc
 
-  @spec maybe_emit_dropped(term(), Rule.t(), Source.t()) :: :ok
-  defp maybe_emit_dropped({:error, reason}, rule, source)
-       when reason in [:source_unavailable, :source_not_found] do
+  defp record_result({:error, reason}, rule, source, acc) do
     :telemetry.execute(
       [:logflare, :sources, :source_router, :dropped],
       %{count: 1},
       %{reason: reason, source_id: source.id, rule_id: rule.id}
     )
-  end
 
-  defp maybe_emit_dropped(_result, _rule, _source), do: :ok
-
-  defp do_routing(%Rule{backend_id: backend_id} = rule, %LE{} = le, source, only_default?, mode)
-       when backend_id != nil do
-    with %Backend{} = backend <- Backends.Cache.get_backend(backend_id),
-         :ok <- allow_backend(backend, only_default?),
-         :ok <- maybe_start_rule_child(rule, mode) do
-      ingest_route(mode, %{le | via_rule_id: rule.id}, source, backend)
+    case reason do
+      :source_not_found -> acc
+      :database_unavailable -> {:error, reason}
+      _other -> {:error, :source_unavailable}
     end
   end
 
-  defp do_routing(%Rule{sink: sink} = rule, %LE{} = le, _source, _only_default?, mode)
-       when sink != nil do
-    case Sources.Cache.get_by(token: sink) do
-      %Source{} = sink_source ->
-        sink_source = Sources.refresh_source_metrics_for_ingest(sink_source)
+  defp record_result(_result, _rule, _source, acc), do: acc
 
-        le = %{
-          le
-          | source_id: sink_source.id,
-            source_uuid: sink_source.token,
-            source_name: sink_source.name,
-            via_rule_id: rule.id
-        }
-
-        ingest_route(mode, le, sink_source, nil)
-
-      nil ->
-        {:error, :sink_not_found}
-
-      {:error, :database_unavailable} = error ->
-        error
+  defp deliver(%Rule{backend_id: id} = rule, le, source, only_default?) when id != nil do
+    with %Backend{} = backend <- lookup_backend(id),
+         true <- not only_default? or backend.default_ingest?,
+         :ok <- ensure_rule_child(rule, backend) do
+      Backends.ingest_logs([%{le | via_rule_id: rule.id}], source, backend)
     end
   end
 
-  defp do_routing(%Rule{sink: nil}, _le, _source, _only_default?, _mode), do: {:error, :no_sink}
+  defp deliver(%Rule{sink: sink} = rule, le, _source, _only_default?) when sink != nil do
+    with %Source{} = target <- Sources.Cache.get_by_token_or_primary(sink) do
+      routed = %{
+        le
+        | source_id: target.id,
+          source_uuid: target.token,
+          source_name: target.name,
+          via_rule_id: rule.id
+      }
 
-  defp allow_backend(_backend, false), do: :ok
-  defp allow_backend(%Backend{default_ingest?: true}, true), do: :ok
-  defp allow_backend(_backend, true), do: {:error, :excluded_by_directive}
-
-  defp maybe_start_rule_child(rule, mode) do
-    result =
-      if SourceSup.rule_child_started?(rule), do: :ok, else: SourceSup.start_rule_child(rule)
-
-    case result do
-      {:error, :database_unavailable} = error when mode == :spool -> error
-      _result -> :ok
+      Backends.ingest_logs([routed], Sources.refresh_source_metrics_for_ingest(target))
     end
   end
 
-  defp ingest_route(:direct, le, source, nil), do: Backends.ingest_logs([le], source)
-  defp ingest_route(:direct, le, source, backend), do: Backends.ingest_logs([le], source, backend)
+  defp deliver(%Rule{}, _le, _source, _only_default?), do: :ok
 
-  defp ingest_route(:spool, le, source, backend),
-    do: Backends.ingest_spool_route(le, source, backend)
+  defp lookup_backend(id) do
+    with nil <- Backends.Cache.get_backend(id) do
+      case Backends.read_backend_from_primary(id) do
+        {:ok, backend} -> backend
+        {:error, _reason} -> {:error, :database_unavailable}
+      end
+    end
+  end
+
+  defp ensure_rule_child(_rule, %Backend{consolidated_ingest?: true}), do: :ok
+
+  defp ensure_rule_child(rule, _backend) do
+    if SourceSup.rule_child_started?(rule) do
+      :ok
+    else
+      case SourceSup.start_rule_child(rule) do
+        {:ok, _pid} -> :ok
+        {:ok, _pid, _info} -> :ok
+        {:error, {:already_started, _pid}} -> :ok
+        _other -> {:error, :source_unavailable}
+      end
+    end
+  end
 end

@@ -4,7 +4,6 @@ defmodule Logflare.Backends.Spool.ConsumerSup do
   use Supervisor
 
   alias Logflare.Backends.Spool.ConsumerPipeline
-  alias Logflare.Backends.Spool.DatabaseGate
 
   @spec start_link(term()) :: {:ok, pid()} | {:error, term()}
   def start_link(_) do
@@ -14,7 +13,6 @@ defmodule Logflare.Backends.Spool.ConsumerSup do
   @impl Supervisor
   def init(_) do
     children = [
-      DatabaseGate,
       {ConsumerPipeline, [name: ConsumerPipeline]}
     ]
 

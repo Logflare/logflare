@@ -3,9 +3,10 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
   import Mimic
 
+  alias Broadway.Message
   alias Logflare.Backends
+  alias Logflare.Backends.Spool.ConsumerPipeline
   alias Logflare.Backends.Spool.ConsumerPipeline.QueueProducer
-  alias Logflare.Backends.Spool.DatabaseGate
   alias Logflare.Backends.Spool.Encoder
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
@@ -18,7 +19,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   setup :set_mimic_global
 
   setup context do
-    unless context[:database_gate], do: stub(DatabaseGate, :ready?, fn -> true end)
+    unless context[:metadata_probe], do: stub(Repo, :metadata_pools_available?, fn _ -> true end)
 
     original = Application.get_env(:logflare, :spool)
 
@@ -405,7 +406,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
   describe "throttling (consumer backlog)" do
     test "schedules a fallback poll instead of dropping the trigger when consumer_throttled" do
-      stub(MemoryMonitor, :backlog_throttled?, fn -> true end)
+      stub(MemoryMonitor, :consumer_throttled?, fn -> true end)
       stub_queue([])
 
       pid = start_producer()
@@ -419,7 +420,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
     end
 
     test "recovers automatically once consumer backlog clears, without any new demand arriving" do
-      stub(MemoryMonitor, :backlog_throttled?, fn -> true end)
+      stub(MemoryMonitor, :consumer_throttled?, fn -> true end)
 
       stub_ack_nack(self())
       stub_queue([queue_message("h1", "0/a.v3.etf")])
@@ -434,15 +435,15 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
       refute Task.yield(task, 200)
 
-      stub(MemoryMonitor, :backlog_throttled?, fn -> false end)
+      stub(MemoryMonitor, :consumer_throttled?, fn -> false end)
 
       assert {:ok, [_segment] = events} = Task.yield(task, 2000)
       assert emitted_ids(events) == ["e1"]
     end
   end
 
-  describe "metadata database gate" do
-    @describetag :database_gate
+  describe "metadata admission" do
+    @describetag :metadata_probe
 
     test "does not receive at startup until both primary and replica pools are available" do
       replicas = Application.fetch_env!(:logflare, :read_replicas)
@@ -465,25 +466,27 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         {:ok, []}
       end)
 
-      start_supervised!(DatabaseGate)
       producer = start_producer()
       Task.async(fn -> GenStage.stream([{producer, max_demand: 1}]) |> Enum.take(1) end)
 
       assert_receive {:probe, Repo}, 1_000
       assert_receive {:probe, :spool_test_replica}, 1_000
-      TestUtils.retry_assert(fn -> assert DatabaseGate.status() == :unavailable end)
       refute_receive :queue_received
 
       Agent.update(replica_available, fn _ -> true end)
       assert_receive :queue_received, 3_000
-      assert DatabaseGate.ready?()
     end
 
-    test "an outage stops receiving even with a blocked backlog refresh" do
+    test "a newer failure invalidates a successful probe, even during a blocked backlog scan" do
       test_pid = self()
-      stub(Repo, :metadata_pools_available?, fn _timeout -> true end)
-      start_supervised!(DatabaseGate)
-      TestUtils.retry_assert(fn -> assert DatabaseGate.ready?() end)
+
+      stub(Repo, :metadata_pools_available?, fn _timeout ->
+        send(test_pid, {:probe_started, self()})
+
+        receive do
+          :return_success -> true
+        end
+      end)
 
       stub(Backends, :any_ingest_queue_over_limit?, fn _source_id ->
         send(test_pid, {:backlog_scan, self()})
@@ -498,26 +501,79 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       assert_receive {:backlog_scan, scanner}
 
       try do
-        stub(Repo, :metadata_pools_available?, fn _timeout -> false end)
-        assert :ok = DatabaseGate.report_unavailable()
-        refute DatabaseGate.ready?()
-        assert MemoryMonitor.stats().database_unavailable?
+        producer = listen_for_receives()
+        assert_receive {:probe_started, first}, 1_000
+        QueueProducer.require_probe(:sys.get_state(producer).state.in_flight_ref)
+        send(first, :return_success)
 
-        stub(QueueMod, :receive, fn _url, _opts ->
-          send(test_pid, :queue_received)
-          {:ok, []}
-        end)
-
-        producer = start_producer()
-        Task.async(fn -> GenStage.stream([{producer, max_demand: 1}]) |> Enum.take(1) end)
-        TestUtils.retry_assert(fn -> assert :sys.get_state(producer).state.demand > 0 end)
-        refute_receive :queue_received
+        assert_receive {:probe_started, second}, 2_000
+        refute_received :queue_received
+        send(second, :return_success)
+        assert_receive :queue_received, 1_000
       after
         stub(Backends, :any_ingest_queue_over_limit?, fn _id -> false end)
         send(scanner, :release_backlog_scan)
         :sys.get_state(scanner)
       end
     end
+
+    test "kills a stalled checkout and retries without fresh demand" do
+      test_pid = self()
+
+      stub(Repo, :metadata_pools_available?, fn _timeout ->
+        send(test_pid, {:blocked, self()})
+
+        receive do
+          :never -> true
+        end
+      end)
+
+      listen_for_receives()
+      assert_receive {:blocked, task}, 1_000
+      monitor = Process.monitor(task)
+      stub(Repo, :metadata_pools_available?, fn _timeout -> true end)
+      assert_receive {:DOWN, ^monitor, :process, ^task, :killed}, 2_000
+      assert_receive :queue_received, 2_000
+    end
+
+    test "checks once on startup, then only after failure" do
+      test_pid = self()
+
+      stub(Repo, :metadata_pools_available?, fn _timeout ->
+        send(test_pid, :probed)
+        true
+      end)
+
+      producer = listen_for_receives()
+      assert_receive :probed, 1_000
+      assert_receive :queue_received, 1_000
+      assert_receive :queue_received, 2_000
+      refute_received :probed
+      ref = :sys.get_state(producer).state.in_flight_ref
+
+      failed = %Message{
+        data: [],
+        acknowledger: {ConsumerPipeline, :noop, %{in_flight_ref: ref}},
+        status: {:failed, :dispatch_error}
+      }
+
+      ConsumerPipeline.ack(:noop, [], [failed])
+      assert_receive :probed, 2_000
+      assert_receive :queue_received, 1_000
+    end
+  end
+
+  defp listen_for_receives do
+    test_pid = self()
+
+    stub(QueueMod, :receive, fn _url, _opts ->
+      send(test_pid, :queue_received)
+      {:ok, []}
+    end)
+
+    producer = start_producer()
+    Task.async(fn -> GenStage.stream([{producer, max_demand: 1}]) |> Enum.take(1) end)
+    producer
   end
 
   describe "source registration" do

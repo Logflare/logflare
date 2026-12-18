@@ -1061,29 +1061,17 @@ defmodule Logflare.Backends do
   """
   @spec start_for_ingest(Source.t()) :: :ok | {:error, :source_not_found | :source_unavailable}
   def start_for_ingest(source) do
-    case start_for_spool_ingest(source) do
-      {:error, :database_unavailable} -> {:error, :source_unavailable}
-      result -> result
-    end
-  end
-
-  @spec start_for_spool_ingest(Source.t()) ::
-          :ok | {:error, :source_not_found | :source_unavailable | :database_unavailable}
-  defp start_for_spool_ingest(source) do
     case ensure_source_sup_started(source) do
       :ok -> :ok
       {:error, :not_found} -> {:error, :source_not_found}
-      {:error, :database_unavailable} = error -> error
       {:error, _reason} -> {:error, :source_unavailable}
     end
   end
 
   defp ingest(event_params, source, handoff) do
-    with :ok <- start_for_ingest(source), do: ingest_events(event_params, source, handoff)
-  end
-
-  defp ingest_events(event_params, source, handoff) do
-    with {:ok, count, errors} <- handoff.(split_valid_events(source, event_params)) do
+    with :ok <- start_for_ingest(source),
+         events = split_valid_events(source, event_params),
+         {:ok, count, errors} <- handoff.(events) do
       case errors do
         [] -> {:ok, count}
         errors -> {:error, errors}
@@ -1124,7 +1112,9 @@ defmodule Logflare.Backends do
   @spec dispatch_to_backend_path(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
           dispatch_result()
   defp dispatch_to_backend_path(source, backend, log_events) do
-    with {:ok, kept, rejected} <- enrich_route_and_dispatch(source, backend, log_events, :direct) do
+    with {:ok, kept, rejected} <- enrich_and_dispatch(source, backend, log_events) do
+      # Direct writes already handed off the originals. Routed copies are best effort.
+      maybe_broadcast_and_route(source, kept)
       {:ok, length(kept), Enum.map(rejected, &rejection_message/1)}
     end
   end
@@ -1136,18 +1126,15 @@ defmodule Logflare.Backends do
 
   defp rejection_message(%LogEvent{}), do: "event failed validation"
 
-  @spec enrich_route_and_dispatch(Source.t(), Backend.t() | nil, [LogEvent.t()], :direct | :spool) ::
-          {:ok, [LogEvent.t()], [LogEvent.t()]}
-          | {:error, :source_unavailable | :database_unavailable}
-  defp enrich_route_and_dispatch(source, backend, log_events, mode) do
+  @spec enrich_and_dispatch(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
+          {:ok, [LogEvent.t()], [LogEvent.t()]} | {:error, :source_unavailable}
+  defp enrich_and_dispatch(source, backend, log_events) do
     {kept, rejected} = DispatchTransforms.apply_all(log_events, source)
 
-    with :ok <- dispatch_to_backends(source, backend, kept),
-         :ok <- maybe_broadcast_and_route(source, kept, mode) do
-      {:ok, kept, rejected}
-    else
+    case dispatch_to_backends(source, backend, kept) do
+      :ok -> {:ok, kept, rejected}
       {:error, :not_initialized} -> {:error, :source_unavailable}
-      {:error, :database_unavailable} = error -> error
+      {:error, :database_unavailable} -> {:error, :source_unavailable}
     end
   end
 
@@ -1226,21 +1213,8 @@ defmodule Logflare.Backends do
           {:ok, non_neg_integer()}
           | {:error, :source_not_found | :source_unavailable | :database_unavailable}
   def dispatch_from_spool(spool_records, source, handle \\ nil) do
-    with :ok <- start_for_spool_ingest(source) do
+    with :ok <- start_for_ingest(source) do
       do_dispatch_from_spool(spool_records, source, handle)
-    end
-  end
-
-  @doc false
-  @spec ingest_spool_route(LogEvent.t(), Source.t(), Backend.t() | nil) ::
-          {:ok, non_neg_integer()} | {:error, term()}
-  def ingest_spool_route(event, source, backend) do
-    with :ok <- start_for_spool_ingest(source) do
-      ingest_events([event], source, fn events ->
-        source
-        |> dispatch_to_backend_path(backend, events)
-        |> count_dispatched(source)
-      end)
     end
   end
 
@@ -1258,7 +1232,8 @@ defmodule Logflare.Backends do
       %{}
     )
 
-    with {:ok, _kept, rejected} <- enrich_route_and_dispatch(source, nil, log_events, :spool) do
+    with {:ok, kept, rejected} <- enrich_and_dispatch(source, nil, log_events),
+         :ok <- maybe_broadcast_and_route(source, kept) do
       Enum.each(rejected, &RejectedLogEvents.ingest/1)
       {:ok, count}
     end
@@ -1375,7 +1350,7 @@ defmodule Logflare.Backends do
 
   @broadcast_rate_ceiling 2
 
-  defp maybe_broadcast_and_route(source, log_events, mode) do
+  defp maybe_broadcast_and_route(source, log_events) do
     if log_events != [] do
       RateSampler.bump(source.token, length(log_events))
 
@@ -1384,14 +1359,7 @@ defmodule Logflare.Backends do
       end
     end
 
-    case mode do
-      :spool ->
-        SourceRouter.route_from_spool(log_events, source)
-
-      :direct ->
-        SourceRouter.route_to_sinks_and_ingest(log_events, source)
-        :ok
-    end
+    SourceRouter.route(log_events, source)
   end
 
   defp dispatch_to_backends(_source, _backend, []), do: :ok
@@ -1401,7 +1369,12 @@ defmodule Logflare.Backends do
   end
 
   defp dispatch_to_backends(source, nil, log_events) do
-    backends = list_dispatch_backends(source)
+    with {:ok, backends} <- fetch_dispatch_backends(source) do
+      dispatch_to_configured_backends(source, backends, log_events)
+    end
+  end
+
+  defp dispatch_to_configured_backends(source, backends, log_events) do
     system_backend = SystemBackend.lookup_system_default_backend(source)
 
     case Sources.get_directive_path(source, Sources.only_default_backends_directive()) do
@@ -1420,10 +1393,13 @@ defmodule Logflare.Backends do
 
   defp dispatch_to_all(_backends, _source, []), do: :ok
 
-  defp dispatch_to_all([system_backend | backends], source, log_events) do
-    with :ok <- dispatch_to_default_backend(source, system_backend, log_events) do
-      Enum.each(backends, &dispatch_to_default_backend(source, &1, log_events))
-    end
+  defp dispatch_to_all(backends, source, log_events) do
+    Enum.reduce_while(backends, :ok, fn backend, :ok ->
+      case dispatch_to_default_backend(source, backend, log_events) do
+        :ok -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
   end
 
   @spec dispatch_to_default_backend(
@@ -1593,7 +1569,7 @@ defmodule Logflare.Backends do
         |> log_start_failure(source_id)
 
       {:exit, reason} ->
-        log_start_failure({:error, source_start_error(reason)}, source_id)
+        log_start_failure({:error, reason}, source_id)
 
       nil ->
         Logger.warning("SourceSup start timed out after #{timeout}ms", source_id: source_id)
@@ -1630,20 +1606,10 @@ defmodule Logflare.Backends do
       {:error, {:shutdown, {:failed_to_start_child, _mod, {:already_started = reason, _pid}}}} ->
         {:error, reason}
 
-      {:error, reason} ->
-        {:error, source_start_error(reason)}
+      {:error, _reason} = error ->
+        error
     end
   end
-
-  defp source_start_error({:shutdown, {:failed_to_start_child, _child, reason}} = wrapped) do
-    case source_start_error(reason) do
-      :database_unavailable -> :database_unavailable
-      _reason -> wrapped
-    end
-  end
-
-  defp source_start_error({%DBConnection.ConnectionError{}, _stack}), do: :database_unavailable
-  defp source_start_error(reason), do: reason
 
   defp log_start_failure({:error, reason} = error, source_id)
        when reason not in [:already_started, :not_found] do

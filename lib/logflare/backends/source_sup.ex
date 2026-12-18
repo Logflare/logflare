@@ -116,9 +116,11 @@ defmodule Logflare.Backends.SourceSup do
   end
 
   defp init_children(source, plan, backends, rule_backends) do
+    rule_backends = Enum.map(rule_backends, &%{&1 | register_for_ingest: false})
+
     specs =
       backends
-      |> Enum.concat(Enum.map(rule_backends, &%{&1 | register_for_ingest: false}))
+      |> Enum.concat(rule_backends)
       |> Enum.reject(&is_nil/1)
       |> Enum.reject(& &1.consolidated_ingest?)
       |> Enum.map(&Backend.child_spec(source, &1))

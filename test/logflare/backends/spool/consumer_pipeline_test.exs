@@ -8,7 +8,6 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
   alias Logflare.Backends
   alias Logflare.Backends.SourceSup
   alias Logflare.Backends.Spool.ConsumerPipeline
-  alias Logflare.Backends.Spool.DatabaseGate
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
   alias Logflare.Backends.Spool.SpoolAck
@@ -72,15 +71,14 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
     segment_message([record(source_id, event_id, extra_body)])
   end
 
-  defp assert_database_unavailable(message) do
+  defp assert_failed_dispatch(message, reason) do
     TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
-    expect(DatabaseGate, :report_unavailable, fn -> :ok end)
 
     assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
     assert returned.status == {:failed, :dispatch_error}
 
     assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
-                    %{count: 1}, %{reason: :database_unavailable}}
+                    %{count: 1}, %{reason: ^reason}}
   end
 
   defp unparsed_message(segment) do
@@ -371,33 +369,46 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
                       %{count: 1}, %{reason: :source_unavailable}}
     end
 
-    test "fails a message for redelivery and throttles the consumer when its source lookup cannot reach the database",
-         %{source: source} do
-      stub(Sources.Cache, :get_by, fn _kw -> {:error, :database_unavailable} end)
-      reject(Backends, :dispatch_from_spool, 3)
-      assert_database_unavailable(line_message(source.id, Ecto.UUID.generate()))
+    test "checks the primary before skipping a negatively cached source", %{source: source} do
+      Cachex.put!(Sources.Cache, {:get_by, [[id: source.id]]}, {:cached, nil})
+      source_id = source.id
+      expect(Backends, :dispatch_from_spool, fn _, %{id: ^source_id}, _ -> {:ok, 1} end)
+
+      message = line_message(source_id, Ecto.UUID.generate())
+
+      assert [%Message{status: :ok}] =
+               ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+
+      assert %Sources.Source{id: ^source_id} = Sources.Cache.get_by_id(source_id)
     end
 
-    test "fails a message for redelivery and throttles the consumer when its source's user lookup cannot reach the database",
-         %{source: source} do
+    test "retries a negative cache hit when the primary is unavailable", %{source: source} do
+      Cachex.put!(Sources.Cache, {:get_by, [[id: source.id]]}, {:cached, nil})
+
+      stub(Sources, :get_by, fn _kw ->
+        raise DBConnection.ConnectionError, "connection not available"
+      end)
+
+      reject(Backends, :dispatch_from_spool, 3)
+      assert_failed_dispatch(line_message(source.id, Ecto.UUID.generate()), :database_unavailable)
+    end
+
+    test "retries when the source's user cannot be loaded", %{source: source} do
       stub(Logflare.Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
       reject(Backends, :dispatch_from_spool, 3)
-      assert_database_unavailable(line_message(source.id, Ecto.UUID.generate()))
+      assert_failed_dispatch(line_message(source.id, Ecto.UUID.generate()), :database_unavailable)
     end
 
-    test "fails a message for redelivery and throttles the consumer when dispatch raises a database connection error",
-         %{source: source} do
+    test "retries a raised connection error like any other dispatch exception", %{source: source} do
       stub(Backends, :dispatch_from_spool, fn _params, _source, _handle ->
         raise DBConnection.ConnectionError, "connection not available"
       end)
 
-      assert_database_unavailable(line_message(source.id, Ecto.UUID.generate()))
+      assert_failed_dispatch(line_message(source.id, Ecto.UUID.generate()), :dispatch_error)
     end
 
     @tag :dispatch_integration
-    test "cold SourceSup backend lookup pauses the consumer without dropping the segment", %{
-      source: source
-    } do
+    test "a cold SourceSup backend lookup failure retries the segment", %{source: source} do
       source_id = source.id
       assert %Sources.Source{} = Sources.Cache.get_by_id(source_id)
       refute Backends.source_sup_started?(source)
@@ -407,7 +418,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
         filters -> call_original(Backends.Cache, :list_backends, [filters])
       end)
 
-      assert_database_unavailable(line_message(source_id, Ecto.UUID.generate()))
+      assert_failed_dispatch(line_message(source_id, Ecto.UUID.generate()), :source_unavailable)
     end
 
     @tag :dispatch_integration
@@ -418,40 +429,52 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
       insert(:rule, source: source, sink: sink.token, lql_string: "testing")
       start_supervised!({SourceSup, source})
 
-      sink_token = sink.token
+      token = sink.token
 
-      stub(Sources.Cache, :get_by, fn
-        [token: ^sink_token] -> {:error, :database_unavailable}
-        kw -> call_original(Sources.Cache, :get_by, [kw])
-      end)
-
-      assert_database_unavailable(
-        line_message(source.id, Ecto.UUID.generate(), %{"event_message" => "testing"})
-      )
-
-      stub(Sources.Cache, :get_by, fn
-        [token: ^sink_token] -> nil
-        kw -> call_original(Sources.Cache, :get_by, [kw])
+      stub(Sources.Cache, :get_by_token_or_primary, fn ^token ->
+        {:error, :database_unavailable}
       end)
 
       message = line_message(source.id, Ecto.UUID.generate(), %{"event_message" => "testing"})
+      assert_failed_dispatch(message, :database_unavailable)
+
+      stub(Sources.Cache, :get_by_token_or_primary, fn ^token -> nil end)
 
       assert [%Message{status: :ok}] =
                ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
     end
 
-    test "does not throttle the consumer when dispatch fails for a reason other than the database",
-         %{source: source} do
-      message = line_message(source.id, Ecto.UUID.generate())
+    @tag :dispatch_integration
+    test "a negatively cached sink found on the primary must start before success", %{
+      source: source
+    } do
+      sink = insert(:source, user_id: source.user_id)
+      insert(:rule, source: source, sink: sink.token, lql_string: "testing")
+      start_supervised!({SourceSup, source})
+      Cachex.put!(Sources.Cache, {:get_by, [[token: sink.token]]}, {:cached, nil})
 
-      stub(Logflare.Backends, :dispatch_from_spool, fn _params, _source, _handle ->
-        raise FunctionClauseError
+      sink_id = sink.id
+      test_pid = self()
+
+      stub(SourceSup, :prefetch, fn %{id: ^sink_id} ->
+        send(test_pid, :starting_sink)
+        Process.sleep(:infinity)
       end)
 
-      reject(DatabaseGate, :report_unavailable, 0)
+      previous = Application.fetch_env(:logflare, :source_sup_start_timeout)
+      Application.put_env(:logflare, :source_sup_start_timeout, 100)
 
-      assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
-      assert returned.status == {:failed, :dispatch_error}
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:logflare, :source_sup_start_timeout, value)
+          :error -> Application.delete_env(:logflare, :source_sup_start_timeout)
+        end
+      end)
+
+      message = line_message(source.id, Ecto.UUID.generate(), %{"event_message" => "testing"})
+      assert_failed_dispatch(message, :source_unavailable)
+      assert_received :starting_sink
+      assert %Sources.Source{id: ^sink_id} = Sources.Cache.get_by(token: sink.token)
     end
 
     test "skips a message without redelivery when its source was deleted", %{source: source} do
@@ -533,13 +556,13 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
                       [:logflare, :backends, :spool, :consumer, :messages_failed], _, _}
     end
 
-    test "releases a segment's bump only when it succeeds, not when dispatch fails" do
+    test "abandons a failed handle before late completions or a stale sweep can ack it" do
       success_handle = "spool-handle-#{System.unique_integer([:positive])}"
       failed_handle = "spool-handle-#{System.unique_integer([:positive])}"
       SpoolAck.register(success_handle, QueueMod, "queue-url")
       SpoolAck.bump(success_handle, 1)
       SpoolAck.register(failed_handle, QueueMod, "queue-url")
-      SpoolAck.bump(failed_handle, 1)
+      SpoolAck.bump(failed_handle, 2)
 
       test_pid = self()
       stub(QueueMod, :ack, fn url, h -> send(test_pid, {:acked, url, h}) end)
@@ -561,16 +584,15 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
       assert_receive {:acked, "queue-url", ^success_handle}
       assert SpoolAck.lookup(success_handle) == :error
 
-      # a dispatch_error never reached any pipeline's own ack/3, so releasing
-      # its bump here would ack a segment that was never actually delivered
-      refute_receive {:acked, "queue-url", ^failed_handle}
-
-      assert {:ok, %{count: 1, queue_mod: QueueMod, queue_url: "queue-url"}} =
-               SpoolAck.lookup(failed_handle)
+      assert SpoolAck.lookup(failed_handle) == :error
+      SpoolAck.ack(failed_handle, 1)
+      SpoolAck.sweep_stale(0)
+      SpoolAck.flush(1_000)
+      refute_received {:acked, "queue-url", ^failed_handle}
     end
 
     test "returns each message's bytes (not its count) to the producer's in-flight budget" do
-      ref = :atomics.new(1, signed: true)
+      ref = :atomics.new(2, signed: true)
       :atomics.add(ref, 1, 300)
 
       successful = [byte_message(ref, 100)]

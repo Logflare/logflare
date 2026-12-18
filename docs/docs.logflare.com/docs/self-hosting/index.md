@@ -98,7 +98,9 @@ Logflare has a health check endpoint `/health`, which is used to ensure that the
 
 Until an instance has passed every check once, `/health` includes the database check. After that it checks only the instance itself (ingest tables, caches, memory and spool health), so a slow or unavailable database does not make a running instance fail liveness probes or get restarted. The response's `checks` field is `full` or `liveness` accordingly.
 
-Spool consumers pause queue receives at startup and after a metadata database failure until the primary and all configured read replica pools respond. This protects delivery attempts for messages the consumer has not yet received; messages already in flight can still be redelivered.
+Before the first queue receive and after a failed segment, the spool consumer checks the metadata database primary and all configured read replicas. If a check fails, the consumer backs off and retries the check without receiving another message. Already received work can still finish.
+
+A failed segment leaves its entire queue message unacknowledged for redelivery after the visibility timeout. This includes temporary failures routing to a sink, but not a sink confirmed deleted on the primary. Other records in the same message can be delivered again. The stale acknowledgement setting (`SPOOL_ACK_STALE`) does not override a known failure.
 
 Use `/ready` for readiness probes. It always performs every check, database included, and returns `503` as soon as graceful shutdown begins so load balancers can stop routing new traffic to the instance.
 

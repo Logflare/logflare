@@ -8,7 +8,6 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
   alias Broadway.Message
   alias Logflare.Backends
   alias Logflare.Backends.Spool.ConsumerPipeline.QueueProducer
-  alias Logflare.Backends.Spool.DatabaseGate
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.ProviderConfig
   alias Logflare.Backends.Spool.SpoolAck
@@ -82,8 +81,12 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
 
   @impl Broadway.Acknowledger
   def ack(_ack_ref, successful, failed) do
-    all = successful ++ failed
-    decrement_in_flight(all)
+    Enum.each(failed, fn message ->
+      if ref = in_flight_ref_of(message), do: QueueProducer.require_probe(ref)
+      SpoolAck.abandon(handle_of(message))
+    end)
+
+    decrement_in_flight(successful ++ failed)
     release_segment_bumps(successful)
 
     if failed != [] do
@@ -227,71 +230,35 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
   end
 
   defp dispatch_group(source_id, lines, handle) do
-    case Sources.Cache.get_by(id: source_id) do
-      nil ->
+    with %Sources.Source{} = source <- Sources.Cache.get_by_id_or_primary(source_id),
+         {:ok, _count} <- Backends.dispatch_from_spool(lines, source, handle) do
+      []
+    else
+      missing when missing in [nil, {:error, :source_not_found}] ->
         emit_skipped_telemetry(:unknown_source_id, length(lines))
-
-        Logger.debug(
-          "spool_consumer: unknown source_id=#{source_id}, skipping #{length(lines)} events"
-        )
-
         []
 
-      {:error, :database_unavailable} ->
-        fail_database_unavailable(source_id, lines)
-
-      source ->
-        dispatch_source(source_id, source, lines, handle)
+      {:error, reason} ->
+        fail_dispatch(source_id, lines, reason)
     end
   rescue
-    DBConnection.ConnectionError ->
-      fail_database_unavailable(source_id, lines)
-
     exception ->
-      emit_skipped_telemetry(:dispatch_error, length(lines))
-
       Logger.error(
-        "spool_consumer: dispatch failed for source_id=#{source_id}, " <>
-          "failing #{length(lines)} events: " <>
+        "spool_consumer: dispatch failed for source_id=#{source_id}: " <>
           Exception.format(:error, exception, __STACKTRACE__)
       )
 
+      emit_skipped_telemetry(:dispatch_error, length(lines))
       [source_id]
   end
 
-  defp dispatch_source(source_id, source, lines, handle) do
-    case Backends.dispatch_from_spool(lines, source, handle) do
-      {:ok, _count} ->
-        []
-
-      {:error, :source_not_found} ->
-        emit_skipped_telemetry(:unknown_source_id, length(lines))
-        []
-
-      {:error, :database_unavailable} ->
-        fail_database_unavailable(source_id, lines)
-
-      {:error, :source_unavailable} ->
-        count = length(lines)
-        emit_skipped_telemetry(:source_unavailable, count)
-
-        Logger.warning(
-          "spool_consumer: SourceSup did not start for source_id=#{source_id}, " <>
-            "failing #{count} events for redelivery"
-        )
-
-        [source_id]
-    end
-  end
-
-  defp fail_database_unavailable(source_id, lines) do
-    DatabaseGate.report_unavailable()
+  defp fail_dispatch(source_id, lines, reason) do
     count = length(lines)
-    emit_skipped_telemetry(:database_unavailable, count)
+    emit_skipped_telemetry(reason, count)
 
     Logger.warning(
-      "spool_consumer: database unavailable for source_id=#{source_id}, " <>
-        "failing #{count} events for redelivery"
+      "spool_consumer: dispatch failed for source_id=#{source_id}, " <>
+        "failing #{count} events for redelivery: #{inspect(reason)}"
     )
 
     [source_id]

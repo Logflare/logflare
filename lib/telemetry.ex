@@ -725,11 +725,10 @@ defmodule Logflare.Telemetry do
       ),
       last_value("logflare.backends.spool.throttled.consumer_throttled",
         description:
-          "Spool consumer backpressure state: 1 when metadata is unavailable or a destination ingest buffer is backed up, 0 otherwise"
+          "Spool consumer backpressure state: 1 if any recently-seen source's destination ingest buffer is backed up, 0 otherwise"
       ),
-      last_value("logflare.backends.spool.throttled.database_unavailable",
-        description:
-          "Spool consumer metadata gate (1=checking or unavailable, 0=not throttled by the database)"
+      last_value("logflare.backends.spool.consumer.poll.probe_required",
+        description: "1 when the next spool receive requires a successful metadata check"
       ),
       last_value("logflare.backends.spool.write_health.healthy",
         tags: [:scope],
