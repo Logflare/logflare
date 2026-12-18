@@ -441,6 +441,53 @@ defmodule Logflare.AlertingTest do
       end)
     end
 
+    test "run_alert/1 gives each issue a fresh id and timestamp, and keeps its name", %{
+      user: user
+    } do
+      alert_query = insert(:alert, user: user)
+      old = TestUtils.gen_bq_timestamp(~U[2020-01-01 00:00:00Z])
+      row = %{"id" => "dup", "timestamp" => old, "message" => "details"}
+
+      expect(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([Map.put(row, "name", "a"), Map.put(row, "name", "b")])}
+      end)
+
+      stub(Logflare.Backends.Adaptor.WebhookAdaptor.Client, :send, fn _ -> {:ok, %Tesla.Env{}} end)
+
+      stub(Logflare.Backends.Adaptor.SlackAdaptor.Client, :send, fn _, _ ->
+        {:ok, %Tesla.Env{}}
+      end)
+
+      assert {:ok, %{fired: true}} = Alerting.run_alert(alert_query)
+      source = Sources.get_by(user_id: user.id, system_source_type: :alerts)
+
+      TestUtils.retry_assert(fn ->
+        events = Backends.list_recent_logs_local(source)
+        assert ["a", "b"] = events |> Enum.map(& &1.body["event_message"]) |> Enum.sort()
+        assert [_, _] = events |> Enum.map(& &1.id) |> Enum.uniq() |> Enum.reject(&(&1 == "dup"))
+        assert Enum.all?(events, &(&1.body["timestamp"] > 1_700_000_000_000_000))
+      end)
+    end
+
+    test "run_alert/1 still fires when ingesting issues fails", %{user: user} do
+      alert_query = insert(:alert, user: user)
+      expect(Sources, :create_alerts_source, fn _ -> {:error, :boom} end)
+
+      expect(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{"testing" => "123"}])}
+      end)
+
+      stub(Logflare.Backends.Adaptor.WebhookAdaptor.Client, :send, fn _ -> {:ok, %Tesla.Env{}} end)
+
+      stub(Logflare.Backends.Adaptor.SlackAdaptor.Client, :send, fn _, _ ->
+        {:ok, %Tesla.Env{}}
+      end)
+
+      assert capture_log(fn ->
+               assert {:ok, %{fired: true}} = Alerting.run_alert(alert_query)
+             end) =~ ":boom"
+    end
+
     test "run_alert_query/1 does not send notifications if no results", %{user: user} do
       alert_query = insert(:alert, user: user)
 

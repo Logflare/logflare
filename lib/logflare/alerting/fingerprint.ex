@@ -7,6 +7,10 @@ defmodule Logflare.Alerting.Fingerprint do
 
   alias Logflare.Alerting.AlertQuery
 
+  @doc """
+  Returns the 32-character lowercase hex fingerprint of the row for the alert, ignoring the
+  row's `id`, `timestamp` and `event_message` fields.
+  """
   @spec compute(AlertQuery.t(), map()) :: String.t()
   def compute(%AlertQuery{token: token}, row) do
     fields = row |> Map.drop(~w(id timestamp event_message)) |> Enum.sort()
