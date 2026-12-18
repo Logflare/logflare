@@ -7,15 +7,19 @@ defmodule Logflare.AlertingTest do
   alias Logflare.Alerting
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Alerting.AlertWorker
+  alias Logflare.Alerting.Fingerprint
+  alias Logflare.Backends
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
   alias Logflare.Sources
+  alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.Utils.Tasks
 
   doctest Logflare.SynEventHandler
 
   setup do
     insert(:plan, name: "Free")
+    start_supervised!(AllLogsLogged)
 
     on_exit(fn ->
       Tasks.kill_all_tasks()
@@ -390,10 +394,11 @@ defmodule Logflare.AlertingTest do
 
     test "run_alert_query/1 runs the entire alert", %{user: user} do
       alert_query = insert(:alert, user: user)
+      row = %{"name" => "High CPU", "testing" => "123"}
 
       GoogleApi.BigQuery.V2.Api.Jobs
       |> expect(:bigquery_jobs_query, 1, fn _conn, _proj_id, _opts ->
-        {:ok, TestUtils.gen_bq_response([%{"testing" => "123"}])}
+        {:ok, TestUtils.gen_bq_response([row])}
       end)
 
       Logflare.Backends.Adaptor.WebhookAdaptor.Client
@@ -413,8 +418,74 @@ defmodule Logflare.AlertingTest do
                 total_rows: 1,
                 total_bytes_processed: _,
                 fired: true,
-                rows: [%{"testing" => "123"}]
+                rows: [%{"id" => _, "timestamp" => _}]
               }} = Alerting.run_alert(alert_query)
+
+      fingerprint = Fingerprint.compute(alert_query, row)
+      token = alert_query.token
+      source = Sources.get_by(user_id: user.id, system_source_type: :alerts)
+
+      TestUtils.retry_assert(fn ->
+        assert [%{body: body}] = Backends.list_recent_logs_local(source)
+
+        assert %{
+                 "id" => _,
+                 "timestamp" => _,
+                 "event_message" => "High CPU",
+                 "name" => "High CPU",
+                 "testing" => "123",
+                 "kind" => "issue",
+                 "fingerprint" => ^fingerprint,
+                 "alert_uid" => ^token
+               } = body
+      end)
+    end
+
+    test "run_alert/1 gives each issue a fresh id and timestamp, and keeps its name", %{
+      user: user
+    } do
+      alert_query = insert(:alert, user: user)
+      old = TestUtils.gen_bq_timestamp(~U[2020-01-01 00:00:00Z])
+      row = %{"id" => "dup", "timestamp" => old, "message" => "details"}
+
+      expect(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([Map.put(row, "name", "a"), Map.put(row, "name", "b")])}
+      end)
+
+      stub(Logflare.Backends.Adaptor.WebhookAdaptor.Client, :send, fn _ -> {:ok, %Tesla.Env{}} end)
+
+      stub(Logflare.Backends.Adaptor.SlackAdaptor.Client, :send, fn _, _ ->
+        {:ok, %Tesla.Env{}}
+      end)
+
+      assert {:ok, %{fired: true}} = Alerting.run_alert(alert_query)
+      source = Sources.get_by(user_id: user.id, system_source_type: :alerts)
+
+      TestUtils.retry_assert(fn ->
+        events = Backends.list_recent_logs_local(source)
+        assert ["a", "b"] = events |> Enum.map(& &1.body["event_message"]) |> Enum.sort()
+        assert [_, _] = events |> Enum.map(& &1.id) |> Enum.uniq() |> Enum.reject(&(&1 == "dup"))
+        assert Enum.all?(events, &(&1.body["timestamp"] > 1_700_000_000_000_000))
+      end)
+    end
+
+    test "run_alert/1 still fires when ingesting issues fails", %{user: user} do
+      alert_query = insert(:alert, user: user)
+      expect(Sources, :create_alerts_source, fn _ -> {:error, :boom} end)
+
+      expect(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{"testing" => "123"}])}
+      end)
+
+      stub(Logflare.Backends.Adaptor.WebhookAdaptor.Client, :send, fn _ -> {:ok, %Tesla.Env{}} end)
+
+      stub(Logflare.Backends.Adaptor.SlackAdaptor.Client, :send, fn _, _ ->
+        {:ok, %Tesla.Env{}}
+      end)
+
+      assert capture_log(fn ->
+               assert {:ok, %{fired: true}} = Alerting.run_alert(alert_query)
+             end) =~ ":boom"
     end
 
     test "run_alert_query/1 does not send notifications if no results", %{user: user} do
@@ -438,6 +509,8 @@ defmodule Logflare.AlertingTest do
                 fired: false,
                 rows: []
               }} = Alerting.run_alert(alert_query)
+
+      refute Sources.get_by(user_id: user.id, system_source_type: :alerts)
     end
   end
 

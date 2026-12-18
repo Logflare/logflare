@@ -9,6 +9,7 @@ defmodule Logflare.Alerting do
   alias Crontab.Scheduler, as: CronScheduler
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Alerting.AlertWorker
+  alias Logflare.Alerting.Issues
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
@@ -326,6 +327,10 @@ defmodule Logflare.Alerting do
               "alert.backend.type" => backend.type
             }
           )
+        end
+
+        with {:error, reason} <- Issues.ingest(alert_query, results) do
+          Logger.error("Failed to ingest issues of alert #{alert_query.id}: #{inspect(reason)}")
         end
 
         {:ok, result |> Map.from_struct() |> Map.put(:fired, true)}
