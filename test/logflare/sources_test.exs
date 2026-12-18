@@ -1152,8 +1152,9 @@ defmodule Logflare.SourcesTest do
     end
 
     test "create_alerts_source/1 creates system.alerts once", %{user: user} do
-      assert :ok = Sources.create_alerts_source(user.id)
-      assert :ok = Sources.create_alerts_source(user.id)
+      assert {:ok, %Source{id: id}} = Sources.create_alerts_source(user.id)
+      assert {:ok, %Source{id: nil}} = Sources.create_alerts_source(user.id)
+      assert is_integer(id)
 
       assert [%Source{name: "system.alerts", default_ingest_backend_enabled?: false}] =
                Sources.list_system_sources_by_user(user.id)
