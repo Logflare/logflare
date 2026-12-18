@@ -102,7 +102,8 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
 
         CacheWarmer.execute(nil)
 
-        assert is_nil(Cachex.get!(Cache, {:lookup, [user.id, "changed", nil]}))
+        assert {:ok, ttl} = Cachex.ttl(Cache, {:lookup, [user.id, "changed", nil]})
+        assert ttl <= Application.fetch_env!(:logflare, Cache)[:provisional_ttl]
 
         assert {:cached, %{"v" => "2"}} =
                  Cachex.get!(Cache, {:lookup, [user.id, "unchanged", nil]})

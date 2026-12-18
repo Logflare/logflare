@@ -218,7 +218,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
   defp put_entries(key_values) do
     key_values
     |> Enum.map(&to_cache_entry/1)
-    |> Cache.put_unless_tombstoned(expire: Cache.lookup_ttl())
+    |> Cache.put_lookups(expire: Cache.lookup_ttl())
   end
 
   defp to_cache_entry(%KeyValue{} = kv) do
