@@ -21,53 +21,74 @@ defmodule Logflare.Sources.SourceRouter do
   end
 
   @doc """
-  Attempts every matching route and reports transient failures to the caller.
-  Deleted sinks and routes excluded by a directive are not failed deliveries.
+  Routes in event order and reports transient failures to the caller. A missing
+  or unavailable destination is retried on the next call, not for each match.
+  Directives and validation errors apply only to the individual event.
   """
   @spec route([LE.t()], Source.t(), module()) :: result()
   def route(events, source, router \\ @default_router) do
     if Enum.any?(events, &is_nil(&1.via_rule_id)) do
       path = Sources.get_directive_path(source, Sources.only_default_backends_directive())
 
-      Enum.reduce(events, :ok, fn
-        %LE{via_rule_id: nil} = le, result -> route_event(le, source, router, path, result)
-        %LE{}, result -> result
-      end)
+      {result, _failures} =
+        Enum.reduce(events, {:ok, %{}}, fn
+          %LE{via_rule_id: nil} = le, batch -> route_event(le, source, router, path, batch)
+          %LE{}, batch -> batch
+        end)
+
+      result
     else
       :ok
     end
   end
 
-  defp route_event(le, source, router, path, result) do
+  defp route_event(le, source, router, path, {_, failures} = batch) do
     only_default? = Sources.directive_set?(path, le)
 
-    with rules when is_list(rules) <- router.matching_rules(le, source) do
-      Enum.reduce(rules, result, fn rule, acc ->
-        rule
-        |> deliver(le, source, only_default?)
-        |> record_result(rule, source, acc)
-      end)
+    case router.matching_rules(le, source) do
+      {:error, :database_unavailable} = error -> {error, failures}
+      rules -> Enum.reduce(rules, batch, &route_rule(&1, le, source, only_default?, &2))
     end
   end
 
-  # Validation rejections are terminal, not a reason to replay a queue message.
-  defp record_result({:error, errors}, _rule, _source, acc) when is_list(errors), do: acc
+  defp route_rule(rule, le, source, only_default?, {result, failures} = batch) do
+    # Backend IDs are integers and sink tokens are UUID atoms. Different rules
+    # can target the same destination.
+    destination = rule.backend_id || rule.sink
 
-  defp record_result({:error, reason}, rule, source, acc) do
+    case failures do
+      %{^destination => reason} ->
+        report_drop(reason, rule, source)
+        batch
+
+      _ ->
+        case deliver(rule, le, source, only_default?) do
+          nil ->
+            {result, Map.put(failures, destination, nil)}
+
+          {:error, reason} when not is_list(reason) ->
+            report_drop(reason, rule, source)
+            {delivery_result(reason, result), Map.put(failures, destination, reason)}
+
+          _success_or_event_rejection ->
+            batch
+        end
+    end
+  end
+
+  defp delivery_result(:source_not_found, result), do: result
+  defp delivery_result(:database_unavailable, _result), do: {:error, :database_unavailable}
+  defp delivery_result(_reason, _result), do: {:error, :source_unavailable}
+
+  defp report_drop(nil, _rule, _source), do: :ok
+
+  defp report_drop(reason, rule, source) do
     :telemetry.execute(
       [:logflare, :sources, :source_router, :dropped],
       %{count: 1},
       %{reason: reason, source_id: source.id, rule_id: rule.id}
     )
-
-    case reason do
-      :source_not_found -> acc
-      :database_unavailable -> {:error, reason}
-      _other -> {:error, :source_unavailable}
-    end
   end
-
-  defp record_result(_result, _rule, _source, acc), do: acc
 
   defp deliver(%Rule{backend_id: id} = rule, le, source, only_default?) when id != nil do
     with %Backend{} = backend <- lookup_backend(id),

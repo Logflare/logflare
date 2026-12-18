@@ -787,6 +787,71 @@ defmodule Logflare.Sources.SourceRouterTest do
     end
   end
 
+  describe "destination failures within a routing batch" do
+    setup %{user: user} do
+      sink = insert(:source, user: user)
+      other = insert(:source, user: user)
+      rules = for target <- [sink, other], do: build(:rule, sink: target.token)
+      source = insert(:source, user: user, rules: rules)
+
+      events =
+        for message <- ["testing first", "testing second"],
+            do: build(:log_event, source: source, message: message)
+
+      [source: source, events: events, sink: sink, other: other]
+    end
+
+    test "attempts a failing sink once, counts each drop and retries next batch", ctx do
+      TestUtils.attach_forwarder([:logflare, :sources, :source_router, :dropped])
+      sink_id = ctx.sink.id
+      other_id = ctx.other.id
+      pid = self()
+
+      stub(Backends, :ingest_logs, fn [event], target ->
+        send(pid, {:attempt, target.id, event.body["event_message"]})
+        if target.id == sink_id, do: {:error, :source_unavailable}, else: {:ok, 1}
+      end)
+
+      assert {:error, :source_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+      assert_received {:attempt, ^sink_id, "testing first"}
+      refute_received {:attempt, ^sink_id, _}
+      assert_received {:attempt, ^other_id, first}
+      assert_received {:attempt, ^other_id, second}
+      assert [first, second] == ["testing first", "testing second"]
+
+      for _ <- 1..2 do
+        assert_received {:telemetry_event, [:logflare, :sources, :source_router, :dropped],
+                         %{count: 1}, %{reason: :source_unavailable}}
+      end
+
+      assert {:error, :source_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+      assert_received {:attempt, ^sink_id, "testing first"}
+    end
+
+    test "confirms a missing sink once without hiding a different sink's outage", ctx do
+      missing = ctx.sink.token
+      unavailable = ctx.other.token
+
+      expect(Sources.Cache, :get_by_token_or_primary, 2, fn
+        ^missing -> nil
+        ^unavailable -> {:error, :database_unavailable}
+      end)
+
+      assert {:error, :database_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+    end
+
+    test "a validation rejection does not suppress the next event", ctx do
+      expect(Backends, :ingest_logs, 4, fn [event], _target ->
+        case event.body["event_message"] do
+          "testing first" -> {:error, ["invalid event"]}
+          "testing second" -> {:ok, 1}
+        end
+      end)
+
+      assert :ok = SourceRouter.route(ctx.events, ctx.source)
+    end
+  end
+
   describe "routing to a sink whose SourceSup does not start" do
     test "emits a dropped event for the routed copy", %{user: user} do
       TestUtils.attach_forwarder([:logflare, :sources, :source_router, :dropped])
@@ -857,6 +922,28 @@ defmodule Logflare.Sources.SourceRouterTest do
       assert_received {:sink_ingest, ^sink_id, "testing"}
       assert_received {:sink_ingest, ^sink_id, "testing"}
       refute_received {:backend_ingest, _, _}
+    end
+
+    test "an excluded event does not block a later match for the same backend", %{source: source} do
+      flagged =
+        build(:log_event, source: source, message: "testing first", excluded_by_user_config: true)
+
+      allowed = build(:log_event, source: source, message: "testing second")
+
+      assert :ok = SourceRouter.route([flagged, allowed], source)
+      assert_received {:backend_ingest, _, "testing second"}
+      refute_received {:backend_ingest, _, "testing first"}
+    end
+
+    test "an unavailable backend is checked once while the sink keeps receiving", %{
+      source: source
+    } do
+      expect(Backends.Cache, :get_backend, fn _id -> {:error, :database_unavailable} end)
+      event = build(:log_event, source: source, message: "testing")
+
+      assert {:error, :database_unavailable} = SourceRouter.route([event, event], source)
+      assert_received {:sink_ingest, _, "testing"}
+      assert_received {:sink_ingest, _, "testing"}
     end
 
     test "routes events without a boolean true flag to backend rules", %{
