@@ -9,6 +9,7 @@ defmodule Logflare.Alerting do
   alias Crontab.Scheduler, as: CronScheduler
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Alerting.AlertWorker
+  alias Logflare.Alerting.Issues
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
@@ -328,7 +329,8 @@ defmodule Logflare.Alerting do
           )
         end
 
-        {:ok, result |> Map.from_struct() |> Map.put(:fired, true)}
+        with {:ok, _} <- Issues.ingest(alert_query, results),
+             do: {:ok, result |> Map.from_struct() |> Map.put(:fired, true)}
 
       {:ok, %QueryResult{rows: rows} = result} when rows == [] or rows == nil ->
         {:ok, result |> Map.from_struct() |> Map.put(:fired, false)}

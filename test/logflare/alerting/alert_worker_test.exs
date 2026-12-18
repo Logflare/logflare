@@ -3,9 +3,11 @@ defmodule Logflare.Alerting.AlertWorkerTest do
   use Oban.Testing, repo: Logflare.Repo
 
   alias Logflare.Alerting.AlertWorker
+  alias Logflare.SystemMetrics.AllLogsLogged
 
   setup do
     insert(:plan, name: "Free")
+    start_supervised!(AllLogsLogged)
     old_config = Application.get_env(:logflare, Logflare.Alerting)
     Application.put_env(:logflare, Logflare.Alerting, min_cluster_size: 0, enabled: true)
     on_exit(fn -> Application.put_env(:logflare, Logflare.Alerting, old_config) end)
