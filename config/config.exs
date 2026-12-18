@@ -24,7 +24,9 @@ config :logflare,
 
 config :logflare, Logflare.Alerting, enabled: true
 
-config :logflare, Logflare.KeyValues.Cache, tombstone_ttl: :timer.seconds(30)
+config :logflare, Logflare.KeyValues.Cache,
+  tombstone_ttl: :timer.seconds(30),
+  provisional_ttl: :timer.seconds(1)
 
 # Schema type verification on the ingest path. The verification logic was
 # silently broken for years (see #3489) and is being re-enabled gradually:
