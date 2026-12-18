@@ -8,6 +8,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
   alias Broadway.Message
   alias Logflare.Backends
   alias Logflare.Backends.Spool.ConsumerPipeline.QueueProducer
+  alias Logflare.Backends.Spool.DatabaseGate
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.ProviderConfig
   alias Logflare.Backends.Spool.SpoolAck
@@ -267,6 +268,9 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
         emit_skipped_telemetry(:unknown_source_id, length(lines))
         []
 
+      {:error, :database_unavailable} ->
+        fail_database_unavailable(source_id, lines)
+
       {:error, :source_unavailable} ->
         count = length(lines)
         emit_skipped_telemetry(:source_unavailable, count)
@@ -281,9 +285,9 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
   end
 
   defp fail_database_unavailable(source_id, lines) do
+    DatabaseGate.report_unavailable()
     count = length(lines)
     emit_skipped_telemetry(:database_unavailable, count)
-    MemoryMonitor.report_database_unavailable()
 
     Logger.warning(
       "spool_consumer: database unavailable for source_id=#{source_id}, " <>

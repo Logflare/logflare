@@ -167,6 +167,7 @@ defmodule Logflare.TelemetryTest do
 
       for expected <- [
             [:logflare, :backends, :spool, :throttled, :throttled],
+            [:logflare, :backends, :spool, :throttled, :database_unavailable],
             [:logflare, :backends, :spool, :write_health, :healthy],
             [:logflare, :backends, :spool, :write_health, :failure_count],
             [:logflare, :backends, :spool, :storage, :get, :count],

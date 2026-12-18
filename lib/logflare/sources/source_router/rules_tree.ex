@@ -24,11 +24,15 @@ defmodule Logflare.Sources.SourceRouter.RulesTree do
 
   @impl true
   def matching_rules(event, source) do
-    rule_set = Rules.Cache.rules_tree_by_source_id(source.id)
+    with rule_set when is_list(rule_set) <- Rules.Cache.rules_tree_by_source_id(source.id) do
+      rules = event |> matching_rule_ids(rule_set) |> Rules.Cache.get_rules()
 
-    matching_rule_ids(event, rule_set)
-    |> Rules.Cache.get_rules()
-    |> Enum.reject(&is_nil/1)
+      if {:error, :database_unavailable} in rules do
+        {:error, :database_unavailable}
+      else
+        Enum.reject(rules, &is_nil/1)
+      end
+    end
   end
 
   @doc """

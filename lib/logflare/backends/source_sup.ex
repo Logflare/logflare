@@ -62,32 +62,27 @@ defmodule Logflare.Backends.SourceSup do
   Cache warmers do not make this redundant: they are capped, run asynchronously, and are
   registered `required: false`.
   """
-  @spec prefetch(Source.t()) :: :ok
+  @spec prefetch(Source.t()) :: :ok | {:error, :database_unavailable | :user_not_found}
   def prefetch(%Source{} = source) do
-    Sources.Cache.get_by_id(source.id)
-    Rules.Cache.rules_tree_by_source_id(source.id)
+    with cached when cached != {:error, :database_unavailable} <-
+           Sources.Cache.get_by_id(source.id),
+         rules when is_list(rules) <- Rules.Cache.rules_tree_by_source_id(source.id),
+         {:ok, _plan, [default_backend | backends], rule_backends} <- load_ingest_config(source) do
+      backends = Enum.reject(backends ++ rule_backends, & &1.consolidated_ingest?)
 
-    source_backends =
-      Backends.Cache.list_backends(source_id: source.id)
-      |> Enum.reject(& &1.consolidated_ingest?)
-
-    rules_backends =
-      Backends.Cache.list_backends(rules_source_id: source.id)
-      |> Enum.reject(& &1.consolidated_ingest?)
-
-    with %User{} = user <- Users.Cache.get(source.user_id) do
-      Billing.Cache.get_plan_by_user(user)
-
-      started_backends =
-        [Backends.get_default_backend(user) | source_backends]
-        |> Enum.concat(rules_backends)
-
-      if Enum.any?(started_backends, &(&1.type == :bigquery)) do
-        SourceSchemas.Cache.get_source_schema_by(source_id: source.id)
+      if Enum.any?([default_backend | backends], &match?(%Backend{type: :bigquery}, &1)) do
+        prefetch_schema(source.id)
+      else
+        :ok
       end
     end
+  end
 
-    :ok
+  defp prefetch_schema(source_id) do
+    case SourceSchemas.Cache.get_source_schema_by(source_id: source_id) do
+      {:error, :database_unavailable} = error -> error
+      _schema -> :ok
+    end
   end
 
   @doc """
@@ -98,29 +93,32 @@ defmodule Logflare.Backends.SourceSup do
   database on a cached `nil` and repairs the entry.
   """
   def init(source_id) do
-    case Sources.Cache.get_by_id_or_primary(source_id) do
+    with %Source{} = source <- Sources.Cache.get_by_id_or_primary(source_id),
+         {:ok, plan, backends, rule_backends} <- load_ingest_config(source) do
+      init_children(source, plan, backends, rule_backends)
+    else
       nil -> :ignore
-      source -> init_children(source)
+      {:error, reason} -> exit(reason)
     end
   end
 
-  defp init_children(source) do
-    ingest_backends =
-      Backends.Cache.list_backends(source_id: source.id)
+  defp load_ingest_config(source) do
+    with backends when is_list(backends) <- Backends.Cache.list_backends(source_id: source.id),
+         rule_backends when is_list(rule_backends) <-
+           Backends.Cache.list_backends(rules_source_id: source.id),
+         %User{} = user <- Users.Cache.get(source.user_id),
+         %Billing.Plan{} = plan <- Billing.Cache.get_plan_by_user(user) do
+      {:ok, plan, [Backends.get_default_backend(user) | backends], rule_backends}
+    else
+      nil -> {:error, :user_not_found}
+      {:error, :database_unavailable} = error -> error
+    end
+  end
 
-    rules_backends =
-      Backends.Cache.list_backends(rules_source_id: source.id)
-      |> Enum.map(&%{&1 | register_for_ingest: false})
-
-    user = Users.Cache.get!(source.user_id)
-
-    plan = Billing.Cache.get_plan_by_user(user)
-
-    default_backend = Backends.get_default_backend(user)
-
+  defp init_children(source, plan, backends, rule_backends) do
     specs =
-      [default_backend | ingest_backends]
-      |> Enum.concat(rules_backends)
+      backends
+      |> Enum.concat(Enum.map(rule_backends, &%{&1 | register_for_ingest: false}))
       |> Enum.reject(&is_nil/1)
       |> Enum.reject(& &1.consolidated_ingest?)
       |> Enum.map(&Backend.child_spec(source, &1))
@@ -210,6 +208,12 @@ defmodule Logflare.Backends.SourceSup do
       {%Backend{} = backend, %Source{} = source} ->
         start_backend_child(source, %{backend | register_for_ingest: false})
 
+      {{:error, :database_unavailable} = error, _} ->
+        error
+
+      {_, {:error, :database_unavailable} = error} ->
+        error
+
       {backend, source} ->
         missing =
           for({name, nil} <- [backend: backend, source: source], do: name)
@@ -235,9 +239,13 @@ defmodule Logflare.Backends.SourceSup do
 
   def start_backend_child(%Source{} = source, %Backend{} = backend) do
     via = Backends.via_source(source, __MODULE__)
-    source = Sources.Cache.get_by_id(source.id)
-    spec = Backend.child_spec(source, backend)
-    Supervisor.start_child(via, spec)
+
+    with %Source{} = current <- Sources.Cache.get_by_id(source.id) do
+      Supervisor.start_child(via, Backend.child_spec(current, backend))
+    else
+      nil -> :noop
+      {:error, :database_unavailable} = error -> error
+    end
   end
 
   @doc """

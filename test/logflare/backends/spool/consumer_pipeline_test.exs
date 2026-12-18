@@ -5,11 +5,15 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
   import Logflare.Factory
 
   alias Broadway.Message
+  alias Logflare.Backends
+  alias Logflare.Backends.SourceSup
   alias Logflare.Backends.Spool.ConsumerPipeline
+  alias Logflare.Backends.Spool.DatabaseGate
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
   alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.Backends.Spool.Storage.GCS, as: StorageMod
+  alias Logflare.Sources
   alias Logflare.TestUtils
 
   setup :verify_on_exit!
@@ -39,10 +43,21 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
   end
 
   defp record(source_id, event_id, extra_body \\ %{}) do
-    body =
-      Map.merge(%{"id" => event_id, "timestamp" => System.system_time(:microsecond)}, extra_body)
+    now = DateTime.utc_now()
 
-    %{"source_id" => source_id, "body" => body, "id" => event_id, "event_type" => "log"}
+    body =
+      Map.merge(
+        %{"id" => event_id, "timestamp" => DateTime.to_unix(now, :microsecond)},
+        extra_body
+      )
+
+    %{
+      "source_id" => source_id,
+      "body" => body,
+      "id" => event_id,
+      "event_type" => "log",
+      "ingested_at" => DateTime.to_iso8601(now)
+    }
   end
 
   # Build a Broadway.Message as it looks *after* handle_message/3 has parsed
@@ -55,6 +70,17 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
   defp line_message(source_id, event_id, extra_body \\ %{}) do
     segment_message([record(source_id, event_id, extra_body)])
+  end
+
+  defp assert_database_unavailable(message) do
+    TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
+    expect(DatabaseGate, :report_unavailable, fn -> :ok end)
+
+    assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+    assert returned.status == {:failed, :dispatch_error}
+
+    assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
+                    %{count: 1}, %{reason: :database_unavailable}}
   end
 
   defp unparsed_message(segment) do
@@ -142,7 +168,9 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
   end
 
   describe "handle_batch/4" do
-    setup do
+    setup context do
+      if context[:dispatch_integration], do: set_mimic_global(context)
+
       insert(:plan)
       user = insert(:user)
       source = insert(:source, user: user)
@@ -345,52 +373,70 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
     test "fails a message for redelivery and throttles the consumer when its source lookup cannot reach the database",
          %{source: source} do
-      TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
-      message = line_message(source.id, Ecto.UUID.generate())
-
-      stub(Logflare.Sources.Cache, :get_by, fn _kw -> {:error, :database_unavailable} end)
-      reject(Logflare.Backends, :dispatch_from_spool, 3)
-      expect(MemoryMonitor, :report_database_unavailable, fn -> :ok end)
-
-      assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
-      assert returned.status == {:failed, :dispatch_error}
-
-      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
-                      %{count: 1}, %{reason: :database_unavailable}}
+      stub(Sources.Cache, :get_by, fn _kw -> {:error, :database_unavailable} end)
+      reject(Backends, :dispatch_from_spool, 3)
+      assert_database_unavailable(line_message(source.id, Ecto.UUID.generate()))
     end
 
     test "fails a message for redelivery and throttles the consumer when its source's user lookup cannot reach the database",
          %{source: source} do
-      TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
-      message = line_message(source.id, Ecto.UUID.generate())
-
       stub(Logflare.Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
-      reject(Logflare.Backends, :dispatch_from_spool, 3)
-      expect(MemoryMonitor, :report_database_unavailable, fn -> :ok end)
-
-      assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
-      assert returned.status == {:failed, :dispatch_error}
-
-      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
-                      %{count: 1}, %{reason: :database_unavailable}}
+      reject(Backends, :dispatch_from_spool, 3)
+      assert_database_unavailable(line_message(source.id, Ecto.UUID.generate()))
     end
 
     test "fails a message for redelivery and throttles the consumer when dispatch raises a database connection error",
          %{source: source} do
-      TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
-      message = line_message(source.id, Ecto.UUID.generate())
-
-      stub(Logflare.Backends, :dispatch_from_spool, fn _params, _source, _handle ->
+      stub(Backends, :dispatch_from_spool, fn _params, _source, _handle ->
         raise DBConnection.ConnectionError, "connection not available"
       end)
 
-      expect(MemoryMonitor, :report_database_unavailable, fn -> :ok end)
+      assert_database_unavailable(line_message(source.id, Ecto.UUID.generate()))
+    end
 
-      assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
-      assert returned.status == {:failed, :dispatch_error}
+    @tag :dispatch_integration
+    test "cold SourceSup backend lookup pauses the consumer without dropping the segment", %{
+      source: source
+    } do
+      source_id = source.id
+      assert %Sources.Source{} = Sources.Cache.get_by_id(source_id)
+      refute Backends.source_sup_started?(source)
 
-      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
-                      %{count: 1}, %{reason: :database_unavailable}}
+      stub(Backends.Cache, :list_backends, fn [source_id: ^source_id] ->
+        {:error, :database_unavailable}
+      end)
+
+      assert_database_unavailable(line_message(source_id, Ecto.UUID.generate()))
+    end
+
+    @tag :dispatch_integration
+    test "a routed sink's metadata outage fails the actual dispatch for redelivery", %{
+      source: source
+    } do
+      sink = insert(:source, user_id: source.user_id)
+      insert(:rule, source: source, sink: sink.token, lql_string: "testing")
+      start_supervised!({SourceSup, source})
+
+      sink_token = sink.token
+
+      stub(Sources.Cache, :get_by, fn
+        [token: ^sink_token] -> {:error, :database_unavailable}
+        kw -> call_original(Sources.Cache, :get_by, [kw])
+      end)
+
+      assert_database_unavailable(
+        line_message(source.id, Ecto.UUID.generate(), %{"event_message" => "testing"})
+      )
+
+      stub(Sources.Cache, :get_by, fn
+        [token: ^sink_token] -> nil
+        kw -> call_original(Sources.Cache, :get_by, [kw])
+      end)
+
+      message = line_message(source.id, Ecto.UUID.generate(), %{"event_message" => "testing"})
+
+      assert [%Message{status: :ok}] =
+               ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
     end
 
     test "does not throttle the consumer when dispatch fails for a reason other than the database",
@@ -401,7 +447,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
         raise FunctionClauseError
       end)
 
-      reject(MemoryMonitor, :report_database_unavailable, 0)
+      reject(DatabaseGate, :report_unavailable, 0)
 
       assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
       assert returned.status == {:failed, :dispatch_error}

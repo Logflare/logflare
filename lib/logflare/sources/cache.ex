@@ -46,10 +46,10 @@ defmodule Logflare.Sources.Cache do
   lags behind. The cache buster does not remove a cached `nil`. When the primary has the source,
   this function also puts it in the cache entry, so later cache reads get it.
   """
-  @spec get_by_id_or_primary(pos_integer()) :: Source.t() | nil
+  @spec get_by_id_or_primary(pos_integer()) :: Source.t() | nil | {:error, :database_unavailable}
   def get_by_id_or_primary(id) when is_integer(id) do
     with nil <- get_by_id(id),
-         %Source{} = source <- Sources.get(id) do
+         %Source{} = source <- Repo.with_primary(fn -> Sources.get_by(id: id) end) do
       update_by_id(source)
       source
     end

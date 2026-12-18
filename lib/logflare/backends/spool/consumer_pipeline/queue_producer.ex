@@ -72,6 +72,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   require Logger
 
   alias Logflare.Backends.Spool.Encoder
+  alias Logflare.Backends.Spool.DatabaseGate
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.Readiness
@@ -515,7 +516,11 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   # never the GenStage process itself. handle is nil when the crash happened
   # before a queue message was successfully retrieved.
   defp safe_fetch_next(queue_url, bucket, queue_mod, storage_mod) do
-    do_fetch_next(queue_url, bucket, queue_mod, storage_mod)
+    if DatabaseGate.ready?() do
+      do_fetch_next(queue_url, bucket, queue_mod, storage_mod)
+    else
+      :empty
+    end
   rescue
     e -> {:error, nil, e}
   catch
@@ -654,7 +659,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   end
 
   defp over_limit? do
-    MemoryMonitor.throttled?() or MemoryMonitor.consumer_throttled?()
+    not DatabaseGate.ready?() or MemoryMonitor.throttled?() or MemoryMonitor.backlog_throttled?()
   end
 
   # result is the raw return of the queue_mod.ack/nack call

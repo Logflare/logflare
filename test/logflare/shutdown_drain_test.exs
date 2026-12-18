@@ -6,6 +6,7 @@ defmodule Logflare.ShutdownDrainTest do
 
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.Spool.ConsumerPipeline.QueueProducer
+  alias Logflare.Backends.Spool.DatabaseGate
   alias Logflare.Backends.Spool.DurableBuffer.Backends.Cloud
   alias Logflare.Backends.Spool.DurableBuffer.Backends.RotatingWal
   alias Logflare.Backends.Spool.Health
@@ -273,6 +274,7 @@ defmodule Logflare.ShutdownDrainTest do
 
   describe "spool consumer prefetch" do
     setup do
+      stub(DatabaseGate, :ready?, fn -> true end)
       original = Application.get_env(:logflare, :spool)
 
       on_exit(fn ->
