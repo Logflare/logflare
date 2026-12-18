@@ -95,15 +95,10 @@ defmodule Logflare.Sources.SourceRouter do
 
   defp do_routing(%Rule{backend_id: backend_id} = rule, %LE{} = le, source, only_default?, mode)
        when backend_id != nil do
-    with %Backend{} = backend <- Backends.Cache.get_backend(backend_id) do
-      if only_default? and not backend.default_ingest? do
-        {:error, :excluded_by_directive}
-      else
-        case maybe_start_rule_child(rule) do
-          {:error, :database_unavailable} = error when mode == :spool -> error
-          _result -> ingest_route(mode, %{le | via_rule_id: rule.id}, source, backend)
-        end
-      end
+    with %Backend{} = backend <- Backends.Cache.get_backend(backend_id),
+         :ok <- allow_backend(backend, only_default?),
+         :ok <- maybe_start_rule_child(rule, mode) do
+      ingest_route(mode, %{le | via_rule_id: rule.id}, source, backend)
     end
   end
 
@@ -133,8 +128,18 @@ defmodule Logflare.Sources.SourceRouter do
 
   defp do_routing(%Rule{sink: nil}, _le, _source, _only_default?, _mode), do: {:error, :no_sink}
 
-  defp maybe_start_rule_child(rule) do
-    if SourceSup.rule_child_started?(rule), do: :noop, else: SourceSup.start_rule_child(rule)
+  defp allow_backend(_backend, false), do: :ok
+  defp allow_backend(%Backend{default_ingest?: true}, true), do: :ok
+  defp allow_backend(_backend, true), do: {:error, :excluded_by_directive}
+
+  defp maybe_start_rule_child(rule, mode) do
+    result =
+      if SourceSup.rule_child_started?(rule), do: :ok, else: SourceSup.start_rule_child(rule)
+
+    case result do
+      {:error, :database_unavailable} = error when mode == :spool -> error
+      _result -> :ok
+    end
   end
 
   defp ingest_route(:direct, le, source, nil), do: Backends.ingest_logs([le], source)

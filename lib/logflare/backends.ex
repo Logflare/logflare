@@ -1635,8 +1635,12 @@ defmodule Logflare.Backends do
     end
   end
 
-  defp source_start_error({:shutdown, {:failed_to_start_child, _child, reason}}),
-    do: source_start_error(reason)
+  defp source_start_error({:shutdown, {:failed_to_start_child, _child, reason}} = wrapped) do
+    case source_start_error(reason) do
+      :database_unavailable -> :database_unavailable
+      _reason -> wrapped
+    end
+  end
 
   defp source_start_error({%DBConnection.ConnectionError{}, _stack}), do: :database_unavailable
   defp source_start_error(reason), do: reason

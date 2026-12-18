@@ -402,8 +402,9 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
       assert %Sources.Source{} = Sources.Cache.get_by_id(source_id)
       refute Backends.source_sup_started?(source)
 
-      stub(Backends.Cache, :list_backends, fn [source_id: ^source_id] ->
-        {:error, :database_unavailable}
+      stub(Backends.Cache, :list_backends, fn
+        [source_id: ^source_id] -> {:error, :database_unavailable}
+        filters -> call_original(Backends.Cache, :list_backends, [filters])
       end)
 
       assert_database_unavailable(line_message(source_id, Ecto.UUID.generate()))
