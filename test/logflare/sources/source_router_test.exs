@@ -775,6 +775,49 @@ defmodule Logflare.Sources.SourceRouterTest do
     end
   end
 
+  describe "batch routing" do
+    test "reads the tree once for a batch of nonmatching events", %{user: user, backend: backend} do
+      source = insert(:source, user: user, rules: [build(:rule, backend: backend)])
+      event = build(:log_event, source: source, message: "unrelated")
+      assert [_ | _] = Rules.Cache.rules_tree_by_source_id(source.id)
+      hits = Cachex.stats!(Rules.Cache).hits
+
+      assert :ok = SourceRouter.route([event, event], source)
+      assert Cachex.stats!(Rules.Cache).hits == hits + 1
+    end
+
+    test "retries an unavailable tree next batch, not on every event", %{user: user} do
+      source = insert(:source, user: user)
+      event = build(:log_event, source: source)
+      routed = %{event | via_rule_id: 1}
+      id = source.id
+
+      expect(Rules, :rules_tree_by_source_id, fn ^id -> {:error, :database_unavailable} end)
+      assert :ok = SourceRouter.route([routed], source)
+      assert {:error, :database_unavailable} = SourceRouter.route([event, routed, event], source)
+
+      expect(Rules, :rules_tree_by_source_id, fn ^id -> [] end)
+      assert :ok = SourceRouter.route([event], source)
+    end
+
+    test "starts a rule child with the backend recovered from the primary", %{
+      user: user,
+      backend: backend
+    } do
+      source = insert(:source, user: user, rules: [build(:rule, backend: backend)])
+      start_supervised!({SourceSup, source})
+      assert :ok = SourceSup.stop_backend_child(source, backend)
+
+      event = build(:log_event, source: source, message: "testing")
+      id = backend.id
+      expect(Backends.Cache, :get_backend, fn ^id -> nil end)
+      expect(Backends, :ingest_logs, fn [_event], ^source, %{id: ^id} -> {:ok, 1} end)
+
+      assert :ok = SourceRouter.route([event], source)
+      assert SourceSup.backend_child_started?(id, source.id)
+    end
+  end
+
   describe "RulesTree with an unresolvable rule id" do
     test "does not raise when a matched rule no longer exists", %{user: user, backend: backend} do
       rule = build(:rule, backend: backend, lql_string: "testing")

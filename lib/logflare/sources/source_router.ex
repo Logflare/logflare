@@ -3,11 +3,11 @@ defmodule Logflare.Sources.SourceRouter do
   alias Logflare.Backends.Backend
   alias Logflare.Backends.SourceSup
   alias Logflare.LogEvent, as: LE
+  alias Logflare.Rules
   alias Logflare.Rules.Rule
   alias Logflare.Sources
   alias Logflare.Sources.Source
-
-  @default_router Logflare.Sources.SourceRouter.RulesTree
+  alias Logflare.Sources.SourceRouter.RulesTree
 
   @typep result :: :ok | {:error, :source_unavailable | :database_unavailable}
 
@@ -15,7 +15,7 @@ defmodule Logflare.Sources.SourceRouter do
 
   @doc "Routes best-effort and returns the original input."
   @spec route_to_sinks_and_ingest(LE.t() | [LE.t()], Source.t(), module()) :: LE.t() | [LE.t()]
-  def route_to_sinks_and_ingest(events, source, router \\ @default_router) do
+  def route_to_sinks_and_ingest(events, source, router \\ RulesTree) do
     route(List.wrap(events), source, router)
     events
   end
@@ -26,26 +26,42 @@ defmodule Logflare.Sources.SourceRouter do
   Directives and validation errors apply only to the individual event.
   """
   @spec route([LE.t()], Source.t(), module()) :: result()
-  def route(events, source, router \\ @default_router) do
+  def route(events, source, router \\ RulesTree) do
     if Enum.any?(events, &is_nil(&1.via_rule_id)) do
-      path = Sources.get_directive_path(source, Sources.only_default_backends_directive())
-
-      {result, _failures} =
-        Enum.reduce(events, {:ok, %{}}, fn
-          %LE{via_rule_id: nil} = le, batch -> route_event(le, source, router, path, batch)
-          %LE{}, batch -> batch
-        end)
-
-      result
+      route_batch(events, source, router)
     else
       :ok
     end
   end
 
-  defp route_event(le, source, router, path, {_, failures} = batch) do
+  defp route_batch(events, source, RulesTree) do
+    case Rules.Cache.rules_tree_by_source_id(source.id) do
+      [] -> :ok
+      {:error, :database_unavailable} = error -> error
+      tree -> route_events(events, source, &RulesTree.matching_rules_from_tree(&1, tree))
+    end
+  end
+
+  defp route_batch(events, source, router) do
+    route_events(events, source, &router.matching_rules(&1, source))
+  end
+
+  defp route_events(events, source, match_rules) do
+    path = Sources.get_directive_path(source, Sources.only_default_backends_directive())
+
+    {result, _failures} =
+      Enum.reduce(events, {:ok, %{}}, fn
+        %LE{via_rule_id: nil} = le, batch -> route_event(le, source, match_rules, path, batch)
+        %LE{}, batch -> batch
+      end)
+
+    result
+  end
+
+  defp route_event(le, source, match_rules, path, {_, failures} = batch) do
     only_default? = Sources.directive_set?(path, le)
 
-    case router.matching_rules(le, source) do
+    case match_rules.(le) do
       {:error, :database_unavailable} = error -> {error, failures}
       rules -> Enum.reduce(rules, batch, &route_rule(&1, le, source, only_default?, &2))
     end
@@ -93,7 +109,7 @@ defmodule Logflare.Sources.SourceRouter do
   defp deliver(%Rule{backend_id: id} = rule, le, source, only_default?) when id != nil do
     with %Backend{} = backend <- lookup_backend(id),
          true <- not only_default? or backend.default_ingest?,
-         :ok <- ensure_rule_child(rule, backend) do
+         :ok <- ensure_rule_child(source, backend) do
       Backends.ingest_logs([%{le | via_rule_id: rule.id}], source, backend)
     end
   end
@@ -123,13 +139,13 @@ defmodule Logflare.Sources.SourceRouter do
     end
   end
 
-  defp ensure_rule_child(_rule, %Backend{consolidated_ingest?: true}), do: :ok
+  defp ensure_rule_child(_source, %Backend{consolidated_ingest?: true}), do: :ok
 
-  defp ensure_rule_child(rule, _backend) do
-    if SourceSup.rule_child_started?(rule) do
+  defp ensure_rule_child(source, backend) do
+    if SourceSup.backend_child_started?(backend.id, source.id) do
       :ok
     else
-      case SourceSup.start_rule_child(rule) do
+      case SourceSup.start_rule_child(source, backend) do
         {:ok, _pid} -> :ok
         {:ok, _pid, _info} -> :ok
         {:error, {:already_started, _pid}} -> :ok

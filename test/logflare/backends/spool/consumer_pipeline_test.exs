@@ -204,11 +204,16 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
       assert params["id"] == event_id
     end
 
-    test "dispatches every record of a multi-record message, not just the first", %{
+    test "preserves record order within and across segments for a source", %{
       source: source
     } do
       ids = Enum.map(1..3, fn _ -> Ecto.UUID.generate() end)
-      messages = [segment_message(Enum.map(ids, &record(source.id, &1)))]
+
+      messages =
+        ids
+        |> Enum.map(&record(source.id, &1))
+        |> Enum.chunk_every(2)
+        |> Enum.map(&segment_message/1)
 
       pid = self()
 
@@ -219,8 +224,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
       ConsumerPipeline.handle_batch(:default, messages, %{}, %{})
 
-      assert_receive {:dispatched, dispatched_ids}
-      assert MapSet.new(dispatched_ids) == MapSet.new(ids)
+      assert_receive {:dispatched, ^ids}
     end
 
     test "preserves original event IDs from the body field", %{source: source} do

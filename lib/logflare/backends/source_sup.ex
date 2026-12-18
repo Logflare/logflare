@@ -198,6 +198,17 @@ defmodule Logflare.Backends.SourceSup do
     do: start_backend_child_by_id(rule.backend_id, rule.source_id)
 
   @doc """
+  Starts a rule-only child using already resolved metadata. A primary read may
+  have found a destination that the replica-backed cache still reports missing.
+  """
+  @spec start_rule_child(Source.t(), Backend.t()) :: Supervisor.on_start_child() | :noop
+  def start_rule_child(%Source{}, %Backend{consolidated_ingest?: true}), do: :noop
+
+  def start_rule_child(%Source{} = source, %Backend{} = backend) do
+    start_child(source, %{backend | register_for_ingest: false})
+  end
+
+  @doc """
   Starts a backend child spec for the given backend id and source id.
   This backend will not be registered for ingest dispatching.
 
@@ -208,7 +219,7 @@ defmodule Logflare.Backends.SourceSup do
   def start_backend_child_by_id(backend_id, source_id) do
     case {Backends.Cache.get_backend(backend_id), Sources.Cache.get_by_id(source_id)} do
       {%Backend{} = backend, %Source{} = source} ->
-        start_backend_child(source, %{backend | register_for_ingest: false})
+        start_rule_child(source, backend)
 
       {{:error, :database_unavailable} = error, _} ->
         error
@@ -240,14 +251,17 @@ defmodule Logflare.Backends.SourceSup do
   def start_backend_child(%Source{}, %Backend{consolidated_ingest?: true}), do: :noop
 
   def start_backend_child(%Source{} = source, %Backend{} = backend) do
-    via = Backends.via_source(source, __MODULE__)
-
     with %Source{} = current <- Sources.Cache.get_by_id(source.id) do
-      Supervisor.start_child(via, Backend.child_spec(current, backend))
+      start_child(current, backend)
     else
       nil -> :noop
       {:error, :database_unavailable} = error -> error
     end
+  end
+
+  defp start_child(source, backend) do
+    via = Backends.via_source(source, __MODULE__)
+    Supervisor.start_child(via, Backend.child_spec(source, backend))
   end
 
   @doc """

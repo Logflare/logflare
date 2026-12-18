@@ -196,10 +196,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
 
   defp dispatch_handle_group(handle, messages) do
     messages
-    |> Enum.flat_map(fn message -> Enum.map(message.data, &{message, &1}) end)
-    |> Enum.group_by(fn {_message, record} -> record_source_id(record) end, fn {_message, record} ->
-      record
-    end)
+    |> Enum.flat_map(& &1.data)
+    |> Enum.group_by(&record_source_id/1)
     |> Enum.flat_map(fn
       {nil, records} ->
         emit_skipped_telemetry(:missing_source_id, length(records))

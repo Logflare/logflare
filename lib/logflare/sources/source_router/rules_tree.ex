@@ -25,13 +25,20 @@ defmodule Logflare.Sources.SourceRouter.RulesTree do
   @impl true
   def matching_rules(event, source) do
     with rule_set when is_list(rule_set) <- Rules.Cache.rules_tree_by_source_id(source.id) do
-      rules = event |> matching_rule_ids(rule_set) |> Rules.Cache.get_rules()
+      matching_rules_from_tree(event, rule_set)
+    end
+  end
 
-      if {:error, :database_unavailable} in rules do
-        {:error, :database_unavailable}
-      else
-        Enum.reject(rules, &is_nil/1)
-      end
+  @doc "Matches one event against a previously loaded tree, ignoring deleted rules."
+  @spec matching_rules_from_tree(LogEvent.t(), t()) ::
+          [Rule.t()] | {:error, :database_unavailable}
+  def matching_rules_from_tree(event, tree) do
+    rules = event |> matching_rule_ids(tree) |> Rules.Cache.get_rules()
+
+    if {:error, :database_unavailable} in rules do
+      {:error, :database_unavailable}
+    else
+      Enum.reject(rules, &is_nil/1)
     end
   end
 
