@@ -127,13 +127,14 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
   defp handle_of(%{acknowledger: {_, _, %{} = ack_data}}), do: Map.get(ack_data, :handle)
   defp handle_of(_), do: nil
 
-  # A segment that fails to parse fails just this one message.
+  # Segments stay encoded until handle_batch/4. A binary crosses the
+  # processor -> batcher -> batch processor hops by reference, while decoded
+  # records would be copied onto every heap on the way.
   @impl Broadway
-  def handle_message(
-        _processor,
-        %Message{data: %{segment: segment}} = message,
-        _context
-      ) do
+  def handle_message(_processor, message, _context), do: message
+
+  # A segment that fails to parse fails just this one message.
+  defp parse_message(%Message{data: %{segment: segment}} = message) do
     {duration, result} = :timer.tc(fn -> parse_segment(segment) end)
 
     case result do
@@ -144,7 +145,6 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
           %{}
         )
 
-        Enum.each(records, &maybe_register_source/1)
         %{message | data: records}
 
       {:error, reason} ->
@@ -161,13 +161,6 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  defp maybe_register_source(record) do
-    case record_source_id(record) do
-      nil -> :ok
-      source_id -> MemoryMonitor.register_source(source_id)
-    end
-  end
-
   @impl Broadway
   def handle_batch(_batcher, messages, batch_info, _context) do
     batch_size = Map.get(batch_info, :size)
@@ -179,8 +172,11 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
       %{pipeline: :spool_consumer, batch_trigger: batch_trigger}
     )
 
+    messages = Enum.map(messages, &parse_message/1)
+
     failed_keys =
       messages
+      |> Enum.filter(&(&1.status == :ok))
       |> Enum.group_by(&handle_of/1)
       |> Enum.flat_map(fn {handle, handle_messages} ->
         dispatch_handle_group(handle, handle_messages)
@@ -203,6 +199,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
         []
 
       {source_id, records} ->
+        MemoryMonitor.register_source(source_id)
         source_id |> dispatch_group(records, handle) |> Enum.map(&{handle, &1})
     end)
   end
@@ -214,6 +211,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
       Enum.map(messages, &fail_message(&1, failed_keys))
     end
   end
+
+  defp fail_message(%Message{status: {:failed, _reason}} = message, _failed_keys), do: message
 
   defp fail_message(message, failed_keys) do
     handle = handle_of(message)
