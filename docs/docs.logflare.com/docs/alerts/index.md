@@ -28,7 +28,7 @@ The supported integrations are:
 
 ### Alerts System Source
 
-Creating a Query Alert also creates the `system.alerts` system source, if it doesn't exist yet. It is opted in to the default ingest backend.
+Creating a Query Alert also creates the `system.alerts` system source, if it doesn't exist yet.
 
 ### Scheduling
 

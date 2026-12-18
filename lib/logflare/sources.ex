@@ -255,14 +255,14 @@ defmodule Logflare.Sources do
     end)
   end
 
-  defp insert_system_source(user_id, type, default_ingest? \\ false) do
+  defp insert_system_source(user_id, type) do
     %Source{user_id: user_id}
     |> Source.changeset(%{
       name: "system.#{type}",
       system_source: true,
       system_source_type: type,
       favorite: true,
-      default_ingest_backend_enabled?: default_ingest?
+      default_ingest_backend_enabled?: false
     })
     |> Repo.insert(on_conflict: :nothing, conflict_target: [:user_id, :system_source_type])
   end
@@ -270,7 +270,7 @@ defmodule Logflare.Sources do
   @doc "Creates the `system.alerts` source of the user, if it doesn't exist yet."
   @spec create_alerts_source(pos_integer()) :: :ok
   def create_alerts_source(user_id) do
-    {:ok, _} = insert_system_source(user_id, :alerts, true)
+    {:ok, _} = insert_system_source(user_id, :alerts)
     :ok
   end
 
