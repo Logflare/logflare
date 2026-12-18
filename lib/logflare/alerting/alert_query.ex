@@ -9,6 +9,8 @@ defmodule Logflare.Alerting.AlertQuery do
   alias Logflare.Endpoints.EndpointQuery
   alias Logflare.ManagedBy
 
+  @identifier ~r/\A[A-Za-z_][A-Za-z0-9_]*\z/
+
   @derive {Jason.Encoder,
            only: [
              :id,
@@ -38,6 +40,11 @@ defmodule Logflare.Alerting.AlertQuery do
     field :enabled, :boolean, default: true
     field :managed_by, :string
     field :managed_by_url, :string
+    field :group_by_keys, {:array, :string}, default: []
+    field :severity, Ecto.Enum, values: [:info, :warning, :critical]
+    field :category, :string
+    field :title_column, :string
+    field :description_column, :string
 
     belongs_to :user, Logflare.User
 
@@ -59,10 +66,22 @@ defmodule Logflare.Alerting.AlertQuery do
       :cron,
       :slack_hook_url,
       :webhook_notification_url,
-      :enabled
+      :enabled,
+      :group_by_keys,
+      :severity,
+      :category,
+      :title_column,
+      :description_column
     ])
     |> ManagedBy.cast_and_validate(attrs)
     |> validate_required([:name, :query, :cron, :language])
+    |> validate_format(:title_column, @identifier)
+    |> validate_format(:description_column, @identifier)
+    |> validate_change(:group_by_keys, fn :group_by_keys, keys ->
+      if Enum.all?(keys, &Regex.match?(@identifier, &1)),
+        do: [],
+        else: [group_by_keys: "must be column names"]
+    end)
     |> validate_change(:cron, fn :cron, cron ->
       with {:ok, expr} <- CronParser.parse(cron),
            [first, second] <- Scheduler.get_next_run_dates(expr) |> Enum.take(2),

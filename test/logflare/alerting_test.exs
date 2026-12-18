@@ -128,6 +128,29 @@ defmodule Logflare.AlertingTest do
       assert Alerting.get_alert_query!(alert_query.id).id == alert_query.id
     end
 
+    test "create_alert_query/2 stores issue fields", %{user: user} do
+      fields = %{
+        group_by_keys: ["project", "function"],
+        severity: :critical,
+        category: "database",
+        title_column: "title",
+        description_column: "body"
+      }
+
+      assert {:ok, alert} = Alerting.create_alert_query(user, Map.merge(@valid_attrs, fields))
+      assert Map.take(alert, Map.keys(fields)) == fields
+    end
+
+    test "create_alert_query/2 rejects non-identifier issue columns", %{user: user} do
+      invalid = %{group_by_keys: ["x; drop"], title_column: "t\n", description_column: "d\""}
+
+      assert {:error, changeset} =
+               Alerting.create_alert_query(user, Map.merge(@valid_attrs, invalid))
+
+      assert %{group_by_keys: [_], title_column: [_], description_column: [_]} =
+               errors_on(changeset)
+    end
+
     test "create_alert_query/2 provisions the alerts system source", %{user: user} do
       assert {:ok, _} = Alerting.create_alert_query(user, @valid_attrs)
       assert [%{system_source_type: :alerts}] = Sources.list_system_sources_by_user(user)
