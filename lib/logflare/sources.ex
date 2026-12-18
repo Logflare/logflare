@@ -267,6 +267,13 @@ defmodule Logflare.Sources do
     |> Repo.insert(on_conflict: :nothing, conflict_target: [:user_id, :system_source_type])
   end
 
+  @doc """
+  Creates the `system.alerts` source of the user, if it doesn't exist yet. Returns
+  `{:ok, %Source{id: nil}}` when it already exists.
+  """
+  @spec create_alerts_source(pos_integer()) :: {:ok, Source.t()} | {:error, Ecto.Changeset.t()}
+  def create_alerts_source(user_id), do: insert_system_source(user_id, :alerts)
+
   defp warn_missing_system_sources(sources, user_id) do
     created_sources_types = Enum.map(sources, & &1.system_source_type)
 
