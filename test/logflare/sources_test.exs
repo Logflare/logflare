@@ -1151,6 +1151,16 @@ defmodule Logflare.SourcesTest do
       %{user: insert(:user)}
     end
 
+    test "create_alerts_source/1 creates system.alerts once, opted in to default ingest", %{
+      user: user
+    } do
+      assert :ok = Sources.create_alerts_source(user.id)
+      assert :ok = Sources.create_alerts_source(user.id)
+
+      assert [%Source{name: "system.alerts", default_ingest_backend_enabled?: true}] =
+               Sources.list_system_sources_by_user(user.id)
+    end
+
     test "create_user_system_sources/1 creates system sources with correct partition type", %{
       user: user
     } do
