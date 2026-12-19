@@ -10,6 +10,11 @@ defmodule Logflare.ManagedBy do
   To unlock a resource, set `managed_by` and `managed_by_url` to `null` through the API, or
   use the Unlock button in the web UI. The button calls `unlock/1`.
 
+  The account (`Logflare.User`) has the same two fields, set through `PUT /api/account`.
+  While the account is managed, the web UI cannot create sources, endpoints or alerts, and
+  cannot change the account settings or the team name. Existing resources keep their own
+  lock.
+
   This module holds the data rules. `LogflareWeb.ManagedByHelpers` holds the UI text and the
   flash helpers. The UI layer calls this module. The contexts do not, because the API shares
   their write functions. A context only checks the lock when a UI caller asks for it with an
@@ -29,6 +34,7 @@ defmodule Logflare.ManagedBy do
   alias Logflare.Repo
   alias Logflare.Rules.Rule
   alias Logflare.Sources.Source
+  alias Logflare.User
 
   @max_length 64
   @max_url_length 2048
@@ -145,6 +151,55 @@ defmodule Logflare.ManagedBy do
     |> force_change(:managed_by, nil)
     |> force_change(:managed_by_url, nil)
   end
+
+  @doc """
+  Reads the `managed_by` and `managed_by_url` of the account from the primary database.
+
+  Returns `{:error, {:managed_account, lock}}` when the account is managed. The web UI calls
+  it before it creates a source, an endpoint or an alert.
+  """
+  @spec check_account_unmanaged(User.t()) :: :ok | {:error, {:managed_account, lock()}}
+  def check_account_unmanaged(%User{} = account) do
+    case check_unmanaged(account) do
+      :ok -> :ok
+      {:error, {:managed, lock}} -> {:error, {:managed_account, lock}}
+    end
+  end
+
+  @doc """
+  Checks a web UI save. A new resource (`nil` or no `id`) needs an unmanaged account. A
+  stored resource needs to be unmanaged itself, also while the account is managed.
+  """
+  @spec check_writable(resource() | nil, User.t()) ::
+          :ok | {:error, {:managed, lock()} | {:managed_account, lock()}}
+  def check_writable(nil, account), do: check_account_unmanaged(account)
+  def check_writable(%{id: nil}, account), do: check_account_unmanaged(account)
+  def check_writable(resource, _account), do: check_unmanaged(resource)
+
+  @doc """
+  Checks a web UI update of the account settings, read from the primary database.
+
+  Returns `{:error, {:managed_account, lock}}` when the account is managed and the params
+  change an account setting or the team name (see `Logflare.User.account_settings_fields/0`).
+  Other fields, such as `phone`, stay editable.
+  """
+  @spec check_account_settings(User.t(), map()) :: :ok | {:error, {:managed_account, lock()}}
+  def check_account_settings(%User{id: id}, params) when is_map(params) do
+    fn -> User |> Repo.get(id) |> Repo.preload(:team) end
+    |> Repo.with_primary()
+    |> check_stored_settings(params)
+  end
+
+  @spec check_stored_settings(User.t() | nil, map()) :: :ok | {:error, {:managed_account, lock()}}
+  defp check_stored_settings(%User{managed_by: managed_by} = stored, params)
+       when is_binary(managed_by) do
+    case User.changes_account_settings?(stored, params) do
+      true -> {:error, {:managed_account, Map.take(stored, @fields)}}
+      false -> :ok
+    end
+  end
+
+  defp check_stored_settings(_stored, _params), do: :ok
 
   @doc """
   Lists the managed dependents of a backend in the account of the backend, read from the
