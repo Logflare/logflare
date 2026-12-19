@@ -202,6 +202,11 @@ defmodule Logflare.Backends.IngestEventQueueTest do
 
       le = build(:log_event, source: source)
       assert {:error, :not_initialized} = IngestEventQueue.add_to_table(producer_key, [le])
+
+      for no_get_tid <- [true, false] do
+        assert {:error, :not_initialized} =
+                 IngestEventQueue.add_to_table(queues_key, [le], no_get_tid: no_get_tid)
+      end
     end
 
     test "add_to_table/3 does not recurse when the startup queue table is stale", %{
@@ -1283,6 +1288,18 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       source = insert(:source, user: user)
       backend = insert(:backend, user: user)
       [source: source, backend: backend]
+    end
+
+    test "reports a missing startup queue for system and attached backends", %{
+      source: source,
+      backend: backend
+    } do
+      events = [build(:log_event, source: source)]
+
+      for key <- [{source.id, nil}, {source.id, backend.id}], no_get_tid <- [true, false] do
+        assert {:error, :not_initialized} =
+                 IngestEventQueue.add_to_table(key, events, no_get_tid: no_get_tid)
+      end
     end
 
     test "distributes events to active queues, skipping startup queue", %{

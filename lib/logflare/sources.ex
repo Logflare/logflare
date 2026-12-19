@@ -483,13 +483,13 @@ defmodule Logflare.Sources do
     end
   end
 
-  @spec get_by(Keyword.t()) :: Source.t() | nil
+  @spec get_by(Keyword.t()) :: Source.t() | nil | {:error, :database_unavailable}
   def get_by(kw) do
     Repo.get_by(Source, kw)
-    |> put_retention_days()
+    |> hydrate_retention_days()
   end
 
-  @spec get_by_and_preload(Keyword.t()) :: Source.t() | nil
+  @spec get_by_and_preload(Keyword.t()) :: Source.t() | nil | {:error, :database_unavailable}
   def get_by_and_preload(kw) do
     Source
     |> Repo.get_by(kw)
@@ -497,10 +497,11 @@ defmodule Logflare.Sources do
       nil -> nil
       s -> preload_defaults(s)
     end)
-    |> put_retention_days()
+    |> hydrate_retention_days()
   end
 
-  @spec get_by_and_preload(Keyword.t(), Keyword.t()) :: Source.t() | nil
+  @spec get_by_and_preload(Keyword.t(), Keyword.t()) ::
+          Source.t() | nil | {:error, :database_unavailable}
   def get_by_and_preload(kw, preloads) do
     Source
     |> Repo.get_by(kw)
@@ -508,7 +509,7 @@ defmodule Logflare.Sources do
       nil -> nil
       s -> Repo.preload(s, preloads)
     end)
-    |> put_retention_days()
+    |> hydrate_retention_days()
   end
 
   @spec get_by_user_access(User.t() | TeamUser.t(), integer() | String.t()) :: Source.t() | nil
@@ -714,6 +715,24 @@ defmodule Logflare.Sources do
   end
 
   def put_retention_days(source), do: source
+
+  @doc """
+  Same as `put_retention_days/1`, but returns `{:error, :database_unavailable}` when the user or
+  plan lookup cannot reach the database, so a cached getter skips caching the source instead of
+  caching it without its retention days.
+  """
+  @spec hydrate_retention_days(Source.t() | nil) ::
+          Source.t() | nil | {:error, :database_unavailable}
+  def hydrate_retention_days(%Source{} = source) do
+    with %User{} = user <- Users.Cache.get(source.user_id),
+         %Plan{} = plan <- Billing.Cache.get_plan_by_user(user) do
+      put_retention_days(source, plan)
+    else
+      {:error, :database_unavailable} = error -> error
+    end
+  end
+
+  def hydrate_retention_days(nil), do: nil
 
   @doc "Same as `put_retention_days/1`, but takes an already-fetched plan to avoid re-fetching it per source."
   @spec put_retention_days(Source.t() | nil, Plan.t()) :: Source.t() | nil

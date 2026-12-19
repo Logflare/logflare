@@ -273,6 +273,7 @@ defmodule Logflare.ShutdownDrainTest do
 
   describe "spool consumer prefetch" do
     setup do
+      stub(Logflare.Repo, :metadata_pools_available?, fn _timeout -> true end)
       original = Application.get_env(:logflare, :spool)
 
       on_exit(fn ->

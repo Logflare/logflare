@@ -1106,6 +1106,88 @@ defmodule Logflare.BackendsTest do
       {:ok, source: source, default: default, linked: linked}
     end
 
+    test "direct ingestion keeps going after an attached backend fails", %{
+      source: source,
+      default: default,
+      linked: linked
+    } do
+      failing = {:consolidated, default.id}
+      later = {:consolidated, linked.id}
+      pid = self()
+
+      stub(IngestEventQueue, :add_to_table, fn key, _events ->
+        send(pid, {:attempted, key})
+        if key == failing, do: {:error, :not_initialized}, else: :ok
+      end)
+
+      assert {:ok, 1} = Backends.ingest_logs([%{"message" => "plain"}], source)
+      assert_received {:attempted, {_, nil}}
+      assert_received {:attempted, ^failing}
+      assert_received {:attempted, ^later}
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+    end
+
+    test "a partial sink handoff counts and broadcasts the accepted copy before returning an error",
+         %{source: source, default: default, linked: linked} do
+      failing = {:consolidated, default.id}
+      later = {:consolidated, linked.id}
+
+      expect(IngestEventQueue, :add_to_table, 3, fn
+        {_, nil}, _ -> :ok
+        ^failing, _ -> {:error, :not_initialized}
+        ^later, _ -> :ok
+      end)
+
+      expect(ChannelTopics, :broadcast_new, fn [%LogEvent{via_rule_id: 1}] -> :ok end)
+      routed = %{build(:log_event, source: source) | via_rule_id: 1}
+      assert {:error, :partial_delivery} = Backends.ingest_logs([routed], source)
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+      assert {:ok, %{inserts_since_init: 1}} = AllLogsLogged.all_metrics(:total_logs_logged)
+    end
+
+    test "spool retries a partial handoff after attempting both directive groups", %{
+      source: source,
+      default: default,
+      linked: linked
+    } do
+      failing = {:consolidated, default.id}
+      later = {:consolidated, linked.id}
+      pid = self()
+
+      stub(IngestEventQueue, :add_to_table, fn key, [event] ->
+        flagged? = event.body["excluded_by_user_config"]
+        send(pid, {:attempted, key, flagged?})
+        if key == failing and flagged?, do: {:error, :not_initialized}, else: :ok
+      end)
+
+      records =
+        for flagged? <- [true, false] do
+          now = System.system_time(:microsecond)
+
+          %{
+            id: Ecto.UUID.generate(),
+            event_type: :log,
+            ingested_at: now,
+            body: %{"timestamp" => now, "excluded_by_user_config" => flagged?}
+          }
+        end
+
+      assert {:error, :source_unavailable} = Backends.dispatch_from_spool(records, source)
+      assert_received {:attempted, ^failing, true}
+      assert_received {:attempted, ^failing, false}
+      assert_received {:attempted, ^later, false}
+      refute_received {:attempted, ^later, true}
+    end
+
+    test "system handoff failure still stops dispatch before attached backends", %{source: source} do
+      expect(IngestEventQueue, :add_to_table, fn {_, nil}, _ -> {:error, :not_initialized} end)
+      reject(&ChannelTopics.broadcast_new/1)
+
+      assert {:error, :source_unavailable} = Backends.ingest_logs([%{"message" => "x"}], source)
+      assert {:ok, 0} = Counters.get_inserts(source.token)
+      assert {:ok, %{inserts_since_init: 0}} = AllLogsLogged.all_metrics(:total_logs_logged)
+    end
+
     test "flagged events skip linked backends that are not default", %{
       source: source,
       default: default,
@@ -2238,6 +2320,58 @@ defmodule Logflare.BackendsTest do
       assert Backends.any_ingest_queue_over_limit?(opted_in.id)
     end
 
+    test "any_ingest_queue_over_limit?/1 is false when the source lookup cannot reach the database",
+         %{source: source} do
+      stub(Sources.Cache, :get_by_id, fn _id -> {:error, :database_unavailable} end)
+
+      refute Backends.any_ingest_queue_over_limit?(source.id)
+    end
+
+    test "any_ingest_queue_over_limit?/1 is false when the backend lookup cannot reach the database",
+         %{source: source} do
+      stub(Backends.Cache, :list_backends, fn _arg -> {:error, :database_unavailable} end)
+
+      refute Backends.any_ingest_queue_over_limit?(source.id)
+    end
+
+    test "any_ingest_queue_over_limit?/1 is false when an uncached source's backend lookup cannot reach the database" do
+      stub(Sources.Cache, :get_by_id, fn _id -> nil end)
+      stub(Backends.Cache, :list_backends, fn _arg -> {:error, :database_unavailable} end)
+
+      refute Backends.any_ingest_queue_over_limit?(999_999_999)
+    end
+
+    test "fetch_dispatch_backends/1 returns the source's linked backends", %{source: source} do
+      user = Repo.get(User, source.user_id)
+      backend = insert(:backend, user: user, type: :webhook, config: %{url: "http://example.com"})
+      {:ok, _} = Backends.update_source_backends(source, [backend])
+
+      assert {:ok, [%Backend{id: backend_id}]} = Backends.fetch_dispatch_backends(source)
+      assert backend_id == backend.id
+    end
+
+    test "fetch_dispatch_backends/1 returns an error when a lookup cannot reach the database", %{
+      source: source
+    } do
+      stub(Backends.Cache, :list_backends, fn _arg -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Backends.fetch_dispatch_backends(source)
+    end
+
+    test "fetch_dispatch_backends/1 returns an error when the cached source lookup cannot reach the database",
+         %{source: source} do
+      stub(Sources.Cache, :get_by_id, fn _id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Backends.fetch_dispatch_backends(source)
+    end
+
+    test "list_dispatch_backends/1 raises a connection error when a lookup cannot reach the database",
+         %{source: source} do
+      stub(Backends.Cache, :list_backends, fn _arg -> {:error, :database_unavailable} end)
+
+      assert_raise DBConnection.ConnectionError, fn -> Backends.list_dispatch_backends(source) end
+    end
+
     test "any_ingest_queue_over_limit?/1 ignores the account default's consolidated queue for an opted-out source",
          %{source: source} do
       stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
@@ -2835,8 +2969,12 @@ defmodule Logflare.BackendsTest do
       IngestEventQueue.upsert_tid({source.id, nil, nil})
 
       stub(IngestEventQueue, :add_to_table, fn
-        {:consolidated, ^backend_id}, _batch -> send(pid, :consolidated_dispatch)
-        key, batch -> call_original(IngestEventQueue, :add_to_table, [key, batch])
+        {:consolidated, ^backend_id}, _batch ->
+          send(pid, :consolidated_dispatch)
+          :ok
+
+        key, batch ->
+          call_original(IngestEventQueue, :add_to_table, [key, batch])
       end)
 
       assert {:ok, 1} = Backends.ingest_logs([build(:log_event, source: source)], source)
@@ -4029,7 +4167,10 @@ defmodule Logflare.BackendsTest do
       params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
       assert {:ok, 1} = Backends.ingest_logs(params, source)
 
-      assert_receive {:broadcast, [_event]}
+      assert_received {:broadcast, [_event]}
+      refute_received {:broadcast, _}
+      assert {:ok, 1} = Counters.get_inserts(source.token)
+      assert {:ok, %{inserts_since_init: 1}} = AllLogsLogged.all_metrics(:total_logs_logged)
     end
 
     test "suppresses broadcasts once the source's local rate reaches the ceiling", %{

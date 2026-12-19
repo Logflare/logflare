@@ -158,6 +158,18 @@ defmodule Logflare.Repo do
     with_replica(fn -> apply(m, f, a) end)
   end
 
+  @doc "Checks the primary and every configured metadata read pool without changing the caller's repo."
+  @spec metadata_pools_available?(timeout()) :: boolean()
+  def metadata_pools_available?(timeout) do
+    pools = [__MODULE__ | Application.fetch_env!(:logflare, :read_replicas)]
+
+    Enum.all?(pools, fn pool ->
+      with_dynamic_repo(resolve_repo(pool), fn ->
+        match?({:ok, _result}, __MODULE__.query("SELECT 1", [], timeout: timeout))
+      end)
+    end)
+  end
+
   defp pick_replica_repo([]), do: {__MODULE__, :not_configured}
   defp pick_replica_repo(replicas), do: {replicas |> Enum.random() |> resolve_repo(), :selected}
 

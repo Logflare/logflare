@@ -3,6 +3,7 @@ defmodule Logflare.SourcesTest do
 
   import ExUnit.CaptureLog
 
+  alias Logflare.Billing
   alias Logflare.Google.BigQuery
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.Sources.Source
@@ -450,6 +451,60 @@ defmodule Logflare.SourcesTest do
 
       assert {:ok, %Source{disable_tailing: true}} =
                Sources.update_source_by_user(source, %{disable_tailing: true})
+    end
+  end
+
+  describe "hydrate_retention_days/1" do
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      source = insert(:source, user: user)
+      {:ok, source: source}
+    end
+
+    test "sets retention_days from the user's plan", %{source: source} do
+      assert %Source{retention_days: retention_days} = Sources.hydrate_retention_days(source)
+      assert is_integer(retention_days)
+    end
+
+    test "returns nil for nil" do
+      assert Sources.hydrate_retention_days(nil) == nil
+    end
+
+    test "returns an error when the user lookup cannot reach the database", %{source: source} do
+      stub(Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Sources.hydrate_retention_days(source)
+    end
+
+    test "returns an error when the plan lookup cannot reach the database", %{source: source} do
+      stub(Billing.Cache, :get_plan_by_user, fn _user -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Sources.hydrate_retention_days(source)
+    end
+
+    test "get_by/1 returns the error instead of raising", %{source: source} do
+      stub(Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Sources.get_by(id: source.id)
+    end
+
+    test "get_by_and_preload/1 returns the error instead of raising", %{source: source} do
+      stub(Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Sources.get_by_and_preload(id: source.id)
+    end
+
+    test "Sources.Cache.get_by/1 does not cache a source whose retention days could not be read",
+         %{source: source} do
+      stub(Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Sources.Cache.get_by(id: source.id)
+
+      stub(Users.Cache, :get, fn id -> call_original(Users.Cache, :get, [id]) end)
+
+      assert %Source{retention_days: retention_days} = Sources.Cache.get_by(id: source.id)
+      assert is_integer(retention_days)
     end
   end
 
