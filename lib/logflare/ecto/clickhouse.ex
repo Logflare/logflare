@@ -160,7 +160,17 @@ defmodule Logflare.Ecto.ClickHouse do
     {joins, acc} = collect_from_list(query.joins, acc)
 
     {select, acc} =
-      if query.select, do: collect_from_expr_item(query.select, acc), else: {query.select, acc}
+      if query.select do
+        select = query.select
+
+        {select, acc} =
+          collect_from_expr_item(%{select | expr: {select.expr, select.fields}}, acc)
+
+        {expr, fields} = select.expr
+        {%{select | expr: expr, fields: fields}, acc}
+      else
+        {query.select, acc}
+      end
 
     {limit_expr, acc} =
       if query.limit, do: collect_from_expr_item(query.limit, acc), else: {query.limit, acc}

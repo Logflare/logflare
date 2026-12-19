@@ -18,6 +18,158 @@ defmodule Logflare.Lql.ParserTest do
       assert {:ok, []} == Parser.parse("")
     end
 
+    test "countif preserves escaped parentheses and regex character classes" do
+      for pattern <- [
+            ~S|func\(|,
+            ~S|\)|,
+            ~S|foo\\(bar)|,
+            "[(]",
+            "[)]",
+            "[()]",
+            ~S|[\])]|
+          ] do
+        assert {:ok, [%ChartRule{filters: [%FilterRule{value: ^pattern}]}]} =
+                 Parser.parse("c:countif(~#{pattern})")
+      end
+    end
+
+    test "countif preserves quotes inside parenthesized field literals" do
+      query = ~s|c:countif(m.title:(a"b)) outside|
+
+      for parse <- [
+            &Parser.parse/1,
+            &Parser.parse(&1, %{"metadata.title" => :string, "event_message" => :string})
+          ] do
+        assert {:ok,
+                [
+                  %ChartRule{filters: [%FilterRule{value: ~s|a"b|}]},
+                  %FilterRule{value: "outside"}
+                ]} = parse.(query)
+      end
+    end
+
+    test "countif retains string predicates with and without a schema" do
+      schema = %{"event_message" => :string, "metadata.labels" => {:list, :string}}
+
+      for {clause, value} <- [
+            {~s|event_message:"00500"|, "00500"},
+            {~s|event_message:"true"|, "true"},
+            {~s|event_message:"1.50"|, "1.50"},
+            {~s|m.labels:@>"false"|, "false"},
+            {~s|~"500"|, "500"},
+            {"~true", "true"},
+            {"~1.5", "1.5"},
+            {"false", "false"},
+            {~s|~""|, ""}
+          ],
+          parse <- [&Parser.parse/1, &Parser.parse(&1, schema)] do
+        assert {:ok, [%ChartRule{filters: [%FilterRule{value: ^value}]}]} =
+                 parse.("c:countif(#{clause})")
+      end
+
+      for {query, value} <- [
+            {"m.value:500", 500},
+            {"m.value:true", true},
+            {~s|"00500"|, 500},
+            {~s|event_message:"true"|, true},
+            {~s|~"500"|, 500},
+            {~s|~""|, ""}
+          ] do
+        assert {:ok, [%FilterRule{value: ^value}]} = Parser.parse(query)
+      end
+    end
+
+    test "countif rejects unclosed clauses but not quoted literal text" do
+      for query <- ["c:countif(m.value:>5", "outside chart:countif(m.value:>5"] do
+        assert {:error, _} = Parser.parse(query)
+        assert {:error, _} = Parser.parse(query, %{"event_message" => :string})
+      end
+
+      literal = "c:countif(m.value:>5"
+      assert {:ok, [%FilterRule{value: ^literal}]} = Parser.parse(~s|"#{literal}"|)
+    end
+
+    test "countif rejects negated non-filter clauses without raising" do
+      for clause <- ["-s:foo", "-f:events", "-c:count(*)"] do
+        assert {:error, _} = Parser.parse("c:countif(#{clause})")
+      end
+    end
+
+    test "countif parses nested LQL without turning its conditions into outer filters" do
+      for {clause, path, operator, value} <- [
+            {"m.value:>5", "metadata.value", :>, 5},
+            {"m.is_available", "metadata.is_available", :=, true},
+            {"m.is_available:false", "metadata.is_available", :=, false},
+            {~s|~"thisisatest"|, "event_message", :"~", "thisisatest"}
+          ] do
+        assert {:ok, [%ChartRule{aggregate: :countif, filters: [filter]}]} =
+                 Parser.parse("c:countif(#{clause})")
+
+        assert %FilterRule{path: ^path, operator: ^operator, value: ^value} = filter
+      end
+    end
+
+    test "countif supports multiple filters and parentheses in quoted regexes" do
+      assert {:ok, [%ChartRule{period: :hour, filters: [numeric, regex]}, outer]} =
+               Parser.parse(
+                 ~s'c:countif(m.value:>5 ~"(error|warn)\\d") c:group_by(t::hour) outside'
+               )
+
+      assert %FilterRule{path: "metadata.value", value: 5} = numeric
+      assert %FilterRule{path: "event_message", value: "(error|warn)\\d"} = regex
+      assert %FilterRule{path: "event_message", value: "outside"} = outer
+    end
+
+    test "countif rejects empty clauses and non-filter rules" do
+      for clause <- ["", "c:count(*)", "s:m.value", "f:events", "m.value:"],
+          suffix <- ["", " c:count(*)"],
+          parse <- [&Parser.parse/1, &Parser.parse(&1, %{"timestamp" => :datetime})] do
+        assert {:error, _} = parse.("c:countif(#{clause})#{suffix}")
+      end
+    end
+
+    test "countif validates and casts nested fields against the source schema" do
+      schema = %{"metadata.value" => :integer, "metadata.is_available" => :boolean}
+
+      assert {:ok, [%ChartRule{filters: [numeric, boolean]}]} =
+               Parser.parse("c:countif(m.value:>5 m.is_available)", schema)
+
+      assert numeric.value == 5
+      assert boolean.value == true
+      assert {:error, _} = Parser.parse("c:countif(m.value:invalid)", schema)
+      assert {:error, :field_not_found, _, _} = Parser.parse("c:countif(m.missing)", schema)
+    end
+
+    test "countif encoding preserves nested conditions and grouping" do
+      query =
+        ~s'c:countif(m.value:>5 m.enabled -m.is_available:false ~"(error|warn) chart:timestamp") c:group_by(t::day)'
+
+      assert {:ok,
+              [
+                %ChartRule{
+                  aggregate: :countif,
+                  period: :day,
+                  filters: [
+                    %FilterRule{path: "metadata.value", operator: :>, value: 5},
+                    %FilterRule{path: "metadata.enabled", operator: :=, value: true},
+                    %FilterRule{
+                      path: "metadata.is_available",
+                      operator: :=,
+                      value: false,
+                      modifiers: %{negate: true}
+                    },
+                    %FilterRule{
+                      path: "event_message",
+                      operator: :"~",
+                      value: "(error|warn) chart:timestamp"
+                    }
+                  ]
+                }
+              ] = rules} = Parser.parse(query)
+
+      assert {:ok, ^rules} = rules |> Lql.encode!() |> Parser.parse()
+    end
+
     test "parse string value" do
       qs = ~S|a:testing|
 

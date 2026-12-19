@@ -81,14 +81,7 @@ defmodule Logflare.Lql.Parser do
 
     from_rule = build_from_rule(from_rule_tokens)
 
-    chart_rule =
-      if not Enum.empty?(chart_rule_tokens) do
-        chart_rule =
-          chart_rule_tokens
-          |> Enum.reduce(%{}, fn {:chart, fields}, acc -> Map.merge(acc, Map.new(fields)) end)
-
-        ChartRule.build(Map.to_list(chart_rule))
-      end
+    chart_rule = build_chart_rule(chart_rule_tokens, nil, querystring)
 
     select_rules =
       select_rule_tokens
@@ -211,26 +204,87 @@ defmodule Logflare.Lql.Parser do
     FromRule.build(keyword_list)
   end
 
-  @spec build_chart_rule([{:chart, Keyword.t()}], schema_flat_map(), String.t()) ::
+  @spec build_chart_rule([{:chart, Keyword.t()}], schema_flat_map() | nil, String.t()) ::
           ChartRule.t() | nil
   defp build_chart_rule([], _typemap, _querystring), do: nil
 
   defp build_chart_rule(chart_rule_tokens, typemap, querystring) do
-    fields =
-      Enum.reduce(chart_rule_tokens, [], fn {:chart, fields}, acc ->
-        Keyword.merge(acc, fields)
+    chart_rule =
+      Enum.reduce(chart_rule_tokens, %{}, fn {:chart, fields}, acc ->
+        fields =
+          case Map.new(fields) do
+            %{aggregate: :countif, filter_query: filter_query} = fields ->
+              fields
+              |> Map.delete(:filter_query)
+              |> Map.put(:filters, parse_countif_filters(filter_query, typemap, querystring))
+
+            fields ->
+              fields
+          end
+
+        Map.merge(acc, fields)
       end)
 
+    rule = ChartRule.build(Map.to_list(chart_rule))
+
     rule =
-      fields
-      |> ChartRule.build()
-      |> Map.put(:value_type, get_path_type(typemap, Keyword.fetch!(fields, :path), querystring))
+      if is_map(typemap) and rule.aggregate != :countif do
+        Map.put(rule, :value_type, get_path_type(typemap, chart_rule.path, querystring))
+      else
+        rule
+      end
 
     case Validator.validate_chart_rule(rule) do
       nil -> rule
       error -> throw(error)
     end
   end
+
+  @spec parse_countif_filters(String.t(), schema_flat_map() | nil, String.t()) ::
+          [FilterRule.t()]
+  defp parse_countif_filters(filter_query, typemap, querystring) do
+    rules =
+      case filter_query |> String.trim() |> do_parse() do
+        {:ok, [_ | _] = rules, "", _, _, _} -> List.flatten(rules)
+        _ -> throw("countif requires a valid, non-empty LQL clause")
+      end
+
+    Enum.map(rules, fn
+      %FilterRule{} = rule ->
+        rule = countif_boolean_shorthand(rule)
+
+        case typemap do
+          nil -> maybe_cast_countif_value(rule)
+          _ -> maybe_cast_value(rule, get_path_type(typemap, rule.path, querystring))
+        end
+
+      _ ->
+        throw("countif only accepts LQL filters")
+    end)
+  end
+
+  @spec countif_boolean_shorthand(FilterRule.t()) :: FilterRule.t()
+  defp countif_boolean_shorthand(
+         %FilterRule{path: "event_message", operator: :string_contains, value: value} = rule
+       ) do
+    if not Map.get(rule.modifiers, :quoted_string, false) and
+         Regex.match?(~r/^(?:m|metadata)\.[a-zA-Z_0-9.]+$/, value) do
+      %{rule | path: String.replace_prefix(value, "m.", "metadata."), operator: :=, value: "true"}
+    else
+      rule
+    end
+  end
+
+  defp countif_boolean_shorthand(rule), do: rule
+
+  @spec maybe_cast_countif_value(FilterRule.t()) :: FilterRule.t()
+  defp maybe_cast_countif_value(%FilterRule{operator: operator} = rule)
+       when operator in [:"~", :string_contains, :list_includes_regexp],
+       do: rule
+
+  defp maybe_cast_countif_value(%{modifiers: %{quoted_string: true}} = rule), do: rule
+
+  defp maybe_cast_countif_value(rule), do: maybe_cast_value(rule)
 
   @spec get_path_type(schema_flat_map(), String.t(), String.t()) ::
           atom() | {:list, atom()}
@@ -295,7 +349,7 @@ defmodule Logflare.Lql.Parser do
   @spec maybe_cast_value(map(), atom() | {:list, atom()}) :: map()
   defp maybe_cast_value(c, {:list, type}), do: maybe_cast_value(c, type)
 
-  defp maybe_cast_value(%{values: values, value: nil} = c, type) when values != [] do
+  defp maybe_cast_value(%{values: [_ | _] = values, value: nil} = c, type) do
     %{
       c
       | values:

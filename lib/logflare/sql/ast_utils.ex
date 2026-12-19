@@ -32,8 +32,8 @@ defmodule Logflare.Sql.AstUtils do
   Builds a literal value AST node (`Expr::Value`), including the `span` field the
   parser requires when a hand-built AST is serialized back into SQL.
   """
-  @spec build_value(value :: map()) :: map()
-  def build_value(value) when is_map(value) do
+  @spec build_value(value :: map() | String.t()) :: map()
+  def build_value(value) when is_map(value) or value == "Null" do
     %{"Value" => %{"value" => value, "span" => @empty_span}}
   end
 

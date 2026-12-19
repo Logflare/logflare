@@ -96,7 +96,7 @@ defmodule Logflare.Lql do
   @spec apply_filter_rules(
           query :: Ecto.Query.t(),
           filter_rules :: [FilterRule.t()],
-          opts :: Keyword.t()
+          opts :: [dialect: dialect(), countif: boolean()]
         ) ::
           Ecto.Query.t()
   def apply_filter_rules(query, filter_rules, opts \\ []) do

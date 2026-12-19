@@ -17,6 +17,7 @@ export function registerLqlLanguage(monaco) {
     functions: [
       "count",
       "countd",
+      "countif",
       "avg",
       "sum",
       "max",
@@ -135,6 +136,11 @@ const LQL_KEYWORDS = [
     label: "c:countd()",
     detail: "chart distinct count",
     insertText: "c:countd($0)",
+  },
+  {
+    label: "c:countif()",
+    detail: "chart conditional count with LQL filters",
+    insertText: "c:countif($0)",
   },
   {
     label: "c:group_by",

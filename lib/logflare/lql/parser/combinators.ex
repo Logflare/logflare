@@ -12,6 +12,29 @@ defmodule Logflare.Lql.Parser.Combinators do
   @list_includes_op :list_includes
   @list_includes_regex_op :list_includes_regexp
 
+  defcombinator(
+    :countif_argument,
+    repeat(
+      choice([
+        string("\\") |> utf8_char([]),
+        string("[")
+        |> repeat(choice([string("\\") |> utf8_char([]), utf8_char(not: ?])]))
+        |> string("]"),
+        string(":(")
+        |> repeat_while(utf8_char([]), {__MODULE__, :not_right_paren, []})
+        |> string(")"),
+        string("\"")
+        |> repeat_while(
+          choice([string(~S(\\)), string(~S(\")), utf8_char([])]),
+          {__MODULE__, :not_quote, []}
+        )
+        |> string("\""),
+        string("(") |> parsec(:countif_argument) |> string(")"),
+        utf8_char(not: ?(, not: ?), not: ?")
+      ])
+    )
+  )
+
   # ============================================================================
   # Basic Combinators
   # ============================================================================
@@ -240,9 +263,27 @@ defmodule Logflare.Lql.Parser.Combinators do
     |> ignore(ascii_char([?:]))
     |> choice([
       chart_aggregate_group_by(),
+      chart_countif(),
       chart_aggregate()
     ])
     |> tag(:chart)
+  end
+
+  @spec chart_countif() :: NimbleParsec.t()
+  def chart_countif do
+    string("countif")
+    |> replace(:countif)
+    |> unwrap_and_tag(:aggregate)
+    |> ignore(string("("))
+    |> concat(
+      choice([
+        parsec({__MODULE__, :countif_argument})
+        |> reduce({List, :to_string, []})
+        |> unwrap_and_tag(:filter_query)
+        |> ignore(string(")")),
+        empty() |> reduce(:invalid_countif)
+      ])
+    )
   end
 
   def chart_aggregate do
