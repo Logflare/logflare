@@ -119,16 +119,12 @@ defmodule Logflare.Rules do
 
     lql_string = params["lql_string"]
 
-    with {:ok, lql_filters} <- Lql.Parser.parse(lql_string, bq_schema),
-         params =
-           params
-           |> Map.drop(["source_id", :source_id])
-           |> Map.put("lql_filters", lql_filters),
-         {:ok, rule} <- Rule.changeset(%Rule{source_id: source.id}, params) |> Repo.insert() do
-      {:ok, rule}
-    else
-      {:error, %Ecto.Changeset{} = changeset} -> {:error, changeset}
-      errtup -> errtup
+    with {:ok, lql_filters} <- Lql.Parser.parse(lql_string, bq_schema) do
+      params = Map.drop(params, ["source_id", :source_id])
+
+      %Rule{source_id: source.id, lql_string: lql_string, lql_filters: lql_filters}
+      |> Rule.changeset(params)
+      |> Repo.insert()
     end
   end
 

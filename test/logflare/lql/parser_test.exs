@@ -55,6 +55,47 @@ defmodule Logflare.Lql.ParserTest do
               ]} == Parser.parse(qs)
     end
 
+    test "preserves quoted strings unless a schema supplies their types" do
+      query = ~S|event_message:"true" m.code:"00500" m.tags:@>"false" m.price:"1.50"|
+
+      assert {:ok,
+              [
+                %FilterRule{operator: :=, path: "event_message", value: "true"},
+                %FilterRule{operator: :=, path: "metadata.code", value: "00500"},
+                %FilterRule{operator: :list_includes, path: "metadata.tags", value: "false"},
+                %FilterRule{operator: :=, path: "metadata.price", value: "1.50"}
+              ]} = Parser.parse(query)
+
+      schema = %{
+        "event_message" => :string,
+        "metadata.code" => :integer,
+        "metadata.tags" => {:list, :boolean},
+        "metadata.price" => :float
+      }
+
+      assert {:ok,
+              [
+                %FilterRule{value: "true"},
+                %FilterRule{value: 500},
+                %FilterRule{value: false},
+                %FilterRule{value: 1.5}
+              ]} = Parser.parse(query, schema)
+    end
+
+    test "preserves numeric and boolean-looking substring and regex text without a schema" do
+      assert {:ok,
+              [
+                %FilterRule{operator: :string_contains, path: "event_message", value: "00500"},
+                %FilterRule{operator: :"~", path: "event_message", value: "true"},
+                %FilterRule{operator: :"~", path: "metadata.code", value: "1.50"},
+                %FilterRule{
+                  operator: :list_includes_regexp,
+                  path: "metadata.tags",
+                  value: "false"
+                }
+              ]} = Parser.parse("00500 ~true m.code:~1.50 m.tags:@>~false")
+    end
+
     test "parse string with special characters" do
       for char <- [
             ".",
