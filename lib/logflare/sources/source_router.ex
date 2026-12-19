@@ -72,7 +72,10 @@ defmodule Logflare.Sources.SourceRouter do
     end
   end
 
-  defp route_rule(rule, le, source, only_default?, {result, failures} = batch) do
+  defp route_rule({:error, :database_unavailable} = error, _, _, _, {_, failures}),
+    do: {error, failures}
+
+  defp route_rule(%Rule{} = rule, le, source, only_default?, {result, failures} = batch) do
     # Backend IDs are integers and sink tokens are UUID atoms. Different rules
     # can target the same destination.
     destination = rule.backend_id || rule.sink

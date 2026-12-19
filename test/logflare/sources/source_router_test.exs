@@ -901,6 +901,30 @@ defmodule Logflare.Sources.SourceRouterTest do
       [source: source, events: events, sink: sink, other: other]
     end
 
+    test "delivers cached matches while another matching rule is unavailable", ctx do
+      [healthy, missing] = ctx.source.rules
+      Cachex.put!(Rules.Cache, {:get_rule, [healthy.id]}, {:cached, healthy})
+      missing_id = missing.id
+      pid = self()
+
+      stub(Backends, :ingest_logs, fn [event], _target ->
+        send(pid, {:delivered, event.via_rule_id, event.body["event_message"]})
+        {:ok, 1}
+      end)
+
+      expect(Rules, :get_rule, 2, fn ^missing_id -> {:error, :database_unavailable} end)
+      assert {:error, :database_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+      healthy_id = healthy.id
+      assert_received {:delivered, ^healthy_id, "testing first"}
+      assert_received {:delivered, ^healthy_id, "testing second"}
+      refute_received {:delivered, _, _}
+
+      expect(Rules, :get_rule, fn ^missing_id -> missing end)
+      assert :ok = SourceRouter.route([hd(ctx.events)], ctx.source)
+      assert_received {:delivered, ^healthy_id, "testing first"}
+      assert_received {:delivered, ^missing_id, "testing first"}
+    end
+
     test "attempts a failing sink once, counts each drop and retries next batch", ctx do
       TestUtils.attach_forwarder([:logflare, :sources, :source_router, :dropped])
       sink_id = ctx.sink.id
