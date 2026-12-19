@@ -5,6 +5,7 @@ defmodule Logflare.KeyValues.Cache do
 
   alias Logflare.Cache.CachexOps
   alias Logflare.ContextCache
+  alias Logflare.ContextCache.Tombstones
   alias Logflare.KeyValues
   alias Logflare.KeyValues.CacheWarmer
   alias Logflare.KeyValues.KeyFilter
@@ -58,6 +59,16 @@ defmodule Logflare.KeyValues.Cache do
     lookup(user_id, key, nil)
   end
 
+  @doc """
+  Returns the value of a key-value, or the value at `accessor_path` within it.
+
+  A change records a `{user_id, key}` tombstone before its bust deletes the entries. A fill of a
+  tombstoned key-value may hold a value read before the change, from a lagging replica or from a
+  cached full value, so it is kept for the `:provisional_ttl` setting only, whether the tombstone
+  is seen before the read or after the write. An extracted value never outlives a provisional
+  full value it is built from. A tombstone lasts for the `:tombstone_ttl` setting, which must
+  outlast the replica lag plus the duration of a fill.
+  """
   @spec lookup(integer(), String.t(), String.t() | nil) :: term() | nil
   def lookup(user_id, key, accessor_path) do
     key_args = [user_id, key, accessor_path]
@@ -65,7 +76,6 @@ defmodule Logflare.KeyValues.Cache do
 
     Cachex.execute!(__MODULE__, &get_or_fetch(&1, cache_key, key_args))
     |> case do
-      {:commit, {:cached, v}} -> v
       {:ignore, {:cached, v}} -> v
       {:ok, {:cached, v}} -> v
       false -> nil
@@ -93,23 +103,50 @@ defmodule Logflare.KeyValues.Cache do
   defp extract_cached(_user_id, _key, nil), do: :miss
 
   defp extract_cached(user_id, key, accessor_path) do
-    case Cachex.get(__MODULE__, {:lookup, [user_id, key, nil]}) do
+    tombstoned_before_read? = tombstoned?(user_id, key)
+
+    with {:ok, value, ttl} <- extract_from_full(__MODULE__, user_id, key, accessor_path) do
+      cache_key = {:lookup, [user_id, key, accessor_path]}
+      ttl = fill_ttl(ttl, tombstoned_before_read?)
+      {:ok, true} = Cachex.put(__MODULE__, cache_key, {:cached, value}, expire: ttl)
+      expire_if_tombstoned(cache_key)
+      {:ok, value}
+    end
+  end
+
+  defp extract_from_full(cache, user_id, key, accessor_path) do
+    full_key = {:lookup, [user_id, key, nil]}
+
+    case Cachex.get(cache, full_key) do
       {:ok, {:cached, full_value}} ->
-        value = KeyValues.extract_value(full_value, accessor_path)
-        cache_key = {:lookup, [user_id, key, accessor_path]}
-        {:ok, true} = Cachex.put(__MODULE__, cache_key, {:cached, value}, expire: lookup_ttl())
-        {:ok, value}
+        {:ok, KeyValues.extract_value(full_value, accessor_path), derived_ttl(cache, full_key)}
 
       {:ok, nil} ->
         :miss
     end
   end
 
+  # A full value that expires within `:provisional_ttl` may have been read before a change, so
+  # a value built from it must expire with it. Longer-lived full values were read after any
+  # change and give a value built from them a full lookup TTL.
+  defp derived_ttl(cache, full_key) do
+    provisional_ttl = provisional_ttl()
+
+    case Cachex.ttl(cache, full_key) do
+      {:ok, remaining} when is_integer(remaining) and remaining > provisional_ttl -> lookup_ttl()
+      {:ok, remaining} when is_integer(remaining) and remaining > 0 -> remaining
+      {:ok, _expired} -> provisional_ttl
+    end
+  end
+
+  defp fill_ttl(ttl, true = _tombstoned?), do: min(ttl, provisional_ttl())
+  defp fill_ttl(ttl, false = _tombstoned?), do: ttl
+
   @doc """
   Caches the full values of the given keys, for the keys the `KeyFilter` reports may exist and
   that are not cached yet, with one database query per 1,000 keys. A key without a row is cached
-  as `nil`. A key cached by another lookup while the query runs keeps that value. Each query's
-  keys share one TTL.
+  as `nil`. A key cached by another lookup while the query runs keeps that value, and a key
+  tombstoned before or after the write is kept for the `:provisional_ttl` setting only.
   """
   @spec prefetch(integer(), [String.t()]) :: :ok
   def prefetch(user_id, keys) do
@@ -126,18 +163,30 @@ defmodule Logflare.KeyValues.Cache do
     entries = for key <- keys, do: {{:lookup, [user_id, key, nil]}, {:cached, found[key]}}
     cache_keys = Enum.map(entries, &elem(&1, 0))
 
-    {:ok, _} =
+    {:ok, written} =
       Cachex.transaction(__MODULE__, cache_keys, fn worker ->
-        entries
-        |> Enum.reject(fn {cache_key, _value} ->
-          Cachex.exists?(worker, cache_key) == {:ok, true}
-        end)
-        |> put_missing(worker)
+        {provisional, confirmed} =
+          entries
+          |> Enum.reject(fn {cache_key, _value} ->
+            Cachex.exists?(worker, cache_key) == {:ok, true}
+          end)
+          |> Enum.split_with(fn {{:lookup, [_user_id, key, nil]}, _value} ->
+            tombstoned?(user_id, key)
+          end)
+
+        put_missing(provisional, worker, provisional_ttl()) ++
+          put_missing(confirmed, worker, lookup_ttl())
       end)
+
+    Enum.each(written, fn {cache_key, _value} -> expire_if_tombstoned(cache_key) end)
   end
 
-  defp put_missing([], _worker), do: {:ok, false}
-  defp put_missing(entries, worker), do: Cachex.put_many(worker, entries, expire: lookup_ttl())
+  defp put_missing([], _worker, _ttl), do: []
+
+  defp put_missing(entries, worker, ttl) do
+    {:ok, true} = Cachex.put_many(worker, entries, expire: ttl)
+    entries
+  end
 
   defp emit_db_lookup(key_count) do
     :telemetry.execute(
@@ -158,24 +207,30 @@ defmodule Logflare.KeyValues.Cache do
   end
 
   defp lookup_fallback(worker, [user_id, key, accessor_path] = key_args) do
-    case Cachex.get(worker, {:lookup, [user_id, key, nil]}) do
-      {:ok, {:cached, full_value}} ->
-        value = KeyValues.extract_value(full_value, accessor_path)
-        {:ignore, keep_cached({:lookup, key_args}, {:cached, value})}
+    tombstoned_before_read? = tombstoned?(user_id, key)
 
-      {:ok, nil} ->
-        emit_db_lookup(1)
-        value = Repo.apply_with_replica(KeyValues, :lookup, key_args)
-        {:ignore, keep_cached({:lookup, key_args}, {:cached, value})}
-    end
+    {value, ttl} =
+      case extract_from_full(worker, user_id, key, accessor_path) do
+        {:ok, value, ttl} ->
+          {value, ttl}
+
+        :miss ->
+          emit_db_lookup(1)
+          {Repo.apply_with_replica(KeyValues, :lookup, key_args), lookup_ttl()}
+      end
+
+    cache_key = {:lookup, key_args}
+    kept = keep_cached(cache_key, {:cached, value}, fill_ttl(ttl, tombstoned_before_read?))
+    expire_if_tombstoned(cache_key)
+    {:ignore, kept}
   end
 
-  defp keep_cached(cache_key, cached) do
+  defp keep_cached(cache_key, cached, ttl) do
     {:ok, kept} =
       Cachex.transaction(__MODULE__, [cache_key], fn worker ->
         case Cachex.get(worker, cache_key) do
           {:ok, nil} ->
-            {:ok, true} = Cachex.put(worker, cache_key, cached, expire: lookup_ttl())
+            {:ok, true} = Cachex.put(worker, cache_key, cached, expire: ttl)
             cached
 
           {:ok, existing} ->
@@ -185,6 +240,22 @@ defmodule Logflare.KeyValues.Cache do
 
     kept
   end
+
+  @doc """
+  Writes lookup entries. An entry whose key-value is tombstoned by then is kept for the
+  `:provisional_ttl` setting only, as its value may have been read before the change.
+  """
+  @spec put_lookups([{{:lookup, list()}, {:cached, term()}}], keyword()) :: :ok
+  def put_lookups(entries, opts \\ []) do
+    Cachex.put_many(__MODULE__, entries, opts)
+    Enum.each(entries, fn {cache_key, _value} -> expire_if_tombstoned(cache_key) end)
+  end
+
+  defp expire_if_tombstoned({:lookup, [user_id, key | _accessor_path]} = cache_key) do
+    if tombstoned?(user_id, key), do: Cachex.expire(__MODULE__, cache_key, provisional_ttl())
+  end
+
+  defp tombstoned?(user_id, key), do: Tombstones.Cache.tombstoned?(__MODULE__, {user_id, key})
 
   @doc """
   Records which key-values were recently in use so the next full warm can
@@ -252,6 +323,25 @@ defmodule Logflare.KeyValues.Cache do
     else
       entries
     end
+  end
+
+  @impl ContextCache
+  def tombstones(kw) do
+    with {:ok, user_id} <- Keyword.fetch(kw, :user_id),
+         {:ok, key} <- Keyword.fetch(kw, :key) do
+      [{{user_id, key}, tombstone_ttl()}]
+    else
+      :error -> []
+    end
+  end
+
+  defp tombstone_ttl, do: fetch_config!(:tombstone_ttl)
+  defp provisional_ttl, do: fetch_config!(:provisional_ttl)
+
+  defp fetch_config!(key) do
+    :logflare
+    |> Application.fetch_env!(__MODULE__)
+    |> Keyword.fetch!(key)
   end
 
   defp find_lookup_keys(user_id, key) do
