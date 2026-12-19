@@ -155,6 +155,29 @@ defmodule LogflareWeb.Plugs.VerifyResourceAccessTest do
     end
   end
 
+  describe "OPTIONS preflight" do
+    test "passes when no user was identified" do
+      conn =
+        build_conn(:options, "/logs")
+        |> assign(:resource_type, :source)
+        |> assign(:source, nil)
+        |> VerifyResourceAccess.call(%{})
+
+      refute conn.halted
+    end
+
+    test "other methods without a user are still rejected" do
+      conn =
+        build_conn(:post, "/logs")
+        |> assign(:resource_type, :source)
+        |> assign(:source, nil)
+        |> VerifyResourceAccess.call(%{})
+
+      assert conn.halted
+      assert conn.status == 401
+    end
+  end
+
   test "no resource provided", %{user: user} do
     conn =
       build_conn(:get, "/any", %{})

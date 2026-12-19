@@ -6,6 +6,10 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
 
   Authentication api key can either be through access tokens or legacy `user.api_key`.
 
+  An `OPTIONS` request that carries no token is let through on routes that require a
+  token, because browsers send CORS preflights without credentials. A token that is
+  present is still verified.
+
   Access token usage is preferred and `user.api_key` is only used as a fallback.
   """
   import Plug.Conn
@@ -70,6 +74,9 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
       # require_token: true so the 401 happens here, before Plug.Parsers.
       {:error, :no_token} when resource_type != nil and not opts.require_token ->
         conn
+
+      {:error, :no_token} when conn.method == "OPTIONS" and opts.require_token ->
+        pass_preflight_without_token(conn)
 
       {:error, :database_unavailable} = err ->
         FallbackController.call(conn, err)
@@ -155,6 +162,14 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
       bearer != nil -> {:ok, bearer}
       api_key != nil -> {:ok, api_key}
       true -> {:error, :no_token}
+    end
+  end
+
+  @spec pass_preflight_without_token(Plug.Conn.t()) :: Plug.Conn.t()
+  defp pass_preflight_without_token(conn) do
+    case extract_token(conn) do
+      {:error, :no_token} -> conn
+      _ -> FallbackController.call(conn, {:error, :unauthorized})
     end
   end
 end
