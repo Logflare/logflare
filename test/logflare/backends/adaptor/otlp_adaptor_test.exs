@@ -151,6 +151,20 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
       end
     end
 
+    test "succeeds on 200 response with an empty body and no content-type", ctx do
+      mock_adapter(fn _env -> {:ok, %Tesla.Env{status: 200, body: ""}} end)
+
+      assert :ok = @subject.test_connection(ctx.backend)
+    end
+
+    test "returns error on 200 response with a non-protobuf body", ctx do
+      mock_adapter(fn _env ->
+        {:ok, %Tesla.Env{status: 200, body: "OK", headers: [{"content-type", "text/plain"}]}}
+      end)
+
+      assert {:error, :http_unknown_error} = @subject.test_connection(ctx.backend)
+    end
+
     test "resource falls back to describing Logflare, including service.version, when there's no source",
          ctx do
       this = self()

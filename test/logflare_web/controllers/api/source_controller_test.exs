@@ -512,7 +512,8 @@ defmodule LogflareWeb.Api.SourceControllerTest do
       {:axiom, %{domain: "api.axiom.co", api_token: "leaked-secret", dataset_name: "ds"}},
       {:otlp, %{endpoint: "http://example.com", headers: %{"Authorization" => "leaked-secret"}}},
       {:last9, %{region: "us-east-1", username: "someuser", password: "leaked-secret"}},
-      {:syslog, %{host: "example.com", port: 514, cipher_key: "leaked-secret"}}
+      {:syslog, %{host: "example.com", port: 514, cipher_key: "leaked-secret"}},
+      {:bronto, %{api_key: "leaked-secret", region: "US"}}
     ]
 
     for {type, config} <- @backend_configs_by_type do

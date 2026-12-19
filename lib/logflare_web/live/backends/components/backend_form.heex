@@ -719,6 +719,40 @@
               Optional host. Defaults to the HEC input setting.
             </small>
           </div>
+        <% "bronto" -> %>
+          <div class="form-group">
+            {label(f_config, :api_key, "API Key")}
+            {text_input(f_config, :api_key, class: "form-control", type: "password")}
+            <small class="form-text text-muted">
+              The API Key created within Bronto.
+              https://app.eu.bronto.io/settings/api-keys
+            </small>
+          </div>
+
+          <div class="form-group">
+            {label(f_config, :region, "Region")}
+            {select(f_config, :region, ["Select a region..." | Logflare.Backends.Adaptor.BrontoAdaptor.regions()],
+              class: "form-control form-control-margin",
+              id: "bronto-region"
+            )}
+            <small class="form-text text-muted">
+              Region that the Bronto account is in.
+            </small>
+          </div>
+          <div class="form-group">
+            {label(f_config, :dataset, "Dataset Name")}
+            {text_input(f_config, :dataset, class: "form-control")}
+            <small class="form-text text-muted">
+              Optional dataset name. We recommend using a meaningful name like the service name. Defaults to the backend name.
+            </small>
+          </div>
+          <div class="form-group">
+            {label(f_config, :collection, "Collection Name")}
+            {text_input(f_config, :collection, class: "form-control")}
+            <small class="form-text text-muted">
+              Optional collection name. Defaults to `default`.
+            </small>
+          </div>
         <% _ -> %>
           <div>Select a Backend Type</div>
       <% end %>

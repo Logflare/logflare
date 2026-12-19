@@ -30,7 +30,7 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptor.ProtobufFormatter do
       |> Tesla.run(next)
 
     with {:ok, %{status: 200} = env} <- response do
-      if Tesla.get_header(env, "content-type") == @protobuf_content_type do
+      if protobuf_response?(env) do
         response = Protobuf.decode(env.body, ExportLogsServiceResponse)
         {:ok, Tesla.put_body(env, response)}
       else
@@ -38,6 +38,12 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptor.ProtobufFormatter do
       end
     end
   end
+
+  @spec protobuf_response?(Tesla.Env.t()) :: boolean()
+  defp protobuf_response?(%Tesla.Env{body: ""}), do: true
+
+  defp protobuf_response?(env),
+    do: Tesla.get_header(env, "content-type") == @protobuf_content_type
 
   # Strips any pre-existing content-type header case-insensitively before setting ours,
   # since Tesla.put_header/3 matches keys case-sensitively and would otherwise leave a

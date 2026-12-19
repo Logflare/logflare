@@ -663,6 +663,17 @@ defmodule LogflareWeb.OpenApiSchemas do
     use LogflareWeb.OpenApi, properties: @properties, required: [:host, :port]
   end
 
+  defmodule BrontoConfigSchema do
+    @properties %{
+      region: %Schema{type: :string},
+      api_key: %Schema{type: :string},
+      dataset: %Schema{type: :string},
+      collection: %Schema{type: :string}
+    }
+
+    use LogflareWeb.OpenApi, properties: @properties, required: [:region, :api_key]
+  end
+
   defmodule BackendApiSchema do
     @properties %{
       name: %Schema{type: :string},
