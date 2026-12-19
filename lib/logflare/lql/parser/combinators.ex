@@ -118,7 +118,7 @@ defmodule Logflare.Lql.Parser.Combinators do
   def metadata_field do
     choice([string("metadata"), string("m") |> replace("metadata")])
     |> string(".")
-    |> ascii_string([?a..?z, ?A..?Z, ?., ?_, ?0..?9], min: 2)
+    |> ascii_string([?a..?z, ?A..?Z, ?., ?_, ?0..?9], min: 1)
     |> reduce({List, :to_string, []})
     |> unwrap_and_tag(:path)
     |> label("metadata field")
