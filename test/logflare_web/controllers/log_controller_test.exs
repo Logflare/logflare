@@ -197,6 +197,93 @@ defmodule LogflareWeb.LogControllerTest do
       end)
     end
 
+    test "lf-enrich-fields header sets fields, overriding the body", %{
+      conn: conn,
+      source: source,
+      user: user
+    } do
+      {_this, ref} = expect_webhook_with_body()
+
+      conn =
+        conn
+        |> put_req_header("x-api-key", user.api_key)
+        |> put_req_header("lf-enrich-fields", "project=abc, m.region=us-east-1")
+        |> post(
+          Routes.log_path(conn, :create, source: source.token),
+          Map.put(@valid, "project", "spoofed")
+        )
+
+      assert_logged_successfully(conn)
+      assert_receive {^ref, [log]}, 3000
+      assert %{"project" => "abc", "metadata" => %{"region" => "us-east-1"}} = log
+    end
+
+    test "without lf-enrich-fields the body is unchanged", %{
+      conn: conn,
+      source: source,
+      user: user
+    } do
+      {_this, ref} = expect_webhook_with_body()
+
+      conn =
+        conn
+        |> put_req_header("x-api-key", user.api_key)
+        |> post(
+          Routes.log_path(conn, :create, source: source.token),
+          Map.put(@valid, "project", "from-body")
+        )
+
+      assert_logged_successfully(conn)
+      assert_receive {^ref, [log]}, 3000
+      assert %{"project" => "from-body"} = log
+      refute Map.has_key?(log, "metadata")
+    end
+
+    test "lf-enrich-fields header sets fields on every OTLP event", %{
+      conn: conn,
+      source: source,
+      user: user
+    } do
+      {_this, ref} = expect_webhook_with_body()
+
+      body =
+        TestUtilsGrpc.random_otel_logs_request()
+        |> ExportLogsServiceRequest.encode()
+
+      conn =
+        conn
+        |> put_req_header("x-api-key", user.api_key)
+        |> put_req_header("x-source", Atom.to_string(source.token))
+        |> put_req_header("lf-enrich-fields", "project=abc")
+        |> put_req_header("content-type", "application/x-protobuf")
+        |> post(Routes.log_path(conn, :otel_logs), body)
+
+      assert protobuf_response(conn, 200, ExportLogsServiceResponse)
+      assert_receive {^ref, [_ | _] = logs}, 4000
+      assert Enum.all?(logs, &(&1["project"] == "abc"))
+    end
+
+    for {header, message} <- [
+          {"id=1", "lf-enrich-fields cannot set reserved field: id"},
+          {"project", "lf-enrich-fields expected field=value, got: \"project\""}
+        ] do
+      test "rejects lf-enrich-fields #{header} with 400", %{
+        conn: conn,
+        source: source,
+        user: user
+      } do
+        reject(Logflare.Backends, :ingest_client_logs, 2)
+
+        conn =
+          conn
+          |> put_req_header("x-api-key", user.api_key)
+          |> put_req_header("lf-enrich-fields", unquote(header))
+          |> post(Routes.log_path(conn, :create, source: source.token), @valid)
+
+        assert %{"message" => unquote(message)} = json_response(conn, 400)
+      end
+    end
+
     test "returns 400 when ingestion returns errors", %{
       conn: conn,
       source: source,
