@@ -7,7 +7,9 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   alias Cainophile.Changes.UpdatedRecord
   alias Logflare.Alerting
   alias Logflare.Backends
+  alias Logflare.Backends.SourceSup
   alias Logflare.Billing
+  alias Logflare.Cluster.Utils, as: ClusterUtils
   alias Logflare.ContextCache
   alias Logflare.ContextCache.CacheBuster
   alias Logflare.ContextCache.Tombstones
@@ -105,6 +107,61 @@ defmodule Logflare.ContextCache.CacheBusterTest do
 
     assert QueryContext.get_backend(id) == nil
     assert [] = QueryContext.list_backends(user.id)
+  end
+
+  test "a backend WAL event syncs linked sources locally without rebroadcast", %{
+    source: source,
+    user: user
+  } do
+    start_supervised!({SourceSup, source})
+    filters = [source_id: source.id]
+    assert [] = Backends.Cache.list_backends(filters)
+
+    backend =
+      insert(:backend,
+        user: user,
+        sources: [source],
+        type: :webhook,
+        config: %{url: "http://test.com"}
+      )
+
+    assert Backends.Cache.get_backend(backend.id).name == backend.name
+    refute SourceSup.backend_child_started?(backend.id, source.id)
+    backend = backend |> Ecto.Changeset.change(name: "Updated") |> Repo.update!()
+
+    test_pid = self()
+
+    stub(ClusterUtils, :rpc_multicast, fn Backends,
+                                          :sync_backends_local,
+                                          [loaded_backend, sources] ->
+      send(test_pid, :backend_sync_multicast)
+      Backends.sync_backends_local(loaded_backend, sources)
+    end)
+
+    expect(SourceSup, :start_backend_child, fn linked_source, loaded_backend ->
+      assert linked_source.id == source.id
+      assert loaded_backend.name == backend.name
+      assert Cachex.get!(Backends.Cache, {:get_backend, [backend.id]}) == nil
+      Mimic.call_original(SourceSup, :start_backend_child, [linked_source, loaded_backend])
+    end)
+
+    send(CacheBuster, %Transaction{
+      changes: [
+        %UpdatedRecord{
+          relation: {"public", "backends"},
+          record: %{"id" => to_string(backend.id), "user_id" => to_string(user.id)}
+        }
+      ]
+    })
+
+    TestUtils.retry_assert(fn ->
+      assert SourceSup.backend_child_started?(backend.id, source.id)
+      assert Cachex.get!(Backends.Cache, {:list_backends, [filters]}) == nil
+    end)
+
+    assert [%{id: id, name: "Updated"}] = Backends.Cache.list_backends(filters)
+    assert id == backend.id
+    refute_receive :backend_sync_multicast
   end
 
   test "backend WAL updates without old ownership leave unrelated owners warm", %{user: user} do
@@ -544,7 +601,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
        %{
          user: user
        } do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Backends, :sync_backend_local, fn _backend_id -> :ok end)
 
     backend =
       insert(:backend,
@@ -576,7 +633,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   test "a non-default backend update does not refresh the owner's default ingest lookup", %{
     user: user
   } do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Backends, :sync_backend_local, fn _backend_id -> :ok end)
 
     backend =
       insert(:backend,
