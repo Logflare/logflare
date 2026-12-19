@@ -1,20 +1,5 @@
-
-
-#saved-searches {
-  
-}
-
-#saved-searches li {
-  word-break: break-word;
-  margin-bottom: 0.5em;
-}
-
 #team-members li {
   margin-bottom: 0.5em;
-}
-
-#new-source-button {
-  margin-left: 2em;
 }
 
 .list-unstyled img {
@@ -31,31 +16,22 @@
   color: white;
   font-size: 80%;
 }
+
 .content {
   margin-top: 50px;
 }
 
-.dashboard {
-  & a {
-    color: white;
-  }
-
-  & .favorite a {
-    color: #fff86c;
-    width: 2em;
-    padding-top: 0.5em;
-    padding-bottom: 1.5em;
-  }
-
-  & .favorite a:hover {
-    color: yellow;
-  }
+.dashboard a {
+  color: white;
 }
-
-.dashboard-row-aligned-icon {
-  line-height: 1;
-  display: inline-block;
-  vertical-align: middle;
+.dashboard .favorite a {
+  color: #fff86c;
+  width: 2em;
+  padding-top: 0.5em;
+  padding-bottom: 1.5em;
+}
+.dashboard .favorite a:hover {
+  color: yellow;
 }
 
 .my-badge {
@@ -76,17 +52,12 @@
 }
 
 .my-badge-info {
-  background-color: $brand-green;
+  background-color: #5eeb8f;
   color: black;
 }
 
 .my-badge-warning {
-  background-color: $orangecolor;
-  color: black;
-}
-
-.my-badge-error {
-  background-color: $redcolor;
+  background-color: #f1ba58;
   color: black;
 }
 
@@ -98,21 +69,18 @@
   background-color: #1d1d1d;
   border: 0;
   overflow: hidden;
-  &.active {
-    background-color: $brand-black;
-
-  }
+}
+.list-group-item.active {
+  background-color: #161616;
 }
 
-.badge {
-  &.badge-primary {
-    background-color: $brand-fuscia;
-    color: $brand-black;
-  }
-  &.badge-secondary {
-    background-color: $brand-light-gray;
-    color: $brand-black;
-  }
+.badge.badge-primary {
+  background-color: #e35b8d;
+  color: #161616;
+}
+.badge.badge-secondary {
+  background-color: #e5e5e5;
+  color: #161616;
 }
 
 /* Fixes artifacts in Chrome */
@@ -121,20 +89,12 @@
   z-index: auto;
 }
 
-#api-key-form {
-  width: 102px;
-  border: none;
-  background: #f8547d;
-  height: 1em;
-  color: white;
-}
-
 .word-break-all {
   word-break: break-all;
 }
 
 .source-details {
   margin-right: 1em;
-  color: $brand-gray;
+  color: #9a9a9a;
   font-variant-numeric: tabular-nums;
 }
