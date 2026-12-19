@@ -18,6 +18,7 @@ defmodule Logflare.Sources do
   alias Logflare.Logs.RejectedLogEvents
   alias Logflare.PubSubRates
   alias Logflare.Repo
+  alias Logflare.SavedSearches
   alias Logflare.SourceSchemas
   alias Logflare.Sources
   alias Logflare.Sources.Source
@@ -694,7 +695,16 @@ defmodule Logflare.Sources do
   @spec preload_for_dashboard(list(Source.t())) :: list(Source.t())
   def preload_for_dashboard(sources) do
     sources
-    |> Repo.preload([:backends, :source_schema, [user: :team]])
+    |> Repo.preload([
+      :backends,
+      :source_schema,
+      user: :team,
+      saved_searches: fn source_ids ->
+        source_ids
+        |> SavedSearches.Cache.list_by_sources()
+        |> Enum.filter(& &1.favorite)
+      end
+    ])
     |> Enum.map(&refresh_source_metrics/1)
     |> Enum.map(&put_bq_table_id/1)
     |> Enum.map(&put_schema_field_count/1)
