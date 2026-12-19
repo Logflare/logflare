@@ -10,11 +10,13 @@ COPY config/prod.exs config/
 COPY config/runtime.exs config/
 RUN mix do deps.get + deps.compile
 
+COPY assets/package.json assets/package-lock.json assets/
+RUN mix assets.setup
+
 COPY . ./
 
 # Build and digest assets before the release so priv/static is bundled into it.
-RUN npm run --prefix assets deploy && \
-    mix phx.digest && \
+RUN mix assets.deploy && \
     mix release
 
 FROM supabase/logflare:runner

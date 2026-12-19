@@ -57,6 +57,89 @@ defmodule E2e.Features.LogsSearchTest do
       }
     end
 
+    @tag browser_context_opts: [timezone_id: "Australia/Brisbane"]
+    test "recent log timestamps switch between local and UTC on repeated toggles", %{
+      conn: conn,
+      source: source
+    } do
+      now = DateTime.utc_now()
+      timestamps = [DateTime.add(now, -90_061), DateTime.add(now, -73)]
+
+      events =
+        for timestamp <- timestamps do
+          build(:log_event,
+            source: source,
+            timestamp: DateTime.to_iso8601(timestamp),
+            message: "recent timestamp #{DateTime.to_unix(timestamp, :microsecond)}"
+          )
+        end
+
+      assert {:ok, 2} = Backends.ingest_logs(events, source)
+
+      expected =
+        for timestamp <- timestamps do
+          %{
+            selector:
+              "#logs-list .log-datestamp[data-timestamp='#{DateTime.to_unix(timestamp, :microsecond)}']",
+            local:
+              timestamp
+              |> DateTime.shift_zone!("Australia/Brisbane")
+              |> Calendar.strftime("%a %b %-d %Y %H:%M:%S"),
+            utc: Calendar.strftime(timestamp, "%a %b %-d %Y %H:%M:%S") <> " UTC"
+          }
+        end
+
+      session =
+        conn
+        |> visit(~p"/auth/login/single_tenant")
+        |> assert_path(~p"/dashboard")
+        |> visit(~p"/sources/#{source.id}")
+        |> evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone", fn timezone ->
+          assert timezone == "Australia/Brisbane"
+        end)
+
+      session =
+        Enum.reduce(expected, session, fn row, session ->
+          assert_has(session, row.selector, text: row.local, exact: true)
+        end)
+
+      Enum.reduce([:utc, :local, :utc], session, fn format, session ->
+        session = click(session, "#swap-date")
+
+        Enum.reduce(expected, session, fn row, session ->
+          assert_has(session, row.selector, text: Map.fetch!(row, format), exact: true)
+        end)
+      end)
+    end
+
+    test "dashboard timestamps are reformatted after repeated LiveView metrics updates", %{
+      conn: conn,
+      source: source,
+      user: user
+    } do
+      session =
+        conn
+        |> visit(~p"/auth/login/single_tenant")
+        |> assert_has(".phx-connected #source-list")
+
+      now = DateTime.utc_now()
+
+      for {seconds_ago, expected} <- [{7_200, "about 2 hours ago"}, {259_200, "3 days ago"}] do
+        timestamp = now |> DateTime.add(-seconds_ago) |> DateTime.to_unix(:microsecond)
+
+        Phoenix.PubSub.broadcast(
+          Logflare.PubSub,
+          "dashboard_user_metrics:#{user.id}",
+          {:metrics_update, %{source.token => %{latest: timestamp}}}
+        )
+
+        assert_has(session, "[id='#{source.token}-latest'][data-timestamp='#{timestamp}']",
+          text: expected,
+          exact: true
+        )
+      end
+    end
+
     test "searches logs from the search page", %{
       conn: conn,
       source: source,

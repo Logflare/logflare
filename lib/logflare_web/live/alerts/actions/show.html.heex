@@ -209,7 +209,7 @@
   <div :if={@modal_results != nil} id="results-modal" class="modal fade show" phx-hook="LiveModal" phx-click-away="close-results-modal" phx-window-keydown="close-results-modal" phx-key="escape" style="display: block;">
     <div class="modal-dialog modal-xl" role="document">
       <div class="modal-content">
-        <div class="modal-header lf-modal-header">
+        <div class="modal-header align-items-center">
           <h5 class="modal-title">
             Execution Results
           </h5>
@@ -224,7 +224,7 @@
             </div>
 
             <div :if={@modal_results != []} class="tw-overflow-auto" style="max-height: 60vh;">
-              <table class="table table-sm tw-text-white tw-font-mono tw-text-xs">
+              <table class="table table-dark tw-text-white tw-font-mono tw-text-xs">
                 <thead>
                   <tr>
                     <th :for={col <- Map.keys(hd(@modal_results))}>{col}</th>

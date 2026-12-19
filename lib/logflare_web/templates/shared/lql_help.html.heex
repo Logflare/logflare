@@ -1,1 +1,3 @@
-{LogflareWeb.DocsView.render_docs("concepts/lql", hide_header: true) |> raw()}
+{LogflareWeb.DocsView.render_docs("concepts/lql", hide_header: true)
+|> String.replace("<table>", ~s(<table class="table table-dark">))
+|> raw()}
