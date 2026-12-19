@@ -26,6 +26,10 @@ The table schema is as follows:
 Where possible, storage and querying behavior will follow the [BigQuery](../bigquery) behavior
 :::
 
+### Retention
+
+On a single-tenant deployment with `POSTGRES_BACKEND_URL` set, events older than their source's retention (7 days unless the source sets its own TTL) are deleted from that database every hour. Postgres backends added for a source keep all events, since they point at a database you manage.
+
 ### User-Provided Configuration
 
 The following values can be provided to the backend:
