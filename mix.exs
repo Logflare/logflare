@@ -12,13 +12,6 @@ defmodule Logflare.Mixfile do
       deps: deps(),
       dialyzer: dialyzer(),
       listeners: [Phoenix.CodeReloader],
-      hex: [
-        ignore_advisories: [
-          # cloak AES-CTR has no fix; Logflare.Vault only configures
-          # Cloak.Ciphers.AES.GCM (see vault_test.exs)
-          "EEF-CVE-2026-95105"
-        ]
-      ],
       test_coverage: [tool: ExCoveralls],
       test_ignore_filters: [~r|test/profiling|, "test/bq_logs_search_seed.exs"],
       releases: [
@@ -140,7 +133,6 @@ defmodule Logflare.Mixfile do
       {:libcluster, "~> 3.2"},
       {:map_keys, "~> 0.1.0"},
       {:observer_cli, "~> 2.0"},
-      {:cloak_ecto, github: "logflare/cloak_ecto"},
       {:paper_trail, "~> 1.1.0"},
 
       # Parsing
@@ -191,7 +183,7 @@ defmodule Logflare.Mixfile do
       {:google_gax, github: "Logflare/elixir-google-gax", ref: "72d94c9", override: true},
 
       # Ecto
-      {:ecto, "~> 3.14 and >= 3.14.3"},
+      {:ecto, "~> 3.15", override: true},
       {:ecto_sql, "~> 3.14"},
       {:typed_ecto_schema, "~> 0.5", runtime: false},
 
