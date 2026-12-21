@@ -326,6 +326,12 @@ defmodule LogflareWeb.OpenApiSchemas do
       description: %Schema{type: :string, nullable: true},
       language: %Schema{type: :string},
       query: %Schema{type: :string},
+      fingerprint_keys: %Schema{
+        type: :string,
+        nullable: true,
+        description:
+          "Comma-separated result columns hashed into each issue fingerprint. Defaults to the whole row."
+      },
       cron: %Schema{type: :string},
       slack_hook_url: %Schema{type: :string, nullable: true},
       webhook_notification_url: %Schema{type: :string, nullable: true},
@@ -348,6 +354,12 @@ defmodule LogflareWeb.OpenApiSchemas do
       description: %Schema{type: :string, nullable: true},
       language: %Schema{type: :string},
       query: %Schema{type: :string},
+      fingerprint_keys: %Schema{
+        type: :string,
+        nullable: true,
+        description:
+          "Comma-separated result columns hashed into each issue fingerprint. Defaults to the whole row."
+      },
       cron: %Schema{type: :string},
       slack_hook_url: %Schema{type: :string, nullable: true},
       webhook_notification_url: %Schema{type: :string, nullable: true},
@@ -372,6 +384,12 @@ defmodule LogflareWeb.OpenApiSchemas do
       description: %Schema{type: :string, nullable: true},
       language: %Schema{type: :string},
       query: %Schema{type: :string},
+      fingerprint_keys: %Schema{
+        type: :string,
+        nullable: true,
+        description:
+          "Comma-separated result columns hashed into each issue fingerprint. Defaults to the whole row."
+      },
       cron: %Schema{type: :string},
       slack_hook_url: %Schema{type: :string, nullable: true},
       webhook_notification_url: %Schema{type: :string, nullable: true},

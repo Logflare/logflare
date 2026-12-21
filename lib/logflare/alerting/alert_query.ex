@@ -18,6 +18,7 @@ defmodule Logflare.Alerting.AlertQuery do
              :description,
              :language,
              :query,
+             :fingerprint_keys,
              :webhook_notification_url,
              :slack_hook_url,
              :enabled,
@@ -30,6 +31,7 @@ defmodule Logflare.Alerting.AlertQuery do
     field :description, :string
     field :language, Ecto.Enum, values: [:bq_sql, :pg_sql, :lql], default: :bq_sql
     field :query, :string
+    field :fingerprint_keys, :string
     field :cron, :string
     field :source_mapping, :map
     field :token, Ecto.UUID, autogenerate: true
@@ -56,6 +58,7 @@ defmodule Logflare.Alerting.AlertQuery do
       :description,
       :language,
       :query,
+      :fingerprint_keys,
       :cron,
       :slack_hook_url,
       :webhook_notification_url,

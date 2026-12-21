@@ -35,6 +35,7 @@ defmodule Logflare.AlertingTest do
       name: "some name",
       cron: "0 0 1 * *",
       query: "select id from `some-source`",
+      fingerprint_keys: "host,path",
       slack_hook_url: "some slack_hook_url",
       source_mapping: %{},
       token: "7488a646-e31f-11e4-aace-600308960662",
@@ -142,6 +143,7 @@ defmodule Logflare.AlertingTest do
       assert alert_query.user_id
       assert alert_query.name == @valid_attrs.name
       assert alert_query.query == @valid_attrs.query
+      assert alert_query.fingerprint_keys == "host,path"
       assert alert_query.slack_hook_url == @valid_attrs.slack_hook_url
       assert alert_query.webhook_notification_url == @valid_attrs.webhook_notification_url
       assert alert_query.source_mapping == %{}

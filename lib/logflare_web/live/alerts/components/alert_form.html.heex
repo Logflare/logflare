@@ -70,6 +70,15 @@
         )}
         {error_tag(f, :cron)}
       </div>
+
+      <div class="form-group">
+        <p>
+          Comma-separated result columns that identify an issue. Defaults to the whole row.
+        </p>
+        {label(f, :fingerprint_keys, "Fingerprint Keys")}
+        {text_input(f, :fingerprint_keys, placeholder: "host,path", class: "form-control")}
+        {error_tag(f, :fingerprint_keys)}
+      </div>
     </section>
 
     <.header_with_anchor text="Webhook Notifications (Deprecated)" />
