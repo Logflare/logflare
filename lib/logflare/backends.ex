@@ -982,6 +982,28 @@ defmodule Logflare.Backends do
   end
 
   @doc """
+  Tests a connection with the `type` and `config` in `params`, without saving a backend.
+
+  Returns `{:error, changeset}` when the params are invalid, so a config that saving would reject
+  is never tested. Otherwise returns the adaptor's `test_connection/1` result.
+  """
+  @spec test_unsaved_connection(User.t(), map()) ::
+          :ok | {:error, atom()} | {:error, Changeset.t()}
+  def test_unsaved_connection(%User{} = user, params) do
+    # A backend needs a name to be saved, but the name plays no part in a connection test.
+    attrs = Map.take(params, ["type", "config"])
+
+    with {:ok, backend} <-
+           %Backend{user_id: user.id, name: "connection test"}
+           |> Backend.changeset(attrs)
+           |> Changeset.apply_action(:insert) do
+      backend
+      |> typecast_config_string_map_to_atom_map()
+      |> test_connection()
+    end
+  end
+
+  @doc """
   Syncs backend across all cluster nodes for v2 pipeline sources explicitly linked to it.
 
   This ensures that when a backend's configuration changes, the running `SourceSup`
