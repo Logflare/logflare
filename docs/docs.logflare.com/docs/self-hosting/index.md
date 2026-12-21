@@ -98,6 +98,12 @@ Logflare has a health check endpoint `/health`, which is used to ensure that the
 
 Until an instance has passed every check once, `/health` includes the database check. After that it checks only the instance itself (ingest tables, caches, memory and spool health), so a slow or unavailable database does not make a running instance fail liveness probes or get restarted. The response's `checks` field is `full` or `liveness` accordingly.
 
+Before the first queue receive and after a failed segment, the spool consumer checks the metadata database primary and all configured read replicas. If a check fails, the consumer backs off and retries the check without receiving another message. Already received work can still finish.
+
+Once the system backend accepts a batch, direct ingestion treats attached backends and routed copies as best effort. A failed attached queue does not stop delivery to later backends. Spool ingestion also attempts the remaining destinations, but a failed queue handoff or a temporary routing failure leaves the entire message unacknowledged for redelivery after the visibility timeout. Previously delivered records may be duplicated.
+
+A deleted destination or a BigQuery rule destination missing its project or dataset ID, once confirmed on the primary, does not trigger redelivery. Only the affected copies are skipped. Incomplete rule destinations emit `logflare.sources.source_router.dropped.count` with reason `invalid_backend_config`. Other rule startup failures remain retryable. The stale acknowledgement setting (`SPOOL_ACK_STALE`) does not override a known failure.
+
 Use `/ready` for readiness probes. It always performs every check, database included, and returns `503` as soon as graceful shutdown begins so load balancers can stop routing new traffic to the instance.
 
 Environment variables that influence the logic are prefixed with `LOGFLARE_HEALTH_*`. Refer to above table for customizing the values.

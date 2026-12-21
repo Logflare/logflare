@@ -80,7 +80,7 @@ defmodule Logflare.Sources do
     )
   end
 
-  @spec list_system_sources_by_user(User.t()) :: [Source.t()]
+  @spec list_system_sources_by_user(User.t() | pos_integer()) :: [Source.t()]
   def list_system_sources_by_user(%User{id: user_id}), do: list_system_sources_by_user(user_id)
 
   def list_system_sources_by_user(user_id) do
@@ -187,29 +187,92 @@ defmodule Logflare.Sources do
     {:ok, source}
   end
 
-  @doc "
-  Create system sources for the user, if they don't exist yet
-  "
+  @doc """
+  Creates the user's missing system sources of `Source.system_source_types/0`.
+
+  Returns the user's system sources of those types. Other system sources, including those of
+  types this release doesn't know, are left as they are.
+  """
+  @spec create_user_system_sources(pos_integer()) :: [Source.t()]
   def create_user_system_sources(user_id) do
-    user = Users.get(user_id)
+    insert_missing_system_sources(user_id)
 
-    for type <- Source.system_source_types() do
-      attrs = %{
-        name: "system.#{type}",
-        system_source: true,
-        system_source_type: type,
-        favorite: true
-      }
-
-      user
-      |> Ecto.build_assoc(:sources, default_ingest_backend_enabled?: false)
-      |> Source.changeset(attrs)
-      |> Repo.insert(on_conflict: :nothing, conflict_target: [:user_id, :system_source_type])
-    end
-
-    list_system_sources_by_user(user_id)
+    user_id
+    |> list_monitoring_sources_by_user()
     |> warn_missing_system_sources(user_id)
   end
+
+  @doc """
+  Lists the user's system sources created by system monitoring,
+  i.e. of `Source.system_source_types/0` types.
+  """
+  @spec list_monitoring_sources_by_user(pos_integer()) :: [Source.t()]
+  def list_monitoring_sources_by_user(user_id) do
+    types = Source.system_source_types()
+
+    user_id
+    |> list_system_sources_by_user()
+    |> Enum.filter(&(&1.system_source_type in types))
+  end
+
+  @doc """
+  Creates and starts the missing system sources of `Source.system_source_types/0` for every user
+  with system monitoring on.
+
+  Returns the created sources.
+  """
+  @spec create_missing_system_sources() :: [Source.t()]
+  def create_missing_system_sources do
+    types = Source.system_source_types()
+
+    user_ids =
+      from(u in User,
+        left_join: s in Source,
+        on: s.user_id == u.id and s.system_source_type in ^types,
+        where: u.system_monitoring,
+        group_by: u.id,
+        having: count(s.id) < ^length(types),
+        select: u.id
+      )
+      |> Repo.all()
+
+    for user_id <- user_ids, source <- insert_missing_system_sources(user_id) do
+      Source.Supervisor.reset_source(source.token)
+      source
+    end
+  end
+
+  @spec insert_missing_system_sources(pos_integer()) :: [Source.t()]
+  defp insert_missing_system_sources(user_id) do
+    existing_types = Enum.map(list_system_sources_by_user(user_id), & &1.system_source_type)
+
+    Source.system_source_types()
+    |> Kernel.--(existing_types)
+    |> Enum.map(&insert_system_source(user_id, &1))
+    |> Enum.flat_map(fn
+      {:ok, %Source{id: id} = source} when is_integer(id) -> [source]
+      _conflict_or_error -> []
+    end)
+  end
+
+  defp insert_system_source(user_id, type) do
+    %Source{user_id: user_id}
+    |> Source.changeset(%{
+      name: "system.#{type}",
+      system_source: true,
+      system_source_type: type,
+      favorite: true,
+      default_ingest_backend_enabled?: false
+    })
+    |> Repo.insert(on_conflict: :nothing, conflict_target: [:user_id, :system_source_type])
+  end
+
+  @doc """
+  Creates the `system.alerts` source of the user, if it doesn't exist yet. Returns
+  `{:ok, %Source{id: nil}}` when it already exists.
+  """
+  @spec create_alerts_source(pos_integer()) :: {:ok, Source.t()} | {:error, Ecto.Changeset.t()}
+  def create_alerts_source(user_id), do: insert_system_source(user_id, :alerts)
 
   defp warn_missing_system_sources(sources, user_id) do
     created_sources_types = Enum.map(sources, & &1.system_source_type)
@@ -420,13 +483,13 @@ defmodule Logflare.Sources do
     end
   end
 
-  @spec get_by(Keyword.t()) :: Source.t() | nil
+  @spec get_by(Keyword.t()) :: Source.t() | nil | {:error, :database_unavailable}
   def get_by(kw) do
     Repo.get_by(Source, kw)
-    |> put_retention_days()
+    |> hydrate_retention_days()
   end
 
-  @spec get_by_and_preload(Keyword.t()) :: Source.t() | nil
+  @spec get_by_and_preload(Keyword.t()) :: Source.t() | nil | {:error, :database_unavailable}
   def get_by_and_preload(kw) do
     Source
     |> Repo.get_by(kw)
@@ -434,10 +497,11 @@ defmodule Logflare.Sources do
       nil -> nil
       s -> preload_defaults(s)
     end)
-    |> put_retention_days()
+    |> hydrate_retention_days()
   end
 
-  @spec get_by_and_preload(Keyword.t(), Keyword.t()) :: Source.t() | nil
+  @spec get_by_and_preload(Keyword.t(), Keyword.t()) ::
+          Source.t() | nil | {:error, :database_unavailable}
   def get_by_and_preload(kw, preloads) do
     Source
     |> Repo.get_by(kw)
@@ -445,7 +509,7 @@ defmodule Logflare.Sources do
       nil -> nil
       s -> Repo.preload(s, preloads)
     end)
-    |> put_retention_days()
+    |> hydrate_retention_days()
   end
 
   @spec get_by_user_access(User.t() | TeamUser.t(), integer() | String.t()) :: Source.t() | nil
@@ -651,6 +715,24 @@ defmodule Logflare.Sources do
   end
 
   def put_retention_days(source), do: source
+
+  @doc """
+  Same as `put_retention_days/1`, but returns `{:error, :database_unavailable}` when the user or
+  plan lookup cannot reach the database, so a cached getter skips caching the source instead of
+  caching it without its retention days.
+  """
+  @spec hydrate_retention_days(Source.t() | nil) ::
+          Source.t() | nil | {:error, :database_unavailable}
+  def hydrate_retention_days(%Source{} = source) do
+    with %User{} = user <- Users.Cache.get(source.user_id),
+         %Plan{} = plan <- Billing.Cache.get_plan_by_user(user) do
+      put_retention_days(source, plan)
+    else
+      {:error, :database_unavailable} = error -> error
+    end
+  end
+
+  def hydrate_retention_days(nil), do: nil
 
   @doc "Same as `put_retention_days/1`, but takes an already-fetched plan to avoid re-fetching it per source."
   @spec put_retention_days(Source.t() | nil, Plan.t()) :: Source.t() | nil

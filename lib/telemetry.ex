@@ -602,7 +602,7 @@ defmodule Logflare.Telemetry do
         measurement: :count,
         tags: [:reason],
         description:
-          "Count of routed event copies that a rule could not write, because the SourceSup of the target did not start. These are copies of user logs; the original event is written to its own source. Tagged `:source_unavailable` when the start failed or timed out, or `:source_not_found` when the target was deleted"
+          "Count of routed copies that could not be handed off, by reason. `:invalid_backend_config` means the primary confirmed an incomplete rule destination. Unavailable destinations may be retried on spool redelivery."
       ),
       sum("logflare.user_monitoring.system_logs.dropped.count",
         event_name: [:logflare, :user_monitoring, :system_logs, :dropped],
@@ -726,6 +726,9 @@ defmodule Logflare.Telemetry do
       last_value("logflare.backends.spool.throttled.consumer_throttled",
         description:
           "Spool consumer backpressure state: 1 if any recently-seen source's destination ingest buffer is backed up, 0 otherwise"
+      ),
+      last_value("logflare.backends.spool.consumer.poll.probe_required",
+        description: "1 when the next spool receive requires a successful metadata check"
       ),
       last_value("logflare.backends.spool.write_health.healthy",
         tags: [:scope],
@@ -870,6 +873,26 @@ defmodule Logflare.Telemetry do
         measurement: :count,
         description:
           "Count of events whose key values were fetched after a cache miss at dispatch"
+      ),
+      sum("logflare.key_values.upsert.inserted",
+        event_name: [:logflare, :key_values, :upsert],
+        measurement: :inserted,
+        description: "Count of key values inserted through the bulk upsert"
+      ),
+      sum("logflare.key_values.upsert.updated",
+        event_name: [:logflare, :key_values, :upsert],
+        measurement: :updated,
+        description: "Count of key values whose value changed through the bulk upsert"
+      ),
+      sum("logflare.key_values.upsert.unchanged",
+        event_name: [:logflare, :key_values, :upsert],
+        measurement: :unchanged,
+        description: "Count of key values sent to the bulk upsert with an unchanged value"
+      ),
+      sum("logflare.key_values.delete.count",
+        event_name: [:logflare, :key_values, :delete],
+        measurement: :count,
+        description: "Count of key values deleted through the bulk deletes"
       ),
       counter("logflare.ingest_event_queue.stale_table.count",
         event_name: [:logflare, :ingest_event_queue, :stale_table],
