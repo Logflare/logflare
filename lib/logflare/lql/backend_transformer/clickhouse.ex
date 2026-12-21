@@ -13,6 +13,7 @@ defmodule Logflare.Lql.BackendTransformer.ClickHouse do
   import Logflare.Utils.Guards
 
   alias Ecto.Query
+  alias Logflare.Lql.BackendTransformer
   alias Logflare.Lql.Rules.ChartRule
 
   @special_top_level ~w(event_message timestamp id)
@@ -99,11 +100,20 @@ defmodule Logflare.Lql.BackendTransformer.ClickHouse do
   end
 
   @impl true
+  def transform_filter_rule(%{operator: :range} = filter_rule, %{countif: true}) do
+    dynamic_where_filter_rule(
+      filter_rule.path,
+      :range,
+      filter_rule.values,
+      filter_rule.modifiers
+    )
+  end
+
   def transform_filter_rule(
         %{operator: :range, values: [lvalue, rvalue], path: path},
         _transformation_data
       ) do
-    field = coerced_field_expr(path, :range, lvalue)
+    field = coerced_field_expr(path, :range, [lvalue, rvalue])
 
     dynamic(
       [l],
@@ -130,10 +140,19 @@ defmodule Logflare.Lql.BackendTransformer.ClickHouse do
   @spec transform_chart_rule(
           query :: Ecto.Query.t(),
           aggregate :: atom(),
-          field_path :: String.t(),
+          field_path :: String.t() | [Logflare.Lql.Rules.FilterRule.t()],
           period :: :second | :minute | :hour | :day,
           timestamp_field :: String.t()
         ) :: Ecto.Query.t()
+  def transform_chart_rule(query, :countif, filters, period, timestamp_field) do
+    condition = BackendTransformer.countif_condition(filters, __MODULE__)
+    aggregate = dynamic(fragment("countIf(?)", ^condition))
+
+    query
+    |> transform_chart_rule(:count, "timestamp", period, timestamp_field)
+    |> select_merge(^%{count: aggregate})
+  end
+
   def transform_chart_rule(query, :count, _field_path, :second, timestamp_field) do
     query
     |> select([t], %{
@@ -464,17 +483,8 @@ defmodule Logflare.Lql.BackendTransformer.ClickHouse do
           query :: Query.t(),
           rule :: map()
         ) :: Query.t()
-  defp where_match_filter_rule(query, %{operator: :range, values: [lvalue, rvalue], path: path}) do
-    field = coerced_field_expr(path, :range, lvalue)
-    clause = dynamic([l], fragment("? BETWEEN ? AND ?", ^field, ^lvalue, ^rvalue))
-    where(query, ^clause)
-  end
-
   defp where_match_filter_rule(query, rule) do
-    where(
-      query,
-      ^dynamic_where_filter_rule(rule.path, rule.operator, rule.value, rule.modifiers)
-    )
+    where(query, ^transform_filter_rule(rule, %{}))
   end
 
   @spec dynamic_where_filter_rule(
@@ -488,6 +498,10 @@ defmodule Logflare.Lql.BackendTransformer.ClickHouse do
 
     clause =
       case operator do
+        :range ->
+          [lvalue, rvalue] = value
+          dynamic([l], fragment("? BETWEEN ? AND ?", ^field, ^lvalue, ^rvalue))
+
         :> ->
           dynamic([l], ^field > ^value)
 
@@ -551,7 +565,7 @@ defmodule Logflare.Lql.BackendTransformer.ClickHouse do
 
   @spec maybe_coerce_map_value(Ecto.Query.dynamic_expr(), atom(), any()) ::
           Ecto.Query.dynamic_expr()
-  defp maybe_coerce_map_value(base, :range, lvalue) when is_number(lvalue) do
+  defp maybe_coerce_map_value(base, :range, [lvalue, _rvalue]) when is_number(lvalue) do
     dynamic([l], fragment("toFloat64OrNull(?)", ^base))
   end
 

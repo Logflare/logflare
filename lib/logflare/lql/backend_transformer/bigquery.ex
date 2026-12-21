@@ -13,7 +13,9 @@ defmodule Logflare.Lql.BackendTransformer.BigQuery do
   import Logflare.Utils.Guards
 
   alias Ecto.Query
+  alias Logflare.Lql.BackendTransformer
   alias Logflare.Lql.Rules.ChartRule
+  alias Logflare.Lql.Rules.FilterRule
 
   @special_top_level ~w(_PARTITIONDATE _PARTITIONTIME event_message timestamp id)
 
@@ -72,10 +74,18 @@ defmodule Logflare.Lql.BackendTransformer.BigQuery do
   end
 
   @impl true
+  @spec apply_filter_rules_to_query(
+          Query.t(),
+          [FilterRule.t()],
+          dialect: BackendTransformer.dialects(),
+          countif: boolean()
+        ) :: Query.t()
   def apply_filter_rules_to_query(query, filter_rules, opts \\ [])
   def apply_filter_rules_to_query(query, [], _opts), do: query
 
-  def apply_filter_rules_to_query(query, rules, _opts) do
+  def apply_filter_rules_to_query(query, rules, opts) do
+    query = if opts[:countif], do: from(query, as: :countif_event), else: query
+
     {top_level_filters, other_filters} =
       Enum.split_with(
         rules,
@@ -93,9 +103,14 @@ defmodule Logflare.Lql.BackendTransformer.BigQuery do
     |> Enum.reduce(
       query,
       fn rule, qacc ->
-        qacc
-        |> handle_nested_field_access(rule.path)
-        |> where_match_filter_rule(rule)
+        if opts[:countif] do
+          predicate = transform_filter_rule(rule, %{countif: true})
+          where(qacc, ^predicate)
+        else
+          qacc
+          |> handle_nested_field_access(rule.path)
+          |> where_match_filter_rule(rule)
+        end
       end
     )
   end
@@ -106,23 +121,49 @@ defmodule Logflare.Lql.BackendTransformer.BigQuery do
   end
 
   @impl true
+  def transform_filter_rule(filter_rule, %{countif: true}) do
+    [root | rest] = split_by_dots(filter_rule.path)
+    rule = %{filter_rule | path: Enum.join(["value" | rest], ".")}
+    column = List.last(["value" | rest])
+
+    predicate =
+      dynamic_where_filter_rule(
+        column,
+        rule.operator,
+        rule.values || rule.value,
+        rule.modifiers
+      )
+
+    query =
+      from(t in fragment("UNNEST([STRUCT(? AS value)])", field(parent_as(:countif_event), ^root)),
+        select: 1
+      )
+      |> handle_nested_field_access(rule.path)
+      |> where(^predicate)
+
+    dynamic(exists(subquery(query)))
+  end
+
+  def transform_filter_rule(
+        %{operator: :range, values: [lvalue, rvalue], path: path},
+        _transformation_data
+      ) do
+    column = path |> split_by_dots() |> List.last()
+    dynamic([..., n1], fragment("? BETWEEN ? AND ?", field(n1, ^column), ^lvalue, ^rvalue))
+  end
+
   def transform_filter_rule(filter_rule, _transformation_data) do
     column =
       filter_rule.path
       |> split_by_dots()
       |> List.last()
 
-    if not is_nil(filter_rule.values) and filter_rule.operator == :range do
-      [lvalue, rvalue] = filter_rule.values
-      dynamic([..., n1], fragment("? BETWEEN ? AND ?", field(n1, ^column), ^lvalue, ^rvalue))
-    else
-      dynamic_where_filter_rule(
-        column,
-        filter_rule.operator,
-        filter_rule.value,
-        filter_rule.modifiers
-      )
-    end
+    dynamic_where_filter_rule(
+      column,
+      filter_rule.operator,
+      filter_rule.value,
+      filter_rule.modifiers
+    )
   end
 
   @doc """
@@ -135,10 +176,16 @@ defmodule Logflare.Lql.BackendTransformer.BigQuery do
   @spec transform_chart_rule(
           query :: Ecto.Query.t(),
           aggregate :: atom(),
-          field_path :: String.t(),
+          field_path :: String.t() | [Logflare.Lql.Rules.FilterRule.t()],
           period :: :second | :minute | :hour | :day,
           timestamp_field :: String.t()
         ) :: Ecto.Query.t()
+  def transform_chart_rule(query, :countif, filters, period, timestamp_field) do
+    query
+    |> transform_chart_rule(:count, "timestamp", period, timestamp_field)
+    |> select_countif(filters)
+  end
+
   def transform_chart_rule(query, :count, _field_path, :second, timestamp_field) do
     query
     |> select([t], %{
@@ -485,6 +532,17 @@ defmodule Logflare.Lql.BackendTransformer.BigQuery do
     end
   end
 
+  @doc false
+  @spec select_countif(Query.t(), [Logflare.Lql.Rules.FilterRule.t()], atom()) :: Query.t()
+  def select_countif(query, filters, key \\ :count) do
+    condition = BackendTransformer.countif_condition(filters, __MODULE__)
+    aggregate = dynamic(fragment("COUNTIF(?) AS ?", ^condition, identifier(^to_string(key))))
+
+    query
+    |> with_named_binding(:countif_event, &from(&1, as: :countif_event))
+    |> select_merge(^%{key => aggregate})
+  end
+
   @spec unnest_and_join_nested_columns(
           query :: Query.t(),
           join_type :: :inner | :left | :right | :full,
@@ -513,17 +571,7 @@ defmodule Logflare.Lql.BackendTransformer.BigQuery do
           rule :: map()
         ) :: Query.t()
   defp where_match_filter_rule(query, rule) do
-    column =
-      rule.path
-      |> split_by_dots()
-      |> List.last()
-
-    if not is_nil(rule.values) and rule.operator == :range do
-      [lvalue, rvalue] = rule.values
-      where(query, [..., n1], fragment("? BETWEEN ? AND ?", field(n1, ^column), ^lvalue, ^rvalue))
-    else
-      where(query, ^dynamic_where_filter_rule(column, rule.operator, rule.value, rule.modifiers))
-    end
+    where(query, ^transform_filter_rule(rule, %{}))
   end
 
   @spec dynamic_where_filter_rule(
@@ -535,6 +583,10 @@ defmodule Logflare.Lql.BackendTransformer.BigQuery do
   defp dynamic_where_filter_rule(column, operator, value, modifiers) do
     clause =
       case operator do
+        :range ->
+          [lvalue, rvalue] = value
+          dynamic([..., n1], fragment("? BETWEEN ? AND ?", field(n1, ^column), ^lvalue, ^rvalue))
+
         :> ->
           dynamic([..., n1], field(n1, ^column) > ^value)
 

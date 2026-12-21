@@ -13,6 +13,7 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
   import Logflare.Utils.Guards
 
   alias Ecto.Query
+  alias Logflare.Lql.BackendTransformer
   alias Logflare.Lql.Rules.ChartRule
 
   @special_top_level ~w(event_message timestamp id)
@@ -79,33 +80,35 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
   end
 
   @impl true
-  def transform_filter_rule(filter_rule, _transformation_data) do
-    field_path = filter_rule.path
+  def transform_filter_rule(%{operator: :range} = filter_rule, %{countif: true}) do
+    dynamic_where_filter_rule(
+      filter_rule.path,
+      :range,
+      filter_rule.values,
+      filter_rule.modifiers
+    )
+  end
 
-    if not is_nil(filter_rule.values) and filter_rule.operator == :range do
-      [lvalue, rvalue] = filter_rule.values
+  def transform_filter_rule(
+        %{operator: :range, values: [lvalue, rvalue], path: path},
+        _transformation_data
+      ) do
+    case build_jsonb_path_expression(path) do
+      {:top_level, field} ->
+        dynamic([l], fragment("? BETWEEN ? AND ?", field(l, ^field), ^lvalue, ^rvalue))
 
-      case build_jsonb_path_expression(field_path) do
-        {:top_level, field} ->
-          dynamic(
-            [l],
-            fragment("? BETWEEN ? AND ?", field(l, ^field), ^lvalue, ^rvalue)
-          )
-
-        {:jsonb, path_expr} ->
-          dynamic(
-            [l],
-            fragment("(?)::numeric BETWEEN ? AND ?", ^path_expr, ^lvalue, ^rvalue)
-          )
-      end
-    else
-      dynamic_where_filter_rule(
-        field_path,
-        filter_rule.operator,
-        filter_rule.value,
-        filter_rule.modifiers
-      )
+      {:jsonb, path_expr} ->
+        dynamic([l], fragment("(?)::numeric BETWEEN ? AND ?", ^path_expr, ^lvalue, ^rvalue))
     end
+  end
+
+  def transform_filter_rule(filter_rule, _transformation_data) do
+    dynamic_where_filter_rule(
+      filter_rule.path,
+      filter_rule.operator,
+      filter_rule.value,
+      filter_rule.modifiers
+    )
   end
 
   @doc """
@@ -118,10 +121,19 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
   @spec transform_chart_rule(
           query :: Ecto.Query.t(),
           aggregate :: atom(),
-          field_path :: String.t(),
+          field_path :: String.t() | [Logflare.Lql.Rules.FilterRule.t()],
           period :: :second | :minute | :hour | :day,
           timestamp_field :: String.t()
         ) :: Ecto.Query.t()
+  def transform_chart_rule(query, :countif, filters, period, timestamp_field) do
+    condition = BackendTransformer.countif_condition(filters, __MODULE__)
+    aggregate = dynamic(fragment("COUNT(*) FILTER (WHERE ?)", ^condition))
+
+    query
+    |> transform_chart_rule(:count, "timestamp", period, timestamp_field)
+    |> select_merge(^%{count: aggregate})
+  end
+
   def transform_chart_rule(query, :count, _field_path, :second, timestamp_field) do
     query
     |> select([t], %{
@@ -509,27 +521,7 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
           rule :: map()
         ) :: Query.t()
   defp where_match_filter_rule(query, rule) do
-    if not is_nil(rule.values) and rule.operator == :range do
-      [lvalue, rvalue] = rule.values
-      field_path = rule.path
-
-      case build_jsonb_path_expression(field_path) do
-        {:top_level, field} ->
-          where(query, [l], fragment("? BETWEEN ? AND ?", field(l, ^field), ^lvalue, ^rvalue))
-
-        {:jsonb, path_expr} ->
-          where(
-            query,
-            [l],
-            fragment("(?)::numeric BETWEEN ? AND ?", ^path_expr, ^lvalue, ^rvalue)
-          )
-      end
-    else
-      where(
-        query,
-        ^dynamic_where_filter_rule(rule.path, rule.operator, rule.value, rule.modifiers)
-      )
-    end
+    where(query, ^transform_filter_rule(rule, %{}))
   end
 
   @spec dynamic_where_filter_rule(
@@ -579,6 +571,10 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
   @spec build_operator_clause_top_level(String.t(), atom(), any()) :: Query.dynamic_expr()
   defp build_operator_clause_top_level(field, operator, value) do
     case operator do
+      :range ->
+        [lvalue, rvalue] = value
+        dynamic([l], fragment("? BETWEEN ? AND ?", field(l, ^field), ^lvalue, ^rvalue))
+
       :> ->
         dynamic([l], field(l, ^field) > ^value)
 
@@ -621,6 +617,10 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
   @spec build_operator_clause_jsonb(String.t(), atom(), any()) :: Query.dynamic_expr()
   defp build_operator_clause_jsonb(path_expr, operator, value) do
     case operator do
+      :range ->
+        [lvalue, rvalue] = value
+        dynamic([l], fragment("(?)::numeric BETWEEN ? AND ?", ^path_expr, ^lvalue, ^rvalue))
+
       :> ->
         dynamic([l], fragment("(?)::numeric > ?", ^path_expr, ^value))
 

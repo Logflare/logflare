@@ -167,6 +167,50 @@ defmodule Logflare.Logs.SearchOperationsTest do
       [base_so: base_so]
     end
 
+    test "countif keeps nested predicates inside the aggregate and preserves outer filters", %{
+      base_so: base_so
+    } do
+      assert {:ok, [chart, outer]} =
+               Parser.parse(~s|c:countif(m.value:>5 m.is_available:false ~"thisisatest") outside|)
+
+      so = %{
+        base_so
+        | chart_rules: [chart],
+          lql_meta_and_msg_filters: [outer],
+          query: from(base_so.source.bq_table_id)
+      }
+
+      so = SearchOperations.apply_numeric_aggs(so)
+      assert {:ok, {sql, params}} = BigQueryAdaptor.ecto_to_sql(so.query, [])
+
+      assert sql =~ "COUNTIF("
+      assert sql =~ "t0.metadata"
+      assert sql =~ "t0.event_message"
+      assert sql =~ "REGEXP_CONTAINS"
+      assert sql =~ ") AS value FROM test_table AS t0"
+      refute sql =~ "FROM test_table AS t0 INNER JOIN"
+      assert sql =~ "WHERE (STRPOS(t0.event_message, ?) > 0)"
+      values = Enum.map(params, & &1.parameterValue.value)
+      assert Enum.take(values, -4) == [5, false, "thisisatest", "outside"]
+    end
+
+    test "countif restricts repeated outer fields without multiplying events", %{base_so: base_so} do
+      assert {:ok, [chart, outer]} =
+               Parser.parse(~s|m.attempts.code:200 c:countif(~"thisisatest")|)
+
+      so = %{
+        base_so
+        | chart_rules: [chart],
+          lql_meta_and_msg_filters: [outer],
+          query: from(base_so.source.bq_table_id)
+      }
+
+      so = SearchOperations.apply_numeric_aggs(so)
+      assert {:ok, {sql, _params}} = BigQueryAdaptor.ecto_to_sql(so.query, [])
+      refute sql =~ "FROM test_table AS t0 INNER JOIN"
+      assert sql =~ ~r/WHERE \(exists/i
+    end
+
     test "top-level field aggregation should reference base table, not joined table", %{
       base_so: base_so
     } do

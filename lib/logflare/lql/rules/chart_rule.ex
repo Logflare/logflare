@@ -36,6 +36,7 @@ defmodule Logflare.Lql.Rules.ChartRule do
   ## Supported Aggregation Functions:
   - `:count` - count of events (works with `*` or any field)
   - `:countd` - count of distinct values
+  - `:countif` - count of events matching nested LQL filters
   - `:avg` - arithmetic mean of numeric values
   - `:sum` - sum of numeric values
   - `:max` - maximum value
@@ -75,6 +76,7 @@ defmodule Logflare.Lql.Rules.ChartRule do
     field :value_type, Ecto.Atom, virtual: true
     field :period, Ecto.Atom, virtual: true, default: :minute
     field :aggregate, Ecto.Atom, virtual: true, default: :count
+    field :filters, {:array, :any}, virtual: true, default: []
   end
 
   @spec changeset(any(), __MODULE__.t()) :: Changeset.t()

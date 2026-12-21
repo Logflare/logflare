@@ -3,10 +3,38 @@ defmodule LogflareWeb.SearchLive.FormComponentsTest do
 
   import Phoenix.LiveViewTest
 
+  alias Logflare.Lql.Parser
   alias Logflare.Sources.Source
   alias Logflare.User
   alias LogflareWeb.SearchLive.AiAssist
   alias LogflareWeb.SearchLive.FormComponents
+
+  describe "chart_controls/1" do
+    test "preserves countif in the form when changing the chart period" do
+      for {query, aggregate} <- [{"", "count"}, {"c:countif(m.value:>5)", "countif"}] do
+        assert {:ok, rules} = Parser.parse(query)
+
+        document =
+          render_component(&FormComponents.chart_controls/1, %{
+            lql_rules: rules,
+            chart_aggregate_enabled?: false
+          })
+          |> Floki.parse_document!()
+
+        assert document
+               |> Floki.find("#search_chart_aggregate option[selected]")
+               |> Floki.attribute("value") == [aggregate]
+
+        assert document
+               |> Floki.find("#search_chart_aggregate")
+               |> Floki.attribute("data-toggle") == ["tooltip"]
+
+        assert document
+               |> Floki.find("#search_chart_period option[selected]")
+               |> Floki.attribute("value") == ["minute"]
+      end
+    end
+  end
 
   describe "search_controls/1" do
     test "shows the platform shortcut when AI assist is enabled" do
