@@ -24,6 +24,8 @@ defmodule Logflare.Backends.Spool.DurableBuffer.ConsumerInteropTest do
   # :upload/:disk Health scopes on every call — reset both so a failure
   # here can't leak into another test file's own Health assertions.
   setup do
+    stub(Logflare.Repo, :metadata_pools_available?, fn _timeout -> true end)
+
     on_exit(fn ->
       Health.report_recovery!(:disk)
       Health.report_recovery!(:upload)

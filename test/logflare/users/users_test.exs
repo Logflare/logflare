@@ -345,6 +345,25 @@ defmodule Logflare.UsersTest do
 
       refute Users.Cache.get(user.id).system_monitoring
     end
+
+    test "turning system monitoring off with a system source of another type", %{user: user} do
+      {:ok, user} = Users.update_user_allowed(user, %{"system_monitoring" => true})
+      insert(:source, user: user, system_source: true, system_source_type: :traces)
+      test_pid = self()
+
+      stub(Source.Supervisor, :stop_source, fn token ->
+        send(test_pid, {:stop_source, token})
+        {:ok, token}
+      end)
+
+      {:ok, _user} = Users.update_user_allowed(user, %{"system_monitoring" => false})
+
+      for %Source{token: token} <- Sources.list_monitoring_sources_by_user(user.id) do
+        assert_received {:stop_source, ^token}
+      end
+
+      refute_received {:stop_source, _token}
+    end
   end
 
   describe "insert_user/1" do

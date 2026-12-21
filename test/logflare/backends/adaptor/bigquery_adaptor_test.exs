@@ -54,9 +54,16 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptorTest do
       end
     end
 
-    test "allows nil dataset_id and project_id" do
-      changeset = BigQueryAdaptor.cast_config(%{})
-      assert BigQueryAdaptor.validate_config(changeset).valid?
+    test "requires both identifiers for an explicit BigQuery destination" do
+      config = %{project_id: "test-project", dataset_id: "logs"}
+
+      for field <- [:project_id, :dataset_id] do
+        changeset = BigQueryAdaptor.cast_config(Map.delete(config, field))
+        assert Keyword.has_key?(BigQueryAdaptor.validate_config(changeset).errors, field)
+      end
+
+      update = BigQueryAdaptor.cast_config(%{dataset_id: "new_logs"}, config)
+      assert BigQueryAdaptor.validate_config(update).valid?
     end
   end
 
