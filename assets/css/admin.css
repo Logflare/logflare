@@ -1,0 +1,42 @@
+.parent {
+  display: flex;
+}
+
+.side {
+  flex: 30%;
+  margin-right: 1rem;
+}
+
+.main {
+  flex: 70%;
+}
+
+.pagination .page-item.active .page-link {
+  z-index: 1;
+  color: black;
+  background-color: #5eeb8f;
+  border-color: #1d1d1d;
+}
+
+.pagination .page-link {
+  color: #9a9a9a;
+  background-color: #1d1d1d;
+  border: 1px solid #161616;
+}
+
+.dropdown-menu {
+  background-color: #5eeb8f !important;
+}
+
+.dropdown {
+  margin-bottom: 20px;
+}
+
+.dropdown-item {
+  color: #161616 !important;
+  background-color: #5eeb8f !important;
+}
+
+.dropdown-item:hover {
+  background-color: #63ff99 !important;
+}

@@ -15,7 +15,7 @@
     </button>
   </div>
 
-  <div :if={@show_create_form} class="jumbotron jumbotron-fluid tw-p-4">
+  <div :if={@show_create_form} class="jumbotron jumbotron-fluid tw-mt-[1em] tw-bg-brand-light-black tw-p-4">
     <h5>New Key-Value Pair</h5>
     <.form id="create-form" for={%{}} phx-submit="create">
       <div class="form-group">
@@ -31,7 +31,7 @@
     </.form>
   </div>
 
-  <div class="jumbotron jumbotron-fluid tw-p-4">
+  <div class="jumbotron jumbotron-fluid tw-mt-[1em] tw-bg-brand-light-black tw-p-4">
     <h5>Search</h5>
     <.form id="search-form" for={%{}} phx-submit="search">
       <div class="tw-flex tw-gap-2 tw-items-end">

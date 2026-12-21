@@ -1,0 +1,271 @@
+/* This file is for your main application css. */
+
+/* Try this for zooming on iPhone */
+button,
+select,
+textarea,
+input {
+  font-size: 16px !important;
+}
+
+#logo-box {
+  padding-left: 0.45em;
+  padding-top: 0.15em;
+  border-style: solid;
+  width: 2em;
+  height: 2em;
+  margin-right: 0.4em;
+}
+
+body {
+  background-color: #161616;
+  color: #9a9a9a;
+  font-size: 1em;
+  display: flex;
+  flex-direction: column;
+}
+
+main.app {
+  padding-bottom: 10px;
+}
+
+.pre-metadata {
+  padding: 20px;
+  font-size: 0.75em;
+  margin-top: 1rem;
+}
+
+.metadata {
+  padding-top: 0;
+}
+
+.loading {
+  background-color: #1d1d1d;
+}
+
+.tooltip-inner {
+  min-width: 100px;
+}
+
+.tooltip.max-w-640 .tooltip-inner {
+  max-width: 640px;
+}
+
+.tooltip.tw-text-left .tooltip-inner {
+  text-align: left;
+}
+
+.blockquote {
+  margin-top: 2em;
+  margin-bottom: 0.5em;
+  font-size: 1.75em;
+}
+
+.modal-content {
+  color: #9a9a9a;
+  background-color: #161616;
+}
+
+.modal-header {
+  color: black;
+  background-color: #5eeb8f;
+}
+
+.modal-header {
+  border-bottom: 0;
+  border-top-left-radius: 0.1rem;
+  border-top-right-radius: 0.1rem;
+}
+
+.modal-body img {
+  max-width: 100%;
+  height: auto;
+}
+
+#login {
+  max-width: 300px;
+}
+
+.login-icon {
+  padding-right: 10px;
+}
+
+.source-link {
+  margin-left: 2em;
+  width: 65%;
+}
+
+.rules-input {
+  display: block;
+}
+
+.rules {
+  display: inline-block;
+  width: 35%;
+  margin: 0 1em 0 0;
+  vertical-align: top;
+}
+
+/*
+.col-lg-4 {
+  padding: 1em 1.5em;
+}
+*/
+#no-logs-warning {
+  margin-right: 10%;
+  max-width: 800px;
+}
+
+code {
+  color: #e35b8d;
+}
+
+.pointer-cursor {
+  cursor: pointer;
+}
+
+.footer {
+  margin-top: 4em;
+}
+
+.log-settings {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.log-settings a,
+.log-settings a:hover {
+  text-decoration: none;
+  color: black;
+}
+
+.scroll-margin {
+  scroll-margin-top: 150px;
+}
+
+pre {
+  background-color: #1d1d1d;
+  color: #e2e2e2;
+}
+
+.message {
+  position: fixed;
+  bottom: 50px;
+  right: 50px;
+  max-width: 40%;
+  z-index: 1050;
+  min-width: 250px;
+}
+
+.inner-message {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: black;
+  margin: 0 auto;
+}
+.inner-message button {
+  padding-left: 5px;
+}
+
+.close {
+  text-shadow: 1px 1px 1px rgba(255, 255, 255, 0.4588235294);
+}
+
+a, button.btn-link {
+  color: #e35b8d;
+}
+
+a.phx-modal-close {
+  color: black;
+}
+
+a:hover {
+  color: white;
+  text-decoration: underline;
+}
+
+#login .list-group a {
+  color: white;
+}
+
+a:focus, button.btn-link:focus {
+  outline: 3px dashed #e35b8d;
+  outline-offset: 3px;
+  box-shadow: none;
+}
+
+.text-primary {
+  color: #386c26 !important;
+}
+
+.text-danger {
+  color: #d62f0a !important;
+}
+
+.hidden {
+  display: none;
+}
+
+.w-full {
+  width: 100%;
+}
+
+.subhead a:hover {
+  text-decoration: none;
+  color: black !important;
+}
+
+mark {
+  /* default, used for info and no log level */
+  background-color: #5eeb8f;
+}
+mark[class^=log-level-] {
+  background: none;
+}
+mark.log-level-info {
+  color: #5eeb8f;
+}
+mark.log-level-error {
+  color: #dc3545;
+}
+mark.log-level-warning {
+  color: #f1ba58;
+}
+mark.log-level-debug {
+  color: #3787ff;
+}
+mark.log-level-critical {
+  color: #bd1550;
+}
+mark.log-level-emergency {
+  color: #b11226;
+}
+mark.log-level-alert {
+  color: #dc3545;
+}
+mark.log-level-notice {
+  color: #03c03c;
+}
+
+.console-text {
+  font-family: monospace;
+  font-size: 1em;
+  color: #e5e5e5;
+  word-break: break-word;
+  overflow-wrap: break-word;
+  /* overflow-x: scroll;
+  height: calc(100vh - 110px); */
+  margin-bottom: 5px;
+  /* display: flex;
+  flex-direction: column-reverse; */
+}
+
+.container {
+  max-width: 95%;
+}
+
+.marketing {
+  margin-top: 3em;
+  margin-bottom: 3em;
+}

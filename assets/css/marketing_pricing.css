@@ -1,0 +1,114 @@
+.heropricing {
+  min-height: 1697px;
+  background: url("/images/marketing/pricing/pricingDesktopBackground.png") no-repeat top center;
+  -webkit-background-size: cover;
+  -moz-background-size: cover;
+  -o-background-size: cover;
+  background-size: cover;
+  padding-bottom: 20px;
+  margin-top: -155px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.heropricing .heropr h1 {
+  min-height: 80px;
+  margin-top: 206px;
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 44px;
+  font-weight: bold;
+  line-height: 52px;
+  text-align: center;
+}
+.heropricing .heropr .paragraph {
+  min-height: 72px;
+  max-width: 600px;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-size: 18px;
+  line-height: 26px;
+  text-align: center;
+  margin: auto;
+  margin-bottom: 13px;
+}
+.heropricing .heropr .sign-up {
+  text-align: center;
+  margin-bottom: 8px;
+}
+.heropricing .heropr .sign-up a {
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 13px;
+  font-weight: bold;
+  letter-spacing: 1.5px;
+  line-height: 26px;
+  text-align: center;
+  background: #e35b8d;
+  display: inline-block;
+  min-width: 171px;
+  border-radius: 5px;
+  padding: 7px 15px;
+}
+.heropricing .heropr .sign-up a:hover {
+  opacity: 0.8;
+}
+.heropricing .heropr p {
+  text-align: center;
+}
+.heropricing .heropr p span {
+  color: #e35b8d;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 26px;
+  text-align: center;
+}
+.heropricing .nam-consectetur-an {
+  max-width: 627px;
+  margin: auto;
+  margin-top: 40px;
+  color: #474747;
+  font-family: "Rubik", sans-serif;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 26px;
+  text-align: center;
+}
+.heropricing .trialwork h1 {
+  color: #ffffff;
+  font-family: "Rubik", sans-serif;
+  font-size: 32px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+  margin-top: 106px;
+  margin-bottom: 40px;
+}
+.heropricing .trialwork p {
+  max-width: 627px;
+  margin: auto;
+  color: #969696;
+  font-family: "Rubik", sans-serif;
+  font-size: 18px;
+  line-height: 26px;
+  text-align: center;
+  margin-bottom: 50px;
+}
+@media screen and (min-width: 1024px) {
+  .navbar-expand-lg .navbar-nav > li > a {
+    margin-left: 0;
+  }
+  .hero {
+    padding-top: 160px;
+  }
+  .hero h1 {
+    text-align: center;
+    margin: auto;
+  }
+  .hero p,
+  .hero h2 {
+    text-align: center;
+    margin-left: auto;
+    margin-right: auto;
+  }
+}
