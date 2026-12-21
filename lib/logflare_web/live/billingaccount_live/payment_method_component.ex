@@ -162,7 +162,7 @@ defmodule LogflareWeb.BillingAccountLive.PaymentMethodComponent do
           <.make_default_button :if={p.stripe_id != @user.billing_account.default_payment_method} payment_method={p} myself={@myself} />
         </li>
       </ul>
-      <div id="stripe-elements-form" class="mt-4">
+      <div id="stripe-elements-form" class="mt-4 tw-max-w-form">
         <form id="payment-form" action="#" phx-submit="submit" phx-hook="PaymentMethodForm" data-stripe-key={@stripe_key} data-stripe-customer={@user.billing_account.stripe_customer} phx-target={@myself}>
           <div id="card-element">
             <!-- Elements will create input elements here -->

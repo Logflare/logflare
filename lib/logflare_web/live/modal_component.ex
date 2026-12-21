@@ -25,7 +25,7 @@ defmodule LogflareWeb.ModalComponent do
     <div id={@id} class="modal fade show" phx-hook="LiveModal" phx-click-away={@close} phx-window-keydown={@close} phx-key="escape" phx-target={"##{@id}"} style="display: block;">
       <div class="modal-dialog modal-xl" role="document">
         <div class="modal-content">
-          <div class="modal-header lf-modal-header">
+          <div class="modal-header align-items-center">
             <h5 class="modal-title">{@title}</h5>
             <span>
               {link(raw("&times;"),
