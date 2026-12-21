@@ -301,6 +301,7 @@ defmodule Logflare.Backends.Adaptor do
   Queries the backend using an endpoint query.
 
   The `opts` parameter can be used to include backend-specific options.
+  Paginating adaptors accept `:page_size` and `:page_token` (a previous result's `next_page_token`).
   """
   @callback execute_query(query_identifier(), query(), opts :: Keyword.t()) ::
               {:ok, QueryResult.t()} | {:error, :not_implemented} | {:error, term()}
