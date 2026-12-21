@@ -1047,10 +1047,14 @@ defmodule Logflare.Backends do
   """
   @type log_param :: map()
   @spec ingest_logs([log_param()], Source.t()) ::
-          {:ok, count :: pos_integer()} | {:error, term()}
+          {:ok, count :: non_neg_integer()} | {:error, term()}
   @spec ingest_logs([log_param()], Source.t(), Backend.t() | nil) ::
-          {:ok, count :: pos_integer()} | {:error, term()}
-  def ingest_logs(event_params, source, backend \\ nil) do
+          {:ok, count :: non_neg_integer()} | {:error, term()}
+  def ingest_logs(event_params, source, backend \\ nil)
+
+  def ingest_logs(_params, _source, %Backend{enabled: false}), do: {:ok, 0}
+
+  def ingest_logs(event_params, source, backend) do
     ingest(event_params, source, &dispatch_to_backend_path(source, backend, &1))
   end
 
@@ -1440,6 +1444,8 @@ defmodule Logflare.Backends do
           backend :: Backend.t() | nil,
           log_events :: [LogEvent.t()]
         ) :: :ok | {:error, :not_initialized}
+  defp dispatch_to_default_backend(_source, %Backend{enabled: false}, _log_events), do: :ok
+
   defp dispatch_to_default_backend(source, backend, log_events) do
     queue_key = ingest_queue_key(source, backend)
     backend_type = if backend, do: backend.type, else: SingleTenant.backend_type()
@@ -1829,7 +1835,7 @@ defmodule Logflare.Backends do
   or over the limit for per-source backends.
 
   For sources with `default_ingest_backend_enabled? = true`, returns true if the system
-  default backend buffer is full or the buffer of any `default_ingest?` backend among
+  default backend buffer is full or the buffer of any enabled `default_ingest?` backend among
   `list_dispatch_backends/1` is full. That covers both explicitly linked backends flagged
   `default_ingest?` and the account default ingest backends the source receives without a
   link. A consolidated backend is checked against its shared `{:consolidated, backend_id}`
@@ -1844,8 +1850,10 @@ defmodule Logflare.Backends do
     buffer_full_for_queue?(system_default_ingest_queue_key(source)) or
       source
       |> list_dispatch_backends()
-      |> Enum.filter(& &1.default_ingest?)
-      |> Enum.any?(&buffer_full_for_queue?(ingest_queue_key(source, &1)))
+      |> Enum.any?(fn backend ->
+        backend.enabled && backend.default_ingest? &&
+          buffer_full_for_queue?(ingest_queue_key(source, backend))
+      end)
   end
 
   def cached_local_pending_buffer_full?(%Source{} = source) do
@@ -1876,7 +1884,7 @@ defmodule Logflare.Backends do
 
   @doc """
   Returns true if ANY of a source's ingest queues on this node currently exceeds its limit:
-  the system default queue plus every backend in `list_dispatch_backends/1`, regardless of
+  the system default queue plus every enabled backend in `list_dispatch_backends/1`, regardless of
   `default_ingest?` flags. A consolidated backend is checked through its shared
   `{:consolidated, backend_id}` queues against
   `IngestEventQueue.max_consolidated_queue_size/0`; any other backend through its
@@ -1884,8 +1892,8 @@ defmodule Logflare.Backends do
   `cached_local_pending_buffer_full?/1` (scoped to the system default and `default_ingest?`
   backends for the HTTP 429 gate), this reads live `IngestEventQueue` sizes directly rather
   than a separately-cadenced cache, matching `QueueJanitor`'s own `get_table_size/1`-based
-  overflow check. When the source is not cached, only its explicitly linked backends are
-  checked.
+  overflow check. When the source is not cached, only its enabled, explicitly linked backends
+  are checked. Disabled backend queues can keep draining without blocking new spool work.
   """
   @spec any_ingest_queue_over_limit?(pos_integer()) :: boolean()
   def any_ingest_queue_over_limit?(source_id) when is_pos_integer(source_id) do
@@ -1905,7 +1913,9 @@ defmodule Logflare.Backends do
 
   defp cached_source_backlog_queue_keys(%Source{} = source) do
     with {:ok, backends} <- fetch_dispatch_backends(source) do
-      backend_queue_keys = Enum.map(backends, &ingest_queue_key(source, &1))
+      backend_queue_keys =
+        for backend <- backends, backend.enabled, do: ingest_queue_key(source, backend)
+
       {:ok, [system_default_ingest_queue_key(source) | backend_queue_keys]}
     end
   end
@@ -1913,7 +1923,10 @@ defmodule Logflare.Backends do
   defp uncached_source_backlog_queue_keys(source_id) do
     case __MODULE__.Cache.list_backends(source_id: source_id) do
       backends when is_list(backends) ->
-        backend_queue_keys = Enum.map(backends, &ingest_queue_key(%Source{id: source_id}, &1))
+        backend_queue_keys =
+          for backend <- backends,
+              backend.enabled,
+              do: ingest_queue_key(%Source{id: source_id}, backend)
 
         system_queue_keys =
           if SingleTenant.clickhouse_backend?(), do: [], else: [{source_id, nil}]
