@@ -25,6 +25,7 @@ defmodule LogflareWeb.Source.SearchLV do
   alias Logflare.SourceSchemas
   alias Logflare.Sources
   alias Logflare.TeamUsers
+  alias Logflare.Teams.TeamContext
   alias Logflare.User
   alias Logflare.Users
   alias LogflareWeb.QueryErrorHelpers
@@ -54,7 +55,7 @@ defmodule LogflareWeb.Source.SearchLV do
     effective_user = team_user || user
 
     source =
-      if user && user.admin do
+      if TeamContext.acting_admin?(socket.assigns) do
         Sources.get_source_for_lv_param(source_id)
       else
         Sources.get_by_user_access(effective_user, source_id)

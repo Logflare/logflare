@@ -81,8 +81,12 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
 
   @impl Broadway.Acknowledger
   def ack(_ack_ref, successful, failed) do
-    all = successful ++ failed
-    decrement_in_flight(all)
+    Enum.each(failed, fn message ->
+      if ref = in_flight_ref_of(message), do: QueueProducer.require_probe(ref)
+      SpoolAck.abandon(handle_of(message))
+    end)
+
+    decrement_in_flight(successful ++ failed)
     release_segment_bumps(successful)
 
     if failed != [] do
@@ -144,7 +148,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
           %{}
         )
 
-        Enum.each(records, &maybe_register_source/1)
+        register_sources(records)
         %{message | data: records}
 
       {:error, reason} ->
@@ -161,11 +165,14 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  defp maybe_register_source(record) do
-    case record_source_id(record) do
-      nil -> :ok
-      source_id -> MemoryMonitor.register_source(source_id)
-    end
+  # Register before batching so a slow dispatch cannot hide a source's backlog.
+  # A segment normally contains one source, but mixed segments are valid.
+  defp register_sources(records) do
+    Enum.reduce(records, nil, fn record, previous ->
+      id = record_source_id(record)
+      if id != nil and id !== previous, do: MemoryMonitor.register_source(id)
+      id
+    end)
   end
 
   @impl Broadway
@@ -192,10 +199,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
 
   defp dispatch_handle_group(handle, messages) do
     messages
-    |> Enum.flat_map(fn message -> Enum.map(message.data, &{message, &1}) end)
-    |> Enum.group_by(fn {_message, record} -> record_source_id(record) end, fn {_message, record} ->
-      record
-    end)
+    |> Enum.flat_map(& &1.data)
+    |> Enum.group_by(&record_source_id/1)
     |> Enum.flat_map(fn
       {nil, records} ->
         emit_skipped_telemetry(:missing_source_id, length(records))
@@ -226,52 +231,38 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
   end
 
   defp dispatch_group(source_id, lines, handle) do
-    case Sources.Cache.get_by(id: source_id) do
-      nil ->
+    with %Sources.Source{} = source <- Sources.Cache.get_by_id_or_primary(source_id),
+         {:ok, _count} <- Backends.dispatch_from_spool(lines, source, handle) do
+      []
+    else
+      missing when missing in [nil, {:error, :source_not_found}] ->
         emit_skipped_telemetry(:unknown_source_id, length(lines))
-
-        Logger.debug(
-          "spool_consumer: unknown source_id=#{source_id}, skipping #{length(lines)} events"
-        )
-
         []
 
-      source ->
-        dispatch_source(source_id, source, lines, handle)
+      {:error, reason} ->
+        fail_dispatch(source_id, lines, reason)
     end
   rescue
     exception ->
-      emit_skipped_telemetry(:dispatch_error, length(lines))
-
       Logger.error(
-        "spool_consumer: dispatch failed for source_id=#{source_id}, " <>
-          "failing #{length(lines)} events: " <>
+        "spool_consumer: dispatch failed for source_id=#{source_id}: " <>
           Exception.format(:error, exception, __STACKTRACE__)
       )
 
+      emit_skipped_telemetry(:dispatch_error, length(lines))
       [source_id]
   end
 
-  defp dispatch_source(source_id, source, lines, handle) do
-    case Backends.dispatch_from_spool(lines, source, handle) do
-      {:ok, _count} ->
-        []
+  defp fail_dispatch(source_id, lines, reason) do
+    count = length(lines)
+    emit_skipped_telemetry(reason, count)
 
-      {:error, :source_not_found} ->
-        emit_skipped_telemetry(:unknown_source_id, length(lines))
-        []
+    Logger.warning(
+      "spool_consumer: dispatch failed for source_id=#{source_id}, " <>
+        "failing #{count} events for redelivery: #{inspect(reason)}"
+    )
 
-      {:error, :source_unavailable} ->
-        count = length(lines)
-        emit_skipped_telemetry(:source_unavailable, count)
-
-        Logger.warning(
-          "spool_consumer: SourceSup did not start for source_id=#{source_id}, " <>
-            "failing #{count} events for redelivery"
-        )
-
-        [source_id]
-    end
+    [source_id]
   end
 
   defp emit_skipped_telemetry(reason, count) do

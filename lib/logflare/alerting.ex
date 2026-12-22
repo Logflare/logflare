@@ -19,6 +19,7 @@ defmodule Logflare.Alerting do
   alias Logflare.Endpoints
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.Repo
+  alias Logflare.Sources
   alias Logflare.Teams
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
@@ -125,12 +126,16 @@ defmodule Logflare.Alerting do
   def create_alert_query(%User{} = user, attrs \\ %{}) do
     backends = Map.get(attrs, :backends) || Map.get(attrs, "backends")
 
-    user
-    |> Ecto.build_assoc(:alert_queries)
-    |> Repo.preload(:user)
-    |> AlertQuery.changeset(attrs)
-    |> put_backends(backends)
-    |> Repo.insert()
+    with {:ok, alert_query} <-
+           user
+           |> Ecto.build_assoc(:alert_queries)
+           |> Repo.preload(:user)
+           |> AlertQuery.changeset(attrs)
+           |> put_backends(backends)
+           |> Repo.insert(),
+         {:ok, _source} <- Sources.create_alerts_source(user.id) do
+      {:ok, alert_query}
+    end
   end
 
   @doc """
@@ -309,8 +314,7 @@ defmodule Logflare.Alerting do
           send_slack_notification!(alert_query, results)
         end
 
-        # iterate over backends and fire for each
-        for backend <- alert_query.backends do
+        for %{enabled: true} = backend <- alert_query.backends do
           adaptor_mod = Adaptor.get_adaptor(backend)
           adaptor_mod.send_alert(backend, alert_query, results)
 

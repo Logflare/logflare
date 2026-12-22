@@ -562,6 +562,10 @@ defmodule Logflare.Lql.ParserTest do
     end
 
     test "timestamp shorthands" do
+      now = ~U[2025-03-15 12:34:59Z]
+      stub(Timex, :now, fn -> now end)
+      stub(Timex, :today, fn -> DateTime.to_date(now) end)
+
       assert {:ok,
               [
                 %FilterRule{
@@ -572,9 +576,7 @@ defmodule Logflare.Lql.ParserTest do
                 }
               ]} = Parser.parse("timestamp:now", @default_schema)
 
-      # use diff to reduce test flakiness
-      assert NaiveDateTime.diff(to_naive(now_ndt()), to_naive(now_out), :millisecond) |> abs() <=
-               150
+      assert to_naive(now_out) == to_naive(now)
 
       for {qs, shorthand, start_value, end_value} <- [
             {"t:today", "today", today_dt(),
@@ -643,13 +645,8 @@ defmodule Logflare.Lql.ParserTest do
                   }
                 ]} = Parser.parse(qs, @default_schema)
 
-        # use diff to reduce test flakiness
-        assert NaiveDateTime.diff(to_naive(start_value), to_naive(start_out), :millisecond)
-               |> abs() <=
-                 1500
-
-        assert NaiveDateTime.diff(to_naive(end_value), to_naive(end_out), :millisecond) |> abs() <=
-                 1500
+        assert to_naive(start_out) == to_naive(start_value)
+        assert to_naive(end_out) == to_naive(end_value)
       end
     end
 

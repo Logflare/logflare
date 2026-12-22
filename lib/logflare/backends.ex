@@ -21,6 +21,7 @@ defmodule Logflare.Backends do
   alias Logflare.Backends.Spool.DurableBuffer.Supervisor, as: SpoolDurableBufferSup
   alias Logflare.Backends.Spool.Encoder, as: SpoolEncoder
   alias Logflare.Backends.Spool.Health, as: SpoolHealth
+  alias Logflare.Backends.SystemBackend
   alias Logflare.ContextCache
   alias Logflare.Cluster
   alias Logflare.IngressGate
@@ -53,12 +54,51 @@ defmodule Logflare.Backends do
 
   @type one_or_list_or_nil :: Backend.t() | [Backend.t()] | nil
   @typep dispatch_result() :: {:ok, non_neg_integer(), [String.t()]} | {:error, term()}
+  @type ingest_queue_key ::
+          IngestEventQueue.queues_key() | IngestEventQueue.consolidated_queues_key()
+  @type queue_owner :: non_neg_integer() | :consolidated
 
   @doc """
   Retrieves the hardcoded max pending buffer length of an individual queue
   """
   @spec max_buffer_queue_len() :: non_neg_integer()
   def max_buffer_queue_len, do: @max_pending_buffer_len_per_queue
+
+  @doc "Returns whether BigQuery is the deployment's default backend"
+  @spec bigquery_default_backend?() :: boolean()
+  def bigquery_default_backend?,
+    do: not SingleTenant.single_tenant?() or SingleTenant.bigquery_backend?()
+
+  @doc """
+  Returns queue key used to buffer events for a source and backend.
+
+  Consolidated backends share a queue keyed by backend ID, other backends scope
+  to source and backend.
+  """
+  @spec ingest_queue_key(Source.t(), Backend.t() | nil) :: ingest_queue_key()
+  def ingest_queue_key(%Source{}, %Backend{consolidated_ingest?: true, id: backend_id}) do
+    {:consolidated, backend_id}
+  end
+
+  def ingest_queue_key(%Source{id: source_id}, %Backend{id: backend_id}) do
+    {source_id, backend_id}
+  end
+
+  def ingest_queue_key(%Source{id: source_id}, nil), do: {source_id, nil}
+
+  @doc """
+  Returns the queue key used to buffer events for a source's system default backend.
+
+  In single-tenant ClickHouse deployments, uses `ingest_queue_key/2` with the
+  source user's default backend. Otherwise, returns `{source_id, nil}`.
+  """
+  @spec system_default_ingest_queue_key(Source.t() | pos_integer()) :: ingest_queue_key()
+  def system_default_ingest_queue_key(source_id) when is_pos_integer(source_id),
+    do: system_default_ingest_queue_key(%Source{id: source_id})
+
+  def system_default_ingest_queue_key(%Source{} = source) do
+    ingest_queue_key(source, SystemBackend.lookup_system_default_backend(source))
+  end
 
   @doc """
   Returns the maximum time, in microseconds, that an event's timestamp may be in
@@ -257,29 +297,32 @@ defmodule Logflare.Backends do
     end
   end
 
+  @spec get_default_backend(User.t()) :: Backend.t() | nil
   def get_default_backend(%User{} = user) do
-    if SingleTenant.single_tenant?() and SingleTenant.postgres_backend?() do
-      opts = SingleTenant.postgres_backend_adapter_opts()
+    cond do
+      SingleTenant.clickhouse_backend?() ->
+        SingleTenant.get_default_clickhouse_backend(user)
 
-      %Backend{
-        type: :postgres,
-        config: Map.new(opts),
-        user_id: user.id,
-        name: "Default PostgreSQL backend"
-      }
-    else
-      project_id = user.bigquery_project_id || User.bq_project_id()
-      dataset_id = user.bigquery_dataset_id || User.generate_bq_dataset_id(user.id)
+      SingleTenant.postgres_backend?() ->
+        opts = SingleTenant.postgres_backend_adapter_opts()
 
-      %Backend{
-        type: :bigquery,
-        config: %{
-          project_id: project_id,
-          dataset_id: dataset_id
-        },
-        user_id: user.id,
-        name: "Default BigQuery backend"
-      }
+        %Backend{
+          type: :postgres,
+          config: Map.new(opts),
+          user_id: user.id,
+          name: "Default PostgreSQL backend"
+        }
+
+      true ->
+        project_id = user.bigquery_project_id || User.bq_project_id()
+        dataset_id = user.bigquery_dataset_id || User.generate_bq_dataset_id(user.id)
+
+        %Backend{
+          type: :bigquery,
+          config: %{project_id: project_id, dataset_id: dataset_id},
+          user_id: user.id,
+          name: "Default BigQuery backend"
+        }
     end
   end
 
@@ -306,14 +349,29 @@ defmodule Logflare.Backends do
   holders of a source struct follow opt in and opt out changes.
   """
   @spec list_dispatch_backends(Source.t()) :: [Backend.t()]
-  def list_dispatch_backends(%Source{id: source_id, user_id: user_id} = source) do
-    explicit = __MODULE__.Cache.list_backends(source_id: source_id)
+  def list_dispatch_backends(%Source{} = source) do
+    case fetch_dispatch_backends(source) do
+      {:ok, backends} ->
+        backends
 
-    source
-    |> cached_or_given_source()
-    |> default_ingest_backends_for(user_id)
-    |> Enum.concat(explicit)
-    |> Enum.uniq_by(& &1.id)
+      {:error, :database_unavailable} ->
+        raise DBConnection.ConnectionError,
+              "database unavailable while listing dispatch backends for source #{source.id}"
+    end
+  end
+
+  @doc """
+  Same as `list_dispatch_backends/1`, but returns `{:error, :database_unavailable}` when a
+  cached lookup cannot reach the database.
+  """
+  @spec fetch_dispatch_backends(Source.t()) ::
+          {:ok, [Backend.t()]} | {:error, :database_unavailable}
+  def fetch_dispatch_backends(%Source{id: source_id, user_id: user_id} = source) do
+    with explicit when is_list(explicit) <- __MODULE__.Cache.list_backends(source_id: source_id),
+         %Source{} = current <- cached_or_given_source(source),
+         defaults when is_list(defaults) <- default_ingest_backends_for(current, user_id) do
+      {:ok, defaults |> Enum.concat(explicit) |> Enum.uniq_by(& &1.id)}
+    end
   end
 
   defp default_ingest_backends_for(%Source{default_ingest_backend_enabled?: true}, user_id),
@@ -325,6 +383,7 @@ defmodule Logflare.Backends do
     case Sources.Cache.get_by_id(source_id) do
       %Source{} = cached -> cached
       nil -> source
+      {:error, :database_unavailable} = error -> error
     end
   end
 
@@ -805,6 +864,8 @@ defmodule Logflare.Backends do
   Retrieves a Backend by id.
   """
   @spec get_backend(integer()) :: Backend.t() | nil
+  def get_backend(0), do: SingleTenant.get_default_clickhouse_backend()
+
   def get_backend(id) do
     backend = Repo.get(Backend, id)
 
@@ -921,6 +982,28 @@ defmodule Logflare.Backends do
   end
 
   @doc """
+  Tests a connection with the `type` and `config` in `params`, without saving a backend.
+
+  Returns `{:error, changeset}` when the params are invalid, so a config that saving would reject
+  is never tested. Otherwise returns the adaptor's `test_connection/1` result.
+  """
+  @spec test_unsaved_connection(User.t(), map()) ::
+          :ok | {:error, atom()} | {:error, Changeset.t()}
+  def test_unsaved_connection(%User{} = user, params) do
+    # A backend needs a name to be saved, but the name plays no part in a connection test.
+    attrs = Map.take(params, ["type", "config"])
+
+    with {:ok, backend} <-
+           %Backend{user_id: user.id, name: "connection test"}
+           |> Backend.changeset(attrs)
+           |> Changeset.apply_action(:insert) do
+      backend
+      |> typecast_config_string_map_to_atom_map()
+      |> test_connection()
+    end
+  end
+
+  @doc """
   Syncs backend across all cluster nodes for v2 pipeline sources explicitly linked to it.
 
   This ensures that when a backend's configuration changes, the running `SourceSup`
@@ -964,15 +1047,15 @@ defmodule Logflare.Backends do
   """
   @type log_param :: map()
   @spec ingest_logs([log_param()], Source.t()) ::
-          {:ok, count :: pos_integer()} | {:error, term()}
+          {:ok, count :: non_neg_integer()} | {:error, term()}
   @spec ingest_logs([log_param()], Source.t(), Backend.t() | nil) ::
-          {:ok, count :: pos_integer()} | {:error, term()}
-  def ingest_logs(event_params, source, backend \\ nil) do
-    ingest(event_params, source, fn events ->
-      source
-      |> dispatch_to_backend_path(backend, events)
-      |> count_dispatched(source)
-    end)
+          {:ok, count :: non_neg_integer()} | {:error, term()}
+  def ingest_logs(event_params, source, backend \\ nil)
+
+  def ingest_logs(_params, _source, %Backend{enabled: false}), do: {:ok, 0}
+
+  def ingest_logs(event_params, source, backend) do
+    ingest(event_params, source, &dispatch_to_backend_path(source, backend, &1))
   end
 
   @doc """
@@ -984,11 +1067,7 @@ defmodule Logflare.Backends do
           {:ok, non_neg_integer()} | {:error, term()}
   def ingest_client_logs(event_params, source) do
     ingest(event_params, source, fn events ->
-      IngressGate.with_write(fn ->
-        source
-        |> dispatch_client_logs(events)
-        |> count_dispatched(source)
-      end)
+      IngressGate.with_write(fn -> dispatch_client_logs(source, events) end)
     end)
   end
 
@@ -1018,19 +1097,11 @@ defmodule Logflare.Backends do
     end
   end
 
-  @spec count_dispatched(dispatch_result(), Source.t()) :: dispatch_result()
-  defp count_dispatched({:ok, count, _errors} = result, source) do
-    increment_counters(source, count)
-    result
-  end
-
-  defp count_dispatched(error, _source), do: error
-
   @spec dispatch_client_logs(Source.t(), [LogEvent.t()]) :: dispatch_result()
   defp dispatch_client_logs(source, log_events) do
     if spoolable?(log_events, source) do
       case dispatch_to_spool_producer(log_events) do
-        :ok -> {:ok, length(log_events), []}
+        :ok -> {:ok, count_dispatched(source, log_events), []}
         {:error, reason} -> handle_spool_dispatch_error(source, log_events, reason)
       end
     else
@@ -1051,8 +1122,20 @@ defmodule Logflare.Backends do
   @spec dispatch_to_backend_path(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
           dispatch_result()
   defp dispatch_to_backend_path(source, backend, log_events) do
-    {kept, rejected} = enrich_route_and_dispatch(source, backend, log_events)
-    {:ok, length(kept), Enum.map(rejected, &rejection_message/1)}
+    with {status, kept, rejected} <- enrich_and_dispatch(source, backend, log_events) do
+      # The system backend accepted these events even if an attached backend failed.
+      maybe_broadcast_and_route(source, kept)
+      count = count_dispatched(source, kept)
+
+      case {status, kept} do
+        # Only the router needs the partial result so spool delivery can retry.
+        {:partial, [%LogEvent{via_rule_id: id} | _]} when not is_nil(id) ->
+          {:error, :partial_delivery}
+
+        _ ->
+          {:ok, count, Enum.map(rejected, &rejection_message/1)}
+      end
+    end
   end
 
   @spec rejection_message(LogEvent.t()) :: String.t()
@@ -1062,14 +1145,16 @@ defmodule Logflare.Backends do
 
   defp rejection_message(%LogEvent{}), do: "event failed validation"
 
-  @spec enrich_route_and_dispatch(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
-          {[LogEvent.t()], [LogEvent.t()]}
-  defp enrich_route_and_dispatch(source, backend, log_events) do
+  @spec enrich_and_dispatch(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
+          {:ok | :partial, [LogEvent.t()], [LogEvent.t()]} | {:error, :source_unavailable}
+  defp enrich_and_dispatch(source, backend, log_events) do
     {kept, rejected} = DispatchTransforms.apply_all(log_events, source)
 
-    maybe_broadcast_and_route(source, kept)
-    dispatch_to_backends(source, backend, kept)
-    {kept, rejected}
+    case dispatch_to_backends(source, backend, kept) do
+      status when status in [:ok, :partial] -> {status, kept, rejected}
+      {:error, :not_initialized} -> {:error, :source_unavailable}
+      {:error, :database_unavailable} -> {:error, :source_unavailable}
+    end
   end
 
   @default_spool_append_timeout 15_000
@@ -1144,7 +1229,8 @@ defmodule Logflare.Backends do
   moduledoc.
   """
   @spec dispatch_from_spool([map()], Source.t(), term()) ::
-          {:ok, non_neg_integer()} | {:error, :source_not_found | :source_unavailable}
+          {:ok, non_neg_integer()}
+          | {:error, :source_not_found | :source_unavailable | :database_unavailable}
   def dispatch_from_spool(spool_records, source, handle \\ nil) do
     with :ok <- start_for_ingest(source) do
       do_dispatch_from_spool(spool_records, source, handle)
@@ -1165,9 +1251,17 @@ defmodule Logflare.Backends do
       %{}
     )
 
-    {_kept, rejected} = enrich_route_and_dispatch(source, nil, log_events)
-    Enum.each(rejected, &RejectedLogEvents.ingest/1)
-    {:ok, count}
+    with {status, kept, rejected} <- enrich_and_dispatch(source, nil, log_events),
+         :ok <- maybe_broadcast_and_route(source, kept) do
+      case status do
+        :ok ->
+          Enum.each(rejected, &RejectedLogEvents.ingest/1)
+          {:ok, count}
+
+        :partial ->
+          {:error, :source_unavailable}
+      end
+    end
   end
 
   @spec split_valid_events(Source.t(), [log_param()]) :: [LogEvent.t()]
@@ -1215,10 +1309,12 @@ defmodule Logflare.Backends do
   defp param_to_log_event(%LogEvent{} = le, _source), do: le
   defp param_to_log_event(param, source), do: LogEvent.make(param, %{source: source})
 
-  defp increment_counters(source, count) do
+  @spec count_dispatched(Source.t(), [LogEvent.t()]) :: non_neg_integer()
+  defp count_dispatched(source, events) do
+    count = length(events)
     Sources.Counters.increment(source.token, count)
     SystemMetrics.AllLogsLogged.increment(:total_logs_logged, count)
-    :ok
+    count
   end
 
   @spec spool_producer_mode?() :: boolean()
@@ -1290,91 +1386,69 @@ defmodule Logflare.Backends do
       end
     end
 
-    SourceRouter.route_to_sinks_and_ingest(log_events, source)
+    SourceRouter.route(log_events, source)
   end
 
-  # send to a specific backend
-  defp dispatch_to_backends(source, %Backend{consolidated_ingest?: true} = backend, log_events) do
-    telemetry_metadata = %{backend_type: backend.type}
-
-    :telemetry.span([:logflare, :backends, :ingest, :dispatch], telemetry_metadata, fn ->
-      log_events = maybe_pre_ingest(source, backend, log_events)
-      IngestEventQueue.add_to_table({:consolidated, backend.id}, log_events)
-
-      :telemetry.execute(
-        [:logflare, :backends, :ingest, :dispatch],
-        %{count: length(log_events)},
-        %{backend_type: backend.type}
-      )
-
-      {:ok, telemetry_metadata}
-    end)
-  end
+  defp dispatch_to_backends(_source, _backend, []), do: :ok
 
   defp dispatch_to_backends(source, %Backend{} = backend, log_events) do
-    telemetry_metadata = %{backend_type: backend.type}
-
-    :telemetry.span([:logflare, :backends, :ingest, :dispatch], telemetry_metadata, fn ->
-      log_events = maybe_pre_ingest(source, backend, log_events)
-
-      queue_key =
-        if backend.consolidated_ingest?,
-          do: {:consolidated, backend.id},
-          else: {source.id, backend.id}
-
-      IngestEventQueue.add_to_table(queue_key, log_events)
-
-      :telemetry.execute(
-        [:logflare, :backends, :ingest, :dispatch],
-        %{count: length(log_events)},
-        %{backend_type: backend.type}
-      )
-
-      {:ok, telemetry_metadata}
-    end)
+    dispatch_to_default_backend(source, backend, log_events)
   end
 
   defp dispatch_to_backends(source, nil, log_events) do
-    backends = list_dispatch_backends(source)
+    with {:ok, backends} <- fetch_dispatch_backends(source) do
+      dispatch_to_configured_backends(source, backends, log_events)
+    end
+  end
+
+  defp dispatch_to_configured_backends(source, backends, log_events) do
+    system_backend = SystemBackend.lookup_system_default_backend(source)
 
     case Sources.get_directive_path(source, Sources.only_default_backends_directive()) do
       nil ->
-        dispatch_to_all([nil | backends], source, log_events)
+        dispatch_to_all([system_backend | backends], source, log_events)
 
       path ->
         {flagged, unflagged} = Enum.split_with(log_events, &Sources.directive_set?(path, &1))
         default_backends = Enum.filter(backends, & &1.default_ingest?)
 
-        dispatch_to_all([nil | default_backends], source, flagged)
-        dispatch_to_all([nil | backends], source, unflagged)
+        case dispatch_to_all([system_backend | default_backends], source, flagged) do
+          {:error, _} = error -> error
+          status -> dispatch_to_all([system_backend | backends], source, unflagged, status)
+        end
     end
   end
 
-  defp dispatch_to_all(_backends, _source, []), do: :ok
+  # Only a failed system handoff stops dispatch. Carry partial delivery through
+  # both directive groups so the spool caller can retry after all copies run.
+  defp dispatch_to_all(backends, source, log_events, status \\ :ok)
+  defp dispatch_to_all(_backends, _source, [], status), do: status
 
-  defp dispatch_to_all(backends, source, log_events) do
-    for backend <- backends do
-      dispatch_to_default_backend(source, backend, log_events)
+  defp dispatch_to_all([system_backend | backends], source, log_events, status) do
+    with :ok <- dispatch_to_default_backend(source, system_backend, log_events) do
+      dispatch_to_attached(backends, source, log_events, status)
     end
+  end
+
+  defp dispatch_to_attached(backends, source, log_events, status) do
+    Enum.reduce(backends, status, fn backend, result ->
+      case dispatch_to_default_backend(source, backend, log_events) do
+        :ok -> result
+        {:error, _} -> :partial
+      end
+    end)
   end
 
   @spec dispatch_to_default_backend(
           source :: Source.t(),
           backend :: Backend.t() | nil,
           log_events :: [LogEvent.t()]
-        ) :: any()
+        ) :: :ok | {:error, :not_initialized}
+  defp dispatch_to_default_backend(_source, %Backend{enabled: false}, _log_events), do: :ok
+
   defp dispatch_to_default_backend(source, backend, log_events) do
-    {queue_key, backend_type} =
-      case backend do
-        nil ->
-          {{source.id, nil}, SingleTenant.backend_type()}
-
-        %Backend{consolidated_ingest?: true} ->
-          {{:consolidated, backend.id}, backend.type}
-
-        %Backend{} ->
-          {{source.id, backend.id}, backend.type}
-      end
+    queue_key = ingest_queue_key(source, backend)
+    backend_type = if backend, do: backend.type, else: SingleTenant.backend_type()
 
     telemetry_metadata = %{backend_type: backend_type}
 
@@ -1382,7 +1456,7 @@ defmodule Logflare.Backends do
       log_events =
         if backend, do: maybe_pre_ingest(source, backend, log_events), else: log_events
 
-      IngestEventQueue.add_to_table(queue_key, log_events)
+      result = IngestEventQueue.add_to_table(queue_key, log_events)
 
       :telemetry.execute(
         [:logflare, :backends, :ingest, :dispatch],
@@ -1390,7 +1464,7 @@ defmodule Logflare.Backends do
         %{backend_type: backend_type}
       )
 
-      {:ok, telemetry_metadata}
+      {result, telemetry_metadata}
     end)
   end
 
@@ -1449,7 +1523,7 @@ defmodule Logflare.Backends do
 
   def via_backend(backend_id, mod, nil), do: via_backend(backend_id, mod)
 
-  def via_backend(backend_id, mod, label) when is_pos_integer(backend_id) do
+  def via_backend(backend_id, mod, label) when is_non_negative_integer(backend_id) do
     {:via, Registry, {BackendRegistry, {mod, backend_id, label}}}
   end
 
@@ -1515,7 +1589,7 @@ defmodule Logflare.Backends do
           :ok | {:error, :already_started | :not_found | :start_timeout | term()}
   def start_source_sup(%Source{} = source), do: do_start_source_sup(source.id, fn -> source end)
 
-  @spec do_start_source_sup(pos_integer(), (-> Source.t() | nil)) ::
+  @spec do_start_source_sup(pos_integer(), (-> Source.t() | nil | {:error, :database_unavailable})) ::
           :ok | {:error, :already_started | :not_found | :start_timeout | term()}
   defp do_start_source_sup(source_id, load_source) do
     timeout =
@@ -1543,15 +1617,19 @@ defmodule Logflare.Backends do
   end
 
   defp start_loaded_source_sup(%Source{} = source) do
-    if not source_sup_started?(source), do: SourceSup.prefetch(source)
-
-    DynamicSupervisor.start_child(
-      {:via, PartitionSupervisor, {SourcesSup, source.id}},
-      SourceSup.child_spec(source)
-    )
+    with :ok <- prefetch_for_start(source, source_sup_started?(source)) do
+      DynamicSupervisor.start_child(
+        {:via, PartitionSupervisor, {SourcesSup, source.id}},
+        SourceSup.child_spec(source)
+      )
+    end
   end
 
   defp start_loaded_source_sup(nil), do: :ignore
+  defp start_loaded_source_sup({:error, :database_unavailable} = error), do: error
+
+  defp prefetch_for_start(_source, true), do: :ok
+  defp prefetch_for_start(source, false), do: SourceSup.prefetch(source)
 
   defp handle_start_child_result(result) do
     case result do
@@ -1753,10 +1831,11 @@ defmodule Logflare.Backends do
 
   @doc """
   Uses the buffers cache in `PubSubRates.Cache` to determine if a source's pending buffer
-  is full on this node. A buffer is full when every one of its queues is over its limit.
+  is full on this node. All queues must be at capacity for consolidated backends,
+  or over the limit for per-source backends.
 
   For sources with `default_ingest_backend_enabled? = true`, returns true if the system
-  default backend buffer is full or the buffer of any `default_ingest?` backend among
+  default backend buffer is full or the buffer of any enabled `default_ingest?` backend among
   `list_dispatch_backends/1` is full. That covers both explicitly linked backends flagged
   `default_ingest?` and the account default ingest backends the source receives without a
   link. A consolidated backend is checked against its shared `{:consolidated, backend_id}`
@@ -1767,45 +1846,45 @@ defmodule Logflare.Backends do
   For other sources, only the system default backend buffer is checked.
   """
   @spec cached_local_pending_buffer_full?(Source.t()) :: boolean()
-  def cached_local_pending_buffer_full?(
-        %Source{id: source_id, default_ingest_backend_enabled?: true} = source
-      ) do
-    buffer_full_for_backend?(source_id, nil) or
+  def cached_local_pending_buffer_full?(%Source{default_ingest_backend_enabled?: true} = source) do
+    buffer_full_for_queue?(system_default_ingest_queue_key(source)) or
       source
       |> list_dispatch_backends()
-      |> Enum.filter(& &1.default_ingest?)
-      |> Enum.any?(&buffer_full_for_backend?(source_id, &1))
+      |> Enum.any?(fn backend ->
+        backend.enabled && backend.default_ingest? &&
+          buffer_full_for_queue?(ingest_queue_key(source, backend))
+      end)
   end
 
-  def cached_local_pending_buffer_full?(%Source{id: source_id}) do
-    buffer_full_for_backend?(source_id, nil)
+  def cached_local_pending_buffer_full?(%Source{} = source) do
+    source
+    |> system_default_ingest_queue_key()
+    |> buffer_full_for_queue?()
   end
 
-  @spec buffer_full_for_backend?(non_neg_integer(), Backend.t() | pos_integer() | nil) ::
-          boolean()
-  defp buffer_full_for_backend?(_source_id, %Backend{consolidated_ingest?: true, id: backend_id}) do
+  @spec buffer_full_for_queue?(ingest_queue_key()) :: boolean()
+  defp buffer_full_for_queue?({:consolidated, backend_id}) do
+    limit = IngestEventQueue.max_consolidated_queue_size()
+
     :consolidated
     |> PubSubRates.Cache.get_local_buffer(backend_id)
-    |> all_queues_over?(IngestEventQueue.max_consolidated_queue_size())
+    |> all_queues_full?(&(&1 >= limit))
   end
 
-  defp buffer_full_for_backend?(source_id, %Backend{id: backend_id}),
-    do: buffer_full_for_backend?(source_id, backend_id)
-
-  defp buffer_full_for_backend?(source_id, backend_id) do
+  defp buffer_full_for_queue?({source_id, backend_id}) do
     source_id
     |> PubSubRates.Cache.get_local_buffer(backend_id)
-    |> all_queues_over?(@max_pending_buffer_len_per_queue)
+    |> all_queues_full?(&(&1 > @max_pending_buffer_len_per_queue))
   end
 
-  defp all_queues_over?(%{queues: [_ | _] = queues}, limit),
-    do: Enum.all?(queues, fn {_key, count} -> count > limit end)
+  defp all_queues_full?(%{queues: [_ | _] = queues}, full?),
+    do: Enum.all?(queues, fn {_key, count} -> full?.(count) end)
 
-  defp all_queues_over?(_buffer, _limit), do: false
+  defp all_queues_full?(_buffer, _full?), do: false
 
   @doc """
   Returns true if ANY of a source's ingest queues on this node currently exceeds its limit:
-  the system default queue plus every backend in `list_dispatch_backends/1`, regardless of
+  the system default queue plus every enabled backend in `list_dispatch_backends/1`, regardless of
   `default_ingest?` flags. A consolidated backend is checked through its shared
   `{:consolidated, backend_id}` queues against
   `IngestEventQueue.max_consolidated_queue_size/0`; any other backend through its
@@ -1813,32 +1892,56 @@ defmodule Logflare.Backends do
   `cached_local_pending_buffer_full?/1` (scoped to the system default and `default_ingest?`
   backends for the HTTP 429 gate), this reads live `IngestEventQueue` sizes directly rather
   than a separately-cadenced cache, matching `QueueJanitor`'s own `get_table_size/1`-based
-  overflow check. When the source is not cached, only its explicitly linked backends are
-  checked.
+  overflow check. When the source is not cached, only its enabled, explicitly linked backends
+  are checked. Disabled backend queues can keep draining without blocking new spool work.
   """
   @spec any_ingest_queue_over_limit?(pos_integer()) :: boolean()
   def any_ingest_queue_over_limit?(source_id) when is_pos_integer(source_id) do
-    queue_over_limit_for_backend?(source_id, nil) or
-      source_id
-      |> backends_for_queue_limit()
-      |> Enum.any?(&queue_over_limit_for_backend?(source_id, &1))
-  end
-
-  defp backends_for_queue_limit(source_id) do
-    case Sources.Cache.get_by_id(source_id) do
-      %Source{} = source -> list_dispatch_backends(source)
-      nil -> __MODULE__.Cache.list_backends(source_id: source_id)
+    case backlog_queue_keys(source_id) do
+      {:ok, queue_keys} -> Enum.any?(queue_keys, &any_queue_over_limit?/1)
+      {:error, :database_unavailable} -> false
     end
   end
 
-  defp queue_over_limit_for_backend?(_source_id, %Backend{consolidated_ingest?: true, id: bid}),
-    do: any_queue_over?({:consolidated, bid}, IngestEventQueue.max_consolidated_queue_size())
+  defp backlog_queue_keys(source_id) do
+    case Sources.Cache.get_by_id(source_id) do
+      %Source{} = source -> cached_source_backlog_queue_keys(source)
+      nil -> uncached_source_backlog_queue_keys(source_id)
+      {:error, :database_unavailable} = error -> error
+    end
+  end
 
-  defp queue_over_limit_for_backend?(source_id, %Backend{id: backend_id}),
-    do: queue_over_limit_for_backend?(source_id, backend_id)
+  defp cached_source_backlog_queue_keys(%Source{} = source) do
+    with {:ok, backends} <- fetch_dispatch_backends(source) do
+      backend_queue_keys =
+        for backend <- backends, backend.enabled, do: ingest_queue_key(source, backend)
 
-  defp queue_over_limit_for_backend?(source_id, backend_id),
-    do: any_queue_over?({source_id, backend_id}, max_buffer_queue_len())
+      {:ok, [system_default_ingest_queue_key(source) | backend_queue_keys]}
+    end
+  end
+
+  defp uncached_source_backlog_queue_keys(source_id) do
+    case __MODULE__.Cache.list_backends(source_id: source_id) do
+      backends when is_list(backends) ->
+        backend_queue_keys =
+          for backend <- backends,
+              backend.enabled,
+              do: ingest_queue_key(%Source{id: source_id}, backend)
+
+        system_queue_keys =
+          if SingleTenant.clickhouse_backend?(), do: [], else: [{source_id, nil}]
+
+        {:ok, system_queue_keys ++ backend_queue_keys}
+
+      {:error, :database_unavailable} = error ->
+        error
+    end
+  end
+
+  defp any_queue_over_limit?({:consolidated, _backend_id} = queue_key),
+    do: any_queue_over?(queue_key, IngestEventQueue.max_consolidated_queue_size())
+
+  defp any_queue_over_limit?(queue_key), do: any_queue_over?(queue_key, max_buffer_queue_len())
 
   defp any_queue_over?(queues_key, limit) do
     queues_key
@@ -1856,29 +1959,30 @@ defmodule Logflare.Backends do
   @doc """
   Caches total buffer len. Includes ingested events that are awaiting cleanup.
   """
-  @spec cache_local_buffer_lens(non_neg_integer() | :consolidated, non_neg_integer() | nil) ::
+  @spec cache_local_buffer_lens(queue_owner(), non_neg_integer() | nil) ::
           {:ok,
            %{
              len: non_neg_integer(),
-             queues: [{Logflare.Backends.IngestEventQueue.table_key(), non_neg_integer()}]
+             queues: [{tuple(), non_neg_integer()}]
            }}
-  def cache_local_buffer_lens(source_id, backend_id \\ nil) do
-    queues = IngestEventQueue.list_counts({source_id, backend_id})
+  def cache_local_buffer_lens(queue_owner, backend_id \\ nil) do
+    queues = IngestEventQueue.list_counts({queue_owner, backend_id})
 
     len = for({_k, v} <- queues, do: v) |> Enum.sum()
 
     stats = %{len: len, queues: queues}
     payload = %{Node.self() => stats}
-    PubSubRates.Cache.cache_buffers(source_id, backend_id, payload)
+    PubSubRates.Cache.cache_buffers(queue_owner, backend_id, payload)
     {:ok, stats}
   end
 
   @doc """
   Get local pending buffer len of a source/backend combination.
   """
-  @spec cached_local_pending_buffer_len(Source.t(), Backend.t() | nil) :: map()
-  def cached_local_pending_buffer_len(source_id, backend_id \\ nil) when is_integer(source_id) do
-    PubSubRates.Cache.get_local_buffer(source_id, backend_id)
+  @spec cached_local_pending_buffer_len(queue_owner(), non_neg_integer() | nil) :: map()
+  def cached_local_pending_buffer_len(queue_owner, backend_id \\ nil)
+      when is_integer(queue_owner) or queue_owner == :consolidated do
+    PubSubRates.Cache.get_local_buffer(queue_owner, backend_id)
   end
 
   @doc """
@@ -1886,7 +1990,12 @@ defmodule Logflare.Backends do
   """
   @spec cached_pending_buffer_len(Source.t(), Backend.t() | nil) :: non_neg_integer()
   def cached_pending_buffer_len(%Source{} = source, backend \\ nil) do
-    PubSubRates.Cache.get_cluster_buffers(source.id, Map.get(backend || %{}, :id))
+    {queue_owner, backend_id} =
+      if backend,
+        do: ingest_queue_key(source, backend),
+        else: system_default_ingest_queue_key(source)
+
+    PubSubRates.Cache.get_cluster_buffers(queue_owner, backend_id)
   end
 
   @doc """

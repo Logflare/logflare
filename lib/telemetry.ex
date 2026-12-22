@@ -5,7 +5,12 @@ defmodule Logflare.Telemetry do
   import Logflare.Utils, only: [ets_info: 1]
 
   import Logflare.Utils.Guards,
-    only: [is_atom_value: 1, is_non_empty_binary: 1, is_pos_integer: 1]
+    only: [
+      is_atom_value: 1,
+      is_non_empty_binary: 1,
+      is_non_negative_integer: 1,
+      is_pos_integer: 1
+    ]
 
   require Logger
 
@@ -40,6 +45,38 @@ defmodule Logflare.Telemetry do
   @ch_read_pool_status_event [:logflare, :clickhouse, :read_pool, :pool_status]
   @ch_read_pool_poll_failure_event [:logflare, :clickhouse, :read_pool, :poll_failure]
   @max_phash2_range 4_294_967_296
+
+  # Read query duration, with edges at the 28 s and 65 s query-class time caps.
+  @ch_query_duration_buckets_ms [
+    100,
+    250,
+    500,
+    1_000,
+    2_500,
+    5_000,
+    10_000,
+    20_000,
+    28_000,
+    30_000,
+    65_000
+  ]
+
+  # Bytes read per query, with edges at the byte caps a query-class policy may set
+  # (1 GiB is the built-in quarantine cap).
+  @ch_query_read_bytes_buckets [
+    1_048_576,
+    4_194_304,
+    16_777_216,
+    67_108_864,
+    268_435_456,
+    1_073_741_824,
+    4_294_967_296,
+    10_737_418_240,
+    21_474_836_480,
+    53_687_091_200,
+    107_374_182_400,
+    536_870_912_000
+  ]
 
   @ch_read_pool_time_buckets_ms [
     5,
@@ -433,9 +470,54 @@ defmodule Logflare.Telemetry do
       sum("logflare.clickhouse.read_pool.failover",
         event_name: [:logflare, :clickhouse, :read_pool, :failover],
         measurement: :count,
-        tags: [:backend_id, :read_cluster],
+        tags: [:backend_id, :read_cluster, :class],
         description:
-          "Read queries that failed over to the default read cluster, tagged with the unhealthy cluster failed over from"
+          "Read queries that failed over to the default read cluster, tagged with the unhealthy cluster failed over from and the query class"
+      ),
+      distribution("logflare.clickhouse.query.duration",
+        event_name: [:logflare, :clickhouse, :query, :stop],
+        measurement: :duration,
+        unit: {:native, :millisecond},
+        tags: [:backend_id, :class, :read_cluster],
+        reporter_options: [buckets: @ch_query_duration_buckets_ms],
+        description:
+          "ClickHouse read-pool call duration by query class and read cluster; Logflare failover is a separate call, while retries inside the driver are included in the same call"
+      ),
+      counter("logflare.clickhouse.query.count",
+        event_name: [:logflare, :clickhouse, :query, :stop],
+        measurement: :count,
+        tags: [:backend_id, :class, :read_cluster, :outcome],
+        description:
+          "ClickHouse read-pool calls by query class, read cluster and client-observed outcome; a socket closure can be a connection_error even when ClickHouse logged a timeout"
+      ),
+      distribution("logflare.clickhouse.query.read_bytes",
+        event_name: [:logflare, :clickhouse, :query, :read],
+        measurement: :read_bytes,
+        tags: [:backend_id, :class, :read_cluster],
+        reporter_options: [buckets: @ch_query_read_bytes_buckets],
+        description:
+          "Bytes reported by X-ClickHouse-Summary per successful read-pool call, by query class and read cluster; streaming responses can report partial counts"
+      ),
+      sum("logflare.clickhouse.query.read_bytes.total",
+        event_name: [:logflare, :clickhouse, :query, :read],
+        measurement: :read_bytes,
+        tags: [:backend_id, :class, :read_cluster],
+        description:
+          "Sum of bytes reported by X-ClickHouse-Summary for successful reads, by query class and read cluster; streaming responses can undercount"
+      ),
+      sum("logflare.clickhouse.query.read_rows.total",
+        event_name: [:logflare, :clickhouse, :query, :read],
+        measurement: :read_rows,
+        tags: [:backend_id, :class, :read_cluster],
+        description:
+          "Sum of rows reported by X-ClickHouse-Summary for successful reads, by query class and read cluster; streaming responses can undercount"
+      ),
+      counter("logflare.clickhouse.read_cluster_override.count",
+        event_name: [:logflare, :clickhouse, :read_cluster_override],
+        measurement: :count,
+        tags: [:backend_id, :final_label, :rule_index],
+        description:
+          "Endpoint query executions that matched a read routing rule, by the rule's one-based position and the label it selected"
       ),
       sum("logflare.clickhouse.read_pool.connected.count",
         event_name: [:db_connection, :connected],
@@ -520,7 +602,7 @@ defmodule Logflare.Telemetry do
         measurement: :count,
         tags: [:reason],
         description:
-          "Count of routed event copies that a rule could not write, because the SourceSup of the target did not start. These are copies of user logs; the original event is written to its own source. Tagged `:source_unavailable` when the start failed or timed out, or `:source_not_found` when the target was deleted"
+          "Count of routed copies that could not be handed off, by reason. `:invalid_backend_config` means the primary confirmed an incomplete rule destination. Unavailable destinations may be retried on spool redelivery."
       ),
       sum("logflare.user_monitoring.system_logs.dropped.count",
         event_name: [:logflare, :user_monitoring, :system_logs, :dropped],
@@ -644,6 +726,9 @@ defmodule Logflare.Telemetry do
       last_value("logflare.backends.spool.throttled.consumer_throttled",
         description:
           "Spool consumer backpressure state: 1 if any recently-seen source's destination ingest buffer is backed up, 0 otherwise"
+      ),
+      last_value("logflare.backends.spool.consumer.poll.probe_required",
+        description: "1 when the next spool receive requires a successful metadata check"
       ),
       last_value("logflare.backends.spool.write_health.healthy",
         tags: [:scope],
@@ -773,9 +858,41 @@ defmodule Logflare.Telemetry do
         unit: {:native, :millisecond},
         description: "Latency of processing an incoming cache gossip cast"
       ),
-      counter("logflare.key_values.cache.db_lookup.count",
+      sum("logflare.key_values.cache.db_lookup.count",
         event_name: [:logflare, :key_values, :cache, :db_lookup],
+        measurement: :count,
         description: "Count of key value cache misses that query the database"
+      ),
+      sum("logflare.key_values.cache.db_lookup.queries",
+        event_name: [:logflare, :key_values, :cache, :db_lookup],
+        measurement: :queries,
+        description: "Count of database queries made for key value cache misses"
+      ),
+      sum("logflare.key_values.dispatch.deferred.count",
+        event_name: [:logflare, :key_values, :dispatch, :deferred],
+        measurement: :count,
+        description:
+          "Count of events whose key values were fetched after a cache miss at dispatch"
+      ),
+      sum("logflare.key_values.upsert.inserted",
+        event_name: [:logflare, :key_values, :upsert],
+        measurement: :inserted,
+        description: "Count of key values inserted through the bulk upsert"
+      ),
+      sum("logflare.key_values.upsert.updated",
+        event_name: [:logflare, :key_values, :upsert],
+        measurement: :updated,
+        description: "Count of key values whose value changed through the bulk upsert"
+      ),
+      sum("logflare.key_values.upsert.unchanged",
+        event_name: [:logflare, :key_values, :upsert],
+        measurement: :unchanged,
+        description: "Count of key values sent to the bulk upsert with an unchanged value"
+      ),
+      sum("logflare.key_values.delete.count",
+        event_name: [:logflare, :key_values, :delete],
+        measurement: :count,
+        description: "Count of key values deleted through the bulk deletes"
       ),
       counter("logflare.ingest_event_queue.stale_table.count",
         event_name: [:logflare, :ingest_event_queue, :stale_table],
@@ -1180,7 +1297,7 @@ defmodule Logflare.Telemetry do
   defp backend_scoped_drop?(_metadata), do: false
 
   defp ch_read_pool_connection_event?(%{tag: {backend_id, label}})
-       when is_pos_integer(backend_id) and (is_binary(label) or is_nil(label)),
+       when is_non_negative_integer(backend_id) and (is_binary(label) or is_nil(label)),
        do: true
 
   defp ch_read_pool_connection_event?(_metadata), do: false

@@ -2,20 +2,62 @@ defmodule Logflare.SingleTenantTest do
   @moduledoc false
   use Logflare.DataCase
   import Logflare.Utils.Guards
-  alias Logflare.SingleTenant
-  alias Logflare.Billing
-  alias Logflare.Users
-  alias Logflare.User
-  alias Logflare.Billing.Plan
-  alias Logflare.Sources
-  alias Logflare.Endpoints
-  alias Logflare.Endpoints.EndpointQuery
-  alias Logflare.Sources.Source.BigQuery.Schema
-  alias Logflare.Sources.Source
   alias Logflare.Auth
-  alias Logflare.Backends.Backend
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Backends.Backend
+  alias Logflare.Backends.ConsolidatedSup
+  alias Logflare.Billing
+  alias Logflare.Billing.Plan
+  alias Logflare.Endpoints
+  alias Logflare.Endpoints.EndpointQuery
+  alias Logflare.SingleTenant
+  alias Logflare.Sources
+  alias Logflare.Sources.Source
+  alias Logflare.Sources.Source.BigQuery.Schema
+  alias Logflare.User
+  alias Logflare.Users
+
+  describe "ClickHouse connection URL" do
+    test "builds adapter options from a URL" do
+      for {url, expected} <- [
+            {
+              "https://logflare%40example.com:s%3Acret@clickhouse.example.com:9440/otel%5Flogs",
+              [
+                url: "https://clickhouse.example.com:9440",
+                username: "logflare@example.com",
+                password: "s:cret",
+                database: "otel_logs",
+                port: 9440
+              ]
+            },
+            {
+              "https://localhost/logs",
+              [url: "https://localhost:8443", database: "logs", port: 8443]
+            },
+            {
+              "http://localhost",
+              [url: "http://localhost:8123", database: "default", port: 8123]
+            }
+          ] do
+        assert SingleTenant.clickhouse_backend_adapter_opts_from_url!(url) == expected
+      end
+    end
+
+    test "preserves explicit standard ports for reads and ingestion" do
+      for {url, port} <- [{"http://localhost:80", 80}, {"https://localhost:443", 443}] do
+        opts = SingleTenant.clickhouse_backend_adapter_opts_from_url!(url)
+        assert URI.new!(opts[:url]).port == port
+        assert opts[:port] == port
+      end
+    end
+
+    test "requires a hostname" do
+      assert_raise RuntimeError, ~r/must include a hostname/, fn ->
+        SingleTenant.clickhouse_backend_adapter_opts_from_url!("not-a-url")
+      end
+    end
+  end
 
   describe "single tenant mode using Big Query" do
     TestUtils.setup_single_tenant()
@@ -80,6 +122,7 @@ defmodule Logflare.SingleTenantTest do
       assert {:ok, user} = SingleTenant.create_default_user()
       assert %Backend{type: :bigquery} = SingleTenant.get_default_backend()
       assert %Backend{type: :bigquery} = Backends.get_default_backend(user)
+      assert SingleTenant.get_default_clickhouse_backend() == nil
     end
 
     test "single_tenant? returns true when in single tenant mode" do
@@ -87,12 +130,38 @@ defmodule Logflare.SingleTenantTest do
     end
 
     test "Logflare.Application.startup_tasks/0 should insert plan and user" do
-      expect(BigQueryAdaptor, :update_iam_policy, fn -> :ok end)
+      expect(BigQueryAdaptor, :on_system_start, fn ->
+        assert SingleTenant.get_default_user() == nil
+        :ok
+      end)
 
       Logflare.Application.startup_tasks()
 
       assert [_] = Billing.list_plans()
       assert 1 = Users.count_users()
+    end
+
+    test "startup invokes Supabase setup after sources and endpoints are seeded" do
+      previous_supabase_mode = Application.get_env(:logflare, :supabase_mode)
+      Application.put_env(:logflare, :supabase_mode, true)
+      on_exit(fn -> Application.put_env(:logflare, :supabase_mode, previous_supabase_mode) end)
+
+      expect(BigQueryAdaptor, :on_system_start, fn -> :ok end)
+      expect(SingleTenant, :create_supabase_sources, fn -> send(self(), :sources_seeded) end)
+      expect(SingleTenant, :create_supabase_endpoints, fn -> send(self(), :endpoints_seeded) end)
+
+      expect(SingleTenant, :ensure_supabase_sources_started, fn ->
+        send(self(), :sources_started)
+      end)
+
+      expect(BigQueryAdaptor, :on_supabase_start, fn ->
+        assert_received :sources_seeded
+        assert_received :endpoints_seeded
+        assert_received :sources_started
+        :ok
+      end)
+
+      Logflare.Application.startup_tasks()
     end
   end
 
@@ -106,10 +175,13 @@ defmodule Logflare.SingleTenantTest do
       url = "postgresql://#{username}:#{password}@#{hostname}/#{database}"
 
       prev = Application.get_env(:logflare, :postgres_backend_adapter)
+      previous_backend = Application.get_env(:logflare, :single_tenant_backend)
       Application.put_env(:logflare, :postgres_backend_adapter, url: url)
+      Application.put_env(:logflare, :single_tenant_backend, :postgres)
 
       on_exit(fn ->
         Application.put_env(:logflare, :postgres_backend_adapter, prev)
+        Application.put_env(:logflare, :single_tenant_backend, previous_backend)
       end)
 
       [url: url, password: password]
@@ -139,6 +211,30 @@ defmodule Logflare.SingleTenantTest do
 
   test "single_tenant? returns false when not in single tenant mode" do
     refute SingleTenant.single_tenant?()
+    refute SingleTenant.bigquery_backend?()
+    assert Backends.bigquery_default_backend?()
+  end
+
+  test "does not look up the default user outside single-tenant mode" do
+    stub(Users, :get_by, fn _ -> flunk("unexpected default user lookup") end)
+
+    assert SingleTenant.get_default_clickhouse_backend() == nil
+  end
+
+  test "backend_type/0 requires runtime configuration" do
+    previous_backend = Application.fetch_env(:logflare, :single_tenant_backend)
+    Application.delete_env(:logflare, :single_tenant_backend)
+
+    on_exit(fn ->
+      case previous_backend do
+        {:ok, backend} -> Application.put_env(:logflare, :single_tenant_backend, backend)
+        :error -> Application.delete_env(:logflare, :single_tenant_backend)
+      end
+    end)
+
+    assert_raise ArgumentError, ~r/could not fetch application environment/, fn ->
+      SingleTenant.backend_type()
+    end
   end
 
   describe "supabase_mode=true using Big Query" do
@@ -152,6 +248,20 @@ defmodule Logflare.SingleTenantTest do
     test "PostgreSQL backends don't accept BigQuery SQL" do
       refute SingleTenant.bigquery_sql_on_postgres?()
       assert EndpointQuery.default_language() == :bq_sql
+    end
+
+    test "every seeded source has an ingest sample" do
+      assert {:ok, [_ | _] = seeded} = SingleTenant.create_supabase_sources()
+      samples_dir = Application.app_dir(:logflare, "priv/supabase/ingest_samples")
+
+      for %{name: name} <- seeded do
+        path = Path.join(samples_dir, "#{name}.json")
+
+        assert File.regular?(path), "missing sample for #{name}"
+
+        assert match?({:ok, %{}}, path |> File.read!() |> Jason.decode()),
+               "invalid sample for #{name}"
+      end
     end
 
     test "create_supabase_sources/0, create_supabase_endpoints/0" do
@@ -177,6 +287,73 @@ defmodule Logflare.SingleTenantTest do
       assert Endpoints.list_endpoints_by(user_id: user.id) != []
     end
 
+    test "update_supabase_source_schemas/0 updates every seeded source and skips other sources" do
+      test_pid = self()
+
+      stub(Schema, :update, fn _pid, _log_event, source ->
+        send(test_pid, {:schema_updated, source.name})
+        :ok
+      end)
+
+      {:ok, seeded} = SingleTenant.create_supabase_sources()
+      {:ok, _} = Sources.create_source(%{name: "custom.logs"}, SingleTenant.get_default_user())
+
+      SingleTenant.update_supabase_source_schemas()
+
+      for %{name: name} <- seeded do
+        assert_received {:schema_updated, ^name}
+      end
+
+      refute_received {:schema_updated, "custom.logs"}
+    end
+
+    test "update_supabase_source_schemas/0 logs skipped sources" do
+      SingleTenant.create_supabase_sources()
+
+      seeded_only_log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          SingleTenant.update_supabase_source_schemas()
+        end)
+
+      refute seeded_only_log =~ "Skipping schema samples"
+
+      {:ok, _} = Sources.create_source(%{name: "custom.logs"}, SingleTenant.get_default_user())
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          SingleTenant.update_supabase_source_schemas()
+        end)
+
+      assert log =~ "Skipping schema samples for sources outside the seeded set"
+      assert log =~ ~s("custom.logs")
+    end
+
+    @tag :tmp_dir
+    test "update_supabase_source_schemas/0 does not read sample files outside ingest_samples",
+         %{tmp_dir: tmp_dir} do
+      test_pid = self()
+
+      stub(Schema, :update, fn _pid, log_event, _source ->
+        send(test_pid, {:schema_body, log_event.body})
+        :ok
+      end)
+
+      outside = Path.join(tmp_dir, "outside.json")
+      File.write!(outside, ~s({"outside_marker": true, "event_message": "outside"}))
+
+      samples_dir = Application.app_dir(:logflare, "priv/supabase/ingest_samples")
+      parent_hops = String.duplicate("../", length(Path.split(samples_dir)) - 1)
+      relative_name = parent_hops <> String.trim_leading(Path.rootname(outside), "/")
+
+      SingleTenant.create_supabase_sources()
+      {:ok, _} = Sources.create_source(%{name: relative_name}, SingleTenant.get_default_user())
+
+      SingleTenant.update_supabase_source_schemas()
+
+      assert_received {:schema_body, _seeded_body}
+      refute_received {:schema_body, %{"outside_marker" => true}}
+    end
+
     test "supabase_mode_status/0" do
       SingleTenant.create_supabase_sources()
 
@@ -196,6 +373,14 @@ defmodule Logflare.SingleTenantTest do
     test "the default backend runs PostgreSQL SQL only" do
       refute SingleTenant.bigquery_sql_on_postgres?()
       assert EndpointQuery.default_language() == :pg_sql
+    end
+
+    test "does not return a synthetic ClickHouse backend" do
+      assert {:ok, _plan} = SingleTenant.create_default_plan()
+      assert {:ok, _user} = SingleTenant.create_default_user()
+
+      stub(Users, :get_by, fn _ -> flunk("unexpected default user lookup") end)
+      assert SingleTenant.get_default_clickhouse_backend() == nil
     end
 
     test "create_default_plan/0 creates default enterprise plan if not present" do
@@ -240,6 +425,67 @@ defmodule Logflare.SingleTenantTest do
 
       assert [_] = Billing.list_plans()
       assert 1 = Users.count_users()
+    end
+  end
+
+  describe "single tenant mode using ClickHouse" do
+    TestUtils.setup_single_tenant(
+      backend_type: :clickhouse,
+      clickhouse_backend_adapter_opts: [
+        url: "http://localhost:8123",
+        database: "logflare_test",
+        port: 8123
+      ]
+    )
+
+    test "returns nil before the default user exists" do
+      assert SingleTenant.get_default_user() == nil
+      assert SingleTenant.get_default_clickhouse_backend() == nil
+      assert Backends.get_backend(0) == nil
+    end
+
+    test "rejects plain maps in place of user structs" do
+      assert_raise FunctionClauseError, fn ->
+        apply(SingleTenant, :get_default_clickhouse_backend, [%{id: 123}])
+      end
+    end
+
+    test "provides both credential keys for ClickHouse provisioning even when omitted" do
+      for {url, username} <- [{"http://localhost", nil}, {"http://default@localhost", "default"}] do
+        opts = SingleTenant.clickhouse_backend_adapter_opts_from_url!(url)
+        Application.put_env(:logflare, :clickhouse_backend_adapter, opts)
+
+        assert %{config: %{username: ^username, password: nil}} =
+                 SingleTenant.get_default_clickhouse_backend(%User{id: 123})
+      end
+    end
+
+    test "startup uses a synthetic ClickHouse backend" do
+      Logflare.Application.startup_tasks()
+
+      user = SingleTenant.get_default_user()
+
+      assert %Backend{
+               id: 0,
+               token: nil,
+               user_id: user_id,
+               type: :clickhouse,
+               config: %{
+                 url: "http://localhost:8123",
+                 database: "logflare_test",
+                 port: 8123
+               }
+             } = backend = Backends.get_default_backend(user)
+
+      assert SingleTenant.default_clickhouse_backend?(backend)
+      refute SingleTenant.default_clickhouse_backend?(%{backend | id: 1})
+      refute SingleTenant.default_clickhouse_backend?(%{backend | type: :postgres})
+      assert user.id == user_id
+      assert SingleTenant.get_default_backend() == backend
+      assert Backends.get_backend(0) == backend
+      assert Backends.list_backends(user_id: user_id) == []
+
+      on_exit(fn -> ConsolidatedSup.stop_pipeline(backend.id) end)
     end
   end
 

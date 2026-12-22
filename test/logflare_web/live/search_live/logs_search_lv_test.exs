@@ -4092,4 +4092,25 @@ defmodule LogflareWeb.Source.SearchLVTest do
     |> Floki.attribute("data-querystring")
     |> hd()
   end
+
+  describe "team member of an admin-owned team" do
+    test "cannot mount search for another user's source", %{conn: conn} do
+      insert(:plan)
+      admin = insert(:user, admin: true)
+      team = insert(:team, user: admin)
+      team_source = insert(:source, user: admin)
+      member = insert(:team_user, team: team)
+      foreign = insert(:source, user: insert(:user))
+
+      conn =
+        conn
+        |> login_user(admin, member)
+        |> get(~p"/sources/#{team_source.id}/search?t=#{team.id}")
+
+      conn = %{conn | request_path: ~p"/sources/#{foreign.id}/search"}
+
+      assert {:error, {:redirect, %{to: to}}} = live(conn)
+      assert to == ~p"/dashboard?t=#{team.id}"
+    end
+  end
 end

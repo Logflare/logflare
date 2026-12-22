@@ -33,7 +33,10 @@
     {csrf_meta_tag()}
     <%= if assigns[:user] do %>
       <script>
-        window.userToken = "<%= Logflare.Auth.gen_user_socket_token(assigns[:user].id) %>";
+        window.userToken = "<%= Logflare.Auth.gen_user_socket_token(
+          assigns[:user].id,
+          Logflare.Teams.TeamContext.acting_admin?(assigns)
+        ) %>";
       </script>
     <% end %>
   </head>
