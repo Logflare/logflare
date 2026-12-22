@@ -5,6 +5,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
   alias Broadway.Message
   alias Logflare.Backends
+  alias Logflare.Backends.ConsolidatedSupWorker
   alias Logflare.Backends.Spool.ConsumerPipeline
   alias Logflare.Backends.Spool.ConsumerPipeline.QueueProducer
   alias Logflare.Backends.Spool.Encoder
@@ -442,6 +443,28 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
     end
   end
 
+  describe "consolidated pipeline admission" do
+    test "does not receive until the consolidated pipelines have been started" do
+      test_pid = self()
+      {:ok, ready} = Agent.start_link(fn -> false end)
+
+      stub(ConsolidatedSupWorker, :ready?, fn ->
+        send(test_pid, :readiness_checked)
+        Agent.get(ready, & &1)
+      end)
+
+      listen_for_receives()
+
+      # Two checks prove that the producer keeps polling rather than giving up.
+      assert_receive :readiness_checked, 1_000
+      assert_receive :readiness_checked, 2_000
+      refute_received :queue_received
+
+      Agent.update(ready, fn _ -> true end)
+      assert_receive :queue_received, 3_000
+    end
+  end
+
   describe "metadata admission" do
     @describetag :metadata_probe
 
@@ -466,8 +489,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         {:ok, []}
       end)
 
-      producer = start_producer()
-      Task.async(fn -> GenStage.stream([{producer, max_demand: 1}]) |> Enum.take(1) end)
+      start_producer() |> poll_with_demand()
 
       assert_receive {:probe, Repo}, 1_000
       assert_receive {:probe, :spool_test_replica}, 1_000
@@ -571,8 +593,17 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       {:ok, []}
     end)
 
-    producer = start_producer()
-    Task.async(fn -> GenStage.stream([{producer, max_demand: 1}]) |> Enum.take(1) end)
+    start_producer() |> poll_with_demand()
+  end
+
+  # A poll that runs before any demand arrives does nothing, and the next one is a full
+  # interval away. Messages from one process arrive in order, so subscribing and asking
+  # from here guarantees that this poll sees the demand.
+  defp poll_with_demand(producer) do
+    from = {self(), make_ref()}
+    send(producer, {:"$gen_producer", from, {:subscribe, nil, [max_demand: 1]}})
+    send(producer, {:"$gen_producer", from, {:ask, 1}})
+    send(producer, :poll)
     producer
   end
 
