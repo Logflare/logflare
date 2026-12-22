@@ -13,16 +13,31 @@
 # The hop microbench isolates what a segment costs to move through two
 # processes (processor -> batcher -> batch processor) decoded vs encoded.
 # Scheduler time comes from :msacc, summed over all normal schedulers.
-#
-# 4-scheduler Linux container, 50-event segments (27 KB encoded, 73 KB
-# decoded), medians of two runs, decode in processors -> in batch processors:
-#
-#   hop: decoded 139 us vs binary 61 us (2.3x)
-#   wall                  350 -> 295 ms
-#   batcher reductions    740K -> 74K
-#   batcher max queue       17 -> 6
-#   scheduler emulator    742 -> 412 ms
-#   scheduler gc           90 -> 128 ms
+
+defmodule SpoolConsumerBatcherBench.Acknowledger do
+  @moduledoc false
+  @behaviour Broadway.Acknowledger
+
+  # Broadway's test acknowledger would copy every decoded record back to the caller.
+  @impl Broadway.Acknowledger
+  def ack({pid, ref}, successful, failed) do
+    send(pid, {:ack, ref, length(successful), length(failed)})
+    :ok
+  end
+
+  @spec await(reference(), non_neg_integer()) :: :ok
+  def await(_ref, 0), do: :ok
+
+  def await(ref, remaining) do
+    receive do
+      {:ack, ^ref, count, 0} when count <= remaining -> await(ref, remaining - count)
+      {:ack, ^ref, _, 0} -> raise "received more acknowledgments than submitted segments"
+      {:ack, ^ref, _, failed} -> raise "#{failed} segments failed during the benchmark"
+    after
+      60_000 -> raise "timed out waiting for #{remaining} segment acknowledgments"
+    end
+  end
+end
 
 alias Logflare.Backends.Spool.ConsumerPipeline
 
@@ -30,6 +45,8 @@ segments = String.to_integer(System.get_env("SEGMENTS", "2000"))
 events = String.to_integer(System.get_env("EVENTS", "50"))
 bench_time = String.to_integer(System.get_env("BENCH_TIME", "3"))
 concurrency = max(System.schedulers_online(), 4)
+
+if segments < 1 or events < 1, do: raise(ArgumentError, "SEGMENTS and EVENTS must be positive")
 
 record = fn i ->
   %{
@@ -145,22 +162,17 @@ run = fn ->
 
   {us, _} =
     :timer.tc(fn ->
-      for _ <- 1..div(segments, 100) do
-        Broadway.test_batch(name, List.duplicate(%{segment: segment, handle: nil}, 100))
+      ref = make_ref()
+      caller = self()
+      acknowledger = fn _, _ -> {SpoolConsumerBatcherBench.Acknowledger, {caller, ref}, nil} end
+
+      for first <- 1..segments//100 do
+        count = min(100, segments - first + 1)
+        messages = List.duplicate(%{segment: segment, handle: nil}, count)
+        Broadway.test_batch(name, messages, acknowledger: acknowledger)
       end
 
-      await_acks = fn await_acks, remaining ->
-        if remaining > 0 do
-          receive do
-            {:ack, _ref, successful, failed} ->
-              await_acks.(await_acks, remaining - length(successful) - length(failed))
-          after
-            60_000 -> raise "timed out waiting for acks"
-          end
-        end
-      end
-
-      await_acks.(await_acks, div(segments, 100) * 100)
+      SpoolConsumerBatcherBench.Acknowledger.await(ref, segments)
     end)
 
   :msacc.stop()
