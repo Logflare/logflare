@@ -42,20 +42,20 @@ defmodule Logflare.Auth do
     Token.verify(LogflareWeb.Endpoint, @email_token_salt, token, max_age: max_age)
   end
 
-  @doc """
-  Verifies an email sign-in token and marks it used, so a leaked link cannot be replayed.
-  Returns `{:error, :used}` for a token that was already consumed.
-  """
+  @doc "Verifies an email sign-in token once; a replay returns `{:error, :used}`."
   @spec consume_email_token(binary(), pos_integer()) ::
           {:ok, any()} | {:error, :expired | :invalid | :missing | :used}
   def consume_email_token(token, max_age) do
+    now = NaiveDateTime.utc_now(:second)
+    # rows past max_age belong to tokens that no longer verify
+    expired =
+      from(t in "used_email_tokens", where: t.inserted_at < ^NaiveDateTime.add(now, -max_age))
+
+    used = %{token_hash: :crypto.hash(:sha256, token), inserted_at: now}
+
     with {:ok, payload} <- verify_email_token(token, max_age),
-         {1, _} <-
-           Repo.insert_all(
-             "used_email_tokens",
-             [%{token_hash: :crypto.hash(:sha256, token), inserted_at: NaiveDateTime.utc_now()}],
-             on_conflict: :nothing
-           ) do
+         _ <- Repo.delete_all(expired),
+         {1, _} <- Repo.insert_all("used_email_tokens", [used], on_conflict: :nothing) do
       {:ok, payload}
     else
       {0, _} -> {:error, :used}

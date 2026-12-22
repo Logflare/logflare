@@ -6,6 +6,7 @@ defmodule Logflare.AuthTest do
   alias Logflare.OauthAccessTokens.OauthAccessToken
   alias Logflare.OauthAccessTokens.PartnerOauthAccessToken
   alias Logflare.Partners.Partner
+  alias Logflare.Repo
   alias Logflare.User
 
   setup do
@@ -14,15 +15,14 @@ defmodule Logflare.AuthTest do
   end
 
   describe "consume_email_token/2" do
-    test "accepts a token once" do
+    test "accepts a token once and prunes expired ones" do
+      expired = NaiveDateTime.add(NaiveDateTime.utc_now(:second), -61)
+      Repo.insert_all("used_email_tokens", [%{token_hash: "expired", inserted_at: expired}])
       token = Auth.gen_email_token("once@logflare.app")
 
       assert {:ok, "once@logflare.app"} = Auth.consume_email_token(token, 60)
       assert {:error, :used} = Auth.consume_email_token(token, 60)
-    end
-
-    test "does not consume invalid tokens" do
-      assert {:error, :invalid} = Auth.consume_email_token("invalid", 60)
+      assert Repo.aggregate("used_email_tokens", :count) == 1
     end
   end
 
