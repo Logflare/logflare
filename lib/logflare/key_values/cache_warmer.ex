@@ -254,9 +254,17 @@ defmodule Logflare.KeyValues.CacheWarmer do
     warmed = initialized?()
 
     cond do
-      built and warmed -> true
-      uptime_ms() >= ready_timeout() -> report_ready_timeout(built, warmed)
-      true -> false
+      built and warmed ->
+        true
+
+      # Deliberate failover: if the key values cannot be loaded, the consumer receives anyway and
+      # events go out unenriched, so everyone gets full logs. That is preferred to blocking all
+      # ingestion, because log usage can be refunded afterwards.
+      uptime_ms() >= ready_timeout() ->
+        report_ready_timeout(built, warmed)
+
+      true ->
+        false
     end
   end
 
