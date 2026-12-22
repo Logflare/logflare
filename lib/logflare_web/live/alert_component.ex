@@ -30,8 +30,7 @@ defmodule LogflareWeb.AlertComponent do
     {:noreply, socket}
   end
 
-  # Flash keys are atoms set by our own code. Never create new atoms from
-  # client-supplied event params, atoms are not garbage collected.
+  @spec existing_flash_key(String.t()) :: {:ok, atom()} | :error
   defp existing_flash_key(key) do
     {:ok, String.to_existing_atom(key)}
   rescue
