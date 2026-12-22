@@ -40,6 +40,17 @@ defmodule LogflareWeb.Admin.ClusterLiveTest do
       |> render_click()
     end
 
+    test "a revoked admin's open view cannot shut down a node", %{conn: conn, user: admin} do
+      reject(Logflare.Admin, :shutdown, 1)
+
+      assert {:ok, view, _html} = live(conn, ~p"/admin/cluster")
+
+      Logflare.Repo.update!(Ecto.Changeset.change(admin, admin: false))
+
+      assert {:error, {:redirect, %{to: "/"}}} =
+               render_click(view, "shutdown", %{"node" => to_string(Node.self())})
+    end
+
     test "shutdown task messages are correctly handled", %{conn: conn} do
       node_name = :node@example
 
