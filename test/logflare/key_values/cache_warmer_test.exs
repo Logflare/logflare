@@ -15,9 +15,16 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
   @pt_warmed_at {CacheWarmer, :warmed_at}
   @pt_filter_built_at {CacheWarmer, :filter_built_at}
   @pt_recent_since {CacheWarmer, :recent_since}
+  @pt_ready_timeout_reported {CacheWarmer, :ready_timeout_reported}
 
   setup do
-    for key <- [@pt_key, @pt_warmed_at, @pt_filter_built_at, @pt_recent_since] do
+    for key <- [
+          @pt_key,
+          @pt_warmed_at,
+          @pt_filter_built_at,
+          @pt_recent_since,
+          @pt_ready_timeout_reported
+        ] do
       :persistent_term.erase(key)
     end
 
@@ -84,6 +91,39 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       assert :persistent_term.get(@pt_key, false) == false
     end
 
+    test "a failed first warm is retried in the background", %{user: user} do
+      kv = insert(:key_value, user: user, key: "k1", value: %{"v" => "1"})
+      {:ok, attempts} = Agent.start_link(fn -> 0 end)
+
+      stub(CacheWarmer, :warm_top_n, fn ->
+        if Agent.get_and_update(attempts, &{&1, &1 + 1}) == 0,
+          do: raise(RuntimeError, "boom"),
+          else: call_original(CacheWarmer, :warm_top_n, [])
+      end)
+
+      capture_log([level: :error], fn -> CacheWarmer.execute(nil) end)
+
+      refute :persistent_term.get(@pt_key, false)
+      ref = Process.monitor(Process.get({CacheWarmer, :warm_retry_task}))
+
+      assert_receive {:DOWN, ^ref, :process, _pid, :normal}, 2_000
+      assert :persistent_term.get(@pt_key, false)
+      assert {:cached, kv.value} == Cachex.get!(Cache, {:lookup, [user.id, "k1", nil]})
+      assert Agent.get(attempts, & &1) == 2
+    end
+
+    test "a scheduled run leaves the first warm to a running retry" do
+      test_pid = self()
+      retry = spawn(fn -> Process.sleep(:infinity) end)
+      Process.put({CacheWarmer, :warm_retry_task}, retry)
+      stub(CacheWarmer, :warm_top_n, fn -> send(test_pid, :warm_started) end)
+
+      CacheWarmer.execute(nil)
+
+      refute_received :warm_started
+      Process.exit(retry, :kill)
+    end
+
     test "returns :ignore", %{user: user} do
       insert(:key_value, user: user, key: "k1", value: %{"v" => "1"})
 
@@ -123,7 +163,26 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       assert CacheWarmer.ready?()
     end
 
-    test "after a failed warm, is false until the timeout" do
+    test "after a failed warm, is false until its retry succeeds" do
+      {:ok, attempts} = Agent.start_link(fn -> 0 end)
+
+      stub(CacheWarmer, :warm_top_n, fn ->
+        if Agent.get_and_update(attempts, &{&1, &1 + 1}) == 0,
+          do: raise(RuntimeError, "boom"),
+          else: call_original(CacheWarmer, :warm_top_n, [])
+      end)
+
+      capture_log(fn -> CacheWarmer.execute(nil) end)
+
+      ref = Process.monitor(Process.get({CacheWarmer, :warm_retry_task}))
+      assert KeyFilter.built?()
+      refute CacheWarmer.ready?()
+
+      assert_receive {:DOWN, ^ref, :process, _pid, :normal}, 2_000
+      assert CacheWarmer.ready?()
+    end
+
+    test "after a failed warm, is true once the timeout passes" do
       stub(CacheWarmer, :warm_top_n, fn -> raise RuntimeError, "boom" end)
 
       capture_log(fn -> CacheWarmer.execute(nil) end)
@@ -132,13 +191,22 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       refute CacheWarmer.ready?()
 
       put_ready_timeout(0)
-      assert CacheWarmer.ready?()
+      log = capture_log([level: :error], fn -> assert CacheWarmer.ready?() end)
+
+      assert log =~ "filter built: true, warmed: false"
     end
 
-    test "the timeout does not apply while no filter exists" do
+    test "after the timeout, is true without a filter or a warm, and reports it once" do
       put_ready_timeout(0)
 
-      refute CacheWarmer.ready?()
+      log = capture_log([level: :error], fn -> assert CacheWarmer.ready?() end)
+
+      assert log =~ "KeyValues cache was not ready"
+      assert log =~ "filter built: false, warmed: false"
+
+      log = capture_log([level: :error], fn -> assert CacheWarmer.ready?() end)
+
+      refute log =~ "KeyValues cache was not ready"
     end
 
     test "once ready, keys missing from the cache are read from the database", %{user: user} do

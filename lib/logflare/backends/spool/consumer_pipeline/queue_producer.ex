@@ -23,7 +23,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   only come back after its visibility timeout.
 
   They wait for `KeyValues.CacheWarmer.ready?/0` too. Before then, key-value lookups can
-  return `nil` for keys that exist, so events would be written without enrichment.
+  return `nil` for keys that exist, so events would be written without enrichment. That
+  wait ends at the warmer's `:ready_timeout` even if the cache is not ready.
 
   ## Empty-queue backoff
 

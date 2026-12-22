@@ -100,7 +100,7 @@ Until an instance has passed every check once, `/health` includes the database c
 
 Before the first queue receive and after a failed segment, the spool consumer checks the metadata database primary and all configured read replicas. If a check fails, the consumer backs off and retries the check without receiving another message. Already received work can still finish.
 
-After a node starts, the spool consumer also waits for the node's first consolidated pipeline check and for its key-value cache. The cache is ready once the index of existing keys is built and the first warm has succeeded. If the warm has not succeeded 5 minutes after the node started, the consumer continues once the index is built, and reads uncached keys from the database.
+After a node starts, the spool consumer also waits for the node's first consolidated pipeline check and for its key-value cache. The cache is ready once the index of existing keys is built and the first warm has succeeded. A failed index build or warm is retried with backoff. If the cache is not ready 5 minutes after the node started, the consumer continues without it and logs an error. Without the index, keys that are not cached are treated as absent, so events can be written without enrichment. With the index but without the warm, uncached keys are read from the database.
 
 Once the system backend accepts a batch, direct ingestion treats attached backends and routed copies as best effort. A failed attached queue does not stop delivery to later backends. Spool ingestion also attempts the remaining destinations, but a failed queue handoff or a temporary routing failure leaves the entire message unacknowledged for redelivery after the visibility timeout. Previously delivered records may be duplicated.
 
