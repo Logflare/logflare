@@ -5,6 +5,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
   alias Broadway.Message
   alias Logflare.Backends
+  alias Logflare.Backends.ConsolidatedSupWorker
   alias Logflare.Backends.Spool.ConsumerPipeline
   alias Logflare.Backends.Spool.ConsumerPipeline.QueueProducer
   alias Logflare.Backends.Spool.Encoder
@@ -439,6 +440,28 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
       assert {:ok, [_segment] = events} = Task.yield(task, 2000)
       assert emitted_ids(events) == ["e1"]
+    end
+  end
+
+  describe "consolidated pipeline admission" do
+    test "does not receive until the consolidated pipelines have been started" do
+      test_pid = self()
+      {:ok, ready} = Agent.start_link(fn -> false end)
+
+      stub(ConsolidatedSupWorker, :ready?, fn ->
+        send(test_pid, :readiness_checked)
+        Agent.get(ready, & &1)
+      end)
+
+      listen_for_receives()
+
+      # Two checks prove that the producer keeps polling rather than giving up.
+      assert_receive :readiness_checked, 1_000
+      assert_receive :readiness_checked, 2_000
+      refute_received :queue_received
+
+      Agent.update(ready, fn _ -> true end)
+      assert_receive :queue_received, 3_000
     end
   end
 
