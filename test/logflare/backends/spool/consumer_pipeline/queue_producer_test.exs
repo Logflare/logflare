@@ -455,8 +455,9 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
       listen_for_receives()
 
-      # Two checks prove that the producer keeps polling rather than giving up.
-      assert_receive :readiness_checked, 1_000
+      # Two checks prove that the producer keeps polling rather than giving up. The first
+      # can come a full poll interval (1s) after startup, so the wait must exceed it.
+      assert_receive :readiness_checked, 2_000
       assert_receive :readiness_checked, 2_000
       refute_received :queue_received
 
