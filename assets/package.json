@@ -25,7 +25,7 @@
     "phoenix_live_view": "file:../deps/phoenix_live_view",
     "react": "^18.00.0",
     "react-bootstrap": "^2.10.10",
-    "react-dom": "^18.00.0",
+    "react-dom": "^19.3.1",
     "react-spinners": "^0.17.1",
     "recharts": "^3.11.3"
   },
