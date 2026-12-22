@@ -6,23 +6,10 @@ on:
     branches: ["hotfix/**"]
   schedule:
     - cron: "0 0 * * SUN"
+  merge_group:
+    types: [checks_requested]
   pull_request:
     branches: ["**"]
-    paths:
-      - ".tool-versions"
-      - "Cargo.toml"
-      - "assets/**"
-      - "lib/**"
-      - "config/**"
-      - "*.exs"
-      - "*.lock"
-      - "native/**"
-      - "priv/**"
-      - "test/e2e/features/**"
-      - "test/support/**"
-      - "test/test_helper.exs"
-      # Run suite when this file is changed
-      - ".github/workflows/e2e-tests.yml"
 
 permissions:
   contents: read
@@ -39,8 +26,12 @@ jobs:
       elixir: ${{ steps.v.outputs.elixir }}
       erlang: ${{ steps.v.outputs.erlang }}
       rust: ${{ steps.v.outputs.rust }}
+      affected: ${{ steps.changes.outputs.affected }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
       - name: Read versions from .tool-versions
         id: v
         run: |
@@ -48,11 +39,38 @@ jobs:
           echo "erlang=$(grep '^erlang '  .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
           echo "rust=$(grep   '^rust '    .tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
 
+      - name: Detect changes that affect E2E tests
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # Only PRs and merge groups have a base. Other events, and any git error, run the checks.
+          if [[ -n "$BASE_SHA" ]] && git diff --quiet "$BASE_SHA...$HEAD_SHA" -- \
+            .tool-versions \
+            Cargo.toml \
+            assets \
+            lib \
+            config \
+            ':(glob)*.exs' \
+            ':(glob)*.lock' \
+            native \
+            priv \
+            test/e2e/features \
+            test/support \
+            test/test_helper.exs \
+            .github/workflows/e2e-tests.yml; then
+            echo "affected=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "affected=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
     name: Tests with Playwright
     runs-on: ubuntu-latest
     timeout-minutes: 25
     needs: versions
+    if: needs.versions.outputs.affected == 'true'
 
     services:
       postgres:
@@ -156,3 +174,14 @@ jobs:
 
       - name: Run Tests
         run: mix test.e2e
+
+  gate:
+    name: E2E gate
+    runs-on: ubuntu-latest
+    needs: [versions, test]
+    # A skipped job satisfies a required check, so this must run even when a dependency fails.
+    if: always()
+    steps:
+      - name: Fail unless every check passed or was skipped
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
