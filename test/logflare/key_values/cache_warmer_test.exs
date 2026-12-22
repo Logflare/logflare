@@ -91,6 +91,67 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
     end
   end
 
+  describe "ready?/0" do
+    setup do
+      put_ready_timeout(to_timeout(day: 365))
+    end
+
+    test "is false until the first run has built the filter and warmed the cache" do
+      refute CacheWarmer.ready?()
+
+      CacheWarmer.execute(nil)
+
+      assert CacheWarmer.ready?()
+    end
+
+    test "stays false after a failed filter build, until the background retry succeeds" do
+      {:ok, attempts} = Agent.start_link(fn -> 0 end)
+
+      stub(CacheWarmer, :rebuild_filter, fn ->
+        if Agent.get_and_update(attempts, &{&1, &1 + 1}) == 0,
+          do: raise(RuntimeError, "boom"),
+          else: call_original(CacheWarmer, :rebuild_filter, [])
+      end)
+
+      capture_log(fn -> CacheWarmer.execute(nil) end)
+
+      ref = Process.monitor(Process.get({CacheWarmer, :filter_retry_task}))
+      assert :persistent_term.get(@pt_key, false)
+      refute CacheWarmer.ready?()
+
+      assert_receive {:DOWN, ^ref, :process, _pid, :normal}, 2_000
+      assert CacheWarmer.ready?()
+    end
+
+    test "after a failed warm, is false until the timeout" do
+      stub(CacheWarmer, :warm_top_n, fn -> raise RuntimeError, "boom" end)
+
+      capture_log(fn -> CacheWarmer.execute(nil) end)
+
+      assert KeyFilter.built?()
+      refute CacheWarmer.ready?()
+
+      put_ready_timeout(0)
+      assert CacheWarmer.ready?()
+    end
+
+    test "the timeout does not apply while no filter exists" do
+      put_ready_timeout(0)
+
+      refute CacheWarmer.ready?()
+    end
+
+    test "once ready, keys missing from the cache are read from the database", %{user: user} do
+      kv = insert(:key_value, user: user, key: "k1", value: %{"v" => "1"})
+      CacheWarmer.execute(nil)
+
+      Cachex.clear!(Cache)
+
+      assert CacheWarmer.ready?()
+      assert Cache.lookup(user.id, "k1") == kv.value
+    end
+  end
+
   describe "filter and sweep" do
     test "the filter holds every key, including keys beyond the warm limit", %{user: user} do
       insert_keys(user, [{"a", used: 1}, {"b", []}])
@@ -374,6 +435,12 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
         insert(:key_value_usage, key_value: kv, last_used_at: minutes_ago(used))
       end
     end
+  end
+
+  defp put_ready_timeout(timeout) do
+    original = Application.get_env(:logflare, CacheWarmer, [])
+    on_exit(fn -> Application.put_env(:logflare, CacheWarmer, original) end)
+    Application.put_env(:logflare, CacheWarmer, Keyword.put(original, :ready_timeout, timeout))
   end
 
   defp mark_warmed do

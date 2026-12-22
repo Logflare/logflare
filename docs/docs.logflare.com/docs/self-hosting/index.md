@@ -100,6 +100,8 @@ Until an instance has passed every check once, `/health` includes the database c
 
 Before the first queue receive and after a failed segment, the spool consumer checks the metadata database primary and all configured read replicas. If a check fails, the consumer backs off and retries the check without receiving another message. Already received work can still finish.
 
+After a node starts, the spool consumer also waits for the node's first consolidated pipeline check and for its key-value cache. The cache is ready once the index of existing keys is built and the first warm has succeeded. If the warm has not succeeded 5 minutes after the node started, the consumer continues once the index is built, and reads uncached keys from the database.
+
 Once the system backend accepts a batch, direct ingestion treats attached backends and routed copies as best effort. A failed attached queue does not stop delivery to later backends. Spool ingestion also attempts the remaining destinations, but a failed queue handoff or a temporary routing failure leaves the entire message unacknowledged for redelivery after the visibility timeout. Previously delivered records may be duplicated.
 
 A deleted destination or a BigQuery rule destination missing its project or dataset ID, once confirmed on the primary, does not trigger redelivery. Only the affected copies are skipped. Incomplete rule destinations emit `logflare.sources.source_router.dropped.count` with reason `invalid_backend_config`. Other rule startup failures remain retryable. The stale acknowledgement setting (`SPOOL_ACK_STALE`) does not override a known failure.

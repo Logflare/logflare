@@ -24,6 +24,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
   @retry_base_delay to_timeout(second: 1)
   @retry_max_delay to_timeout(minute: 5)
   @put_chunk 500
+  @default_ready_timeout to_timeout(minute: 5)
 
   @impl true
   def execute(_state) do
@@ -233,6 +234,32 @@ defmodule Logflare.KeyValues.CacheWarmer do
   @spec warmed_at() :: DateTime.t() | nil
   def warmed_at do
     :persistent_term.get(@pt_warmed_at, nil)
+  end
+
+  @doc """
+  Whether key-value lookups on this node can serve the spool consumer.
+
+  Always requires a built `KeyFilter`, because without one every uncached key reads as absent. Also
+  requires the first full warm to have succeeded, until the node has been up for the `:ready_timeout`
+  config (default 5 minutes). After that, uncached keys are read from the database.
+  """
+  @spec ready?() :: boolean()
+  def ready? do
+    KeyFilter.built?() and (initialized?() or uptime_ms() >= ready_timeout())
+  end
+
+  defp uptime_ms do
+    System.convert_time_unit(
+      System.monotonic_time() - :erlang.system_info(:start_time),
+      :native,
+      :millisecond
+    )
+  end
+
+  defp ready_timeout do
+    :logflare
+    |> Application.get_env(__MODULE__, [])
+    |> Keyword.get(:ready_timeout, @default_ready_timeout)
   end
 
   defp initialized? do

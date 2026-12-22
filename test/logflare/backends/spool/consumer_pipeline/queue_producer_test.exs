@@ -13,6 +13,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
   alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.Backends.Spool.Storage.GCS, as: StorageMod
+  alias Logflare.KeyValues.CacheWarmer
   alias Logflare.Readiness
   alias Logflare.Repo
   alias Logflare.TestUtils
@@ -21,6 +22,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
   setup context do
     unless context[:metadata_probe], do: stub(Repo, :metadata_pools_available?, fn _ -> true end)
+    stub(CacheWarmer, :ready?, fn -> true end)
 
     original = Application.get_env(:logflare, :spool)
 
@@ -462,6 +464,42 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
       Agent.update(ready, fn _ -> true end)
       assert_receive :queue_received, 3_000
+    end
+  end
+
+  describe "key-value cache admission" do
+    test "does not receive until the key-value cache is ready" do
+      test_pid = self()
+      {:ok, ready} = Agent.start_link(fn -> false end)
+
+      stub(CacheWarmer, :ready?, fn ->
+        send(test_pid, :readiness_checked)
+        Agent.get(ready, & &1)
+      end)
+
+      listen_for_receives()
+
+      assert_receive :readiness_checked, 1_000
+      assert_receive :readiness_checked, 2_000
+      refute_received :queue_received
+
+      Agent.update(ready, fn _ -> true end)
+      assert_receive :queue_received, 3_000
+    end
+
+    test "a ready key-value cache does not bypass the consolidated pipeline check" do
+      test_pid = self()
+
+      stub(ConsolidatedSupWorker, :ready?, fn ->
+        send(test_pid, :readiness_checked)
+        false
+      end)
+
+      listen_for_receives()
+
+      assert_receive :readiness_checked, 1_000
+      assert_receive :readiness_checked, 2_000
+      refute_received :queue_received
     end
   end
 
