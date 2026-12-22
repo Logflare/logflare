@@ -17,7 +17,34 @@ defmodule LogflareWeb.QueryErrorHelpersTest do
           "Only singular query allowed",
           "Restricted function url",
           "Restricted setting max_threads",
-          "restricted wildcard (*) in a result column"
+          "restricted wildcard (*) in a result column",
+          "Unsupported right operand for sandboxed ClickHouse IN",
+          "Unsupported IN expression in sandboxed ClickHouse SQL",
+          "Unsupported CTE in sandboxed ClickHouse SQL",
+          "Unsupported table modifier in sandboxed ClickHouse SQL",
+          "Unsupported DateTime64 timezone in sandboxed ClickHouse SQL",
+          "Unsupported identifier quote style in sandboxed ClickHouse SQL",
+          "Unsupported string literal syntax in sandboxed ClickHouse SQL",
+          "Unsupported ARRAY JOIN clause in sandboxed ClickHouse SQL",
+          "Unsupported format_clause clause in sandboxed ClickHouse SQL",
+          "Only allowlisted functions are supported in sandboxed ClickHouse SQL",
+          "Recursive CTEs are not allowed in sandboxed ClickHouse SQL",
+          "CTE src shadows an existing CTE in sandboxed ClickHouse SQL",
+          "Custom type modifiers are not supported in sandboxed ClickHouse SQL",
+          "Quoted identifiers in sandboxed ClickHouse SQL cannot contain backslashes, NUL bytes, or their quote delimiter",
+          "String literals in sandboxed ClickHouse SQL cannot contain backslashes, NUL bytes, or consecutive apostrophes",
+          "Table not found in CTE: only unqualified CTE references are allowed",
+          "Table functions and other non-CTE relations are not allowed in sandboxed ClickHouse SQL",
+          "JSONExtract requires a literal supported return type",
+          "Unsupported query syntax in sandboxed SQL",
+          "Quoted identifiers in sandboxed BigQuery SQL cannot contain backslashes or backticks",
+          "Raw string literals in sandboxed BigQuery SQL cannot end with an odd number of backslashes",
+          "Pipe syntax is not supported in sandboxed BigQuery SQL",
+          "Table functions and other non-CTE relations are not allowed in sandboxed BigQuery SQL",
+          "Unsupported FORMAT clause in sandboxed ClickHouse SQL",
+          "Unsupported locking clause in sandboxed ClickHouse SQL",
+          "Query is too large to parse (limit 1000 bytes).",
+          "Query is too complex to parse (limit 100 significant tokens)."
         ] do
       @message message
 
@@ -30,7 +57,12 @@ defmodule LogflareWeb.QueryErrorHelpersTest do
           "Multiple CTEs available (a, b). You must specify which one to query using `f:name`",
           "No CTEs found in query",
           "Table 'x' not found in available CTEs: a, b",
-          "can't find source otel_logs_abc123def"
+          "can't find source otel_logs_abc123def",
+          "Backend not found",
+          "Unsupported backend type",
+          "CTE src could not be loaded",
+          "Unsupported format_clause clause in sandboxed ClickHouse SQL in a wrapped error",
+          "CTE src shadows an existing CTE"
         ] do
       @message message
 

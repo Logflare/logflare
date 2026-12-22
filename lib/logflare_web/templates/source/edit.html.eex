@@ -16,6 +16,8 @@
   </div>
 </div>
 <div class="content container mx-auto">
+  <%= managed_notice(%{resource: @source, unlock_to: Routes.source_path(@conn, :unlock, @source)}) %>
+  <fieldset<%= if ManagedBy.managed?(@source), do: " disabled" %>>
   <%= section_header("Source Name") %>
   <p>For example, <code>YourApp</code> would be good for all logs from your app. <code>YourApp.bots</code> would be a
     good place to keep all bot logs. Route logs with LQL rules using
@@ -133,15 +135,19 @@
   <%= section_header("Slack Alerts") %>
   <p>Get Logflare notifications in your Slack channels! Separate from signing in with Slack. You can send alerts to any
     Slack channel from any Logflare source.</p>
+  <%= unless ManagedBy.managed?(@source) do %>
   <div class="form-button">
     <a
       href="https://slack.com/oauth/v2/authorize?client_id=<%= Application.get_env(:ueberauth, Ueberauth.Strategy.SlackV2.OAuth)[:client_id] %>&scope=incoming-webhook&install_redirect=update-to-granular-scopes&redirect_uri=<%= LogflareWeb.Endpoint.url() <> "/auth/slack/callback" %>&state=<%= LogflareWeb.Auth.SlackOauthState.sign(assigns[:team_user] || @user, %{"action" => "save_hook_url", "source" => %{"id" => @source.id}}) %>"><img
         alt="Add to Slack" height="40" width="139" src="https://platform.slack-edge.com/img/add_to_slack.png"
         srcset="https://platform.slack-edge.com/img/add_to_slack.png 1x, https://platform.slack-edge.com/img/add_to_slack@2x.png 2x"></a>
   </div>
+  <% end %>
   <%= if @source.slack_hook_url do %>
   <%= link "Test Slack webhook", to: Routes.source_path(@conn, :test_slack_hook, @source), class: "btn btn-primary form-button", role: "button" %>
+  <%= unless ManagedBy.managed?(@source) do %>
   <%= link "Delete Slack webhook", to: Routes.source_path(@conn, :delete_slack_hook, @source), class: "btn btn-sm btn-danger form-button", role: "button" %>
+  <% end %>
   <% end %>
 
   <%= section_header("Schema Change Alerts") %>
@@ -200,12 +206,14 @@
   <%= section_header("Public Access") %>
   <p>Public paths let you share your logs with other people without having to give them a login. Generate a public token
     and this source will be accessible by anyone with this url. Regenerate a public path if needed.</p>
+  </fieldset>
   <%= if @source.public_token != nil do %>
   <div>
     <code><%= Routes.source_url(@conn, :public, @source.public_token) %></code>
     <button class="btn btn-secondary btn-sm" id="copy-path" data-clipboard-text="<%= Routes.source_url(@conn, :public, @source.public_token) %>">Copy path</button>
   </div>
   <% end %>
+  <fieldset<%= if ManagedBy.managed?(@source), do: " disabled" %>>
   <%= form_for @changeset, Routes.source_path(@conn, :update, @source), fn d -> %>
   <div class="form-group">
     <%= hidden_input d, :public_token, value: :crypto.strong_rand_bytes(12) |> Base.url_encode64, class: "form-control form-control-margin" %>
@@ -223,7 +231,7 @@
   <% end %>
 
   <%= section_header("Schema Validation") %>
-  <p>Disable schema validation on ingest. Use this for high volume sources. Typically schema validation should be disabled for sources seeing >1,000 log events per second.
+  <p>Disable schema validation. Use this for high volume sources. Typically schema validation should be disabled for sources seeing >1,000 log events per second. For sources that spool events, a validation failure is recorded under rejected events rather than returned to the client.
   </p>
   <%= form_for @changeset, ~p"/sources/#{@source}/#schema-validation", [method: :patch], fn f -> %>
     <%= hidden_input f, :validate_schema, value: !@source.validate_schema %>
@@ -235,7 +243,7 @@
   <h3>Pipeline Rules</h3>
 
   <%= section_header("Drop Log Events") %>
-  <p>Use an LQL statement to drop log events on ingest.</p>
+  <p>Use an LQL statement to drop log events. It runs at ingestion, after field copying, so it can match a copied field. It cannot match a field added by key-value enrichment or an enrichment rule, which run later. A dropped event is not counted towards the source's ingest rate and does not count against your API quota.</p>
   <%= form_for @changeset, Routes.source_path(@conn, :update, @source), fn drop -> %>
   <div class="form-group">
     <%= text_input drop, :drop_lql_string, placeholder: "", class: "form-control form-control-margin" %>
@@ -261,7 +269,7 @@
 
   <%= section_header("Copy fields") %>
   <p>
-    Copy fields to different paths at ingestion.  Rules are executed sequentailly. Invalid rules are ignored.
+    Copy fields to different paths at ingestion, before the Drop Log Events filter is evaluated. Rules are executed sequentially. Invalid rules are ignored.
   </p>
   <%= form_for @changeset, Routes.source_path(@conn, :update, @source), fn e -> %>
     <div class="form-group">
@@ -276,7 +284,7 @@
 
   <%= section_header("Key-Value Enrichment") %>
   <p>
-    Enrich events using key-value lookups at ingestion. For each rule, the source field's value is looked up in your account's key-value store. The stored JSON value (or a sub-value extracted via an accessor path) is set on the destination field. Runs after field copying.
+    Enrich events using key-value lookups when they are dispatched, before routing. For each rule, the source field's value is looked up in your account's key-value store. The stored JSON value (or a sub-value extracted via an accessor path) is set on the destination field. Runs before enrichment rules, and after the Drop Log Events filter has already been evaluated.
   </p>
   <%= form_for @changeset, Routes.source_path(@conn, :update, @source), fn e -> %>
     <div class="form-group">
@@ -289,9 +297,15 @@
     <%= submit "Update key-value enrichment rules", class: "btn btn-primary form-button" %>
   <% end %>
 
+  <%= section_header("Enrichment Rules") %>
+  <p>
+    Set fields on events that meet a rule's conditions. Rules run when events are dispatched, before routing, after key-value enrichment and before drop fields, so they can match fields added by key-value enrichment. A rule that sets <code>event_message</code> is overwritten when Custom Event Message is also set, because the custom message is applied after the rules. Events routed into this source by a routing rule are not enriched again.
+  </p>
+  <%= live_render(@conn, LogflareWeb.SourceEnrichmentRulesLive, session: %{"source_id" => @source.id}, id: "source-enrichment-rules") %>
+
   <%= section_header("Drop fields") %>
   <p>
-    Drop specific fields from the event body at ingestion. Useful for removing keys that were only needed upstream (e.g. for routing) before they are persisted. Runs after field copying and key-value enrichment, so values can be copied or used for enrichment first and then dropped.
+    Drop specific fields from the event body when it is dispatched, before routing. Useful for removing keys that were only needed upstream (e.g. for routing) before they are persisted. Runs after field copying, key-value enrichment and enrichment rules, so values can be copied, used for enrichment or matched by a rule first and then dropped. For sources that spool events, these fields are written to the spool and removed only when the consumer reads the record.
   </p>
   <%= form_for @changeset, Routes.source_path(@conn, :update, @source), fn e -> %>
     <div class="form-group">
@@ -373,6 +387,12 @@
       <small class="form-text text-muted">
         Comma-separated. For example: <code>status=m.level,my_project=project.name</code>.
       </small>
+      <small class="form-text text-muted">
+        Directive label <code>__LF_MONITORING_EXCLUDE_BYTES=field.path</code>: events where the field is <code>true</code> count as <code>excluded_bytes</code> instead of <code>ingested_bytes</code>. Directive labels are not added to metric attributes.
+      </small>
+      <small class="form-text text-muted">
+        Directive label <code>__LF_ONLY_DEFAULT_BACKENDS=field.path</code>: events where the field is <code>true</code> are sent only to default backends.
+      </small>
       </div>
       <%= submit "Save", class: "btn btn-primary form-button" %>
     <% end %>
@@ -435,6 +455,7 @@
     <%= submit "Save", class: "btn btn-primary form-button" %>
   <% end %>
 
+  <%= unless ManagedBy.managed?(@source) do %>
   <%= section_header("Delete Source") %>
   <%= form_for @changeset, Routes.source_path(@conn, :delete, @source), [method: :delete], fn _f -> %>
     <%= submit class: "btn btn-outline-danger form-button", data: [confirm: "Are you sure? This cannot be undone"] do %>
@@ -442,6 +463,8 @@
       Delete Source
     <% end %>
   <% end %>
+  <% end %>
+  </fieldset>
 
   <script>
     document.addEventListener("DOMContentLoaded", async () => {

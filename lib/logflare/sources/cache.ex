@@ -47,10 +47,10 @@ defmodule Logflare.Sources.Cache do
   lags behind. The cache buster does not remove a cached `nil`. When the primary has the source,
   this function also puts it in the cache entry, so later cache reads get it.
   """
-  @spec get_by_id_or_primary(pos_integer()) :: Source.t() | nil
+  @spec get_by_id_or_primary(pos_integer()) :: Source.t() | nil | {:error, :database_unavailable}
   def get_by_id_or_primary(id) when is_integer(id) do
     with nil <- get_by_id(id),
-         %Source{} = source <- Sources.get(id) do
+         %Source{} = source <- get_primary(id: id) do
       update_by_id(source)
       source
     end
@@ -68,7 +68,7 @@ defmodule Logflare.Sources.Cache do
   @spec get_by_token_or_primary(atom()) :: Source.t() | nil | {:error, :database_unavailable}
   def get_by_token_or_primary(token) when is_atom(token) do
     with nil <- get_by(token: token),
-         %Source{} = source <- get_primary_by_token(token) do
+         %Source{} = source <- get_primary(token: token) do
       Logflare.ContextCache.update(Sources, :get_by, [[token: token]], source)
       source
     end
@@ -87,14 +87,14 @@ defmodule Logflare.Sources.Cache do
   def get_by_id(arg) when is_atom(arg), do: get_by(token: arg)
   def get_source_by_token(arg) when is_atom(arg), do: get_by(token: arg)
 
-  @spec get_primary_by_token(atom()) :: Source.t() | nil | {:error, :database_unavailable}
-  defp get_primary_by_token(token) do
+  @spec get_primary(keyword()) :: Source.t() | nil | {:error, :database_unavailable}
+  defp get_primary(filters) do
     result =
       CachexOps.commit_or_ignore(fn ->
-        Repo.with_primary(fn -> Sources.get_by(token: token) end)
+        Repo.with_primary(fn -> Sources.get_by(filters) end)
       end)
 
-    CachexOps.fetch_value(__MODULE__, {:get_by, [[token: token]]}, result)
+    CachexOps.fetch_value(__MODULE__, {:get_by, [filters]}, result)
   end
 
   defp apply_repo_fun(arg1, arg2) do

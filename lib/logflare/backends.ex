@@ -7,6 +7,7 @@ defmodule Logflare.Backends do
   require Logger
 
   alias Ecto.Changeset
+  alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BackendRegistry
@@ -20,9 +21,14 @@ defmodule Logflare.Backends do
   alias Logflare.Backends.Spool.DurableBuffer.Supervisor, as: SpoolDurableBufferSup
   alias Logflare.Backends.Spool.Encoder, as: SpoolEncoder
   alias Logflare.Backends.Spool.Health, as: SpoolHealth
+  alias Logflare.Backends.SystemBackend
   alias Logflare.ContextCache
   alias Logflare.Cluster
+  alias Logflare.IngressGate
   alias Logflare.LogEvent
+  alias Logflare.Logs.DispatchTransforms
+  alias Logflare.Logs.RejectedLogEvents
+  alias Logflare.ManagedBy
   alias Logflare.PubSubRates
   alias Logflare.QueryContext
   alias Logflare.Repo
@@ -35,6 +41,7 @@ defmodule Logflare.Backends do
   alias Logflare.Sources.SourceRouter
   alias Logflare.SystemMetrics
   alias Logflare.Teams
+  alias Logflare.TeamUsers
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
 
@@ -46,12 +53,52 @@ defmodule Logflare.Backends do
   @max_pipeline_swap_delay_ms 5_000
 
   @type one_or_list_or_nil :: Backend.t() | [Backend.t()] | nil
+  @typep dispatch_result() :: {:ok, non_neg_integer(), [String.t()]} | {:error, term()}
+  @type ingest_queue_key ::
+          IngestEventQueue.queues_key() | IngestEventQueue.consolidated_queues_key()
+  @type queue_owner :: non_neg_integer() | :consolidated
 
   @doc """
   Retrieves the hardcoded max pending buffer length of an individual queue
   """
   @spec max_buffer_queue_len() :: non_neg_integer()
   def max_buffer_queue_len, do: @max_pending_buffer_len_per_queue
+
+  @doc "Returns whether BigQuery is the deployment's default backend"
+  @spec bigquery_default_backend?() :: boolean()
+  def bigquery_default_backend?,
+    do: not SingleTenant.single_tenant?() or SingleTenant.bigquery_backend?()
+
+  @doc """
+  Returns queue key used to buffer events for a source and backend.
+
+  Consolidated backends share a queue keyed by backend ID, other backends scope
+  to source and backend.
+  """
+  @spec ingest_queue_key(Source.t(), Backend.t() | nil) :: ingest_queue_key()
+  def ingest_queue_key(%Source{}, %Backend{consolidated_ingest?: true, id: backend_id}) do
+    {:consolidated, backend_id}
+  end
+
+  def ingest_queue_key(%Source{id: source_id}, %Backend{id: backend_id}) do
+    {source_id, backend_id}
+  end
+
+  def ingest_queue_key(%Source{id: source_id}, nil), do: {source_id, nil}
+
+  @doc """
+  Returns the queue key used to buffer events for a source's system default backend.
+
+  In single-tenant ClickHouse deployments, uses `ingest_queue_key/2` with the
+  source user's default backend. Otherwise, returns `{source_id, nil}`.
+  """
+  @spec system_default_ingest_queue_key(Source.t() | pos_integer()) :: ingest_queue_key()
+  def system_default_ingest_queue_key(source_id) when is_pos_integer(source_id),
+    do: system_default_ingest_queue_key(%Source{id: source_id})
+
+  def system_default_ingest_queue_key(%Source{} = source) do
+    ingest_queue_key(source, SystemBackend.lookup_system_default_backend(source))
+  end
 
   @doc """
   Returns the maximum time, in microseconds, that an event's timestamp may be in
@@ -250,29 +297,32 @@ defmodule Logflare.Backends do
     end
   end
 
+  @spec get_default_backend(User.t()) :: Backend.t() | nil
   def get_default_backend(%User{} = user) do
-    if SingleTenant.single_tenant?() and SingleTenant.postgres_backend?() do
-      opts = SingleTenant.postgres_backend_adapter_opts()
+    cond do
+      SingleTenant.clickhouse_backend?() ->
+        SingleTenant.get_default_clickhouse_backend(user)
 
-      %Backend{
-        type: :postgres,
-        config: Map.new(opts),
-        user_id: user.id,
-        name: "Default PostgreSQL backend"
-      }
-    else
-      project_id = user.bigquery_project_id || User.bq_project_id()
-      dataset_id = user.bigquery_dataset_id || User.generate_bq_dataset_id(user.id)
+      SingleTenant.postgres_backend?() ->
+        opts = SingleTenant.postgres_backend_adapter_opts()
 
-      %Backend{
-        type: :bigquery,
-        config: %{
-          project_id: project_id,
-          dataset_id: dataset_id
-        },
-        user_id: user.id,
-        name: "Default BigQuery backend"
-      }
+        %Backend{
+          type: :postgres,
+          config: Map.new(opts),
+          user_id: user.id,
+          name: "Default PostgreSQL backend"
+        }
+
+      true ->
+        project_id = user.bigquery_project_id || User.bq_project_id()
+        dataset_id = user.bigquery_dataset_id || User.generate_bq_dataset_id(user.id)
+
+        %Backend{
+          type: :bigquery,
+          config: %{project_id: project_id, dataset_id: dataset_id},
+          user_id: user.id,
+          name: "Default BigQuery backend"
+        }
     end
   end
 
@@ -299,14 +349,29 @@ defmodule Logflare.Backends do
   holders of a source struct follow opt in and opt out changes.
   """
   @spec list_dispatch_backends(Source.t()) :: [Backend.t()]
-  def list_dispatch_backends(%Source{id: source_id, user_id: user_id} = source) do
-    explicit = __MODULE__.Cache.list_backends(source_id: source_id)
+  def list_dispatch_backends(%Source{} = source) do
+    case fetch_dispatch_backends(source) do
+      {:ok, backends} ->
+        backends
 
-    source
-    |> cached_or_given_source()
-    |> default_ingest_backends_for(user_id)
-    |> Enum.concat(explicit)
-    |> Enum.uniq_by(& &1.id)
+      {:error, :database_unavailable} ->
+        raise DBConnection.ConnectionError,
+              "database unavailable while listing dispatch backends for source #{source.id}"
+    end
+  end
+
+  @doc """
+  Same as `list_dispatch_backends/1`, but returns `{:error, :database_unavailable}` when a
+  cached lookup cannot reach the database.
+  """
+  @spec fetch_dispatch_backends(Source.t()) ::
+          {:ok, [Backend.t()]} | {:error, :database_unavailable}
+  def fetch_dispatch_backends(%Source{id: source_id, user_id: user_id} = source) do
+    with explicit when is_list(explicit) <- __MODULE__.Cache.list_backends(source_id: source_id),
+         %Source{} = current <- cached_or_given_source(source),
+         defaults when is_list(defaults) <- default_ingest_backends_for(current, user_id) do
+      {:ok, defaults |> Enum.concat(explicit) |> Enum.uniq_by(& &1.id)}
+    end
   end
 
   defp default_ingest_backends_for(%Source{default_ingest_backend_enabled?: true}, user_id),
@@ -318,6 +383,7 @@ defmodule Logflare.Backends do
     case Sources.Cache.get_by_id(source_id) do
       %Source{} = cached -> cached
       nil -> source
+      {:error, :database_unavailable} = error -> error
     end
   end
 
@@ -367,41 +433,247 @@ defmodule Logflare.Backends do
   """
   @spec update_backend(Backend.t(), map()) :: {:ok, Backend.t()} | {:error, Changeset.t()}
   def update_backend(%Backend{} = backend, attrs) do
-    case update_backend_config(backend, attrs, []) do
-      {:error, :not_found} ->
-        changeset =
-          backend
-          |> Changeset.change()
-          |> Changeset.add_error(:base, "Backend no longer exists")
-
-        {:error, changeset}
-
-      result ->
-        result
+    case update_backend_config(backend, attrs) do
+      {:error, :not_found} -> {:error, gone_changeset(backend, "Backend no longer exists")}
+      result -> result
     end
   end
 
   @doc """
-  Persists backend query-class policy. Successful saves do not guarantee
-  immediate cluster-wide application; metadata cache propagation is eventual.
+  Adds one alert as a dependent of a backend. Changes only that row of
+  `alert_queries_backends`, so a dependent alert that another writer added after the caller
+  loaded the backend stays. Does nothing when the alert is already a dependent.
+
+  Locks the alert row first, then the backend row, in the same order as an API alert update.
+  With `guard_managed: true` the web UI refuses an alert that is managed on the locked row.
+  Returns a changeset error if the backend or the alert no longer exists.
   """
-  @spec configure_query_class_settings(User.t(), Backend.t(), map()) ::
-          {:ok, Backend.t()} | {:error, term()}
-  def configure_query_class_settings(%User{id: user_id}, %Backend{} = backend, settings) do
-    with %User{admin: true} <- Repo.get(User, user_id) do
-      update_backend_config(backend, %{config: %{query_class_settings: settings}},
-        allow_query_class_settings: true,
-        query_policy_only: true
+  @spec add_alert_query(Backend.t(), AlertQuery.t(), keyword()) ::
+          :ok | {:error, Changeset.t() | {:managed, ManagedBy.lock()}}
+  def add_alert_query(%Backend{} = backend, %AlertQuery{id: alert_query_id}, opts \\ []),
+    do: change_dependent_alert(:add, backend, alert_query_id, opts)
+
+  @doc """
+  Removes one dependent alert from a backend. Changes only that row of
+  `alert_queries_backends`, so the other dependent alerts of the backend stay.
+
+  The alert must be a dependent of the backend. Otherwise the function returns an error and
+  does not check the lock state of the alert. Locks the alert row first, then the backend
+  row. With `guard_managed: true` the web UI refuses an alert that is managed on the locked
+  row. Returns a changeset error if the backend or the alert no longer exists.
+  """
+  @spec remove_alert_query(Backend.t(), AlertQuery.t(), keyword()) ::
+          :ok | {:error, Changeset.t() | {:managed, ManagedBy.lock()}}
+  def remove_alert_query(%Backend{} = backend, %AlertQuery{id: alert_query_id}, opts \\ []),
+    do: change_dependent_alert(:remove, backend, alert_query_id, opts)
+
+  @spec change_dependent_alert(:add | :remove, Backend.t(), pos_integer(), keyword()) ::
+          :ok | {:error, Changeset.t() | {:managed, ManagedBy.lock()}}
+  defp change_dependent_alert(action, backend, alert_query_id, opts) do
+    dependent_query =
+      from(ab in "alert_queries_backends",
+        where: ab.backend_id == ^backend.id and ab.alert_query_id == ^alert_query_id
       )
-    else
-      nil -> {:error, :not_found}
-      %User{} -> {:error, :forbidden}
+
+    Repo.transact(fn ->
+      with {:ok, alert} <- lock_alert_query(alert_query_id),
+           {:ok, _locked} <- lock_backend(backend.id),
+           :ok <- check_dependent(action, dependent_query),
+           :ok <- ManagedBy.guard_loaded(alert, opts) do
+        write_dependent(action, backend.id, alert_query_id, dependent_query)
+        {:ok, :changed}
+      end
+    end)
+    |> case do
+      {:ok, :changed} -> :ok
+      {:error, {:managed, _lock}} = error -> error
+      {:error, reason} -> {:error, gone_changeset(backend, gone_message(reason))}
     end
   end
 
-  @spec update_backend_config(Backend.t(), map(), keyword()) ::
-          {:ok, Backend.t()} | {:error, Changeset.t() | :not_found | :not_clickhouse_backend}
-  defp update_backend_config(%Backend{} = backend, attrs, opts) do
+  @spec check_dependent(:add | :remove, Ecto.Query.t()) :: :ok | {:error, :not_dependent}
+  defp check_dependent(:add, _dependent_query), do: :ok
+
+  defp check_dependent(:remove, dependent_query) do
+    if Repo.exists?(dependent_query), do: :ok, else: {:error, :not_dependent}
+  end
+
+  @spec write_dependent(:add | :remove, pos_integer(), pos_integer(), Ecto.Query.t()) ::
+          {non_neg_integer(), nil}
+  defp write_dependent(:add, backend_id, alert_query_id, _dependent_query) do
+    Repo.insert_all(
+      "alert_queries_backends",
+      [%{alert_query_id: alert_query_id, backend_id: backend_id}],
+      on_conflict: :nothing,
+      conflict_target: [:alert_query_id, :backend_id]
+    )
+  end
+
+  defp write_dependent(:remove, _backend_id, _alert_query_id, dependent_query),
+    do: Repo.delete_all(dependent_query)
+
+  @spec gone_message(:not_found | :alert_not_found | :not_dependent) :: String.t()
+  defp gone_message(:not_found), do: "Backend no longer exists"
+  defp gone_message(:alert_not_found), do: "Alert no longer exists"
+  defp gone_message(:not_dependent), do: "Alert not found on this backend"
+
+  @spec lock_alert_query(pos_integer()) :: {:ok, map()} | {:error, :alert_not_found}
+  defp lock_alert_query(alert_query_id) do
+    from(a in AlertQuery,
+      where: a.id == ^alert_query_id,
+      lock: "FOR UPDATE",
+      select: %{managed_by: a.managed_by, managed_by_url: a.managed_by_url}
+    )
+    |> Repo.one()
+    |> case do
+      nil -> {:error, :alert_not_found}
+      alert -> {:ok, alert}
+    end
+  end
+
+  @spec gone_changeset(Backend.t(), String.t()) :: Changeset.t()
+  defp gone_changeset(backend, message) do
+    backend
+    |> Changeset.change()
+    |> Changeset.add_error(:base, message)
+  end
+
+  @doc """
+  Persists backend query-class policy for backend owners, team members, or platform admins.
+  Authorization is rechecked against the locked backend using the persisted actor.
+  Pass `:expected_policy` to reject writes if the policy has changed since it was loaded.
+  Successful saves do not guarantee immediate cluster-wide application;
+  metadata cache propagation is eventual.
+  """
+  @spec configure_query_class_settings(User.t() | TeamUser.t(), Backend.t(), map()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  @spec configure_query_class_settings(User.t() | TeamUser.t(), Backend.t(), map(), keyword()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  def configure_query_class_settings(actor, %Backend{} = backend, settings, opts \\ []) do
+    configure_backend_read_policy(actor, backend.id, :query_class_settings, settings, opts)
+  end
+
+  @doc "Reports whether this instance accepts writes to ClickHouse read routing rules."
+  @spec read_routing_writes_enabled?() :: boolean()
+  def read_routing_writes_enabled? do
+    Application.get_env(:logflare, :clickhouse_read_routing_writes_enabled, false)
+  end
+
+  @doc """
+  Reads the current ClickHouse backend from the primary for read routing rule validation.
+  """
+  @spec get_backend_for_read_routing(User.t() | TeamUser.t(), integer()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  def get_backend_for_read_routing(actor, backend_id) do
+    Repo.with_primary(fn ->
+      with %Backend{} = current <- get_backend(backend_id),
+           :ok <- authorize_query_policy_actor(persisted_policy_actor(actor), current),
+           :ok <- validate_query_policy_backend(current) do
+        {:ok, current}
+      else
+        nil -> {:error, :not_found}
+        {:error, _reason} = error -> error
+      end
+    end)
+  rescue
+    DBConnection.ConnectionError -> {:error, :database_unavailable}
+  end
+
+  @doc """
+  Saves ordered ClickHouse read routing rules without restarting ingest or read pools.
+  Returns `{:error, :read_routing_writes_disabled}` when rollout has not enabled writes.
+  Pass `:expected_rules` to reject stale edits.
+  """
+  @spec configure_read_cluster_overrides(User.t() | TeamUser.t(), Backend.t(), [map()]) ::
+          {:ok, Backend.t()} | {:error, term()}
+  @spec configure_read_cluster_overrides(User.t() | TeamUser.t(), Backend.t(), [map()], keyword()) ::
+          {:ok, Backend.t()} | {:error, term()}
+  def configure_read_cluster_overrides(actor, %Backend{} = backend, rules, opts \\ []) do
+    if read_routing_writes_enabled?() do
+      configure_backend_read_policy(actor, backend.id, :read_cluster_overrides, rules, opts)
+    else
+      {:error, :read_routing_writes_disabled}
+    end
+  end
+
+  @doc "Validates a routing draft against the supplied backend without persisting it."
+  @spec validate_read_cluster_overrides(Backend.t(), [map()]) :: :ok | {:error, Changeset.t()}
+  def validate_read_cluster_overrides(%Backend{} = current, rules) do
+    case read_policy_changeset(current, :read_cluster_overrides, rules) do
+      %{valid?: true} -> :ok
+      changeset -> {:error, changeset}
+    end
+  end
+
+  @spec configure_backend_read_policy(
+          User.t() | TeamUser.t(),
+          integer(),
+          :query_class_settings | :read_cluster_overrides,
+          map() | [map()],
+          keyword()
+        ) :: {:ok, Backend.t()} | {:error, term()}
+  defp configure_backend_read_policy(actor, backend_id, key, value, opts) do
+    Repo.with_primary(fn ->
+      result =
+        Repo.transact(fn -> persist_read_policy(actor, backend_id, key, value, opts) end)
+
+      with {:ok, updated} <- result do
+        invalidate_query_policy(updated)
+        {:ok, typecast_config_string_map_to_atom_map(updated)}
+      end
+    end)
+  rescue
+    DBConnection.ConnectionError -> {:error, :database_unavailable}
+  end
+
+  @spec persist_read_policy(
+          User.t() | TeamUser.t(),
+          integer(),
+          :query_class_settings | :read_cluster_overrides,
+          map() | [map()],
+          keyword()
+        ) :: {:ok, Backend.t()} | {:error, term()}
+  defp persist_read_policy(actor, backend_id, key, value, opts) do
+    {expected_key, empty, stale_error} =
+      case key do
+        :query_class_settings -> {:expected_policy, %{}, :stale_policy}
+        :read_cluster_overrides -> {:expected_rules, [], :stale_rules}
+      end
+
+    with {:ok, current} <- lock_backend(backend_id),
+         :ok <- authorize_query_policy_actor(persisted_policy_actor(actor), current),
+         :ok <- validate_query_policy_backend(current),
+         :ok <-
+           check_expected_policy(opts, expected_key, current.config[key] || empty, stale_error) do
+      current |> read_policy_changeset(key, value) |> Repo.update()
+    end
+  end
+
+  @spec read_policy_changeset(Backend.t(), atom(), map() | [map()]) :: Changeset.t()
+  defp read_policy_changeset(current, key, value) do
+    Backend.changeset(current, %{config: %{key => value}}, allow_read_policy: key)
+  end
+
+  @spec persisted_policy_actor(User.t() | TeamUser.t()) :: User.t() | TeamUser.t() | nil
+  defp persisted_policy_actor(%User{id: id}), do: Repo.get(User, id)
+  defp persisted_policy_actor(%TeamUser{id: id}), do: TeamUsers.get_team_user_by(id: id)
+  defp persisted_policy_actor(_actor), do: nil
+
+  @spec authorize_query_policy_actor(User.t() | TeamUser.t() | nil, Backend.t()) ::
+          :ok | {:error, :forbidden}
+  defp authorize_query_policy_actor(%User{admin: true}, _backend), do: :ok
+  defp authorize_query_policy_actor(nil, _backend), do: {:error, :forbidden}
+
+  defp authorize_query_policy_actor(actor, backend) do
+    case get_backend_by_user_access(actor, backend.id) do
+      %Backend{} -> :ok
+      nil -> {:error, :forbidden}
+    end
+  end
+
+  @spec update_backend_config(Backend.t(), map()) ::
+          {:ok, Backend.t()} | {:error, Changeset.t() | :not_found}
+  defp update_backend_config(%Backend{} = backend, attrs) do
     default_ingest_modified? =
       Map.has_key?(attrs, "default_ingest?") or Map.has_key?(attrs, :default_ingest?)
 
@@ -410,27 +682,26 @@ defmodule Logflare.Backends do
     result =
       Repo.transact(fn ->
         with {:ok, current} <- lock_backend(backend.id),
-             :ok <- validate_query_policy_backend(current, opts) do
-          persist_backend_config(current, attrs, opts)
+             {:ok, updated} <- persist_backend_config(current, attrs) do
+          {:ok, {current, updated}}
         end
       end)
 
     case result do
       {:ok, {backend, updated}} ->
-        QueryContext.invalidate_backend(updated)
+        if backend.type == updated.type and backend.user_id == updated.user_id,
+          do: QueryContext.invalidate_backend_config(updated),
+          else: QueryContext.invalidate_backend(updated)
+
         updated = preload_sources(updated)
 
         if backend.default_ingest? != updated.default_ingest? do
           default_ingest_flag_changed(updated)
         end
 
-        if Keyword.get(opts, :query_policy_only, false) do
-          invalidate_query_policy(updated)
-        else
-          Enum.each(updated.sources, &restart_source_sup(&1))
-          apply_consolidated_pipeline_change(backend, updated, default_ingest_modified?)
-          notify_backend_config_change(updated, config_modified?)
-        end
+        Enum.each(updated.sources, &restart_source_sup(&1))
+        apply_consolidated_pipeline_change(backend, updated, default_ingest_modified?)
+        notify_backend_config_change(updated, config_modified?)
 
         {:ok, typecast_config_string_map_to_atom_map(updated)}
 
@@ -441,12 +712,24 @@ defmodule Logflare.Backends do
 
   @spec invalidate_query_policy(Backend.t()) :: :ok
   defp invalidate_query_policy(%Backend{id: id, user_id: user_id}) do
-    keys = [{__MODULE__, id}, {QueryContext, [backend_id: id, owner_id: user_id]}]
+    keys = [
+      {__MODULE__, id},
+      {QueryContext, [backend_id: id, owner_id: user_id, keep_backend_type: true]}
+    ]
 
     Repo.after_commit(fn ->
       Logflare.ContextCache.bust_keys(keys)
       Cluster.Utils.rpc_multicast(Logflare.ContextCache, :bust_keys, [keys])
     end)
+  end
+
+  @spec check_expected_policy(keyword(), atom(), map() | list(), atom()) ::
+          :ok | {:error, atom()}
+  defp check_expected_policy(opts, expected_key, current, stale_error) do
+    case Keyword.fetch(opts, expected_key) do
+      {:ok, expected} when expected != current -> {:error, stale_error}
+      _ -> :ok
+    end
   end
 
   @spec lock_backend(integer()) :: {:ok, Backend.t()} | {:error, :not_found}
@@ -457,18 +740,15 @@ defmodule Logflare.Backends do
     end
   end
 
-  @spec persist_backend_config(Backend.t(), map(), keyword()) ::
-          {:ok, {Backend.t(), Backend.t()}} | {:error, Changeset.t()}
-  defp persist_backend_config(current, attrs, opts) do
+  @spec persist_backend_config(Backend.t(), map()) :: {:ok, Backend.t()} | {:error, Changeset.t()}
+  defp persist_backend_config(current, attrs) do
     alerts_modified? = Map.has_key?(attrs, :alert_queries)
     current = if alerts_modified?, do: Repo.preload(current, :alert_queries), else: current
 
-    changeset =
-      current
-      |> Backend.changeset(attrs, opts)
-      |> maybe_put_backend_alerts(attrs, alerts_modified?)
-
-    with {:ok, updated} <- Repo.update(changeset), do: {:ok, {current, updated}}
+    current
+    |> Backend.changeset(attrs)
+    |> maybe_put_backend_alerts(attrs, alerts_modified?)
+    |> Repo.update()
   end
 
   @spec maybe_put_backend_alerts(Changeset.t(), map(), boolean()) :: Changeset.t()
@@ -483,15 +763,9 @@ defmodule Logflare.Backends do
   defp notify_backend_config_change(backend, true),
     do: Adaptor.on_backend_config_changed(backend)
 
-  @spec validate_query_policy_backend(Backend.t(), Keyword.t()) ::
-          :ok | {:error, :not_clickhouse_backend}
-  defp validate_query_policy_backend(%Backend{type: :clickhouse}, _opts), do: :ok
-
-  defp validate_query_policy_backend(_backend, opts) do
-    if Keyword.get(opts, :query_policy_only, false),
-      do: {:error, :not_clickhouse_backend},
-      else: :ok
-  end
+  @spec validate_query_policy_backend(Backend.t()) :: :ok | {:error, :not_clickhouse_backend}
+  defp validate_query_policy_backend(%Backend{type: :clickhouse}), do: :ok
+  defp validate_query_policy_backend(_backend), do: {:error, :not_clickhouse_backend}
 
   @spec default_ingest_flag_changed(Backend.t()) :: :ok
   defp default_ingest_flag_changed(%Backend{user_id: user_id}) do
@@ -590,10 +864,31 @@ defmodule Logflare.Backends do
   Retrieves a Backend by id.
   """
   @spec get_backend(integer()) :: Backend.t() | nil
+  def get_backend(0), do: SingleTenant.get_default_clickhouse_backend()
+
   def get_backend(id) do
     backend = Repo.get(Backend, id)
 
     typecast_config_string_map_to_atom_map(backend)
+  end
+
+  @doc """
+  Retrieves a Backend by id from the primary database, so the result reflects every
+  committed change.
+
+  Returns an error instead of raising when the database can't be reached or the query
+  fails.
+  """
+  @spec read_backend_from_primary(integer()) ::
+          {:ok, Backend.t() | nil}
+          | {:error,
+             DBConnection.ConnectionError.t() | Postgrex.Error.t() | :database_unavailable}
+  def read_backend_from_primary(id) do
+    {:ok, Repo.with_primary(fn -> get_backend(id) end)}
+  rescue
+    error in [DBConnection.ConnectionError, Postgrex.Error] -> {:error, error}
+  catch
+    :exit, {_reason, {DBConnection.Holder, :checkout, _args}} -> {:error, :database_unavailable}
   end
 
   @doc """
@@ -615,7 +910,7 @@ defmodule Logflare.Backends do
   @doc """
   Deletes a Backend
   """
-  @spec delete_backend(Backend.t()) :: {:ok, Backend.t()}
+  @spec delete_backend(Backend.t()) :: {:ok, Backend.t()} | {:error, Ecto.Changeset.t()}
   def delete_backend(%Backend{} = backend) do
     result =
       backend
@@ -627,13 +922,54 @@ defmodule Logflare.Backends do
       |> Repo.delete()
 
     with {:ok, deleted} <- result do
-      QueryContext.invalidate_backend(deleted)
-      if deleted.default_ingest?, do: default_ingest_flag_changed(deleted)
-
-      maybe_stop_consolidated_pipeline(deleted)
-      Adaptor.on_backend_deleted(deleted)
+      after_backend_deleted(deleted)
       {:ok, deleted}
     end
+  end
+
+  @doc """
+  Deletes all backends owned by a user, along with their source links.
+
+  Must run inside a transaction: the user and backend rows are locked with `FOR UPDATE`, and the links and backends are deleted in separate statements.
+  """
+  @spec delete_user_backends(User.t()) :: {non_neg_integer(), [Backend.t()]}
+  def delete_user_backends(%User{id: user_id}) do
+    from(u in User, where: u.id == ^user_id, select: u.id, lock: "FOR UPDATE") |> Repo.all()
+
+    backend_ids =
+      from(b in Backend, where: b.user_id == ^user_id, select: b.id, lock: "FOR UPDATE")
+      |> Repo.all()
+
+    from(sb in "sources_backends", where: sb.backend_id in ^backend_ids) |> Repo.delete_all()
+
+    {count, deleted} =
+      from(b in Backend, where: b.id in ^backend_ids, select: b) |> Repo.delete_all()
+
+    deleted = Enum.map(deleted, &typecast_config_string_map_to_atom_map/1)
+
+    Repo.after_commit(fn -> Enum.each(deleted, &safe_after_backend_deleted/1) end)
+
+    {count, deleted}
+  end
+
+  @spec safe_after_backend_deleted(Backend.t()) :: :ok
+  defp safe_after_backend_deleted(%Backend{id: id} = backend) do
+    after_backend_deleted(backend)
+  catch
+    kind, reason ->
+      Logger.error(
+        "backends: after-delete hooks failed for backend #{id}: " <>
+          Exception.format(kind, reason, __STACKTRACE__)
+      )
+  end
+
+  @spec after_backend_deleted(Backend.t()) :: :ok
+  defp after_backend_deleted(deleted) do
+    QueryContext.invalidate_backend(deleted)
+    if deleted.default_ingest?, do: default_ingest_flag_changed(deleted)
+
+    maybe_stop_consolidated_pipeline(deleted)
+    Adaptor.on_backend_deleted(deleted)
   end
 
   @doc """
@@ -643,6 +979,28 @@ defmodule Logflare.Backends do
   def test_connection(%Backend{} = backend) do
     adaptor = Adaptor.get_adaptor(backend)
     adaptor.test_connection(backend)
+  end
+
+  @doc """
+  Tests a connection with the `type` and `config` in `params`, without saving a backend.
+
+  Returns `{:error, changeset}` when the params are invalid, so a config that saving would reject
+  is never tested. Otherwise returns the adaptor's `test_connection/1` result.
+  """
+  @spec test_unsaved_connection(User.t(), map()) ::
+          :ok | {:error, atom()} | {:error, Changeset.t()}
+  def test_unsaved_connection(%User{} = user, params) do
+    # A backend needs a name to be saved, but the name plays no part in a connection test.
+    attrs = Map.take(params, ["type", "config"])
+
+    with {:ok, backend} <-
+           %Backend{user_id: user.id, name: "connection test"}
+           |> Backend.changeset(attrs)
+           |> Changeset.apply_action(:insert) do
+      backend
+      |> typecast_config_string_map_to_atom_map()
+      |> test_connection()
+    end
   end
 
   @doc """
@@ -684,29 +1042,33 @@ defmodule Logflare.Backends do
   Adds log events to the source event buffer.
   The ingestion pipeline then pulls from the buffer and dispatches log events to the correct backends.
 
-  Events are conditionally dispatched to backends based on whether they are registered. If they register for ingestion dispatching, events will get sent to the registered backend.
-
-  For a spoolable event (gated by `allow_spooling` and the global spool
-  mode — plus `source.enable_spooling` when the mode is `:both` — see
-  `spoolable?/3`), this blocks the
-  caller until the event's segment is durable in the buffer, or — in
-  blocking mode (`spool_blocking_mode?/0`) — until its batch is actually
-  committed. If spool dispatch fails, `:both` mode falls back to normal
-  (non-spool) dispatch; `:producer`-only mode has no backend adaptors to
-  fall back to, so it fails the request with `{:error, :spool_unavailable}`
-  instead.
+  Routes internally generated events directly to the registered backend queues,
+  without spooling or acquiring another client write lease.
   """
   @type log_param :: map()
   @spec ingest_logs([log_param()], Source.t()) ::
-          {:ok, count :: pos_integer()} | {:error, term()}
+          {:ok, count :: non_neg_integer()} | {:error, term()}
   @spec ingest_logs([log_param()], Source.t(), Backend.t() | nil) ::
-          {:ok, count :: pos_integer()} | {:error, term()}
-  @spec ingest_logs([log_param()], Source.t(), Backend.t() | nil, boolean()) ::
-          {:ok, count :: pos_integer()} | {:error, term()}
-  def ingest_logs(event_params, source, backend \\ nil, allow_spooling \\ false) do
-    with :ok <- start_for_ingest(source) do
-      do_ingest_logs(event_params, source, backend, allow_spooling)
-    end
+          {:ok, count :: non_neg_integer()} | {:error, term()}
+  def ingest_logs(event_params, source, backend \\ nil)
+
+  def ingest_logs(_params, _source, %Backend{enabled: false}), do: {:ok, 0}
+
+  def ingest_logs(event_params, source, backend) do
+    ingest(event_params, source, &dispatch_to_backend_path(source, backend, &1))
+  end
+
+  @doc """
+  Hands off client-submitted events under the shutdown write lease.
+  Spooling follows the node and source settings. In `:both` mode, a spool
+  failure falls back to direct delivery; in `:producer` mode it is returned.
+  """
+  @spec ingest_client_logs([log_param()], Source.t()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def ingest_client_logs(event_params, source) do
+    ingest(event_params, source, fn events ->
+      IngressGate.with_write(fn -> dispatch_client_logs(source, events) end)
+    end)
   end
 
   @doc """
@@ -724,41 +1086,75 @@ defmodule Logflare.Backends do
     end
   end
 
-  defp do_ingest_logs(event_params, source, backend, allow_spooling) do
-    {log_events, errors} = split_valid_events(source, event_params)
-    count = Enum.count(log_events)
-    increment_counters(source, count)
-
-    with :ok <- dispatch_logs(source, backend, log_events, allow_spooling) do
-      if Enum.empty?(errors), do: {:ok, count}, else: {:error, errors}
+  defp ingest(event_params, source, handoff) do
+    with :ok <- start_for_ingest(source),
+         events = split_valid_events(source, event_params),
+         {:ok, count, errors} <- handoff.(events) do
+      case errors do
+        [] -> {:ok, count}
+        errors -> {:error, errors}
+      end
     end
   end
 
-  defp dispatch_logs(source, backend, log_events, allow_spooling) do
-    if spoolable?(log_events, source, allow_spooling) do
+  @spec dispatch_client_logs(Source.t(), [LogEvent.t()]) :: dispatch_result()
+  defp dispatch_client_logs(source, log_events) do
+    if spoolable?(log_events, source) do
       case dispatch_to_spool_producer(log_events) do
-        :ok -> :ok
-        {:error, reason} -> handle_spool_dispatch_error(source, backend, log_events, reason)
+        :ok -> {:ok, count_dispatched(source, log_events), []}
+        {:error, reason} -> handle_spool_dispatch_error(source, log_events, reason)
       end
     else
-      dispatch_to_backend_path(source, backend, log_events)
+      dispatch_to_backend_path(source, nil, log_events)
     end
   end
 
-  defp handle_spool_dispatch_error(source, backend, log_events, reason) do
+  defp handle_spool_dispatch_error(source, log_events, reason) do
     Logger.error("backends: spool dispatch failed for source #{source.token}: #{inspect(reason)}")
 
     if spool_mode() == :both do
-      dispatch_to_backend_path(source, backend, log_events)
+      dispatch_to_backend_path(source, nil, log_events)
     else
       {:error, :spool_unavailable}
     end
   end
 
+  @spec dispatch_to_backend_path(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
+          dispatch_result()
   defp dispatch_to_backend_path(source, backend, log_events) do
-    maybe_broadcast_and_route(source, log_events)
-    dispatch_to_backends(source, backend, log_events)
-    :ok
+    with {status, kept, rejected} <- enrich_and_dispatch(source, backend, log_events) do
+      # The system backend accepted these events even if an attached backend failed.
+      maybe_broadcast_and_route(source, kept)
+      count = count_dispatched(source, kept)
+
+      case {status, kept} do
+        # Only the router needs the partial result so spool delivery can retry.
+        {:partial, [%LogEvent{via_rule_id: id} | _]} when not is_nil(id) ->
+          {:error, :partial_delivery}
+
+        _ ->
+          {:ok, count, Enum.map(rejected, &rejection_message/1)}
+      end
+    end
+  end
+
+  @spec rejection_message(LogEvent.t()) :: String.t()
+  defp rejection_message(%LogEvent{pipeline_error: %{message: message}})
+       when is_non_empty_binary(message),
+       do: message
+
+  defp rejection_message(%LogEvent{}), do: "event failed validation"
+
+  @spec enrich_and_dispatch(Source.t(), Backend.t() | nil, [LogEvent.t()]) ::
+          {:ok | :partial, [LogEvent.t()], [LogEvent.t()]} | {:error, :source_unavailable}
+  defp enrich_and_dispatch(source, backend, log_events) do
+    {kept, rejected} = DispatchTransforms.apply_all(log_events, source)
+
+    case dispatch_to_backends(source, backend, kept) do
+      status when status in [:ok, :partial] -> {status, kept, rejected}
+      {:error, :not_initialized} -> {:error, :source_unavailable}
+      {:error, :database_unavailable} -> {:error, :source_unavailable}
+    end
   end
 
   @default_spool_append_timeout 15_000
@@ -806,20 +1202,19 @@ defmodule Logflare.Backends do
     :exit, _reason -> {:error, :no_spool_partition_available}
   end
 
-  @spec spoolable?([LogEvent.t()], Source.t(), boolean()) :: boolean()
-  defp spoolable?(log_events, source, allow_spooling) do
-    allow_spooling and
-      case spool_mode() do
-        :producer ->
-          true
+  @spec spoolable?([LogEvent.t()], Source.t()) :: boolean()
+  defp spoolable?(log_events, source) do
+    case spool_mode() do
+      :producer ->
+        true
 
-        :both ->
-          spool_write_healthy?() and (force_spooling?() or source.enable_spooling) and
-            Enum.all?(log_events, &(&1.via_rule_id == nil))
+      :both ->
+        spool_write_healthy?() and (force_spooling?() or source.enable_spooling) and
+          Enum.all?(log_events, &(&1.via_rule_id == nil))
 
-        _ ->
-          false
-      end
+      _ ->
+        false
+    end
   end
 
   @doc """
@@ -834,7 +1229,8 @@ defmodule Logflare.Backends do
   moduledoc.
   """
   @spec dispatch_from_spool([map()], Source.t(), term()) ::
-          {:ok, non_neg_integer()} | {:error, :source_not_found | :source_unavailable}
+          {:ok, non_neg_integer()}
+          | {:error, :source_not_found | :source_unavailable | :database_unavailable}
   def dispatch_from_spool(spool_records, source, handle \\ nil) do
     with :ok <- start_for_ingest(source) do
       do_dispatch_from_spool(spool_records, source, handle)
@@ -855,37 +1251,46 @@ defmodule Logflare.Backends do
       %{}
     )
 
-    maybe_broadcast_and_route(source, log_events)
-    dispatch_to_backends(source, nil, log_events)
-    {:ok, count}
+    with {status, kept, rejected} <- enrich_and_dispatch(source, nil, log_events),
+         :ok <- maybe_broadcast_and_route(source, kept) do
+      case status do
+        :ok ->
+          Enum.each(rejected, &RejectedLogEvents.ingest/1)
+          {:ok, count}
+
+        :partial ->
+          {:error, :source_unavailable}
+      end
+    end
   end
 
+  @spec split_valid_events(Source.t(), [log_param()]) :: [LogEvent.t()]
   defp split_valid_events(source, event_params) do
+    total = length(event_params)
+
+    event_params
+    |> Enum.map(&param_to_log_event(&1, source))
+    |> DispatchTransforms.apply_pre_spool(source)
+    |> drop_future_events(source, total)
+  end
+
+  @spec drop_future_events([LogEvent.t()], Source.t(), non_neg_integer()) :: [LogEvent.t()]
+  defp drop_future_events(events, source, total) do
     max_allowed = System.system_time(:microsecond) + @max_future_event_us
 
-    {events, errors, total, tally} =
-      for param <- event_params, reduce: {[], [], 0, %{}} do
-        {events, errors, total, tally} ->
-          case param_to_log_event(param, source) do
-            %{drop: true} ->
-              {events, errors, total + 1, bump(tally, :drop_lql)}
+    {events, dropped_future} =
+      Enum.reduce(events, {[], 0}, fn
+        %{body: %{"timestamp" => timestamp}}, {events, dropped_future}
+        when timestamp > max_allowed ->
+          {events, dropped_future + 1}
 
-            %{pipeline_error: %_{message: message}, valid: false} ->
-              {events, [message | errors], total + 1, bump(tally, :rejected)}
-
-            %{body: %{"timestamp" => timestamp}} when timestamp > max_allowed ->
-              {events, errors, total + 1, bump(tally, :drop_future)}
-
-            le ->
-              {[LogEvent.cache_sizes(le) | events], errors, total + 1, tally}
-          end
-      end
-
-    emit_ingest_telemetry(tally, source)
-
-    dropped_future = Map.get(tally, :drop_future, 0)
+        event, {events, dropped_future} ->
+          {[event | events], dropped_future}
+      end)
 
     if dropped_future > 0 do
+      emit_ingest_telemetry(%{drop_future: dropped_future}, source)
+
       Logger.warning(
         "Dropping #{dropped_future} of #{total} event(s): timestamps more than 1h in the future",
         source_id: source.token,
@@ -894,44 +1299,22 @@ defmodule Logflare.Backends do
       )
     end
 
-    {events, errors}
+    events
   end
 
   @spec param_to_log_event(LogEvent.t() | map(), Source.t()) :: LogEvent.t()
-  defp param_to_log_event(%LogEvent{source_id: nil} = le, source) do
-    %{le | source_id: source.id}
-    |> maybe_mark_le_dropped_by_lql(source)
-    |> LogEvent.apply_custom_event_message(source)
-  end
+  defp param_to_log_event(%LogEvent{source_id: nil} = le, source),
+    do: %{le | source_id: source.id}
 
-  defp param_to_log_event(%LogEvent{} = le, source) do
-    le
-    |> maybe_mark_le_dropped_by_lql(source)
-    |> LogEvent.apply_custom_event_message(source)
-  end
+  defp param_to_log_event(%LogEvent{} = le, _source), do: le
+  defp param_to_log_event(param, source), do: LogEvent.make(param, %{source: source})
 
-  defp param_to_log_event(param, source) do
-    LogEvent.make(param, %{source: source})
-    |> maybe_mark_le_dropped_by_lql(source)
-    |> LogEvent.apply_custom_event_message(source)
-  end
-
-  defp maybe_mark_le_dropped_by_lql(%LogEvent{} = le, %Source{drop_lql_string: nil}), do: le
-  defp maybe_mark_le_dropped_by_lql(%LogEvent{} = le, %Source{drop_lql_string: ""}), do: le
-  defp maybe_mark_le_dropped_by_lql(%LogEvent{} = le, %Source{drop_lql_filters: []}), do: le
-
-  defp maybe_mark_le_dropped_by_lql(%LogEvent{} = le, %Source{drop_lql_filters: filters}) do
-    if SourceRouter.Sequential.route_with_lql_rules?(le, %Rule{lql_filters: filters}) do
-      %{le | drop: true}
-    else
-      le
-    end
-  end
-
-  defp increment_counters(source, count) do
+  @spec count_dispatched(Source.t(), [LogEvent.t()]) :: non_neg_integer()
+  defp count_dispatched(source, events) do
+    count = length(events)
     Sources.Counters.increment(source.token, count)
     SystemMetrics.AllLogsLogged.increment(:total_logs_logged, count)
-    :ok
+    count
   end
 
   @spec spool_producer_mode?() :: boolean()
@@ -1003,75 +1386,69 @@ defmodule Logflare.Backends do
       end
     end
 
-    SourceRouter.route_to_sinks_and_ingest(log_events, source)
+    SourceRouter.route(log_events, source)
   end
 
-  # send to a specific backend
-  defp dispatch_to_backends(source, %Backend{consolidated_ingest?: true} = backend, log_events) do
-    telemetry_metadata = %{backend_type: backend.type}
-
-    :telemetry.span([:logflare, :backends, :ingest, :dispatch], telemetry_metadata, fn ->
-      log_events = maybe_pre_ingest(source, backend, log_events)
-      IngestEventQueue.add_to_table({:consolidated, backend.id}, log_events)
-
-      :telemetry.execute(
-        [:logflare, :backends, :ingest, :dispatch],
-        %{count: length(log_events)},
-        %{backend_type: backend.type}
-      )
-
-      {:ok, telemetry_metadata}
-    end)
-  end
+  defp dispatch_to_backends(_source, _backend, []), do: :ok
 
   defp dispatch_to_backends(source, %Backend{} = backend, log_events) do
-    telemetry_metadata = %{backend_type: backend.type}
-
-    :telemetry.span([:logflare, :backends, :ingest, :dispatch], telemetry_metadata, fn ->
-      log_events = maybe_pre_ingest(source, backend, log_events)
-
-      queue_key =
-        if backend.consolidated_ingest?,
-          do: {:consolidated, backend.id},
-          else: {source.id, backend.id}
-
-      IngestEventQueue.add_to_table(queue_key, log_events)
-
-      :telemetry.execute(
-        [:logflare, :backends, :ingest, :dispatch],
-        %{count: length(log_events)},
-        %{backend_type: backend.type}
-      )
-
-      {:ok, telemetry_metadata}
-    end)
+    dispatch_to_default_backend(source, backend, log_events)
   end
 
   defp dispatch_to_backends(source, nil, log_events) do
-    backends = list_dispatch_backends(source)
-
-    for backend <- [nil | backends] do
-      dispatch_to_default_backend(source, backend, log_events)
+    with {:ok, backends} <- fetch_dispatch_backends(source) do
+      dispatch_to_configured_backends(source, backends, log_events)
     end
+  end
+
+  defp dispatch_to_configured_backends(source, backends, log_events) do
+    system_backend = SystemBackend.lookup_system_default_backend(source)
+
+    case Sources.get_directive_path(source, Sources.only_default_backends_directive()) do
+      nil ->
+        dispatch_to_all([system_backend | backends], source, log_events)
+
+      path ->
+        {flagged, unflagged} = Enum.split_with(log_events, &Sources.directive_set?(path, &1))
+        default_backends = Enum.filter(backends, & &1.default_ingest?)
+
+        case dispatch_to_all([system_backend | default_backends], source, flagged) do
+          {:error, _} = error -> error
+          status -> dispatch_to_all([system_backend | backends], source, unflagged, status)
+        end
+    end
+  end
+
+  # Only a failed system handoff stops dispatch. Carry partial delivery through
+  # both directive groups so the spool caller can retry after all copies run.
+  defp dispatch_to_all(backends, source, log_events, status \\ :ok)
+  defp dispatch_to_all(_backends, _source, [], status), do: status
+
+  defp dispatch_to_all([system_backend | backends], source, log_events, status) do
+    with :ok <- dispatch_to_default_backend(source, system_backend, log_events) do
+      dispatch_to_attached(backends, source, log_events, status)
+    end
+  end
+
+  defp dispatch_to_attached(backends, source, log_events, status) do
+    Enum.reduce(backends, status, fn backend, result ->
+      case dispatch_to_default_backend(source, backend, log_events) do
+        :ok -> result
+        {:error, _} -> :partial
+      end
+    end)
   end
 
   @spec dispatch_to_default_backend(
           source :: Source.t(),
           backend :: Backend.t() | nil,
           log_events :: [LogEvent.t()]
-        ) :: any()
+        ) :: :ok | {:error, :not_initialized}
+  defp dispatch_to_default_backend(_source, %Backend{enabled: false}, _log_events), do: :ok
+
   defp dispatch_to_default_backend(source, backend, log_events) do
-    {queue_key, backend_type} =
-      case backend do
-        nil ->
-          {{source.id, nil}, SingleTenant.backend_type()}
-
-        %Backend{consolidated_ingest?: true} ->
-          {{:consolidated, backend.id}, backend.type}
-
-        %Backend{} ->
-          {{source.id, backend.id}, backend.type}
-      end
+    queue_key = ingest_queue_key(source, backend)
+    backend_type = if backend, do: backend.type, else: SingleTenant.backend_type()
 
     telemetry_metadata = %{backend_type: backend_type}
 
@@ -1079,7 +1456,7 @@ defmodule Logflare.Backends do
       log_events =
         if backend, do: maybe_pre_ingest(source, backend, log_events), else: log_events
 
-      IngestEventQueue.add_to_table(queue_key, log_events)
+      result = IngestEventQueue.add_to_table(queue_key, log_events)
 
       :telemetry.execute(
         [:logflare, :backends, :ingest, :dispatch],
@@ -1087,7 +1464,7 @@ defmodule Logflare.Backends do
         %{backend_type: backend_type}
       )
 
-      {:ok, telemetry_metadata}
+      {result, telemetry_metadata}
     end)
   end
 
@@ -1146,7 +1523,7 @@ defmodule Logflare.Backends do
 
   def via_backend(backend_id, mod, nil), do: via_backend(backend_id, mod)
 
-  def via_backend(backend_id, mod, label) when is_pos_integer(backend_id) do
+  def via_backend(backend_id, mod, label) when is_non_negative_integer(backend_id) do
     {:via, Registry, {BackendRegistry, {mod, backend_id, label}}}
   end
 
@@ -1212,7 +1589,7 @@ defmodule Logflare.Backends do
           :ok | {:error, :already_started | :not_found | :start_timeout | term()}
   def start_source_sup(%Source{} = source), do: do_start_source_sup(source.id, fn -> source end)
 
-  @spec do_start_source_sup(pos_integer(), (-> Source.t() | nil)) ::
+  @spec do_start_source_sup(pos_integer(), (-> Source.t() | nil | {:error, :database_unavailable})) ::
           :ok | {:error, :already_started | :not_found | :start_timeout | term()}
   defp do_start_source_sup(source_id, load_source) do
     timeout =
@@ -1240,15 +1617,19 @@ defmodule Logflare.Backends do
   end
 
   defp start_loaded_source_sup(%Source{} = source) do
-    if not source_sup_started?(source), do: SourceSup.prefetch(source)
-
-    DynamicSupervisor.start_child(
-      {:via, PartitionSupervisor, {SourcesSup, source.id}},
-      SourceSup.child_spec(source)
-    )
+    with :ok <- prefetch_for_start(source, source_sup_started?(source)) do
+      DynamicSupervisor.start_child(
+        {:via, PartitionSupervisor, {SourcesSup, source.id}},
+        SourceSup.child_spec(source)
+      )
+    end
   end
 
   defp start_loaded_source_sup(nil), do: :ignore
+  defp start_loaded_source_sup({:error, :database_unavailable} = error), do: error
+
+  defp prefetch_for_start(_source, true), do: :ok
+  defp prefetch_for_start(source, false), do: SourceSup.prefetch(source)
 
   defp handle_start_child_result(result) do
     case result do
@@ -1450,10 +1831,11 @@ defmodule Logflare.Backends do
 
   @doc """
   Uses the buffers cache in `PubSubRates.Cache` to determine if a source's pending buffer
-  is full on this node. A buffer is full when every one of its queues is over its limit.
+  is full on this node. All queues must be at capacity for consolidated backends,
+  or over the limit for per-source backends.
 
   For sources with `default_ingest_backend_enabled? = true`, returns true if the system
-  default backend buffer is full or the buffer of any `default_ingest?` backend among
+  default backend buffer is full or the buffer of any enabled `default_ingest?` backend among
   `list_dispatch_backends/1` is full. That covers both explicitly linked backends flagged
   `default_ingest?` and the account default ingest backends the source receives without a
   link. A consolidated backend is checked against its shared `{:consolidated, backend_id}`
@@ -1464,45 +1846,45 @@ defmodule Logflare.Backends do
   For other sources, only the system default backend buffer is checked.
   """
   @spec cached_local_pending_buffer_full?(Source.t()) :: boolean()
-  def cached_local_pending_buffer_full?(
-        %Source{id: source_id, default_ingest_backend_enabled?: true} = source
-      ) do
-    buffer_full_for_backend?(source_id, nil) or
+  def cached_local_pending_buffer_full?(%Source{default_ingest_backend_enabled?: true} = source) do
+    buffer_full_for_queue?(system_default_ingest_queue_key(source)) or
       source
       |> list_dispatch_backends()
-      |> Enum.filter(& &1.default_ingest?)
-      |> Enum.any?(&buffer_full_for_backend?(source_id, &1))
+      |> Enum.any?(fn backend ->
+        backend.enabled && backend.default_ingest? &&
+          buffer_full_for_queue?(ingest_queue_key(source, backend))
+      end)
   end
 
-  def cached_local_pending_buffer_full?(%Source{id: source_id}) do
-    buffer_full_for_backend?(source_id, nil)
+  def cached_local_pending_buffer_full?(%Source{} = source) do
+    source
+    |> system_default_ingest_queue_key()
+    |> buffer_full_for_queue?()
   end
 
-  @spec buffer_full_for_backend?(non_neg_integer(), Backend.t() | pos_integer() | nil) ::
-          boolean()
-  defp buffer_full_for_backend?(_source_id, %Backend{consolidated_ingest?: true, id: backend_id}) do
+  @spec buffer_full_for_queue?(ingest_queue_key()) :: boolean()
+  defp buffer_full_for_queue?({:consolidated, backend_id}) do
+    limit = IngestEventQueue.max_consolidated_queue_size()
+
     :consolidated
     |> PubSubRates.Cache.get_local_buffer(backend_id)
-    |> all_queues_over?(IngestEventQueue.max_consolidated_queue_size())
+    |> all_queues_full?(&(&1 >= limit))
   end
 
-  defp buffer_full_for_backend?(source_id, %Backend{id: backend_id}),
-    do: buffer_full_for_backend?(source_id, backend_id)
-
-  defp buffer_full_for_backend?(source_id, backend_id) do
+  defp buffer_full_for_queue?({source_id, backend_id}) do
     source_id
     |> PubSubRates.Cache.get_local_buffer(backend_id)
-    |> all_queues_over?(@max_pending_buffer_len_per_queue)
+    |> all_queues_full?(&(&1 > @max_pending_buffer_len_per_queue))
   end
 
-  defp all_queues_over?(%{queues: [_ | _] = queues}, limit),
-    do: Enum.all?(queues, fn {_key, count} -> count > limit end)
+  defp all_queues_full?(%{queues: [_ | _] = queues}, full?),
+    do: Enum.all?(queues, fn {_key, count} -> full?.(count) end)
 
-  defp all_queues_over?(_buffer, _limit), do: false
+  defp all_queues_full?(_buffer, _full?), do: false
 
   @doc """
   Returns true if ANY of a source's ingest queues on this node currently exceeds its limit:
-  the system default queue plus every backend in `list_dispatch_backends/1`, regardless of
+  the system default queue plus every enabled backend in `list_dispatch_backends/1`, regardless of
   `default_ingest?` flags. A consolidated backend is checked through its shared
   `{:consolidated, backend_id}` queues against
   `IngestEventQueue.max_consolidated_queue_size/0`; any other backend through its
@@ -1510,32 +1892,56 @@ defmodule Logflare.Backends do
   `cached_local_pending_buffer_full?/1` (scoped to the system default and `default_ingest?`
   backends for the HTTP 429 gate), this reads live `IngestEventQueue` sizes directly rather
   than a separately-cadenced cache, matching `QueueJanitor`'s own `get_table_size/1`-based
-  overflow check. When the source is not cached, only its explicitly linked backends are
-  checked.
+  overflow check. When the source is not cached, only its enabled, explicitly linked backends
+  are checked. Disabled backend queues can keep draining without blocking new spool work.
   """
   @spec any_ingest_queue_over_limit?(pos_integer()) :: boolean()
   def any_ingest_queue_over_limit?(source_id) when is_pos_integer(source_id) do
-    queue_over_limit_for_backend?(source_id, nil) or
-      source_id
-      |> backends_for_queue_limit()
-      |> Enum.any?(&queue_over_limit_for_backend?(source_id, &1))
-  end
-
-  defp backends_for_queue_limit(source_id) do
-    case Sources.Cache.get_by_id(source_id) do
-      %Source{} = source -> list_dispatch_backends(source)
-      nil -> __MODULE__.Cache.list_backends(source_id: source_id)
+    case backlog_queue_keys(source_id) do
+      {:ok, queue_keys} -> Enum.any?(queue_keys, &any_queue_over_limit?/1)
+      {:error, :database_unavailable} -> false
     end
   end
 
-  defp queue_over_limit_for_backend?(_source_id, %Backend{consolidated_ingest?: true, id: bid}),
-    do: any_queue_over?({:consolidated, bid}, IngestEventQueue.max_consolidated_queue_size())
+  defp backlog_queue_keys(source_id) do
+    case Sources.Cache.get_by_id(source_id) do
+      %Source{} = source -> cached_source_backlog_queue_keys(source)
+      nil -> uncached_source_backlog_queue_keys(source_id)
+      {:error, :database_unavailable} = error -> error
+    end
+  end
 
-  defp queue_over_limit_for_backend?(source_id, %Backend{id: backend_id}),
-    do: queue_over_limit_for_backend?(source_id, backend_id)
+  defp cached_source_backlog_queue_keys(%Source{} = source) do
+    with {:ok, backends} <- fetch_dispatch_backends(source) do
+      backend_queue_keys =
+        for backend <- backends, backend.enabled, do: ingest_queue_key(source, backend)
 
-  defp queue_over_limit_for_backend?(source_id, backend_id),
-    do: any_queue_over?({source_id, backend_id}, max_buffer_queue_len())
+      {:ok, [system_default_ingest_queue_key(source) | backend_queue_keys]}
+    end
+  end
+
+  defp uncached_source_backlog_queue_keys(source_id) do
+    case __MODULE__.Cache.list_backends(source_id: source_id) do
+      backends when is_list(backends) ->
+        backend_queue_keys =
+          for backend <- backends,
+              backend.enabled,
+              do: ingest_queue_key(%Source{id: source_id}, backend)
+
+        system_queue_keys =
+          if SingleTenant.clickhouse_backend?(), do: [], else: [{source_id, nil}]
+
+        {:ok, system_queue_keys ++ backend_queue_keys}
+
+      {:error, :database_unavailable} = error ->
+        error
+    end
+  end
+
+  defp any_queue_over_limit?({:consolidated, _backend_id} = queue_key),
+    do: any_queue_over?(queue_key, IngestEventQueue.max_consolidated_queue_size())
+
+  defp any_queue_over_limit?(queue_key), do: any_queue_over?(queue_key, max_buffer_queue_len())
 
   defp any_queue_over?(queues_key, limit) do
     queues_key
@@ -1553,29 +1959,30 @@ defmodule Logflare.Backends do
   @doc """
   Caches total buffer len. Includes ingested events that are awaiting cleanup.
   """
-  @spec cache_local_buffer_lens(non_neg_integer() | :consolidated, non_neg_integer() | nil) ::
+  @spec cache_local_buffer_lens(queue_owner(), non_neg_integer() | nil) ::
           {:ok,
            %{
              len: non_neg_integer(),
-             queues: [{Logflare.Backends.IngestEventQueue.table_key(), non_neg_integer()}]
+             queues: [{tuple(), non_neg_integer()}]
            }}
-  def cache_local_buffer_lens(source_id, backend_id \\ nil) do
-    queues = IngestEventQueue.list_counts({source_id, backend_id})
+  def cache_local_buffer_lens(queue_owner, backend_id \\ nil) do
+    queues = IngestEventQueue.list_counts({queue_owner, backend_id})
 
     len = for({_k, v} <- queues, do: v) |> Enum.sum()
 
     stats = %{len: len, queues: queues}
     payload = %{Node.self() => stats}
-    PubSubRates.Cache.cache_buffers(source_id, backend_id, payload)
+    PubSubRates.Cache.cache_buffers(queue_owner, backend_id, payload)
     {:ok, stats}
   end
 
   @doc """
   Get local pending buffer len of a source/backend combination.
   """
-  @spec cached_local_pending_buffer_len(Source.t(), Backend.t() | nil) :: map()
-  def cached_local_pending_buffer_len(source_id, backend_id \\ nil) when is_integer(source_id) do
-    PubSubRates.Cache.get_local_buffer(source_id, backend_id)
+  @spec cached_local_pending_buffer_len(queue_owner(), non_neg_integer() | nil) :: map()
+  def cached_local_pending_buffer_len(queue_owner, backend_id \\ nil)
+      when is_integer(queue_owner) or queue_owner == :consolidated do
+    PubSubRates.Cache.get_local_buffer(queue_owner, backend_id)
   end
 
   @doc """
@@ -1583,7 +1990,12 @@ defmodule Logflare.Backends do
   """
   @spec cached_pending_buffer_len(Source.t(), Backend.t() | nil) :: non_neg_integer()
   def cached_pending_buffer_len(%Source{} = source, backend \\ nil) do
-    PubSubRates.Cache.get_cluster_buffers(source.id, Map.get(backend || %{}, :id))
+    {queue_owner, backend_id} =
+      if backend,
+        do: ingest_queue_key(source, backend),
+        else: system_default_ingest_queue_key(source)
+
+    PubSubRates.Cache.get_cluster_buffers(queue_owner, backend_id)
   end
 
   @doc """
@@ -1636,6 +2048,23 @@ defmodule Logflare.Backends do
     events
     |> Enum.sort_by(& &1.body["timestamp"], &<=/2)
     |> Enum.take(-n)
+  end
+
+  @doc "Resolves the count of a single-shard pipeline using only node-local activity."
+  @spec resolve_idle_count(
+          %{pipeline_count: 0 | 1},
+          non_neg_integer(),
+          integer() | nil,
+          non_neg_integer()
+        ) :: 0 | 1
+  def resolve_idle_count(%{pipeline_count: count}, pending, last_active_ms, idle_ms) do
+    cond do
+      pending > 0 -> 1
+      count == 0 -> 0
+      is_nil(last_active_ms) -> 1
+      System.monotonic_time(:millisecond) - last_active_ms >= idle_ms -> 0
+      true -> 1
+    end
   end
 
   @doc """
@@ -1700,8 +2129,6 @@ defmodule Logflare.Backends do
         state.pipeline_count
     end
   end
-
-  defp bump(tally, reason), do: Map.update(tally, reason, 1, &(&1 + 1))
 
   defp emit_ingest_telemetry(tally, source) do
     for {reason, count} <- tally do

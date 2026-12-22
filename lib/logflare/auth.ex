@@ -43,16 +43,21 @@ defmodule Logflare.Auth do
   end
 
   @doc "Generates a signed token for the UserSocket user-authenticated connection"
-  @spec gen_user_socket_token(integer()) :: String.t()
-  def gen_user_socket_token(user_id) when is_integer(user_id) do
-    Token.sign(LogflareWeb.Endpoint, @user_socket_salt, user_id)
+  @spec gen_user_socket_token(integer(), boolean()) :: String.t()
+  def gen_user_socket_token(user_id, admin? \\ false)
+      when is_integer(user_id) and is_boolean(admin?) do
+    Token.sign(LogflareWeb.Endpoint, @user_socket_salt, %{user_id: user_id, admin: admin?})
   end
 
   @doc "Verifies a user socket token"
   @spec verify_user_socket_token(String.t()) ::
-          {:ok, integer()} | {:error, :expired | :invalid | :missing}
+          {:ok, %{user_id: integer(), admin: boolean()}}
+          | {:error, :expired | :invalid | :missing}
   def verify_user_socket_token(token) do
-    Token.verify(LogflareWeb.Endpoint, @user_socket_salt, token, max_age: @max_age_default)
+    case Token.verify(LogflareWeb.Endpoint, @user_socket_salt, token, max_age: @max_age_default) do
+      {:ok, user_id} when is_integer(user_id) -> {:ok, %{user_id: user_id, admin: false}}
+      result -> result
+    end
   end
 
   @doc "Generates a signed token for a source public_token value"
@@ -80,8 +85,10 @@ defmodule Logflare.Auth do
   def list_valid_access_tokens(%User{id: user_id}) do
     Repo.all(
       from(t in OauthAccessToken,
+        left_join: usage in assoc(t, :usage),
         where: t.resource_owner_id == ^user_id and is_nil(t.revoked_at),
-        where: not ilike(t.scopes, "%partner%")
+        where: not ilike(t.scopes, "%partner%"),
+        preload: [usage: usage]
       )
     )
   end

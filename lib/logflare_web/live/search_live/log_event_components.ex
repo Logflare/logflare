@@ -4,8 +4,8 @@ defmodule LogflareWeb.SearchLive.LogEventComponents do
 
   use Phoenix.Component
 
-  import LogflareWeb.Helpers.BqSchema
   import LogflareWeb.ModalLiveHelpers
+  import LogflareWeb.Utils, only: [format_timestamp: 2]
 
   alias Logflare.DateTimeUtils
   alias Logflare.Google.BigQuery.SchemaUtils
@@ -59,7 +59,7 @@ defmodule LogflareWeb.SearchLive.LogEventComponents do
                    click={JS.push("open_log_event_modal")}
                    close={JS.push("close_log_event_modal", target: "#source-logs-search-control") |> JS.push("close")}
                    class="tw-text-[0.65rem]"
-                   modal_id={:log_event_viewer}
+                   modal_id="log_event_viewer"
                    title="Log Event"
                    phx-value-log-event-id={log.id}
                    phx-value-log-event-timestamp={log.body["timestamp"]}
@@ -71,7 +71,7 @@ defmodule LogflareWeb.SearchLive.LogEventComponents do
                    click={JS.push("open_log_event_modal")}
                    close={JS.push("close_log_event_modal", target: "#source-logs-search-control") |> JS.push("close")}
                    class="tw-text-[0.65rem]"
-                   modal_id={:log_event_context_viewer}
+                   modal_id="log_event_context_viewer"
                    title="View Event Context"
                    phx-value-log-event-id={log.id}
                    phx-value-log-event-timestamp={log.body["timestamp"]}

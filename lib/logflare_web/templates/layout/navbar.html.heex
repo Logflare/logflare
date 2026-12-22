@@ -51,7 +51,7 @@
         <li class="nav-item">
           <.link href={Routes.marketing_path(@conn, :index)} class="nav-link">logflare.app</.link>
         </li>
-        <%= if assigns[:user].admin do %>
+        <%= if Logflare.Teams.TeamContext.acting_admin?(assigns) do %>
           <li class="nav-item">
             <.team_link href={Routes.admin_path(@conn, :dashboard)} team={assigns[:team]} class="nav-link">Admin</.team_link>
           </li>

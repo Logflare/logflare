@@ -12,12 +12,16 @@ defmodule Logflare.Sql do
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Cache.CachexOps
   alias Logflare.Endpoints
+  alias Logflare.Endpoints.ClickHouseSqlSettings
   alias Logflare.QueryContext
   alias Logflare.Repo
   alias Logflare.SingleTenant
   alias Logflare.Sources.Catalog
   alias Logflare.Sources.Catalog.Cache, as: SourceCatalog
   alias Logflare.Sql.AstUtils
+  alias Logflare.Sql.BigQueryConsumer
+  alias Logflare.Sql.BigQuerySandbox
+  alias Logflare.Sql.ClickHouseConsumer
   alias Logflare.Sql.DialectTransformer
   alias Logflare.Sql.DialectTranslation
   alias Logflare.Sql.Parser
@@ -208,13 +212,42 @@ defmodule Logflare.Sql do
       when language in @valid_query_languages and is_non_empty_binary(input) and is_list(queries) do
     with parser_dialect <- to_dialect(language),
          {:ok, statements} <- Parser.parse(parser_dialect, input),
-         eligible_queries <- Enum.filter(queries, &(&1.language == language)) do
-      statements
-      |> replace_names_with_subqueries(%{
-        language: language,
-        queries: eligible_queries
-      })
-      |> Parser.to_string()
+         eligible_queries = Enum.filter(queries, &(&1.language == language)),
+         {:ok, subqueries} <-
+           parse_referenced_subqueries(statements, eligible_queries, parser_dialect) do
+      expand_statements(statements, subqueries, parser_dialect, eligible_queries, input)
+    end
+  end
+
+  @spec expand_statements([map()], map(), String.t(), list(), String.t()) ::
+          {:ok, String.t()} | {:error, String.t()}
+  defp expand_statements(_statements, subqueries, _dialect, _queries, input)
+       when map_size(subqueries) == 0,
+       do: {:ok, input}
+
+  defp expand_statements(statements, subqueries, dialect, [query | _rest], _input) do
+    statements
+    |> AstUtils.transform_recursive(subqueries, &replace_subquery_reference/2)
+    |> to_string_logging_round_trip(dialect,
+      user_id: query.user_id,
+      expanded_queries: subqueries |> Map.keys() |> Enum.sort() |> Enum.join(",")
+    )
+  end
+
+  @spec to_string_logging_round_trip([map()], String.t(), keyword()) ::
+          {:ok, String.t()} | {:error, String.t()}
+  defp to_string_logging_round_trip(statements, dialect, metadata) do
+    case Parser.to_string_verified(statements, dialect) do
+      {:ok, sql} ->
+        {:ok, sql}
+
+      {:error, reason} ->
+        Logger.warning(
+          "Rewritten saved SQL changes when parsed again",
+          [dialect: dialect, error_string: reason] ++ metadata
+        )
+
+        Parser.to_string(statements)
     end
   end
 
@@ -272,7 +305,7 @@ defmodule Logflare.Sql do
           language :: query_language(),
           query :: input(),
           user_or_user_id :: User.t() | pos_integer() | nil,
-          opts :: [consistency: :fresh | :cached]
+          opts :: [consistency: :fresh | :cached, allow_clickhouse_sql_settings: boolean()]
         ) ::
           {:ok, String.t()} | {:error, String.t() | :database_unavailable}
   def transform(lang, input, user_or_user_id, opts \\ [])
@@ -286,7 +319,7 @@ defmodule Logflare.Sql do
   end
 
   # clickhouse with sandboxed query support
-  def transform(:ch_sql = language, input, %User{} = user, _opts) do
+  def transform(:ch_sql = language, input, %User{} = user, opts) do
     {query, sandboxed_query} =
       case input do
         q when is_non_empty_binary(q) -> {q, nil}
@@ -307,16 +340,19 @@ defmodule Logflare.Sql do
            sandboxed_query: sandboxed_query,
            sandboxed_query_ast: sandboxed_query_ast,
            ast: statements,
-           dialect: sql_dialect
+           dialect: sql_dialect,
+           allow_clickhouse_sql_settings: Keyword.get(opts, :allow_clickhouse_sql_settings, false)
          },
          data = DialectTransformer.ClickHouse.build_transformation_data(user, base_data),
          :ok <- validate_query(statements, data),
+         :ok <- ClickHouseSqlSettings.validate_sandboxed(statements, sandboxed_query_ast),
          :ok <- maybe_validate_sandboxed_query_ast({statements, sandboxed_query_ast}, data) do
-      data = %{data | sandboxed_query_ast: sandboxed_query_ast}
+      consumer_ast =
+        ClickHouseConsumer.parenthesize_current_timestamp(sandboxed_query_ast, sandboxed_query)
 
       statements
-      |> do_transform(data)
-      |> Parser.to_string()
+      |> do_transform(%{data | sandboxed_query_ast: consumer_ast})
+      |> Parser.to_string(sandboxed_clickhouse_sql: is_list(consumer_ast))
     end
   end
 
@@ -375,7 +411,7 @@ defmodule Logflare.Sql do
 
       statements
       |> do_transform(data)
-      |> Parser.to_string()
+      |> serialize_bigquery(sandboxed_query_ast)
     end
   end
 
@@ -566,13 +602,17 @@ defmodule Logflare.Sql do
          referenced_mapping = Map.take(mapping, find_all_source_names(ast)),
          {:ok, sources} <- sources_for_mapping(user_id, referenced_mapping) do
       ast
-      |> replace_old_source_names(%{
-        sources: sources,
-        mapping: mapping
-      })
-      |> Parser.to_string()
+      |> replace_old_source_names(%{sources: sources, mapping: mapping})
+      |> print_renamed_sources(ast, query, dialect, user_id)
     end
   end
+
+  @spec print_renamed_sources([map()], [map()], String.t(), String.t(), pos_integer()) ::
+          {:ok, String.t()} | {:error, String.t()}
+  defp print_renamed_sources(ast, ast, query, _dialect, _user_id), do: {:ok, query}
+
+  defp print_renamed_sources(renamed_ast, _ast, _query, dialect, user_id),
+    do: to_string_logging_round_trip(renamed_ast, dialect, user_id: user_id)
 
   defp sources_for_mapping(user_id, mapping) do
     with sources when is_list(sources) <- SourceCatalog.list_by_user(user_id) do
@@ -606,42 +646,71 @@ defmodule Logflare.Sql do
     Enum.find(mapping, fn {_name, token} -> not MapSet.member?(tokens, token) end)
   end
 
-  defp replace_names_with_subqueries(ast, data) do
-    AstUtils.transform_recursive(ast, data, &do_replace_names_with_subqueries/2)
+  @spec parse_referenced_subqueries(
+          [map()],
+          [AlertQuery.t() | Endpoints.EndpointQuery.t()],
+          String.t()
+        ) ::
+          {:ok, map()} | {:error, String.t()}
+  defp parse_referenced_subqueries(ast, queries, dialect) do
+    ast
+    |> AstUtils.collect_from_ast(&collect_subquery_reference/1)
+    |> Enum.uniq()
+    |> Stream.map(fn name -> Enum.find(queries, &(&1.name == name)) end)
+    |> Enum.reduce_while({:ok, %{}}, fn
+      nil, acc ->
+        {:cont, acc}
+
+      query, {:ok, bodies} ->
+        case Parser.parse(dialect, query.query) do
+          {:ok, [%{"Query" => body}]} -> {:cont, {:ok, Map.put(bodies, query.name, body)}}
+          {:ok, _} -> {:halt, {:error, "Only SELECT queries can be used as subqueries"}}
+          {:error, _} = error -> {:halt, error}
+        end
+    end)
   end
 
-  defp do_replace_names_with_subqueries(
-         {"relation" = k,
-          %{"Table" => %{"alias" => table_alias, "name" => table_name_values}} = v},
-         data
-       )
-       when is_list(table_name_values) and is_map(data) do
-    table_name =
-      case table_name_values do
-        [_ | _] -> table_name_values |> AstUtils.object_name_values() |> Enum.join(".")
-        _ -> raise "Invalid table name"
-      end
+  @spec collect_subquery_reference(term()) :: {:collect, String.t()} | :skip
+  defp collect_subquery_reference({"relation", %{"Table" => %{"name" => [_ | _] = parts}}}),
+    do: {:collect, subquery_reference_name(parts)}
 
-    query = Enum.find(data.queries, &(&1.name == table_name))
+  defp collect_subquery_reference(_node), do: :skip
 
-    if query do
-      parser_dialect = to_dialect(data.language)
-      {:ok, [%{"Query" => body}]} = Parser.parse(parser_dialect, query.query)
+  @spec subquery_reference_name([map()]) :: String.t()
+  defp subquery_reference_name(parts),
+    do: parts |> AstUtils.object_name_values() |> Enum.join(".")
 
-      {k,
-       %{
-         "Derived" => %{
-           "alias" => table_alias,
-           "lateral" => false,
-           "subquery" => body
-         }
-       }}
-    else
-      {k, v}
+  @spec replace_subquery_reference(term(), map()) :: term()
+  defp replace_subquery_reference(
+         {"relation", %{"Table" => %{"alias" => table_alias, "name" => [_ | _] = parts}}} = node,
+         subqueries
+       ) do
+    case Map.fetch(subqueries, subquery_reference_name(parts)) do
+      {:ok, body} ->
+        {"relation",
+         %{
+           "Derived" => %{
+             "alias" => table_alias,
+             "lateral" => false,
+             "sample" => nil,
+             "subquery" => body
+           }
+         }}
+
+      :error ->
+        node
     end
   end
 
-  defp do_replace_names_with_subqueries(ast_node, _data), do: {:recurse, ast_node}
+  defp replace_subquery_reference(node, _subqueries), do: {:recurse, node}
+
+  @spec serialize_bigquery([map()], [map()] | nil) :: {:ok, String.t()} | {:error, String.t()}
+  defp serialize_bigquery(statements, nil), do: Parser.to_string(statements)
+
+  defp serialize_bigquery(statements, _consumer) do
+    with :ok <- BigQuerySandbox.validate(statements),
+         do: Parser.to_string_verified(statements, "bigquery")
+  end
 
   defp sandboxed_ast(query, dialect) when is_non_empty_binary(query),
     do: Parser.parse(dialect, query)
@@ -649,16 +718,23 @@ defmodule Logflare.Sql do
   defp sandboxed_ast(_, _), do: {:ok, nil}
 
   # applies to both ctes, sandboxed queries, and non-ctes
-  defp validate_query(ast, %{dialect: dialect} = data) when is_list(ast) do
+  defp validate_query(ast, data) when is_list(ast) do
+    with :ok <- validate_query_shape(ast, data), do: check_all_sources_allowed(ast, data)
+  end
+
+  defp validate_query_shape(ast, %{dialect: dialect} = data) do
     with :ok <- check_single_query_only(ast),
          :ok <- check_select_statement_only(ast, dialect),
          :ok <- maybe_check_restricted_functions(ast, dialect, data),
-         :ok <- maybe_check_restricted_settings(ast, dialect),
-         :ok <- has_wildcard_in_select(ast),
-         :ok <- check_all_sources_allowed(ast, data) do
-      :ok
+         :ok <- maybe_check_restricted_settings(ast, dialect, data) do
+      has_wildcard_in_select(ast)
     end
   end
+
+  defp validate_consumer_query(ast, %{dialect: "bigquery"} = data),
+    do: validate_query_shape(ast, data)
+
+  defp validate_consumer_query(ast, data), do: validate_query(ast, data)
 
   defp maybe_check_restricted_functions(ast, dialect, data)
        when dialect in ~w(bigquery clickhouse postgres),
@@ -666,14 +742,18 @@ defmodule Logflare.Sql do
 
   defp maybe_check_restricted_functions(_ast, _dialect, _data), do: :ok
 
-  defp maybe_check_restricted_settings(ast, "clickhouse"), do: has_restricted_settings(ast)
+  defp maybe_check_restricted_settings(ast, "clickhouse", %{allow_clickhouse_sql_settings: true}) do
+    with {:ok, stripped, _requests} <- ClickHouseSqlSettings.split_requests(ast),
+         do: has_restricted_settings(stripped)
+  end
 
-  defp maybe_check_restricted_settings(_ast, _dialect), do: :ok
+  defp maybe_check_restricted_settings(ast, "clickhouse", _data), do: has_restricted_settings(ast)
+  defp maybe_check_restricted_settings(_ast, _dialect, _data), do: :ok
 
-  # applies only to the sandboed query
-  defp maybe_validate_sandboxed_query_ast({cte_ast, ast}, data) when is_list(ast) do
-    with :ok <- validate_query(ast, data),
-         :ok <- has_restricted_sources(cte_ast, ast),
+  defp maybe_validate_sandboxed_query_ast({cte_ast, ast}, %{dialect: dialect} = data)
+       when is_list(ast) do
+    with :ok <- validate_consumer_query(ast, data),
+         :ok <- validate_consumer_sources(dialect, cte_ast, ast),
          :ok <- validate_sandboxed_query_ast(ast, data) do
       :ok
     end
@@ -719,8 +799,7 @@ defmodule Logflare.Sql do
           # single tenant mode, allow user to use the global BQ project id
           true
 
-        # user bigquery id is set
-        user_project_id != nil ->
+        user_project_id not in [nil, logflare_project_id] ->
           project_fully_qualified_name?(name, user_project_id)
 
         # all else are unknown
@@ -754,7 +833,7 @@ defmodule Logflare.Sql do
 
   defp check_single_query_only(_ast), do: {:error, "Only singular query allowed"}
 
-  defp check_select_statement_only(ast, "postgres") do
+  defp check_select_statement_only(ast, dialect) when dialect in ["postgres", "bigquery"] do
     with [%{"Query" => _}] <- ast,
          [] <- AstUtils.collect_from_ast(ast, &do_find_dml_statement/1) do
       :ok
@@ -781,11 +860,14 @@ defmodule Logflare.Sql do
   defp has_restricted_functions(ast, data) when is_list(ast),
     do: has_restricted_functions(ast, :ok, data)
 
-  defp has_restricted_functions({"Function", %{"name" => names}}, :ok, %{
-         dialect: dialect
-       })
+  defp has_restricted_functions(
+         {"Function", %{"name" => names} = function},
+         :ok,
+         %{dialect: dialect} = data
+       )
        when is_list(names) do
-    check_names_against_dialect(names, dialect)
+    with :ok <- check_names_against_dialect(names, dialect),
+         do: has_restricted_functions(Map.delete(function, "name"), :ok, data)
   end
 
   defp has_restricted_functions(
@@ -888,7 +970,14 @@ defmodule Logflare.Sql do
     end
   end
 
-  defp has_restricted_sources(cte_ast, ast) when is_list(ast) do
+  @spec validate_consumer_sources(String.t(), list(), list()) :: :ok | {:error, String.t()}
+  defp validate_consumer_sources("clickhouse", cte_ast, ast),
+    do: ClickHouseConsumer.validate(cte_ast, ast)
+
+  defp validate_consumer_sources("bigquery", cte_ast, ast),
+    do: BigQueryConsumer.validate(cte_ast, ast)
+
+  defp validate_consumer_sources(_dialect, cte_ast, ast) do
     aliases =
       for %{"Query" => %{"with" => %{"cte_tables" => tables}}} <- cte_ast,
           %{"alias" => %{"name" => %{"value" => table_alias}}} <- tables do
@@ -947,7 +1036,7 @@ defmodule Logflare.Sql do
     end
   end
 
-  defp has_wildcard_in_select({"Table", %{"table_name" => name}}, _acc)
+  defp has_wildcard_in_select({"Table", %{"table_name" => %{"value" => name}}}, _acc)
        when is_binary(name) do
     {:error, "restricted wildcard (*) in a result column"}
   end
@@ -963,6 +1052,8 @@ defmodule Logflare.Sql do
   defp has_wildcard_in_select(_kv, acc), do: acc
 
   defp do_transform(statements, data) when is_list(statements) do
+    data = Map.merge(data, %{cte_names: [], source_qualifiers: data.source_names})
+
     statements
     |> Enum.map(fn statement ->
       statement
@@ -976,6 +1067,38 @@ defmodule Logflare.Sql do
     AstUtils.transform_recursive(ast, data, &do_replace_names/2)
   end
 
+  defp do_replace_names(
+         %{"with" => %{"cte_tables" => ctes, "recursive" => recursive?} = with_clause} = query,
+         data
+       ) do
+    data =
+      if recursive? do
+        names = Enum.map(ctes, &get_in(&1, ["alias", "name", "value"]))
+        %{data | cte_names: names ++ data.cte_names}
+      else
+        data
+      end
+
+    {ctes, data} =
+      Enum.map_reduce(ctes, data, fn cte, data ->
+        name = get_in(cte, ["alias", "name", "value"])
+        cte = replace_names(cte, data)
+        {cte, %{data | cte_names: [name | data.cte_names]}}
+      end)
+
+    query = query |> Map.put("with", nil) |> replace_names(data)
+    %{query | "with" => %{with_clause | "cte_tables" => ctes}}
+  end
+
+  defp do_replace_names(%{"body" => %{"Select" => %{"from" => from}}} = query, data) do
+    data = bind_source_qualifiers(from, data)
+    Map.new(query, fn {key, value} -> {key, replace_names(value, data)} end)
+  end
+
+  defp do_replace_names({"Select", %{"from" => from} = select}, data) do
+    {"Select", replace_names(select, bind_source_qualifiers(from, data))}
+  end
+
   defp do_replace_names({"Table" = k, %{"name" => names} = v}, data) do
     transformer = DialectTransformer.for_dialect(data.dialect)
     dialect_quote_style = transformer.quote_style()
@@ -983,7 +1106,7 @@ defmodule Logflare.Sql do
     qualified_name = names |> AstUtils.object_name_values() |> Enum.join(".")
 
     new_name_list =
-      if qualified_name in data.source_names do
+      if Map.has_key?(data.source_mapping, qualified_name) and not cte_relation?(names, data) do
         transformed_name = transformer.transform_source_name(qualified_name, data)
 
         [AstUtils.build_object_name_part(transformed_name, dialect_quote_style)]
@@ -999,7 +1122,7 @@ defmodule Logflare.Sql do
     transformer = DialectTransformer.for_dialect(data.dialect)
 
     new_identifier =
-      if value in data.source_names do
+      if value in data.source_qualifiers do
         Map.merge(
           first,
           %{
@@ -1016,12 +1139,57 @@ defmodule Logflare.Sql do
 
   defp do_replace_names(ast_node, _data), do: {:recurse, ast_node}
 
+  @spec bind_source_qualifiers(list() | map(), map()) :: map()
+  defp bind_source_qualifiers(from, data) when is_list(from) do
+    Enum.reduce(from, data, &bind_source_qualifiers/2)
+  end
+
+  defp bind_source_qualifiers(%{"relation" => relation, "joins" => joins}, data) do
+    Enum.reduce(joins, bind_source_qualifiers(relation, data), fn join, data ->
+      bind_source_qualifiers(join["relation"], data)
+    end)
+  end
+
+  defp bind_source_qualifiers(%{"Table" => %{"name" => names, "alias" => nil}}, data) do
+    name = names |> AstUtils.object_name_values() |> Enum.join(".")
+
+    source_qualifiers =
+      cond do
+        cte_relation?(names, data) -> List.delete(data.source_qualifiers, name)
+        Map.has_key?(data.source_mapping, name) -> Enum.uniq([name | data.source_qualifiers])
+        true -> data.source_qualifiers
+      end
+
+    %{data | source_qualifiers: source_qualifiers}
+  end
+
+  defp bind_source_qualifiers(
+         %{"NestedJoin" => %{"table_with_joins" => table, "alias" => nil}},
+         data
+       ) do
+    bind_source_qualifiers(table, data)
+  end
+
+  defp bind_source_qualifiers(relation, data) do
+    for {_kind, %{"alias" => %{"name" => %{"value" => name}}}} <- relation, reduce: data do
+      data -> %{data | source_qualifiers: List.delete(data.source_qualifiers, name)}
+    end
+  end
+
+  @spec cte_relation?(list(), map()) :: boolean()
+  defp cte_relation?([name], data), do: AstUtils.object_name_part_value(name) in data.cte_names
+  defp cte_relation?(_names, _data), do: false
+
   defp replace_sandboxed_query(ast, data) do
     AstUtils.transform_recursive(ast, data, &do_replace_sandboxed_query/2)
   end
 
   @spec extract_replacement_query_from_ast(list(), map()) ::
           {:ok, map()} | {:error, list()}
+  defp extract_replacement_query_from_ast([%{"Query" => query}], %{dialect: dialect})
+       when dialect in ["clickhouse", "bigquery"],
+       do: {:ok, query}
+
   defp extract_replacement_query_from_ast(ast, data) do
     transformed_statements = do_transform(ast, %{data | sandboxed_query: nil})
 
@@ -1176,9 +1344,15 @@ defmodule Logflare.Sql do
 
   defp project_fully_qualified_name?(table_name, project_id)
        when is_non_empty_binary(project_id) do
-    {:ok, regex} = Regex.compile("#{project_id}\\..+\\..+")
-    Regex.match?(regex, table_name)
+    case String.split(table_name, project_id <> ".", parts: 2) do
+      ["", rest] -> rest |> String.split(".") |> dataset_and_table?()
+      _parts -> false
+    end
   end
+
+  @spec dataset_and_table?([String.t()]) :: boolean()
+  defp dataset_and_table?([_dataset, _table | _rest] = parts), do: "" not in parts
+  defp dataset_and_table?(_parts), do: false
 
   @spec source_mapping(sources :: [Logflare.Sources.Source.t()]) :: %{
           String.t() => Logflare.Sources.Source.t()

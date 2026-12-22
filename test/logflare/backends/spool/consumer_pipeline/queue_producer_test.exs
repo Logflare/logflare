@@ -3,17 +3,24 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
   import Mimic
 
+  alias Broadway.Message
+  alias Logflare.Backends
+  alias Logflare.Backends.Spool.ConsumerPipeline
   alias Logflare.Backends.Spool.ConsumerPipeline.QueueProducer
   alias Logflare.Backends.Spool.Encoder
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
   alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.Backends.Spool.Storage.GCS, as: StorageMod
+  alias Logflare.Readiness
+  alias Logflare.Repo
   alias Logflare.TestUtils
 
   setup :set_mimic_global
 
-  setup do
+  setup context do
+    unless context[:metadata_probe], do: stub(Repo, :metadata_pools_available?, fn _ -> true end)
+
     original = Application.get_env(:logflare, :spool)
 
     on_exit(fn ->
@@ -433,6 +440,140 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       assert {:ok, [_segment] = events} = Task.yield(task, 2000)
       assert emitted_ids(events) == ["e1"]
     end
+  end
+
+  describe "metadata admission" do
+    @describetag :metadata_probe
+
+    test "does not receive at startup until both primary and replica pools are available" do
+      replicas = Application.fetch_env!(:logflare, :read_replicas)
+      on_exit(fn -> Application.put_env(:logflare, :read_replicas, replicas) end)
+      Application.put_env(:logflare, :read_replicas, [:spool_test_replica])
+      test_pid = self()
+      {:ok, replica_available} = Agent.start_link(fn -> false end)
+
+      stub(Repo, :query, fn "SELECT 1", [], _opts ->
+        pool = Repo.get_dynamic_repo()
+        send(test_pid, {:probe, pool})
+
+        if pool == Repo or Agent.get(replica_available, & &1),
+          do: {:ok, :probe},
+          else: {:error, :down}
+      end)
+
+      stub(QueueMod, :receive, fn _url, _opts ->
+        send(test_pid, :queue_received)
+        {:ok, []}
+      end)
+
+      producer = start_producer()
+      Task.async(fn -> GenStage.stream([{producer, max_demand: 1}]) |> Enum.take(1) end)
+
+      assert_receive {:probe, Repo}, 1_000
+      assert_receive {:probe, :spool_test_replica}, 1_000
+      refute_receive :queue_received
+
+      Agent.update(replica_available, fn _ -> true end)
+      assert_receive :queue_received, 3_000
+    end
+
+    test "a newer failure invalidates a successful probe, even during a blocked backlog scan" do
+      test_pid = self()
+
+      stub(Repo, :metadata_pools_available?, fn _timeout ->
+        send(test_pid, {:probe_started, self()})
+
+        receive do
+          :return_success -> true
+        end
+      end)
+
+      stub(Backends, :any_ingest_queue_over_limit?, fn _source_id ->
+        send(test_pid, {:backlog_scan, self()})
+
+        receive do
+          :release_backlog_scan -> false
+        end
+      end)
+
+      MemoryMonitor.register_source(123)
+      send(MemoryMonitor, :refresh)
+      assert_receive {:backlog_scan, scanner}
+
+      try do
+        producer = listen_for_receives()
+        assert_receive {:probe_started, first}, 1_000
+        QueueProducer.require_probe(:sys.get_state(producer).state.in_flight_ref)
+        send(first, :return_success)
+
+        assert_receive {:probe_started, second}, 2_000
+        refute_received :queue_received
+        send(second, :return_success)
+        assert_receive :queue_received, 1_000
+      after
+        stub(Backends, :any_ingest_queue_over_limit?, fn _id -> false end)
+        send(scanner, :release_backlog_scan)
+        :sys.get_state(scanner)
+      end
+    end
+
+    test "kills a stalled checkout and retries without fresh demand" do
+      test_pid = self()
+
+      stub(Repo, :metadata_pools_available?, fn _timeout ->
+        send(test_pid, {:blocked, self()})
+
+        receive do
+          :never -> true
+        end
+      end)
+
+      listen_for_receives()
+      assert_receive {:blocked, task}, 1_000
+      monitor = Process.monitor(task)
+      stub(Repo, :metadata_pools_available?, fn _timeout -> true end)
+      assert_receive {:DOWN, ^monitor, :process, ^task, :killed}, 2_000
+      assert_receive :queue_received, 2_000
+    end
+
+    test "checks once on startup, then only after failure" do
+      test_pid = self()
+
+      stub(Repo, :metadata_pools_available?, fn _timeout ->
+        send(test_pid, :probed)
+        true
+      end)
+
+      producer = listen_for_receives()
+      assert_receive :probed, 1_000
+      assert_receive :queue_received, 1_000
+      assert_receive :queue_received, 2_000
+      refute_received :probed
+      ref = :sys.get_state(producer).state.in_flight_ref
+
+      failed = %Message{
+        data: [],
+        acknowledger: {ConsumerPipeline, :noop, %{in_flight_ref: ref}},
+        status: {:failed, :dispatch_error}
+      }
+
+      ConsumerPipeline.ack(:noop, [], [failed])
+      assert_receive :probed, 2_000
+      assert_receive :queue_received, 1_000
+    end
+  end
+
+  defp listen_for_receives do
+    test_pid = self()
+
+    stub(QueueMod, :receive, fn _url, _opts ->
+      send(test_pid, :queue_received)
+      {:ok, []}
+    end)
+
+    producer = start_producer()
+    Task.async(fn -> GenStage.stream([{producer, max_demand: 1}]) |> Enum.take(1) end)
+    producer
   end
 
   describe "source registration" do
@@ -1022,6 +1163,29 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   end
 
   describe "stop_receiving" do
+    test "a replacement producer does not fetch even when there is demand during shutdown" do
+      parent = self()
+
+      stub(QueueMod, :receive, fn _url, _opts ->
+        send(parent, :receive_called)
+        {:ok, []}
+      end)
+
+      Readiness.begin_draining()
+
+      on_exit(fn ->
+        Readiness.initialize()
+        Readiness.mark_ready()
+      end)
+
+      replacement = start_producer()
+      :sys.replace_state(replacement, fn stage -> put_in(stage.state.demand, 1) end)
+      send(replacement, :poll)
+
+      assert QueueProducer.drained?(replacement)
+      refute_receive :receive_called
+    end
+
     defp producer_state(overrides) do
       {:producer, state} =
         QueueProducer.init(
@@ -1041,8 +1205,17 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       Map.merge(state, overrides)
     end
 
-    test "nacks a landed prefetch but keeps the current file to finish emitting" do
-      stub_ack_nack(self())
+    test "stops intake without waiting for the prefetch nack, keeping the current file" do
+      test_pid = self()
+
+      stub(QueueMod, :nack, fn "q", "h2" ->
+        send(test_pid, {:nack_started, self()})
+
+        receive do
+          :release_nack -> :ok
+        end
+      end)
+
       current = %{handle: "h1", segments: [etf_body([%{"id" => "e1"}])]}
 
       state =
@@ -1054,11 +1227,16 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       assert {:reply, :ok, [], new_state} =
                QueueProducer.handle_call(:stop_receiving, {self(), make_ref()}, state)
 
-      assert_receive {:nacked, "h2"}
-      refute_received {:nacked, "h1"}
+      assert_receive {:nack_started, worker}
+      assert {:settling, ^worker, _ref} = new_state.prefetch
       assert new_state.current == current
-      assert new_state.prefetch == nil
-      assert new_state.receiving == false
+      refute new_state.receiving
+
+      assert {:reply, false, [], _} =
+               QueueProducer.handle_call(:drained?, self(), %{new_state | current: nil})
+
+      send(worker, :release_nack)
+      assert settle(new_state).prefetch == nil
     end
 
     test "keeps emitting the current file's segments but starts no new fetch" do
@@ -1094,7 +1272,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
                )
 
       assert_receive {:nacked, "h3"}
-      assert new_state.prefetch == nil
+      assert settle(new_state).prefetch == nil
       assert new_state.current == nil
 
       assert {:noreply, [], error_state} =
@@ -1104,7 +1282,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
                )
 
       assert_receive {:nacked, "h4"}
-      assert error_state.prefetch == nil
+      assert settle(error_state).prefetch == nil
 
       assert {:noreply, [], empty_state} =
                QueueProducer.handle_info(
@@ -1115,11 +1293,51 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       assert empty_state.prefetch == nil
     end
 
+    test "teardown accepts a nack result or worker exit after draining starts" do
+      stub(QueueMod, :nack, fn _url, _handle ->
+        receive do
+          :release_nack -> :ok
+        end
+      end)
+
+      for action <- [:release_nack, :kill_worker] do
+        state = stopped_state(%{prefetch: :running})
+        result = {:ok, "h1", ["seg"], "0/a.etf"}
+
+        assert {:noreply, [], settling} =
+                 QueueProducer.handle_info({:prefetch_result, result}, state)
+
+        assert {:settling, worker, ref} = settling.prefetch
+        assert {:noreply, [], draining} = QueueProducer.prepare_for_draining(settling)
+        assert draining.prefetch == settling.prefetch
+
+        case action do
+          :release_nack ->
+            send(worker, :release_nack)
+            assert settle(draining).prefetch == nil
+
+          :kill_worker ->
+            Process.exit(worker, :kill)
+            assert_receive {:DOWN, ^ref, :process, ^worker, :killed} = message
+
+            assert {:noreply, [], %{prefetch: :settlement_failed}} =
+                     QueueProducer.handle_info(message, draining)
+        end
+      end
+    end
+
+    defp settle(%{prefetch: {:settling, pid, _ref}} = state) do
+      assert_receive {:prefetch_settled, ^pid, _result} = message
+      assert {:noreply, [], settled} = QueueProducer.handle_info(message, state)
+      settled
+    end
+
     test "drained? is true only once nothing loaded or prefetched is left, a running prefetch included" do
       from = {self(), make_ref()}
 
       for {overrides, expected} <- [
             {%{prefetch: :running}, false},
+            {%{prefetch: :settlement_failed}, false},
             {%{current: %{handle: "h1", segments: ["seg"]}}, false},
             {%{current: %{handle: "h1", segments: []}}, true},
             {%{current: nil, prefetch: nil}, true}

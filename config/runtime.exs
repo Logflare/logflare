@@ -1,5 +1,6 @@
 import Config
 
+alias Logflare.SingleTenant
 alias Logflare.Utils
 
 defmodule Env do
@@ -29,6 +30,18 @@ defmodule Env do
           _ ->
             raise ArgumentError, "Invalid #{env}=#{inspect(value)}. Must be an integer."
         end
+    end
+  end
+
+  @spec parse_scale_to_zero_idle_ms!(String.t()) :: pos_integer()
+  def parse_scale_to_zero_idle_ms!(value) do
+    case value |> String.trim() |> Integer.parse() do
+      {idle_ms, ""} when idle_ms > 0 ->
+        idle_ms
+
+      _ ->
+        raise ArgumentError,
+              "Invalid LOGFLARE_SCALE_TO_ZERO_IDLE_MS=#{inspect(value)}. Must be a positive integer."
     end
   end
 
@@ -147,13 +160,18 @@ case Env.parse_broadway_message_sample_denominator(
   denominator -> config :logflare, broadway_message_sample_denominator: denominator
 end
 
+clickhouse_table_suffix =
+  if config_env() != :test, do: System.get_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", "default")
+
 config :logflare,
        [
          node_shutdown_code: System.get_env("LOGFLARE_NODE_SHUTDOWN_CODE"),
          recaptcha_secret: System.get_env("LOGFLARE_RECAPTCHA_SECRET"),
          config_cat_sdk_key: System.get_env("LOGFLARE_CONFIG_CAT_SDK_KEY"),
          single_tenant: Env.get_boolean("LOGFLARE_SINGLE_TENANT"),
+         clickhouse_table_suffix: clickhouse_table_suffix,
          supabase_mode: Env.get_boolean("LOGFLARE_SUPABASE_MODE"),
+         show_commit_sha: Env.get_boolean("LOGFLARE_SHOW_COMMIT_SHA"),
          unsafe_disable_ssrf_s3_endpoint_check:
            Env.get_boolean("LOGFLARE_UNSAFE_DISABLE_SSRF_S3_ENDPOINT_CHECK"),
          public_access_token:
@@ -165,7 +183,8 @@ config :logflare,
          metadata: logflare_metadata,
          health: logflare_health,
          http_connection_pools: http_connection_pools,
-         bq_write_api_pool_size: Env.get_integer("LOGFLARE_BQ_WRITE_API_POOL_SIZE", 10)
+         bq_write_api_pool_size: Env.get_integer("LOGFLARE_BQ_WRITE_API_POOL_SIZE", 10),
+         grpc_max_body_size: Env.get_integer("LOGFLARE_GRPC_MAX_BODY_SIZE", 12_000_000)
        ]
        |> filter_nil_kv_pairs.()
 
@@ -280,10 +299,11 @@ config :logflare,
          if(System.get_env("LOGFLARE_LOGGER_BACKEND_URL") != nil,
            do: LogflareLogger.HttpBackend,
            else: nil
-         ),
-         if(Env.get_boolean("LOGFLARE_LOGGER_JSON"), do: LoggerJSON, else: nil)
+         )
        ]
        |> Enum.filter(&(&1 != nil))
+
+config :logflare, :logger_json?, Env.get_boolean("LOGFLARE_LOGGER_JSON")
 
 log_level =
   case String.downcase(System.get_env("LOGFLARE_LOG_LEVEL") || "") do
@@ -396,15 +416,58 @@ socket_options_for_url = fn
     nil
 end
 
+single_tenant? = Env.get_boolean("LOGFLARE_SINGLE_TENANT")
+bigquery_service_account = System.get_env("GOOGLE_SERVICE_ACCOUNT")
+postgres_backend_url = System.get_env("POSTGRES_BACKEND_URL")
+clickhouse_backend_url = System.get_env("CLICKHOUSE_BACKEND_URL")
+
+backend_url_set? = fn url -> is_binary(url) and String.trim(url) != "" end
+
+backend_settings = [bigquery_service_account, postgres_backend_url, clickhouse_backend_url]
+
+if single_tenant? and Enum.count(backend_settings, backend_url_set?) > 1 do
+  raise "Only one of GOOGLE_SERVICE_ACCOUNT, POSTGRES_BACKEND_URL, or CLICKHOUSE_BACKEND_URL may be configured"
+end
+
+single_tenant_backend =
+  cond do
+    single_tenant? and backend_url_set?.(postgres_backend_url) -> :postgres
+    single_tenant? and backend_url_set?.(clickhouse_backend_url) -> :clickhouse
+    true -> :bigquery
+  end
+
+config :logflare, :single_tenant_backend, single_tenant_backend
+
 cond do
-  Env.get_boolean("LOGFLARE_SINGLE_TENANT") &&
-      not is_nil(System.get_env("POSTGRES_BACKEND_URL")) ->
+  single_tenant? and single_tenant_backend == :postgres ->
     config :logflare,
            :postgres_backend_adapter,
            filter_nil_kv_pairs.(
-             url: System.get_env("POSTGRES_BACKEND_URL"),
+             url: postgres_backend_url,
              schema: System.get_env("POSTGRES_BACKEND_SCHEMA"),
-             socket_options: socket_options_for_url.(System.get_env("POSTGRES_BACKEND_URL", ""))
+             socket_options: socket_options_for_url.(postgres_backend_url)
+           )
+
+  single_tenant? and single_tenant_backend == :clickhouse ->
+    if clickhouse_table_suffix &&
+         !Regex.match?(~r/\A[A-Za-z0-9_]{1,186}\z/, clickhouse_table_suffix) do
+      raise "LOGFLARE_CLICKHOUSE_TABLE_SUFFIX must contain 1 to 186 ASCII letters, digits, or underscores"
+    end
+
+    clickhouse_backend_config =
+      SingleTenant.clickhouse_backend_adapter_opts_from_url!(clickhouse_backend_url)
+
+    config :logflare,
+           :clickhouse_backend_adapter,
+           filter_nil_kv_pairs.(
+             clickhouse_backend_config ++
+               [
+                 read_pool_size:
+                   case System.get_env("CLICKHOUSE_BACKEND_POOL_SIZE") do
+                     nil -> nil
+                     value -> String.to_integer(value)
+                   end
+               ]
            )
 
   config_env() != :test ->
@@ -574,7 +637,7 @@ syn_endpoints_partitions =
   for n <- 0..System.schedulers_online(), do: "endpoints_#{n}" |> String.to_atom()
 
 config :syn,
-  scopes: [:core, :ui] ++ syn_endpoints_partitions,
+  scopes: [:core, :ui, :endpoint_isolated_results] ++ syn_endpoints_partitions,
   event_handler: Logflare.SynEventHandler
 
 enable_alerting? = Env.get_boolean("LOGFLARE_ALERTS_ENABLED", true)
@@ -583,11 +646,11 @@ config :logflare, Oban,
   prefix: db_schema || "public",
   queues: [default: 10] ++ if(enable_alerting?, do: [alerts: 5], else: []),
   plugins: [
-    {Oban.Plugins.Pruner, max_age: 86_400},
+    {Oban.Pruner, max_age: 86_400},
     # crontab must be shared across all nodes, in case leader is set on a node/cluster where alerting is disabled
     # oban internal cron scheduler performs scheduling only if is leader and if crontab configuration is present
     # https://github.com/oban-bg/oban/blob/584e86a8515b7cb8d6eff2f148fb880529fc68f8/lib/oban/plugins/cron.ex#L198
-    {Oban.Plugins.Cron,
+    {Oban.Cron,
      crontab: [
        {"* * * * *", Logflare.Alerting.AlertSchedulerWorker},
        {"*/15 * * * *", Logflare.Sources.RecentEventsTouchWorker},
@@ -596,6 +659,10 @@ config :logflare, Oban,
   ]
 
 config :logflare, Logflare.Alerting, enabled: enable_alerting?
+
+config :logflare,
+  clickhouse_read_routing_writes_enabled:
+    Env.get_boolean("LOGFLARE_CLICKHOUSE_READ_ROUTING_WRITES_ENABLED", config_env() == :test)
 
 # LOGFLARE_CACHE_GOSSIP_ENABLED: Enable or disable cache gossip
 default_cache_gossip_enabled = if config_env() == :test, do: "true", else: "false"
@@ -810,8 +877,7 @@ spool_max_batch_bytes_override =
 # when SPOOL_BUFFER is :wal. Falls back to a tmp dir so a plain
 # `mix phx.server` still boots with spool mode on, but that fallback is
 # not durable across a real restart — set this explicitly wherever the
-# WAL is meant to survive one (see cloudbuild/gce-startup.sh's
-# prepare_wal_dir for how the dev/staging producer instances provide it).
+# WAL is meant to survive one.
 spool_overrides =
   spool_mode_override ++
     spool_provider_override ++
@@ -832,12 +898,34 @@ if spool_overrides != [] do
          Keyword.merge(Application.get_env(:logflare, :spool, []), spool_overrides)
 end
 
-case System.get_env("LOGFLARE_SHUTDOWN_DRAIN_TIMEOUT_MS") do
-  v when v in [nil, ""] ->
-    :ok
+for {env, key} <- [
+      {"LOGFLARE_SHUTDOWN_DRAIN_TIMEOUT_MS", :shutdown_drain_timeout_ms},
+      {"LOGFLARE_SHUTDOWN_WITHDRAWAL_TIMEOUT_MS", :sigterm_shutdown_grace_period_ms},
+      {"LOGFLARE_SHUTDOWN_REQUEST_TIMEOUT_MS", :shutdown_request_timeout_ms},
+      {"LOGFLARE_SHUTDOWN_TIMEOUT_MS", :shutdown_timeout_ms}
+    ],
+    value = System.get_env(env),
+    value not in [nil, ""] do
+  config :logflare, [{key, Utils.parse_non_neg_integer!(value)}]
+end
 
-  v ->
-    config :logflare, shutdown_drain_timeout_ms: Utils.parse_non_neg_integer!(v)
+if groups = System.get_env("LOGFLARE_SCALE_TO_ZERO_ADAPTORS") do
+  allowed = %{"webhook" => :webhook, "http_based" => :http_based}
+
+  adaptors =
+    groups
+    |> String.split(",")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.map(fn group ->
+      Map.get(allowed, group) || raise "unknown LOGFLARE_SCALE_TO_ZERO_ADAPTORS value: #{group}"
+    end)
+
+  config :logflare, :scale_to_zero_adaptors, adaptors
+end
+
+if idle_ms = System.get_env("LOGFLARE_SCALE_TO_ZERO_IDLE_MS") do
+  config :logflare, :scale_to_zero_idle_ms, Env.parse_scale_to_zero_idle_ms!(idle_ms)
 end
 
 spool_ack_stale? =

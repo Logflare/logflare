@@ -17,6 +17,24 @@ defmodule LogflareWeb.BillingAccountLive.EditTest do
       refute has_element?(view, "#billing-chart")
     end
 
+    test "renders the custom fields form with its own id and unchanged field names", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/billing/edit")
+
+      assert has_element?(view, "form#custom-fields-form[phx-submit='add']")
+
+      assert has_element?(
+               view,
+               "form#custom-fields-form input#custom-fields-form_name[name='fields[name]']"
+             )
+
+      assert has_element?(
+               view,
+               "form#custom-fields-form input#custom-fields-form_value[name='fields[value]']"
+             )
+    end
+
     test "pricing comparison identifies AI-assisted queries and their paid-plan availability", %{
       conn: conn
     } do

@@ -49,7 +49,9 @@ defmodule Logflare.ContextCache.CatalogCache do
     |> Enum.map(&advance_generation(cache, &1))
   end
 
-  defp generation(cache, key) do
+  @doc false
+  @spec generation(atom(), term()) :: reference()
+  def generation(cache, key) do
     metadata_key = {cache, key}
 
     case Cachex.get!(__MODULE__, metadata_key) do
