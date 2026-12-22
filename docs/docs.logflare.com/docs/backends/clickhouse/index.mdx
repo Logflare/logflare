@@ -66,7 +66,7 @@ ClickHouse backends support SQL querying through Logflare Endpoints and Alerts. 
 
 ### Sandboxed Queries
 
-ClickHouse backends fully support [sandboxed queries](/concepts/endpoints#query-sandboxing) within Endpoints, allowing you to create secure, parameterized API endpoints where consumers can provide custom SQL while being restricted to pre-defined data subsets.
+ClickHouse endpoints with sandboxing enabled accept `sql` and `lql` overrides. The endpoint definition provides the CTEs for the consumer query. See [query sandboxing](/concepts/endpoints#query-sandboxing) for input restrictions.
 
 Example sandboxed ClickHouse endpoint:
 
@@ -112,7 +112,7 @@ Read clusters are added in the **Reads** section of the ClickHouse backend form.
 2. Scroll to the **Reads** section.
 3. In the empty row, enter a label (_for example `general`_) and the URL of the read cluster, including the port.
 4. Click **Add read cluster** to add another row, and repeat for each cluster you want to route to.
-5. In **Default Read Cluster**, enter the label of the cluster that should serve all other requests. This field is required once any read cluster is added, and must match one of the labels from the previous steps. The default read cluster also takes over queries from any other read cluster that fails with a connection error, so size it for that extra load. See [Failover](#failover) below.
+5. In **Default Read Cluster**, enter the label of the cluster that should serve all other requests. This field is required once any read cluster is added, and must match one of the labels from the previous steps. The default read cluster also handles failover from other read clusters, so size it for that extra load. See [Failover](#failover) below.
 6. Optionally adjust **Read Cluster Pool Size**.
 7. Click **Save changes**.
 
@@ -188,7 +188,15 @@ Logflare logs a warning when the effective label is not configured, unless the l
 
 ### Failover
 
-If a query on a non-default read cluster fails with a connection error, such as the cluster refusing connections or a connection dropping mid-query, Logflare retries it once on the default read cluster. Other failures are returned to the caller without a retry, including ClickHouse query errors, query timeouts, and an exhausted connection pool. Queries that already run on the default read cluster are not retried, and there is no failover when no default read cluster is set.
+Logflare can retry a connection once per read cluster if it knows the query wasn't sent. It can fall back to the configured default read cluster only if the query wasn't sent to the selected cluster.
+
+Logflare doesn't retry or fail over a query when:
+
+- The connection drops and Logflare can't confirm the query wasn't sent, such as when the connection closes mid-response.
+- ClickHouse returns a query error or the query times out.
+- Checkout from the connection pool times out, or the backend is shut down. A cluster that refuses connections can surface as a checkout timeout, just like a busy pool.
+
+If ClickHouse closes the connection during a proactive endpoint-cache refresh, Logflare can keep serving a warm result until its original expiry. If there is no cached result, Logflare returns the connection error.
 
 ### Modifying Read Clusters
 

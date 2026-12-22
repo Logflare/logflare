@@ -17,9 +17,9 @@ defmodule LogflareWeb.UserSocket do
 
   def connect(%{"token" => token, "public_token" => _public_token}, socket)
       when token != "undefined" do
-    with {:ok, user_id} <- Auth.verify_user_socket_token(token),
+    with {:ok, %{user_id: user_id, admin: admin?}} <- Auth.verify_user_socket_token(token),
          user <- Repo.get(User, user_id) |> Repo.preload(:sources) do
-      {:ok, assign(socket, :user, user)}
+      {:ok, assign(socket, user: user, admin?: admin?)}
     else
       {:error, _reason} ->
         :error

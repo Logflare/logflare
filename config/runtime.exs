@@ -1,5 +1,6 @@
 import Config
 
+alias Logflare.SingleTenant
 alias Logflare.Utils
 
 defmodule Env do
@@ -29,6 +30,18 @@ defmodule Env do
           _ ->
             raise ArgumentError, "Invalid #{env}=#{inspect(value)}. Must be an integer."
         end
+    end
+  end
+
+  @spec parse_scale_to_zero_idle_ms!(String.t()) :: pos_integer()
+  def parse_scale_to_zero_idle_ms!(value) do
+    case value |> String.trim() |> Integer.parse() do
+      {idle_ms, ""} when idle_ms > 0 ->
+        idle_ms
+
+      _ ->
+        raise ArgumentError,
+              "Invalid LOGFLARE_SCALE_TO_ZERO_IDLE_MS=#{inspect(value)}. Must be a positive integer."
     end
   end
 
@@ -147,13 +160,18 @@ case Env.parse_broadway_message_sample_denominator(
   denominator -> config :logflare, broadway_message_sample_denominator: denominator
 end
 
+clickhouse_table_suffix =
+  if config_env() != :test, do: System.get_env("LOGFLARE_CLICKHOUSE_TABLE_SUFFIX", "default")
+
 config :logflare,
        [
          node_shutdown_code: System.get_env("LOGFLARE_NODE_SHUTDOWN_CODE"),
          recaptcha_secret: System.get_env("LOGFLARE_RECAPTCHA_SECRET"),
          config_cat_sdk_key: System.get_env("LOGFLARE_CONFIG_CAT_SDK_KEY"),
          single_tenant: Env.get_boolean("LOGFLARE_SINGLE_TENANT"),
+         clickhouse_table_suffix: clickhouse_table_suffix,
          supabase_mode: Env.get_boolean("LOGFLARE_SUPABASE_MODE"),
+         show_commit_sha: Env.get_boolean("LOGFLARE_SHOW_COMMIT_SHA"),
          unsafe_disable_ssrf_s3_endpoint_check:
            Env.get_boolean("LOGFLARE_UNSAFE_DISABLE_SSRF_S3_ENDPOINT_CHECK"),
          public_access_token:
@@ -398,15 +416,58 @@ socket_options_for_url = fn
     nil
 end
 
+single_tenant? = Env.get_boolean("LOGFLARE_SINGLE_TENANT")
+bigquery_service_account = System.get_env("GOOGLE_SERVICE_ACCOUNT")
+postgres_backend_url = System.get_env("POSTGRES_BACKEND_URL")
+clickhouse_backend_url = System.get_env("CLICKHOUSE_BACKEND_URL")
+
+backend_url_set? = fn url -> is_binary(url) and String.trim(url) != "" end
+
+backend_settings = [bigquery_service_account, postgres_backend_url, clickhouse_backend_url]
+
+if single_tenant? and Enum.count(backend_settings, backend_url_set?) > 1 do
+  raise "Only one of GOOGLE_SERVICE_ACCOUNT, POSTGRES_BACKEND_URL, or CLICKHOUSE_BACKEND_URL may be configured"
+end
+
+single_tenant_backend =
+  cond do
+    single_tenant? and backend_url_set?.(postgres_backend_url) -> :postgres
+    single_tenant? and backend_url_set?.(clickhouse_backend_url) -> :clickhouse
+    true -> :bigquery
+  end
+
+config :logflare, :single_tenant_backend, single_tenant_backend
+
 cond do
-  Env.get_boolean("LOGFLARE_SINGLE_TENANT") &&
-      not is_nil(System.get_env("POSTGRES_BACKEND_URL")) ->
+  single_tenant? and single_tenant_backend == :postgres ->
     config :logflare,
            :postgres_backend_adapter,
            filter_nil_kv_pairs.(
-             url: System.get_env("POSTGRES_BACKEND_URL"),
+             url: postgres_backend_url,
              schema: System.get_env("POSTGRES_BACKEND_SCHEMA"),
-             socket_options: socket_options_for_url.(System.get_env("POSTGRES_BACKEND_URL", ""))
+             socket_options: socket_options_for_url.(postgres_backend_url)
+           )
+
+  single_tenant? and single_tenant_backend == :clickhouse ->
+    if clickhouse_table_suffix &&
+         !Regex.match?(~r/\A[A-Za-z0-9_]{1,186}\z/, clickhouse_table_suffix) do
+      raise "LOGFLARE_CLICKHOUSE_TABLE_SUFFIX must contain 1 to 186 ASCII letters, digits, or underscores"
+    end
+
+    clickhouse_backend_config =
+      SingleTenant.clickhouse_backend_adapter_opts_from_url!(clickhouse_backend_url)
+
+    config :logflare,
+           :clickhouse_backend_adapter,
+           filter_nil_kv_pairs.(
+             clickhouse_backend_config ++
+               [
+                 read_pool_size:
+                   case System.get_env("CLICKHOUSE_BACKEND_POOL_SIZE") do
+                     nil -> nil
+                     value -> String.to_integer(value)
+                   end
+               ]
            )
 
   config_env() != :test ->
@@ -846,6 +907,25 @@ for {env, key} <- [
     value = System.get_env(env),
     value not in [nil, ""] do
   config :logflare, [{key, Utils.parse_non_neg_integer!(value)}]
+end
+
+if groups = System.get_env("LOGFLARE_SCALE_TO_ZERO_ADAPTORS") do
+  allowed = %{"webhook" => :webhook, "http_based" => :http_based}
+
+  adaptors =
+    groups
+    |> String.split(",")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.map(fn group ->
+      Map.get(allowed, group) || raise "unknown LOGFLARE_SCALE_TO_ZERO_ADAPTORS value: #{group}"
+    end)
+
+  config :logflare, :scale_to_zero_adaptors, adaptors
+end
+
+if idle_ms = System.get_env("LOGFLARE_SCALE_TO_ZERO_IDLE_MS") do
+  config :logflare, :scale_to_zero_idle_ms, Env.parse_scale_to_zero_idle_ms!(idle_ms)
 end
 
 spool_ack_stale? =

@@ -161,11 +161,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
     middleware = [
       {Tesla.Middleware.Headers,
        [{"content-type", "application/octet-stream"}, {"content-encoding", "gzip"}]},
-      {Tesla.Middleware.BasicAuth,
-       %{
-         username: Keyword.get(connection_opts, :username),
-         password: Keyword.get(connection_opts, :password)
-       }},
       {Tesla.Middleware.Retry,
        delay: @initial_delay,
        max_retries: @max_retries,
@@ -173,6 +168,16 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
        should_retry: &retriable?/1},
       FinchPoolTimeoutNormalizer
     ]
+
+    middleware =
+      case connection_opts[:username] do
+        username when is_non_empty_binary(username) ->
+          auth = %{username: username, password: connection_opts[:password]}
+          [{Tesla.Middleware.BasicAuth, auth} | middleware]
+
+        _ ->
+          middleware
+      end
 
     adapter =
       {Tesla.Adapter.Finch,

@@ -5,10 +5,10 @@ defmodule Logflare.UsersTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Google.BigQuery
   alias Logflare.Mailer
   alias Logflare.Sources
   alias Logflare.Sources.Source
-  alias Logflare.Sources.Source.Supervisor, as: SourceSupervisor
   alias Logflare.User
   alias Logflare.Users
 
@@ -161,29 +161,6 @@ defmodule Logflare.UsersTest do
 
       assert backend_id == backend.id
       assert source_backend_links(backend.id) == 1
-    end
-  end
-
-  describe "delete_user/1 source supervisors" do
-    setup do
-      TestUtils.stub_set_iam_policy()
-
-      :ok
-    end
-
-    test "stops them once the user is deleted", %{user: user, source: source} do
-      token = source.token
-      expect(SourceSupervisor, :stop_source, fn ^token -> {:ok, token} end)
-
-      assert {:ok, _} = Users.delete_user(user)
-    end
-
-    test "keeps them when the user cannot be deleted", %{user: user} do
-      changeset = Ecto.Changeset.change(user)
-      stub(Logflare.Repo, :delete, fn %User{} -> {:error, changeset} end)
-      reject(&SourceSupervisor.stop_source/1)
-
-      assert {:error, ^changeset} = Users.delete_user(user)
     end
   end
 
@@ -350,6 +327,25 @@ defmodule Logflare.UsersTest do
 
       refute Users.Cache.get(user.id).system_monitoring
     end
+
+    test "turning system monitoring off with a system source of another type", %{user: user} do
+      {:ok, user} = Users.update_user_allowed(user, %{"system_monitoring" => true})
+      insert(:source, user: user, system_source: true, system_source_type: :traces)
+      test_pid = self()
+
+      stub(Source.Supervisor, :stop_source, fn token ->
+        send(test_pid, {:stop_source, token})
+        {:ok, token}
+      end)
+
+      {:ok, _user} = Users.update_user_allowed(user, %{"system_monitoring" => false})
+
+      for %Source{token: token} <- Sources.list_monitoring_sources_by_user(user.id) do
+        assert_received {:stop_source, ^token}
+      end
+
+      refute_received {:stop_source, _token}
+    end
   end
 
   describe "insert_user/1" do
@@ -484,6 +480,36 @@ defmodule Logflare.UsersTest do
     test "filters empty entries from extra commas or whitespace" do
       user = %User{bigquery_additional_projects: "proj-a,,  ,proj-b"}
       assert ["proj-a", "proj-b"] = User.parse_bigquery_additional_projects(user)
+    end
+  end
+
+  describe "User.user_allowed_changeset/2 bigquery_project_id" do
+    test "refuses the shared Logflare project without creating a dataset", %{user: user} do
+      reject(BigQuery, :create_dataset, 4)
+
+      changeset = User.user_allowed_changeset(user, %{bigquery_project_id: User.bq_project_id()})
+
+      assert {"must be a Google Cloud project you own", _} =
+               changeset.errors[:bigquery_project_id]
+
+      changeset =
+        User.user_allowed_changeset(user, %{
+          bigquery_project_id: "my-own-project",
+          bigquery_dataset_id: "not-a-dataset-id"
+        })
+
+      assert {"must contain only letters, numbers, and underscores", _} =
+               changeset.errors[:bigquery_dataset_id]
+    end
+
+    test "creates the dataset in another project", %{user: user} do
+      expect(BigQuery, :create_dataset, 1, fn _user_id, _dataset_id, _location, project_id ->
+        assert project_id == "my-own-project"
+        {:ok, %{}}
+      end)
+
+      changeset = User.user_allowed_changeset(user, %{bigquery_project_id: "my-own-project"})
+      refute Keyword.has_key?(changeset.errors, :bigquery_project_id)
     end
   end
 

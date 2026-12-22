@@ -22,12 +22,12 @@ defmodule LogflareWeb.Sources.RulesLive do
 
   @impl true
   def mount(%{"source_id" => source_id}, _session, socket) do
-    %{assigns: %{user: user}} = socket
     effective_user = TeamContext.effective_user(socket.assigns)
     source = Sources.get_by_and_preload(id: source_id) |> Sources.preload_rules()
 
     if source == nil or
-         (not user.admin and Sources.get_by_user_access(effective_user, source.id) == nil) do
+         (not TeamContext.acting_admin?(socket.assigns) and
+            Sources.get_by_user_access(effective_user, source.id) == nil) do
       raise LogflareWeb.ErrorsLive.InvalidResourceError
     end
 

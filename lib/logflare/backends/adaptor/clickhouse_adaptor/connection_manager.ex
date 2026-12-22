@@ -55,7 +55,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
   @telemetry_listener __MODULE__.TelemetryListener
 
   typedstruct do
-    field :backend_id, pos_integer(), enforce: true
+    field :backend_id, non_neg_integer(), enforce: true
     field :label, String.t() | nil, default: nil
     field :pool_pid, pid() | nil, default: nil
     field :pool_size, pos_integer() | nil, default: nil
