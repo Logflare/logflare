@@ -150,6 +150,7 @@ defmodule Logflare.Sources.SourceRouter do
 
   defp deliver_backend(backend, rule, le, source, only_default?) do
     with %Backend{} <- backend,
+         true <- backend.enabled,
          true <- not only_default? or backend.default_ingest?,
          :ok <- ensure_rule_child(source, backend) do
       Backends.ingest_logs([%{le | via_rule_id: rule.id}], source, backend)

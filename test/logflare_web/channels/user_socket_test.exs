@@ -2,6 +2,7 @@ defmodule LogflareWeb.UserSocketTest do
   use LogflareWeb.ChannelCase
 
   alias Logflare.Auth
+  alias Logflare.Repo
   alias Logflare.Sources.Source.ChannelTopics
   alias LogflareWeb.SourceChannel
   alias LogflareWeb.UserSocket
@@ -146,6 +147,47 @@ defmodule LogflareWeb.UserSocketTest do
       assert {:error, %{reason: "Not authorized!"}} =
                subscribe_and_join(socket, SourceChannel, "source:#{token}")
     end
+  end
+
+  describe "SourceChannel admin authorization" do
+    setup do
+      [admin: insert(:user, admin: true), foreign: insert(:source, user: insert(:user))]
+    end
+
+    test "an admin token joins any source channel until admin is revoked", %{
+      admin: admin,
+      foreign: foreign
+    } do
+      socket = connect_user_socket(Auth.gen_user_socket_token(admin.id, true))
+
+      assert {:ok, _, _} = subscribe_and_join(socket, SourceChannel, "source:#{foreign.token}")
+
+      Repo.update!(Ecto.Changeset.change(admin, admin: false))
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{foreign.token}")
+    end
+
+    test "a legacy token without the admin claim cannot use admin access", %{
+      admin: admin,
+      foreign: foreign
+    } do
+      own = insert(:source, user: admin)
+      legacy = Phoenix.Token.sign(LogflareWeb.Endpoint, "logflare user socket auth", admin.id)
+      socket = connect_user_socket(legacy)
+
+      assert {:ok, _, _} = subscribe_and_join(socket, SourceChannel, "source:#{own.token}")
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               subscribe_and_join(socket, SourceChannel, "source:#{foreign.token}")
+    end
+  end
+
+  defp connect_user_socket(token) do
+    {:ok, socket} =
+      Phoenix.ChannelTest.connect(UserSocket, %{"token" => token, "public_token" => "undefined"})
+
+    socket
   end
 
   describe "user token salt namespacing" do
