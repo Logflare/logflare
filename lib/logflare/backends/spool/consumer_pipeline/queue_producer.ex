@@ -68,7 +68,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   as a whole. `decode_content/2` decompresses and splits it into segments;
   parsing each segment's content happens later, in
   `ConsumerPipeline.handle_batch/4`, so it runs with Broadway's
-  batcher concurrency. A file whose version tag is newer than this
+  batch processor concurrency. A file whose version tag is newer than this
   build recognizes is left for a node that understands it
   (`{:unsupported_version, _}`) rather than treated as corrupt.
   """
