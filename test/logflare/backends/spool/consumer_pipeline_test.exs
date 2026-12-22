@@ -59,12 +59,14 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
     }
   end
 
-  # Build a Broadway.Message as it looks *after* handle_message/3 has parsed
-  # its segment: data is the list of records the segment decoded into (one
-  # segment is one original ingest request's chunk, so usually more than one),
-  # acknowledger is the pipeline no-op.
-  defp segment_message(records) when is_list(records) do
-    %Message{data: records, acknowledger: {ConsumerPipeline, :noop, nil}}
+  # Build a Broadway.Message as it reaches handle_batch/4: data still holds
+  # the encoded segment (one segment is one original ingest request's chunk,
+  # so usually more than one record), acknowledger is the pipeline no-op.
+  defp segment_message(records, handle \\ nil) when is_list(records) do
+    %Message{
+      data: %{segment: :erlang.term_to_binary(records), handle: handle},
+      acknowledger: {ConsumerPipeline, :noop, %{handle: handle}}
+    }
   end
 
   defp line_message(source_id, event_id, extra_body \\ %{}) do
@@ -105,67 +107,114 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
   end
 
   describe "handle_message/3" do
-    test "parses an etf segment into its records" do
+    test "leaves the segment encoded so only a binary crosses the batcher" do
       records = [%{"id" => "e1", "source_id" => 1}, %{"id" => "e2", "source_id" => 2}]
       message = unparsed_message(:erlang.term_to_binary(records))
 
-      assert %Message{status: :ok, data: ^records} =
-               ConsumerPipeline.handle_message(:default, message, %{})
+      assert ConsumerPipeline.handle_message(:default, message, %{}) == message
+    end
+  end
+
+  describe "handle_batch/4 parsing" do
+    setup do
+      stub(Sources.Cache, :get_by_id_or_primary, fn id -> %Sources.Source{id: id} end)
+      :ok
     end
 
-    test "fails only this message when a segment's content cannot be parsed at all" do
-      # Well-formed bytes that passed framing/CRC upstream, but not a valid
-      # Erlang external term — exactly the ArgumentError :erlang.binary_to_term/1
-      # raises on corrupt or format-mismatched spool content. Broadway routes a
-      # failed message straight to ack/3 without it ever reaching handle_batch/4.
-      message = unparsed_message("this is not valid etf")
+    test "invalid bytes and malformed ETF terms fail only their own segments" do
+      expect(Backends, :dispatch_from_spool, fn [%{id: "ok"}], %{id: 1}, "healthy" ->
+        {:ok, 1}
+      end)
 
-      assert %Message{status: {:failed, _reason}} =
-               ConsumerPipeline.handle_message(:default, message, %{})
+      messages = [
+        unparsed_message("this is not valid etf"),
+        unparsed_message(:erlang.term_to_binary(%{source_id: 1})),
+        unparsed_message(:erlang.term_to_binary([%{source_id: 1} | :bad_tail])),
+        segment_message([%{id: "ok", source_id: 1}], "healthy")
+      ]
+
+      assert [bad_bytes, non_list, improper_list, healthy] =
+               ConsumerPipeline.handle_batch(:default, messages, %{}, %{})
+
+      for message <- [bad_bytes, non_list, improper_list] do
+        assert {:failed, %ArgumentError{}} = message.status
+      end
+
+      assert healthy.status == :ok
     end
 
-    test "emits parse telemetry with the segment's event count" do
+    test "preserves parse and dispatch failures and releases only the healthy handle" do
+      stub(Backends, :dispatch_from_spool, fn
+        _, _, "unavailable" -> {:error, :database_unavailable}
+        _, _, "healthy" -> {:ok, 1}
+      end)
+
+      messages = [
+        ConsumerPipeline.transform(%{segment: "invalid", handle: "corrupt"}, []),
+        segment_message([%{source_id: 1}], "unavailable"),
+        segment_message([%{source_id: 1}], "healthy")
+      ]
+
+      assert [corrupt, unavailable, healthy] =
+               ConsumerPipeline.handle_batch(:default, messages, %{}, %{})
+
+      assert {:failed, %ArgumentError{}} = corrupt.status
+      assert unavailable.status == {:failed, :dispatch_error}
+      assert healthy.status == :ok
+
+      expect(SpoolAck, :abandon, fn "corrupt" -> :ok end)
+      expect(SpoolAck, :abandon, fn "unavailable" -> :ok end)
+      expect(SpoolAck, :ack, fn "healthy", 1 -> :ok end)
+      assert :ok = ConsumerPipeline.ack(:noop, [healthy], [corrupt, unavailable])
+    end
+
+    test "emits parse telemetry with each segment's event count" do
       TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :parse])
 
-      records = [%{"id" => "e1"}, %{"id" => "e2"}, %{"id" => "e3"}]
-      message = unparsed_message(:erlang.term_to_binary(records))
+      message = segment_message([%{"id" => "e1"}, %{"id" => "e2"}, %{"id" => "e3"}])
 
-      ConsumerPipeline.handle_message(:default, message, %{})
+      ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
 
       assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :parse],
                       %{segment_count: 1, event_count: 3, duration: _}, %{}}
     end
 
-    test "registers each run of the same source once before batching" do
+    test "registers each source per handle before any dispatch" do
       test_pid = self()
-      stub(MemoryMonitor, :register_source, fn sid -> send(test_pid, {:registered, sid}) end)
+      stub(MemoryMonitor, :register_source, fn id -> send(test_pid, {:step, id}) end)
 
-      records = [
-        %{"id" => "e1", "source_id" => 1},
-        %{id: "e2", source_id: 1},
-        %{"id" => "e3", "source_id" => 2},
-        %{id: "e4", source_id: 2}
+      stub(Backends, :dispatch_from_spool, fn records, _source, _handle ->
+        send(test_pid, {:step, :dispatch})
+        {:ok, length(records)}
+      end)
+
+      messages = [
+        segment_message([%{"source_id" => 1}, %{source_id: 2}], "first"),
+        segment_message([%{source_id: 1}], "first"),
+        segment_message([%{source_id: 1}], "second")
       ]
 
-      message = unparsed_message(:erlang.term_to_binary(records))
+      ConsumerPipeline.handle_batch(:default, messages, %{}, %{})
 
-      for _ <- 1..2 do
-        assert %{data: ^records} = ConsumerPipeline.handle_message(:default, message, %{})
-        assert_received {:registered, 1}
-        assert_received {:registered, 2}
-        refute_received {:registered, _}
-      end
+      steps =
+        for _ <- 1..6 do
+          assert_received {:step, step}
+          step
+        end
+
+      {registrations, dispatches} = Enum.split(steps, 3)
+      assert Enum.sort(registrations) == [1, 1, 2]
+      assert dispatches == [:dispatch, :dispatch, :dispatch]
+      refute_received {:step, _}
     end
 
     test "does not register anything for records with no source_id" do
       test_pid = self()
       stub(MemoryMonitor, :register_source, fn sid -> send(test_pid, {:registered, sid}) end)
 
-      message = unparsed_message(:erlang.term_to_binary([%{"id" => "e1"}]))
+      ConsumerPipeline.handle_batch(:default, [segment_message([%{"id" => "e1"}])], %{}, %{})
 
-      ConsumerPipeline.handle_message(:default, message, %{})
-
-      refute_receive {:registered, _}
+      refute_received {:registered, _}
     end
   end
 
@@ -191,7 +240,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
         {:ok, length(event_params)}
       end)
 
-      assert ^messages =
+      assert [%Message{status: :ok}] =
                ConsumerPipeline.handle_batch(
                  :default,
                  messages,
@@ -505,15 +554,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
       failing_handle = "spool-handle-failing-#{System.unique_integer([:positive])}"
       healthy_handle = "spool-handle-healthy-#{System.unique_integer([:positive])}"
 
-      failing = %Message{
-        data: [record(source.id, Ecto.UUID.generate())],
-        acknowledger: {ConsumerPipeline, :noop, %{handle: failing_handle}}
-      }
-
-      healthy = %Message{
-        data: [record(source.id, Ecto.UUID.generate())],
-        acknowledger: {ConsumerPipeline, :noop, %{handle: healthy_handle}}
-      }
+      failing = segment_message([record(source.id, Ecto.UUID.generate())], failing_handle)
+      healthy = segment_message([record(source.id, Ecto.UUID.generate())], healthy_handle)
 
       pid = self()
 

@@ -93,8 +93,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   end
 
   # This producer emits one raw, still-encoded segment per Broadway item —
-  # content parsing (binary_to_term) now happens downstream in
-  # ConsumerPipeline.handle_message/3 — so tests that care about a file's
+  # content parsing (binary_to_term) happens downstream in
+  # ConsumerPipeline.handle_batch/4 — so tests that care about a file's
   # actual contents decode the emitted segments themselves.
   defp segment_records(%{segment: segment}), do: :erlang.binary_to_term(segment)
 
@@ -646,11 +646,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   end
 
   describe "source registration" do
-    # MemoryMonitor.register_source/1 is no longer called from this producer at
-    # all — it can't be, since nothing here parses a segment to find a
-    # source_id anymore. Registration moved to
-    # ConsumerPipeline.handle_message/3 (covered in consumer_pipeline_test.exs);
-    # this just pins down that the producer stays out of it.
+    # Only ConsumerPipeline.handle_batch/4 has the decoded source IDs.
     test "the producer never registers sources itself — that moved downstream with parsing" do
       test_pid = self()
       stub(MemoryMonitor, :register_source, fn sid -> send(test_pid, {:registered, sid}) end)
@@ -883,8 +879,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
     # Content that passes CRC but isn't valid ETF is no longer a whole-file
     # decode_error here: this producer never parses segment content, so the
     # poison is emitted as-is and isolated to its own Broadway message by
-    # ConsumerPipeline.handle_message/3 (covered in consumer_pipeline_test.exs).
-    # The file itself still acks normally.
+    # ConsumerPipeline.handle_batch/4 (covered in consumer_pipeline_test.exs).
     test "emits an unparseable segment as-is, not decode_error, and does not ack it directly" do
       stub_ack_nack(self())
       stub_queue([queue_message("h1", "0/corrupt.v3.etf")])

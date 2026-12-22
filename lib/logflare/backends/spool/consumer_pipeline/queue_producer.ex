@@ -71,8 +71,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   A spool file is one or more length+CRC32-framed chunks, compressed once
   as a whole. `decode_content/2` decompresses and splits it into segments;
   parsing each segment's content happens later, in
-  `ConsumerPipeline.handle_message/3`, so it runs with Broadway's
-  processor concurrency. A file whose version tag is newer than this
+  `ConsumerPipeline.handle_batch/4`, so it runs with Broadway's
+  batch processor concurrency. A file whose version tag is newer than this
   build recognizes is left for a node that understands it
   (`{:unsupported_version, _}`) rather than treated as corrupt.
   """
