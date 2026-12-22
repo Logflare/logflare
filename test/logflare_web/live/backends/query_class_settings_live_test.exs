@@ -232,8 +232,16 @@ defmodule LogflareWeb.Backends.QueryClassSettingsLiveTest do
              "default" => %{"priority" => 5}
            }
 
-    view |> element("button", "Disable query-class policy") |> render_click()
-    assert has_element?(view, "[role=status]", "Query-class policy disabled")
+    clear = element(view, "button", "Clear saved query-class settings")
+    assert has_element?(view, ~s(button[data-confirm*="Built-in quarantine limits"]))
+    render_click(clear)
+
+    assert has_element?(
+             view,
+             "[role=status]",
+             "Saved query-class settings cleared. Built-in quarantine limits remain active."
+           )
+
     assert Backends.get_backend(context.backend.id).config.query_class_settings == %{}
     assert Repo.reload!(endpoint).enforced_clickhouse_settings == %{"max_threads" => 2}
   end
@@ -280,7 +288,7 @@ defmodule LogflareWeb.Backends.QueryClassSettingsLiveTest do
     assert {:ok, _} =
              Backends.configure_query_class_settings(context.owner, context.backend, policy)
 
-    view |> element("button", "Disable query-class policy") |> render_click()
+    view |> element("button", "Clear saved query-class settings") |> render_click()
 
     assert has_element?(view, "#query-class-settings-error", "policy changed")
     assert Backends.get_backend(context.backend.id).config.query_class_settings == policy
@@ -398,7 +406,7 @@ defmodule LogflareWeb.Backends.QueryClassSettingsLiveTest do
              "mcp" => mcp
            }
 
-    view |> element("button", "Disable query-class policy") |> render_click()
+    view |> element("button", "Clear saved query-class settings") |> render_click()
     assert Backends.get_backend(context.backend.id).config.query_class_settings == %{}
   end
 

@@ -9,7 +9,7 @@ defmodule LogflareWeb.Plugs.SetVerifySource do
 
   alias Logflare.Sources
   alias Logflare.Sources.Source
-  alias Logflare.User
+  alias Logflare.Teams.TeamContext
   alias LogflareWeb.Plugs.SetTeamContext
 
   def call(%{assigns: %{source: %Source{}}} = conn, _opts), do: conn
@@ -18,15 +18,16 @@ defmodule LogflareWeb.Plugs.SetVerifySource do
     set_source_for_public(public_token, conn, opts)
   end
 
-  def call(%{assigns: %{user: %User{admin: true}}, path_params: params} = conn, _opts) do
-    id = params["source_id"] || params["id"]
-    source = Sources.get_by_and_preload(id: id)
-
-    assign(conn, :source, source)
-  end
-
   def call(%{assigns: assigns, path_params: params} = conn, _opts) do
     id = params["source_id"] || params["id"]
+    verify_source(conn, id, TeamContext.acting_admin?(assigns))
+  end
+
+  defp verify_source(conn, id, true) do
+    assign(conn, :source, Sources.get_by_and_preload(id: id))
+  end
+
+  defp verify_source(%{assigns: assigns} = conn, id, false) do
     current_email = get_session(conn, :current_email)
     effective_user = assigns[:team_user] || assigns[:user]
 

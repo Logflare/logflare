@@ -2,10 +2,11 @@
 
 Logflare can be self-hosted. As of now, only a single machine setup is supported.
 
-Two different backends are supported:
+Choose one backend for single-tenant deployments:
 
 - BigQuery
 - PostgreSQL (experimental)
+- [ClickHouse](#clickhouse-backend-configuration) (ingestion only; queries not yet supported)
 
 Docker-compose is the recommended way to manage single node deployments.
 
@@ -28,6 +29,7 @@ All browser authentication will be disabled when in single-tenant mode.
 | `LOGFLARE_PUBLIC_ACCESS_TOKEN`                 | string, defaults to `nil`                                               | If set, creates a public access token for the provisioned user, for ingestion or querying usage. Single-tenant mode only.                                                                                                                                            |
 | `LOGFLARE_PRIVATE_ACCESS_TOKEN`                | string, defaults to `nil`                                               | If set, creates a private access token for the provisioned user, for management API usage. Single-tenant mode only.                                                                                                                                                  |
 | `LOGFLARE_SUPABASE_MODE`                       | Boolean, defaults to `false`                                            | A special mode for Logflare, where Supabase-specific resources will be seeded. Intended for Supabase self-hosted usage.                                                                                                                                              |
+| `LOGFLARE_SHOW_COMMIT_SHA` | Boolean, defaults to `false` | Show the build commit hash next to the version in the UI. Requires the image to be built with `COMMIT_SHA`. Intended for development deployments. |
 | `PHX_HTTP_IP`                                  | String, defaults to `nil`                                               | Allows configuration of the HTTP server IP to bind to. Specifying an IPv6 like `::` will enable IPv6.                                                                                                                                                                |
 | `PHX_HTTP_PORT`                                | Integer, defaults to `4000`                                             | Allows configuration of the HTTP server port.                                                                                                                                                                                                                        |
 | `DB_DATABASE`                                  | String, defaults to `nil`                                               | Database name for Logflare's internal PostgreSQL database connection.                                                                                                                                                                                                |
@@ -72,17 +74,35 @@ All browser authentication will be disabled when in single-tenant mode.
 
 Additional environment variable configurations for the OpenTelemetry libraries used can be found [here](https://hexdocs.pm/opentelemetry_exporter/readme.html).perf/bq-pipeline-sharding
 
+### Idle webhook and HTTP delivery pipelines
+
+Set `LOGFLARE_SCALE_TO_ZERO_ADAPTORS=webhook,http_based` to enable scale-to-zero for both adaptor groups, or specify just one. Unset or leave it blank to keep the pipelines running. Each node stops its own idle pipelines and starts them again when events queue up locally. The number of concurrent requests per pipeline does not increase.
+
+`LOGFLARE_SCALE_TO_ZERO_IDLE_MS` sets the idle window in milliseconds and must be a positive integer (default: `600000`, or 10 minutes). Restart the workload to change either setting. The first delivery after an idle period can take several extra seconds while the pipeline starts.
+
 ### Upgrading
 
 #### v1.51.0
 
 When upgrading an existing installation, Oban structures are created in the configured schema. Existing jobs and Oban objects in `public` are not copied or removed automatically. Stop all Logflare nodes before manually migrating jobs that must be preserved.
 
+#### Upcoming release
+
+Before upgrading a single-tenant deployment, check `GOOGLE_SERVICE_ACCOUNT`, `POSTGRES_BACKEND_URL`, and `CLICKHOUSE_BACKEND_URL`. Logflare now refuses to start if more than one has a non-blank value. For example, if you use PostgreSQL for logs, unset `GOOGLE_SERVICE_ACCOUNT` and `CLICKHOUSE_BACKEND_URL`.
+
+Oban is upgraded to 2.24, which requires PostgreSQL 14 or newer. Upgrade PostgreSQL before upgrading Logflare. The new migration brings the Oban tables in the configured schema to Oban schema version 14, which adds a `suspended` job state. Rolling the migration back restores the previous indexes, but the `suspended` value stays in the `oban_job_state` type, because PostgreSQL cannot remove an enum value.
+
 #### Health Checks
 
 Logflare has a health check endpoint `/health`, which is used to ensure that the system is functioning correctly with sufficient resources for normal functions.
 
 Until an instance has passed every check once, `/health` includes the database check. After that it checks only the instance itself (ingest tables, caches, memory and spool health), so a slow or unavailable database does not make a running instance fail liveness probes or get restarted. The response's `checks` field is `full` or `liveness` accordingly.
+
+Before the first queue receive and after a failed segment, the spool consumer checks the metadata database primary and all configured read replicas. If a check fails, the consumer backs off and retries the check without receiving another message. Already received work can still finish.
+
+Once the system backend accepts a batch, direct ingestion treats attached backends and routed copies as best effort. A failed attached queue does not stop delivery to later backends. Spool ingestion also attempts the remaining destinations, but a failed queue handoff or a temporary routing failure leaves the entire message unacknowledged for redelivery after the visibility timeout. Previously delivered records may be duplicated.
+
+A deleted destination or a BigQuery rule destination missing its project or dataset ID, once confirmed on the primary, does not trigger redelivery. Only the affected copies are skipped. Incomplete rule destinations emit `logflare.sources.source_router.dropped.count` with reason `invalid_backend_config`. Other rule startup failures remain retryable. The stale acknowledgement setting (`SPOOL_ACK_STALE`) does not override a known failure.
 
 Use `/ready` for readiness probes. It always performs every check, database included, and returns `503` as soon as graceful shutdown begins so load balancers can stop routing new traffic to the instance.
 
@@ -189,6 +209,18 @@ Queue gauges under `logflare.bigquery.schema.queues` report `observed_process_co
 | ------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `POSTGRES_BACKEND_URL`    | string, required                       | PostgreSQL connection string, for connecting to the database. User must have sufficient permissions to manage the schema. |
 | `POSTGRES_BACKEND_SCHEMA` | string, optional, defaults to `public` | Specifies the database schema to scope all operations.                                                                   |
+
+### ClickHouse Backend Configuration
+
+Set `LOGFLARE_SINGLE_TENANT=true` and `CLICKHOUSE_BACKEND_URL` to ingest logs, metrics, and traces into ClickHouse. Unset `GOOGLE_SERVICE_ACCOUNT` and `POSTGRES_BACKEND_URL`. Logflare still requires PostgreSQL for application data. Search and alerts in the UI are not yet supported for this backend.
+
+Create the ClickHouse database before starting Logflare. Logflare creates the tables in that database and checks that the ClickHouse user has `CREATE TABLE`, `ALTER TABLE`, `INSERT`, `SELECT`, `DROP TABLE`, `CREATE VIEW`, and `DROP VIEW` privileges.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CLICKHOUSE_BACKEND_URL` | Required for ClickHouse | HTTP or HTTPS URL including the database, for example `http://clickhouse:8123/logflare` without credentials or `https://username:password@clickhouse:8443/logflare` with credentials. If you omit the port, reads and writes use `8123` for HTTP or `8443` for HTTPS. |
+| `CLICKHOUSE_BACKEND_POOL_SIZE` | `50` | Size of the default read pool. This does not change ingestion pools. |
+| `LOGFLARE_CLICKHOUSE_TABLE_SUFFIX` | `default` | Suffix shared by `otel_logs_default`, `otel_metrics_default`, and `otel_traces_default`. Use 1 to 186 ASCII letters, digits, or underscores. Invalid suffixes prevent startup. |
 
 ## Primary Database URL
 
@@ -407,7 +439,7 @@ Using docker compose is the **recommended method** for self-hosting.
 ```yaml
 services:
   db:
-    image: postgres:13.4-alpine
+    image: postgres:15-alpine
     environment:
       POSTGRES_PASSWORD: postgres
       POSTGRES_USER: postgres

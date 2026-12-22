@@ -25,6 +25,11 @@ defmodule LogflareWeb.LogController do
   tags(["Public"])
 
   plug(
+    LogflareWeb.Plugs.OptionsAsPreflight
+    when action in [:browser_reports, :generic_json, :create]
+  )
+
+  plug(
     CORSPlug,
     [
       origin: "*",

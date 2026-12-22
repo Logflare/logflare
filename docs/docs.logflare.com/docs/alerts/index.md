@@ -26,11 +26,19 @@ The supported integrations are:
 1. Slack (via the Logflare v2 app)
 2. Webhooks
 
+### Alerts System Source
+
+Creating a Query Alert also creates the `system.alerts` system source, if it doesn't exist yet.
+
 ### Scheduling
 
 Query Alerts allows for cron-based scheduling, with a minimum interval of 5 minutes. It is advised to keep the queried time range to the bare minimum required so as to reduce query execution time, as queries that cover large time ranges may scan a lot of data and result in a slow query.
 
 The Upcoming Jobs list reflects the saved schedule immediately after changing the cron expression or enabling or disabling an alert. Past execution history may appear after a short replication delay.
+
+### Managed by Infrastructure as Code
+
+An infrastructure as code (IaC) tool can manage an alert. The web UI then locks the alert. See [Managed Resources](../concepts/managed-resources.md).
 
 ### Testing
 

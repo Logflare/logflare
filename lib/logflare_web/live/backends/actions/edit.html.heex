@@ -10,4 +10,5 @@
 <section class="mx-auto container">
   <.backend_form {assigns} />
   <.live_component :if={@backend.type == :clickhouse} module={LogflareWeb.Backends.QueryClassSettingsComponent} id={"backend-query-class-settings-#{@backend.id}"} backend={@backend} actor={@team_user || @user} />
+  <.live_component :if={@backend.type == :clickhouse and Backends.read_routing_writes_enabled?()} module={LogflareWeb.Backends.ReadClusterOverridesComponent} id={LogflareWeb.Backends.ReadClusterOverridesComponent.dom_id(@backend.id)} backend={@backend} actor={@team_user || @user} />
 </section>

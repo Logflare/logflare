@@ -11,6 +11,7 @@ defmodule Logflare.Networking.FinchHttpClient do
   """
 
   @pool_timeout_marker "unable to provide a connection within the timeout"
+  @finch_request_opts [:pool_timeout, :receive_timeout, :request_timeout, :pool_strategy]
 
   defmacro __using__(opts) do
     finch_name = Keyword.fetch!(opts, :finch_name)
@@ -28,7 +29,7 @@ defmodule Logflare.Networking.FinchHttpClient do
       def request(method, url, body, headers, http_opts) do
         method
         |> Finch.build(url, headers, body)
-        |> Finch.request(@finch_name, http_opts)
+        |> Finch.request(@finch_name, @mod.finch_opts(http_opts))
         |> @mod.normalize_response()
       rescue
         error in RuntimeError ->
@@ -38,6 +39,21 @@ defmodule Logflare.Networking.FinchHttpClient do
             reraise(error, __STACKTRACE__)
           end
       end
+    end
+  end
+
+  @doc false
+  @spec finch_opts(keyword()) :: keyword()
+  def finch_opts(http_opts) do
+    http_opts
+    |> translate_recv_timeout()
+    |> Keyword.take(@finch_request_opts)
+  end
+
+  defp translate_recv_timeout(http_opts) do
+    case Keyword.pop(http_opts, :recv_timeout) do
+      {nil, http_opts} -> http_opts
+      {timeout, http_opts} -> Keyword.put_new(http_opts, :receive_timeout, timeout)
     end
   end
 

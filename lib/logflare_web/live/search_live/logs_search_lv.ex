@@ -25,6 +25,7 @@ defmodule LogflareWeb.Source.SearchLV do
   alias Logflare.SourceSchemas
   alias Logflare.Sources
   alias Logflare.TeamUsers
+  alias Logflare.Teams.TeamContext
   alias Logflare.User
   alias Logflare.Users
   alias LogflareWeb.QueryErrorHelpers
@@ -54,7 +55,7 @@ defmodule LogflareWeb.Source.SearchLV do
     effective_user = team_user || user
 
     source =
-      if user && user.admin do
+      if TeamContext.acting_admin?(socket.assigns) do
         Sources.get_source_for_lv_param(source_id)
       else
         Sources.get_by_user_access(effective_user, source_id)
@@ -544,7 +545,7 @@ defmodule LogflareWeb.Source.SearchLV do
       timestamp_rules = adjust_timestamp_rules(timestamp_rules, socket.assigns.search_timezone)
 
       rules = Rules.update_timestamp_rules(rules, timestamp_rules)
-      new_rules = Rules.jump_timestamp(rules, String.to_atom(direction))
+      new_rules = Rules.jump_timestamp(rules, jump_direction(direction))
       qs = Lql.encode!(new_rules)
 
       socket =
@@ -1367,6 +1368,10 @@ defmodule LogflareWeb.Source.SearchLV do
 
     push_patch(socket, to: path, replace: false)
   end
+
+  @spec jump_direction(String.t()) :: :backwards | :forwards
+  defp jump_direction("backwards"), do: :backwards
+  defp jump_direction("forwards"), do: :forwards
 
   defp adjust_timestamp_rules(timestamp_rules, search_timezone) do
     case DateTime.now(search_timezone) do

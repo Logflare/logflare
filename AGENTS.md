@@ -1,15 +1,13 @@
 # Logflare
 
-Logflare is a real-time log aggregation platform built with Elixir/Phoenix. The codebase follows Phoenix context patterns. Setup and local-environment details live in `DEVELOPMENT.md`.
+Logflare is a real-time log aggregation platform built with Elixir/Phoenix. Setup and local-environment details live in `DEVELOPMENT.md`.
 
 ## Where Things Live
 
 - **Backend adaptors**: `lib/logflare/backends/adaptor/` (note: "adaptor" spelling). Each implements the `Logflare.Backends.Adaptor` behaviour; review it for required and optional callbacks.
-- **Log ingestion**: `lib/logflare/logs/` is a namespace, not a single context module (`Logflare.Logs.Processor`, `Logflare.Logs.Otel*`, source parsers, validators).
-- **Event type detection**: `Logflare.LogEvent.TypeDetection` (`lib/logflare/logs/log_event/type_detection.ex`)
-- **SQL parsing**: `lib/logflare/sql.ex`, `lib/logflare/sql/`
-- **LQL parsing**: `lib/logflare/lql.ex`, `lib/logflare/lql/`
-- **Mapper**: `lib/logflare/mapper/`
+- **Log ingestion**: `lib/logflare/logs/` is a namespace, not a context module (`Logflare.Logs.Processor`, `Logflare.Logs.Otel*`, source parsers, validators).
+- **SQL**: `lib/logflare/sql.ex`, `lib/logflare/sql/`. Parsing is the `native/sqlparser_ex` NIF (the [`sqlparser`](https://crates.io/crates/sqlparser) crate) behind `lib/logflare/sql/parser.ex`.
+- **LQL**: `lib/logflare/lql.ex`, `lib/logflare/lql/`
 - **Rust NIFs**: `native/sqlparser_ex`, `native/mapper_ex`, `native/arrowipc_ex`
 - **Custom Ecto types**: `lib/logflare/ecto/` - review existing types before creating new ones
 - **Custom credo checks**: `lints/credo/`
@@ -19,24 +17,17 @@ Logflare is a real-time log aggregation platform built with Elixir/Phoenix. The 
 ## Development Commands
 
 ```bash
-make start                      # Start dev server (port 4000)
+make start                      # Dev server on port 4000
+mix ecto.reset                  # Drop and recreate the dev database
+MIX_ENV=test mix ecto.reset     # Same for the test database
 
-mix ecto.setup                  # Create and migrate local database
-mix ecto.reset                  # Drop and recreate local dev database
-MIX_ENV=test mix ecto.reset     # Reset local test database
-
-# Testing (full suite takes ~15 minutes - avoid unless asked)
-mix test path/to/test.exs       # Run specific test file (creates and migrates the test DB first)
-mix test path/to/test.exs:42    # Run test at specific line
-mix test.only path/to/test.exs  # Skip DB create/migrate when the test DB is already current
-mix test --only focus           # Run tests tagged with @tag :focus
-
-mix format                      # Format code
+mix test path/to/test.exs       # Creates and migrates the test DB first
+mix test.only path/to/test.exs  # Skips DB create/migrate; use when the test DB is current
 mix lint.all                    # credo --strict plus migration checks
-MIX_ENV=test mix ci             # Run every gate CI enforces
+MIX_ENV=test mix ci             # Every gate CI enforces
 ```
 
-`mix ci` must run under `MIX_ENV=test`. The structure baseline is scoped to the test env, so a plain `mix ci` aborts on a scope mismatch. Check the exit code rather than grepping output.
+`mix ci` must run under `MIX_ENV=test`: the structure baseline is scoped to the test env, so a plain `mix ci` aborts on a scope mismatch. Check the exit code rather than grepping output.
 
 ## Static Analysis and CI Gates
 
@@ -48,20 +39,20 @@ Before reading files one by one, use these tools. They answer structural questio
 - `mix reach.otp` - GenServer state machines, missing message handlers, supervision trees
 - `mix ex_dna` lists duplicated code; `mix ex_dna.explain <n>` suggests the extraction
 
-`mix ci` runs `test.compile`, `test.format`, `lint.all`, `test.security`, `test.slop`, and `test.structure` (see the `ci` alias in `mix.exs`). Do not disable a gate to go green - fix the code. CI also runs `mix test.typings` (dialyzer) as a separate job.
+The `ci` alias in `mix.exs` lists the gates. Do not disable a gate to go green - fix the code. CI also runs `mix test.typings` (dialyzer) as a separate job.
 
-- **`lint.all`**: credo with the **ex_slop** plugin (LLM patterns such as blanket rescues, narrator comments, anti-idiomatic `Enum`). Checks with pre-existing findings sit in `ex_slop_backlog` in `config/.credo.exs`. Fixing a backlog check's findings and removing it from the list is welcome. Never add a check to the list to go green.
+- **`lint.all`**: credo with the **ex_slop** plugin, which flags LLM patterns such as narrator comments and anti-idiomatic `Enum`. Checks with pre-existing findings sit in `ex_slop_backlog` in `config/.credo.exs`. Fixing a backlog check's findings and removing it from the list is welcome. Never add a check to the list to go green.
 - **`test.slop`**: `ex_dna --max-clones N`, with `N` set in `mix.exs`. The number only goes down. If you remove clones, lower it. Never raise it.
 - **`test.structure`**: `reach.check --smells` against `.reach.baseline.json`, so only new smells fail. To accept a new smell, run `mix reach.check --smells --write-baseline .reach.baseline.json`, then `jq . .reach.baseline.json > tmp && mv tmp .reach.baseline.json` so the checked-in file stays pretty-printed.
-- **`test.deps`**: `hex.audit` and `deps.audit`. This is advisory in CI, not a gate.
+- **`test.deps`**: `hex.audit` and `deps.audit`. Advisory in CI, not a gate.
 
 Credo config lives in **`config/.credo.exs`**, not the repo root. `mix credo gen.config` writes a root `.credo.exs` that credo ignores.
 
 ## Workflow
 
-- **Never** run the full `mix test` suite unless explicitly asked
+- **Never** run the full `mix test` suite (~15 minutes) unless explicitly asked
 - **Never** run code coverage reports - ask the user to run these instead
-- **Always** run the entire test file before considering work complete - single-line runs are fine during iteration, but the full file must pass so setup and teardown are exercised
+- **Always** run the entire test file before considering work complete, so setup and teardown are exercised
 - **Always** run `mix format` and `mix lint.all` after Elixir changes
 - **Always** check dependency versions in `mix.exs`, `mix.lock`, and `native/*/Cargo.toml` before making assumptions
 - **Always** ask before making refactoring changes beyond the immediate task
@@ -71,39 +62,27 @@ Credo config lives in **`config/.credo.exs`**, not the repo root. `mix credo gen
 
 ## Code Style
 
-Several of these rules are not enforced by credo (`MultiAlias`, `AliasOrder`, `StrictModuleLayout`, and `Specs` are disabled), so follow them by hand.
+Credo does not enforce module layout, alias grouping and order, or specs (`StrictModuleLayout`, `MultiAlias`, `AliasOrder`, and `Specs` are disabled), so follow these by hand.
 
-**Module organization** (in order, with blank lines between groups):
-1. `@moduledoc`
-2. `@behaviour`
-3. `use`
-4. `import`
-5. `require`
-6. `alias` (individual lines, alphabetically sorted - never `alias Foo.{Bar, Baz}`)
-7. `@module_attribute`
-8. `defstruct`
-9. `@type`
-10. `@callback`, `@macrocallback`, `@optional_callbacks`
-11. `defmacro`, `defguard`
-12. `def`
+**Module layout**, in this order with blank lines between groups: `@moduledoc`, `@behaviour`, `use`, `import`, `require`, `alias`, module attributes, `defstruct`, `@type`, `@callback`/`@macrocallback`/`@optional_callbacks`, `defmacro`/`defguard`, `def`.
 
-**General style**:
-- Typespecs for new functions; prefer typespecs over verbose docs
-- No inline comments and no explanatory comments above function definitions; rely on clear names and typespecs
-- `alias` goes at the top of the module only - never inside `describe`, `setup`, or `test` blocks
+**Docs and comments**:
+- Make code explain itself first: clear names and typespecs on new functions.
+- Give public API functions (not `@impl` callbacks) a `@doc` covering what a caller can't see from the name and spec: return shapes, error cases, side effects. Don't restate the signature.
+- Inline comments are welcome where they explain *why*: a non-obvious invariant, an ordering constraint, a workaround, or the reason a simpler approach fails. Write them for whoever reads the code next, not about the change that produced them.
+- Don't narrate *what* the code does: no comments that restate the next line or number steps. ex_slop's `NarratorComment` fails `mix lint.all` on short comments opening with "Here we", "Now we", "Let's" and similar.
+- No `@moduledoc` (or `@moduledoc false`) in test files.
+
+**General**:
+- One `alias` per line, alphabetically sorted, never `alias Foo.{Bar, Baz}`. Aliases go at the top of the module, never inside `describe`, `setup`, or `test` blocks.
 - Prefer multiple function heads with pattern matching over `if`/`else` on an argument's value
+- Capture the result of `if`/`case`/`cond` (`socket = if ..., do: ..., else: socket`); assignments inside the block are lost
 - Name keyword-list arguments `opts`; qualify derived ones (`insert_opts`) instead of shadowing
-- No `@moduledoc` (or `@moduledoc false`) in test files
 - Predicate functions end with `?` (e.g., `valid?/1`); reserve the `is_` prefix for guards
 - Prefer `Logflare.Utils.Guards` (`is_non_empty_binary`, `is_pos_integer`, `is_atom_value`, `is_event_type`, ...) over hand-written guard expressions
-- Never put more than one module in a file
+- One module per file
 - Avoid `String.to_atom/1` on user input
 - Name OTP primitives: `{DynamicSupervisor, name: Logflare.MySup}`
-
-**Block rebinding**: capture the result of `if`/`case`/`cond`; assignments inside the block are lost:
-```elixir
-socket = if connected?(socket), do: assign(socket, :val, val), else: socket
-```
 
 ## Project-Specific Patterns
 
@@ -126,12 +105,10 @@ Use the `LogflareWeb` macros (`use LogflareWeb, :controller`, `:live_view`, `:li
 
 **Single-tenant mode**: Check `Logflare.SingleTenant.single_tenant?()` - behaviour differs between multi-tenant (SaaS) and single-tenant deployments.
 
-**Log processing**: Broadway pipelines handle ingestion, and `Logflare.Backends.DynamicPipeline` scales them on queue depth. `Logflare.LogEvent.TypeDetection` classifies events as `:log`, `:metric`, or `:trace`, which drives routing and table selection in adaptors. OpenTelemetry protobuf payloads become `LogEvent` structs via the `Logflare.Logs.Otel*` modules.
+**Log processing**: Broadway pipelines handle ingestion, and `Logflare.Backends.DynamicPipeline` scales the number of pipelines on queue depth. `Logflare.LogEvent.TypeDetection` (`lib/logflare/logs/log_event/type_detection.ex`) classifies events as `:log`, `:metric`, or `:trace`, which drives routing and table selection in adaptors. OpenTelemetry protobuf payloads become `LogEvent` structs via the `Logflare.Logs.Otel*` modules.
 
-**ClickHouse pipeline**: One Broadway pipeline per backend. Messages are batched by `{event_type, day_bucket}` via `put_batch_key`, routing to the type-specific OTEL tables (`otel_logs_*`, `otel_metrics_*`, `otel_traces_*`). See `lib/logflare/backends/adaptor/clickhouse_adaptor/`.
+**ClickHouse pipeline**: Consolidated ingest (`consolidated_ingest?/0`): every source on a backend shares one `DynamicPipeline`, pinned to a single Broadway pipeline (`min_pipelines` and `max_pipelines` are 1). Messages are batched by `{event_type, day_bucket}` via `put_batch_key`, routing to the type-specific OTEL tables (`otel_logs_*`, `otel_metrics_*`, `otel_traces_*`). See `lib/logflare/backends/adaptor/clickhouse_adaptor/`.
 
 **Mapper** (ClickHouse only): Config-driven transformation through the `native/mapper_ex` NIF, with the Elixir interface in `lib/logflare/mapper/native.ex`.
 - The per-event mapping path runs on every ingested event and must never return an error. Clamp or default bad values per event, and surface errors only from `compile_mapping`.
 - Editing `for_log/0`, `for_metric/0`, or `for_trace/0` in `lib/logflare/mapper/otel_defaults.ex` requires bumping that type's `@*_config_id`. Never bump the IDs of unchanged types.
-
-**SQL parsing**: Rust NIF in `native/sqlparser_ex` using the [`sqlparser`](https://crates.io/crates/sqlparser) crate. The Elixir interface is `lib/logflare/sql/parser.ex`, with higher-level functions in `lib/logflare/sql.ex`.

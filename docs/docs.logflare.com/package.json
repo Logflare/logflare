@@ -29,7 +29,7 @@
     "@docusaurus/tsconfig": "^3.9.2",
     "@docusaurus/types": "^3.9.2",
     "@types/react": "^19.2.13",
-    "typescript": "^5.9.3"
+    "typescript": "^7.0.2"
   },
   "browserslist": {
     "production": [

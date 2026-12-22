@@ -10,10 +10,12 @@ defmodule Logflare.Application do
   alias Logflare.Backends.Spool.Health, as: SpoolHealth
   alias Logflare.Backends.Spool.ObjectDeleter
   alias Logflare.Backends.Spool.SpoolAck
+  alias Logflare.Backends.SystemBackend
   alias Logflare.Backends.UserMonitoring
   alias Logflare.ContextCache
   alias Logflare.IngressGate
   alias Logflare.IngressGate.Sweeper
+  alias Logflare.JsonLogHandler
   alias Logflare.Logs
   alias Logflare.NaturalLanguageLql.AnthropicClient
   alias Logflare.Shutdown
@@ -22,6 +24,7 @@ defmodule Logflare.Application do
   alias Logflare.Sources.Counters
   alias Logflare.Sources.RateCounters
   alias Logflare.Sources.Source.RateSampler
+  alias Logflare.Sources.SystemSourcesWorker
   alias Logflare.PubSubRates
   alias Logflare.Utils
 
@@ -36,6 +39,7 @@ defmodule Logflare.Application do
 
     set_global_logger_metadata()
     start_user_log_interceptor()
+    :ok = JsonLogHandler.add()
     add_logger_backends()
     warn_if_stripe_webhook_secret_unset()
     warn_if_anthropic_api_key_unset()
@@ -248,15 +252,13 @@ defmodule Logflare.Application do
   def startup_tasks do
     Logger.info("Executing startup tasks")
 
-    if !SingleTenant.postgres_backend?() do
-      BigQueryAdaptor.create_managed_service_accounts()
-      BigQueryAdaptor.update_iam_policy()
-    end
+    SystemBackend.on_system_start()
 
     if SingleTenant.single_tenant?() do
       Logger.info("Ensuring single tenant user is seeded...")
       SingleTenant.create_default_plan()
       SingleTenant.create_default_user()
+      SingleTenant.ensure_default_backend()
       SingleTenant.create_access_tokens()
     end
 
@@ -265,14 +267,10 @@ defmodule Logflare.Application do
       SingleTenant.create_supabase_endpoints()
       SingleTenant.ensure_supabase_sources_started()
 
-      unless SingleTenant.postgres_backend?() do
-        # buffer time for all sources to init and create tables
-        # in case of latency.
-        :timer.sleep(3_000)
-
-        SingleTenant.update_supabase_source_schemas()
-      end
+      SystemBackend.on_supabase_start()
     end
+
+    SystemSourcesWorker.new(%{}) |> Oban.insert()
 
     # Schedule all alerts immediately on startup
     if Application.get_env(:logflare, Logflare.Alerting)[:enabled] do

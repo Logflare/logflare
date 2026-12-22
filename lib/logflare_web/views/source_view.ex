@@ -4,6 +4,7 @@ defmodule LogflareWeb.SourceView do
   import LogflareWeb.Helpers.Forms
 
   alias Logflare.Billing.Plan
+  alias Logflare.ManagedBy
   alias Logflare.Sources
   alias Logflare.Sources.Source
   alias LogflareWeb.Helpers.BqSchema

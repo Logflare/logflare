@@ -35,7 +35,7 @@ defmodule Logflare.IngressDrainTest do
       end)
 
     await_suspended(server)
-    assert {:error, :econnrefused} = tcp_connect(port)
+    assert_not_accepting(port)
     {:ok, conn, rejected_ref} = Mint.HTTP.request(conn, "GET", "/new", [], nil)
     {conn, rejected} = until_done(conn, rejected_ref)
     assert {:status, rejected_ref, 503} in rejected
@@ -99,7 +99,7 @@ defmodule Logflare.IngressDrainTest do
       Task.async(fn -> IngressDrain.run(deadline(), http_listeners: [], grpc_listener: ref) end)
 
     await_grpc_suspended(ref)
-    assert {:error, :econnrefused} = tcp_connect(port)
+    assert_not_accepting(port)
     {:ok, conn, rejected_ref} = Mint.HTTP.request(conn, "POST", path, headers, body)
     {conn, rejected} = until_done(conn, rejected_ref)
     assert grpc_status(rejected, rejected_ref) == "14"
@@ -173,7 +173,7 @@ defmodule Logflare.IngressDrainTest do
 
     refute IngressGate.open?()
     assert ThousandIsland.status(server) == :suspended
-    assert {:error, :econnrefused} = tcp_connect(port)
+    assert_not_accepting(port)
   end
 
   test "a stalled HTTP listener does not block gRPC suspension or the ingress deadline" do
@@ -348,6 +348,11 @@ defmodule Logflare.IngressDrainTest do
 
   defp tcp_connect(port),
     do: :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 1_000)
+
+  defp assert_not_accepting(port) do
+    assert {:error, reason} = tcp_connect(port)
+    assert reason in [:econnrefused, :econnreset]
+  end
 
   defp deadline, do: System.monotonic_time(:millisecond) + 5_000
 

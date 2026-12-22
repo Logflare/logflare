@@ -6,6 +6,8 @@ defmodule LogflareWeb.SourceBackendsLive do
 
   alias Logflare.Backends
   alias Logflare.Backends.Backend
+  alias Logflare.ManagedBy
+  alias LogflareWeb.ManagedByHelpers
 
   def render(assigns) do
     ~H"""
@@ -30,7 +32,7 @@ defmodule LogflareWeb.SourceBackendsLive do
             </div>
           <% end %>
 
-          {submit("Save", class: "btn btn-primary form-button")}
+          {submit("Save", class: "btn btn-primary form-button", disabled: ManagedBy.managed?(@source))}
         </.form>
       </div>
     </div>
@@ -56,11 +58,14 @@ defmodule LogflareWeb.SourceBackendsLive do
     backends = for backend <- backends, backend.id in backend_ids, do: backend
 
     socket =
-      case Backends.update_source_backends(source, backends) do
-        {:ok, _source} ->
-          socket
-          |> refresh_data()
-          |> put_flash(:info, "Successfully updated attached backends!")
+      with :ok <- ManagedBy.check_unmanaged(source),
+           {:ok, _source} <- Backends.update_source_backends(source, backends) do
+        socket
+        |> refresh_data()
+        |> put_flash(:info, "Successfully updated attached backends!")
+      else
+        {:error, {:managed, lock}} ->
+          ManagedByHelpers.put_managed_flash(socket, lock)
 
         {:error, changeset} ->
           message = stringify_changeset_errors(changeset)

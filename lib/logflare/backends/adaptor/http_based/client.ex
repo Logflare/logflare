@@ -139,13 +139,15 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Client do
   defp adapter_config(http2?, pool_name) do
     cond do
       is_possible_pool(pool_name) ->
-        {Tesla.Adapter.Finch, name: pool_name, receive_timeout: 5_000}
+        {Tesla.Adapter.Finch, name: pool_name, receive_timeout: 5_000, request_timeout: 5_000}
 
       http2? ->
-        {Tesla.Adapter.Finch, name: Logflare.FinchDefault, receive_timeout: 5_000}
+        {Tesla.Adapter.Finch,
+         name: Logflare.FinchDefault, receive_timeout: 5_000, request_timeout: 5_000}
 
       true ->
-        {Tesla.Adapter.Finch, name: Logflare.FinchDefaultHttp1, receive_timeout: 5_000}
+        {Tesla.Adapter.Finch,
+         name: Logflare.FinchDefaultHttp1, receive_timeout: 5_000, request_timeout: 5_000}
     end
   end
 
