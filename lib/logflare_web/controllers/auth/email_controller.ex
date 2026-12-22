@@ -44,7 +44,7 @@ defmodule LogflareWeb.Auth.EmailController do
   def callback(conn, %{"token" => token}) do
     token = String.trim(token)
 
-    case Auth.verify_email_token(token, @max_age) do
+    case Auth.consume_email_token(token, @max_age) do
       {:ok, email} ->
         auth_params = %{
           token: token,

@@ -122,6 +122,18 @@ defmodule LogflareWeb.EmailControllerTest do
       assert redirected_to(conn) =~ "/"
     end
 
+    test "rejects a replayed token", %{conn: conn} do
+      stub(BigQueryAdaptor, :update_iam_policy, fn _user -> :ok end)
+      token = Auth.gen_email_token("replay@logflare.app")
+
+      assert conn |> get(~p"/auth/email/callback/#{token}") |> get_session(:current_email)
+
+      conn = get(build_conn(), ~p"/auth/email/callback/#{token}")
+
+      assert redirected_to(conn) =~ "/auth/login"
+      refute get_session(conn, :current_email)
+    end
+
     test "with expired token redirects with error", %{conn: conn} do
       expect(Phoenix.Token, :verify, fn _endpoint, _salt, _token, _opts -> {:error, :expired} end)
 

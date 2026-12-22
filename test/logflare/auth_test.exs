@@ -13,6 +13,19 @@ defmodule Logflare.AuthTest do
     [user: user, team: Factory.insert(:team, user: user), partner: Factory.insert(:partner)]
   end
 
+  describe "consume_email_token/2" do
+    test "accepts a token once" do
+      token = Auth.gen_email_token("once@logflare.app")
+
+      assert {:ok, "once@logflare.app"} = Auth.consume_email_token(token, 60)
+      assert {:error, :used} = Auth.consume_email_token(token, 60)
+    end
+
+    test "does not consume invalid tokens" do
+      assert {:error, :invalid} = Auth.consume_email_token("invalid", 60)
+    end
+  end
+
   describe "api access tokens" do
     test "can create api key", %{user: user, team: team, partner: partner} do
       assert {:ok, %OauthAccessToken{}} = Auth.create_access_token(user)
