@@ -61,5 +61,8 @@ defmodule Logflare.SystemMetrics.Cluster do
     else
       _ -> nil
     end
+  rescue
+    # a pool restarting between whereis/1 and here has no registry yet
+    ArgumentError -> nil
   end
 end
