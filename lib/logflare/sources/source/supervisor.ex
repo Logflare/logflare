@@ -38,6 +38,12 @@ defmodule Logflare.Sources.Source.Supervisor do
     {:noreply, state}
   end
 
+  def handle_cast({:stop, %Source{} = source}, state) do
+    stop_source_local(source)
+    Counters.delete(source.token)
+    {:noreply, state}
+  end
+
   def handle_cast({:stop, source_token}, state) do
     source_token
     |> Sources.Cache.get_by_token_or_primary()
@@ -102,6 +108,12 @@ defmodule Logflare.Sources.Source.Supervisor do
     {:ok, source_token}
   end
 
+  @spec stop_source(Source.t() | atom()) :: {:ok, atom()}
+  def stop_source(%Source{} = source) do
+    GenServer.abcast(__MODULE__, {:stop, source})
+    {:ok, source.token}
+  end
+
   def stop_source(source_token) do
     GenServer.abcast(__MODULE__, {:stop, source_token})
     {:ok, source_token}
@@ -113,12 +125,6 @@ defmodule Logflare.Sources.Source.Supervisor do
     end
 
     {:ok, source_token}
-  end
-
-  def delete_all_user_sources(user) do
-    # TODO: use context func
-    Repo.all(Ecto.assoc(user, :sources))
-    |> Enum.each(fn s -> delete_source(s.token) end)
   end
 
   def reset_all_user_sources(user) do
