@@ -2,6 +2,7 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
   @moduledoc false
   use Logflare.DataCase, async: false
 
+  import Cachex.Spec, only: [entry: 1]
   import ExUnit.CaptureLog
 
   alias Logflare.KeyValues
@@ -220,7 +221,77 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
     end
   end
 
+  describe "TTL of warmed entries" do
+    test "the initial warm writes entries with a jittered TTL", %{user: user} do
+      insert(:key_value, user: user, key: "k1")
+
+      assert {:ok, :ok} = CacheWarmer.warm_top_n(10)
+
+      assert_jittered_ttl({:lookup, [user.id, "k1", nil]})
+    end
+
+    test "a recent warm writes entries with a jittered TTL", %{user: user} do
+      insert(:key_value, user: user, key: "k1")
+
+      CacheWarmer.warm_recent()
+
+      assert_jittered_ttl({:lookup, [user.id, "k1", nil]})
+    end
+
+    test "a recent warm gives each 500-entry chunk its own TTL", %{user: user} do
+      now = DateTime.utc_now()
+
+      rows =
+        for i <- 1..1000 do
+          %{user_id: user.id, key: "k#{i}", value: %{"v" => i}, inserted_at: now, updated_at: now}
+        end
+
+      Repo.insert_all(KeyValue, rows)
+      first_ttl = to_timeout(day: 1, hour: 1)
+      second_ttl = to_timeout(day: 1, hour: 2)
+
+      Cache
+      |> expect(:lookup_ttl, fn -> first_ttl end)
+      |> expect(:lookup_ttl, fn -> second_ttl end)
+
+      CacheWarmer.warm_recent()
+
+      ttls =
+        for i <- 1..1000 do
+          cache_key = {:lookup, [user.id, "k#{i}", nil]}
+          {:ok, entry(expiration: ttl)} = Cachex.inspect(Cache, {:entry, cache_key})
+          ttl
+        end
+
+      assert Enum.frequencies(ttls) == %{first_ttl => 500, second_ttl => 500}
+    end
+  end
+
   describe "subsequent warm (recent records only)" do
+    test "a database error is logged and the next run warms the records it missed",
+         %{user: user} do
+      mark_warmed()
+      :persistent_term.put(@pt_recent_since, minutes_ago(10))
+      KeyFilter.rebuild(0, fn _filter -> :ok end)
+      insert(:key_value, user: user, key: "missed", updated_at: minutes_ago(8))
+
+      stub(Repo, :all, fn query -> call_original(Repo, :all, [query]) end)
+
+      expect(Repo, :all, fn _query ->
+        raise DBConnection.ConnectionError, "connection not available"
+      end)
+
+      log = capture_log(fn -> assert CacheWarmer.execute(nil) == :ignore end)
+
+      assert log =~ "Error warming recent KeyValues: connection not available"
+      refute KeyFilter.maybe_exists?(user.id, "missed")
+
+      assert CacheWarmer.execute(nil) == :ignore
+
+      assert KeyFilter.maybe_exists?(user.id, "missed")
+      assert {:cached, _value} = Cachex.get!(Cache, {:lookup, [user.id, "missed", nil]})
+    end
+
     test "caches only recently inserted records", %{user: user} do
       old_time = DateTime.add(DateTime.utc_now(), -2, :hour)
 
@@ -287,6 +358,11 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       assert KeyFilter.maybe_exists?(user.id, "lagged")
       refute KeyFilter.maybe_exists?(user.id, "older")
     end
+  end
+
+  defp assert_jittered_ttl(cache_key) do
+    {:ok, entry(expiration: ttl)} = Cachex.inspect(Cache, {:entry, cache_key})
+    assert ttl > to_timeout(day: 1) and ttl <= to_timeout(day: 1, hour: 12)
   end
 
   defp insert_keys(user, keys) do

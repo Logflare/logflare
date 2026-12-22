@@ -10,6 +10,7 @@ defmodule Logflare.LogEvent do
   alias __MODULE__.DayBucket
   alias __MODULE__.Size
   alias __MODULE__.TypeDetection
+  alias Logflare.EnrichmentRules
   alias Logflare.KeyValues
   alias Logflare.Logs.Ingest.MetadataCleaner
   alias Logflare.Logs.IngestTransformers
@@ -133,13 +134,14 @@ defmodule Logflare.LogEvent do
   end
 
   @doc """
-  Used to make log event from user-provided parameters, for ingestion.
+  Used to make log event from user-provided parameters, for ingestion. Only maps the event; the
+  source's transforms and validation run at dispatch, in `Logflare.Logs.DispatchTransforms`.
   """
   @spec make(%{optional(String.t()) => term}, %{source: Source.t()}) :: LE.t()
   def make(
         params,
         %{
-          source: %Source{id: source_id, token: source_uuid, name: source_name} = source
+          source: %Source{id: source_id, token: source_uuid, name: source_name}
         }
       ) do
     event_type = TypeDetection.detect(params)
@@ -165,8 +167,6 @@ defmodule Logflare.LogEvent do
       timestamp_inferred: timestamp_inferred,
       day_bucket: day_bucket
     }
-    |> transform(source)
-    |> validate(source)
   end
 
   @spec mapper_from_db(map(), TypeDetection.event_type()) :: %{String.t() => term}
@@ -223,8 +223,12 @@ defmodule Logflare.LogEvent do
     }
   end
 
+  @doc """
+  Runs the validators on a valid event, marking it invalid with a pipeline error on the first
+  failure.
+  """
   @spec validate(LE.t(), Source.t()) :: LE.t()
-  defp validate(%LE{valid: true} = le, source) do
+  def validate(%LE{valid: true} = le, source) do
     @validators
     |> Enum.reduce_while(true, fn validator, _acc ->
       case validator.validate(le, source) do
@@ -246,30 +250,57 @@ defmodule Logflare.LogEvent do
     end)
   end
 
+  def validate(%LE{} = le, _source), do: le
+
   @spec clean_ingest_body(map()) :: {map(), non_neg_integer()}
   defp clean_ingest_body(params), do: IngestTransformers.transform_with_byte_size(params)
 
-  @spec transform(LE.t(), Source.t()) :: LE.t()
-  defp transform(%LE{} = le, %Source{} = source) do
-    with {:ok, le} <- copy_fields(le, source),
-         {:ok, le} <- kv_enrich(le, source),
+  @doc """
+  Applies the source's key values, the given compiled enrichment rules and drop fields. Copy
+  fields run earlier, at ingest, in `apply_copy_fields/2`.
+  """
+  @spec transform(LE.t(), Source.t(), EnrichmentRules.compiled() | nil) :: LE.t()
+  def transform(%LE{} = le, %Source{} = source, compiled_rules) do
+    {:ok, le} = transform_with(le, source, compiled_rules, &lookup_key_value/3)
+    le
+  end
+
+  @doc """
+  Like `transform/3`, but reads key values from the cache only. Returns `{:miss, keys}` with the
+  keys that may exist and are not cached, without transforming the event.
+  """
+  @spec transform_cached(LE.t(), Source.t(), EnrichmentRules.compiled() | nil) ::
+          {:ok, LE.t()} | {:miss, [String.t()]}
+  def transform_cached(%LE{} = le, %Source{} = source, compiled_rules),
+    do: transform_with(le, source, compiled_rules, &KeyValues.Cache.lookup_cached/3)
+
+  defp transform_with(le, source, compiled_rules, lookup) do
+    with {:ok, le} <- kv_enrich(le, source, lookup),
+         le = EnrichmentRules.apply_compiled(le, compiled_rules),
          {:ok, le} <- drop_fields(le, source) do
-      le
+      {:ok, le}
     end
   end
 
-  @spec copy_fields(LE.t(), Source.t()) :: {:ok, LE.t()}
-  defp copy_fields(%LE{} = le, %Source{
-         transform_copy_fields_parsed: nil,
-         transform_copy_fields: blank
-       })
-       when blank in [nil, ""],
-       do: {:ok, le}
+  defp lookup_key_value(user_id, key, accessor_path),
+    do: {:ok, KeyValues.Cache.lookup(user_id, key, accessor_path)}
 
-  defp copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: []}), do: {:ok, le}
+  @doc """
+  Applies the source's copy fields. Runs at ingest, so a copied field reaches the spool and is
+  seen by the drop LQL filter.
+  """
+  @spec apply_copy_fields(LE.t(), Source.t()) :: LE.t()
+  def apply_copy_fields(%LE{} = le, %Source{
+        transform_copy_fields_parsed: nil,
+        transform_copy_fields: blank
+      })
+      when blank in [nil, ""],
+      do: le
 
-  defp copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: parsed})
-       when is_list(parsed) do
+  def apply_copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: []}), do: le
+
+  def apply_copy_fields(%LE{} = le, %Source{transform_copy_fields_parsed: parsed})
+      when is_list(parsed) do
     new_body =
       Enum.reduce(parsed, le.body, fn %{from_path: from_path, to_path: to_path}, acc ->
         case get_in(acc, from_path) do
@@ -278,50 +309,81 @@ defmodule Logflare.LogEvent do
         end
       end)
 
-    {:ok, replace_body(le, new_body)}
+    replace_body(le, new_body)
   end
 
-  defp copy_fields(%LE{} = le, %Source{} = source) do
-    copy_fields(le, Source.parse_copy_fields_config(source))
+  def apply_copy_fields(%LE{} = le, %Source{} = source) do
+    apply_copy_fields(le, Source.parse_copy_fields_config(source))
   end
 
-  @spec kv_enrich(LE.t(), Source.t()) :: {:ok, LE.t()}
-  defp kv_enrich(%LE{} = le, %Source{transform_key_values: nil, transform_key_values_parsed: nil}),
+  @spec kv_enrich(LE.t(), Source.t(), function()) :: {:ok, LE.t()} | {:miss, [String.t()]}
+  defp kv_enrich(
+         %LE{} = le,
+         %Source{transform_key_values: nil, transform_key_values_parsed: nil},
+         _lookup
+       ),
        do: {:ok, le}
 
-  defp kv_enrich(%LE{} = le, %Source{transform_key_values_parsed: []}), do: {:ok, le}
+  defp kv_enrich(%LE{} = le, %Source{transform_key_values_parsed: []}, _lookup), do: {:ok, le}
 
-  defp kv_enrich(%LE{} = le, %Source{transform_key_values_parsed: parsed, user_id: user_id})
+  defp kv_enrich(
+         %LE{} = le,
+         %Source{transform_key_values_parsed: parsed, user_id: user_id},
+         lookup
+       )
        when is_list(parsed) do
-    new_body =
-      Enum.reduce(parsed, le.body, fn instruction, acc ->
-        apply_kv_instruction(acc, instruction, user_id)
-      end)
-
-    {:ok, replace_body(le, new_body)}
+    parsed
+    |> Enum.reduce({le.body, [], []}, &enrich_step(&1, &2, user_id, lookup))
+    |> case do
+      {new_body, [], _unresolved} -> {:ok, replace_body(le, new_body)}
+      {_body, missed, _unresolved} -> {:miss, Enum.reverse(missed)}
+    end
   end
 
   # Fallback: parse at ingestion time when parsed field is not populated
-  defp kv_enrich(%LE{} = le, %Source{} = source) do
-    kv_enrich(le, Source.parse_key_values_config(source))
+  defp kv_enrich(%LE{} = le, %Source{} = source, lookup) do
+    kv_enrich(le, Source.parse_key_values_config(source), lookup)
   end
 
-  @spec apply_kv_instruction(map(), map(), integer()) :: map()
+  @spec enrich_step(map(), {map(), [String.t()], [[String.t()]]}, integer(), function()) ::
+          {map(), [String.t()], [[String.t()]]}
+  defp enrich_step(instruction, {body, missed, unresolved}, user_id, lookup) do
+    if reads_unresolved?(instruction, unresolved) do
+      {body, missed, [instruction.to_path | unresolved]}
+    else
+      case apply_kv_instruction(body, instruction, user_id, lookup) do
+        {:ok, body} -> {body, missed, unresolved}
+        {:miss, key} -> {body, [key | missed], [instruction.to_path | unresolved]}
+      end
+    end
+  end
+
+  @spec reads_unresolved?(map(), [[String.t()]]) :: boolean()
+  defp reads_unresolved?(%{from_path: from_path}, unresolved),
+    do:
+      Enum.any?(
+        unresolved,
+        &(List.starts_with?(from_path, &1) or List.starts_with?(&1, from_path))
+      )
+
+  @spec apply_kv_instruction(map(), map(), integer(), function()) ::
+          {:ok, map()} | {:miss, String.t()}
   defp apply_kv_instruction(
          body,
          %{from_path: from_path, to_path: to_path} = instruction,
-         user_id
+         user_id,
+         lookup
        ) do
     accessor_path = Map.get(instruction, :accessor_path)
 
     with raw when is_binary(raw) or is_number(raw) or is_boolean(raw) <- get_in(body, from_path),
          raw_string = to_string(raw),
          true <- Utils.flag("key_values", raw_string),
-         value when not is_nil(value) <-
-           KeyValues.Cache.lookup(user_id, raw_string, accessor_path) do
-      put_at_path(body, to_path, value) |> unwrap_put(body)
+         {:ok, value} when not is_nil(value) <- lookup.(user_id, raw_string, accessor_path) do
+      {:ok, put_at_path(body, to_path, value) |> unwrap_put(body)}
     else
-      _ -> body
+      :miss -> {:miss, to_string(get_in(body, from_path))}
+      _ -> {:ok, body}
     end
   end
 
@@ -427,37 +489,24 @@ defmodule Logflare.LogEvent do
   end
 
   @spec make_message(LE.t(), Source.t()) :: String.t() | nil
-  defp make_message(log_event, source) do
-    if keys = source.custom_event_message_keys do
-      keys
-      |> String.split(",", trim: true)
-      |> Enum.map_join(" | ", fn key -> build_message(key, log_event) end)
-    else
-      get_default_message(log_event)
-    end
-  end
+  defp make_message(log_event, %Source{custom_event_message_keys: nil}),
+    do: get_default_message(log_event)
 
-  @spec build_message(String.t(), LE.t()) :: String.t() | nil
-  defp build_message(key, log_event) do
-    message = get_default_message(log_event)
+  defp make_message(log_event, %Source{custom_event_message_keys_parsed: parsed})
+       when is_list(parsed),
+       do: Enum.map_join(parsed, " | ", &build_message(&1, log_event))
 
-    case String.trim(key) do
-      "id" ->
-        to_string(log_event.id)
+  defp make_message(log_event, %Source{} = source),
+    do: make_message(log_event, Source.parse_custom_event_message_keys(source))
 
-      "message" ->
-        message
+  @spec build_message(Source.custom_event_message_key(), LE.t()) :: String.t() | nil
+  defp build_message(:id, log_event), do: to_string(log_event.id)
+  defp build_message(:message, log_event), do: get_default_message(log_event)
 
-      "event_message" ->
-        message
+  defp build_message({:query, {:ok, expression}}, log_event),
+    do: query_json(log_event.body, expression)
 
-      "m." <> rest ->
-        query_json(log_event.body, "$.metadata.#{rest}")
-
-      keys ->
-        query_json(log_event.body, "$.#{keys}")
-    end
-  end
+  defp build_message({:query, {:error, _}}, _log_event), do: "json_path_query_error"
 
   @spec get_default_message(LE.t()) :: String.t() | nil
   defp get_default_message(log_event) do
@@ -506,7 +555,7 @@ defmodule Logflare.LogEvent do
   defp adjust_byte_size(bytes, old_value, new_value),
     do: bytes - body_byte_size(old_value) + body_byte_size(new_value)
 
-  @spec query_json(map(), String.t()) :: String.t()
+  @spec query_json(map(), Warpath.Expression.t()) :: String.t()
   defp query_json(metadata, query) do
     case Warpath.query(metadata, query) do
       {:ok, v} ->

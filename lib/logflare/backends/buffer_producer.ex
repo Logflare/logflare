@@ -17,12 +17,13 @@ defmodule Logflare.Backends.BufferProducer do
   alias Logflare.Sources
 
   @type standard_state :: %{
+          optional(:track_activity) => boolean(),
           consolidated: boolean(),
           id_passing: boolean(),
           demand: non_neg_integer(),
           source_id: pos_integer() | nil,
           source_token: atom() | nil,
-          backend_id: pos_integer(),
+          backend_id: non_neg_integer(),
           last_discard_log_dt: DateTime.t() | nil,
           interval: pos_integer(),
           in_flight_ref: :atomics.atomics_ref() | nil,
@@ -47,7 +48,7 @@ defmodule Logflare.Backends.BufferProducer do
 
   @type state :: standard_state() | spool_producer_state()
 
-  @type table_key :: {pos_integer() | atom(), pos_integer() | nil, pid() | nil}
+  @type table_key :: {pos_integer() | atom(), non_neg_integer() | nil, pid() | nil}
 
   @in_flight_registry Logflare.Backends.BufferProducer.InFlightRegistry
 
@@ -218,6 +219,7 @@ defmodule Logflare.Backends.BufferProducer do
       demand: 0,
       source_id: opts[:source_id],
       source_token: source.token,
+      track_activity: Keyword.get(opts, :track_activity, false),
       backend_id: opts[:backend_id],
       last_discard_log_dt: nil,
       interval: interval,
@@ -230,10 +232,11 @@ defmodule Logflare.Backends.BufferProducer do
     startup_table_key = {state.source_id, state.backend_id, nil}
     IngestEventQueue.upsert_tid(table_key)
     seed_from_startup(startup_table_key, table_key, max_in_flight, opts[:seed_batch_size])
+    record_activity(state)
     reschedule(state, false, false)
   end
 
-  @spec init_consolidated_state(pos_integer(), pos_integer(), keyword()) :: state()
+  @spec init_consolidated_state(non_neg_integer(), pos_integer(), keyword()) :: state()
   defp init_consolidated_state(backend_id, interval, opts) do
     id_passing = Keyword.get(opts, :id_passing, false)
     {in_flight_ref, max_in_flight} = init_in_flight(id_passing, Keyword.get(opts, :max_in_flight))
@@ -475,6 +478,8 @@ defmodule Logflare.Backends.BufferProducer do
 
     {events, event_count} = do_fetch(state, fetch_amount)
 
+    if event_count > 0, do: record_activity(state)
+
     capped? = event_count < total_demand
 
     if state.in_flight_ref != nil and event_count > 0 do
@@ -490,6 +495,12 @@ defmodule Logflare.Backends.BufferProducer do
 
     {events, %{state | demand: new_demand}, capped?}
   end
+
+  @spec record_activity(state()) :: :ok
+  defp record_activity(%{track_activity: true, source_id: sid, backend_id: bid}),
+    do: IngestEventQueue.touch_active({sid, bid})
+
+  defp record_activity(_state), do: :ok
 
   # A generous safety valve, not a fine-grained flow-control knob: caps how much a
   # producer will claim from IngestEventQueue once too much already-claimed work is

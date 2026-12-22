@@ -571,6 +571,44 @@ defmodule LogflareWeb.Api.BackendControllerTest do
              }
     end
 
+    test "enables and disables ClickHouse read query comments without replacing config", %{
+      conn: conn,
+      user: user
+    } do
+      backend =
+        insert(:backend,
+          type: :clickhouse,
+          user: user,
+          config: %{
+            url: "http://localhost:8123",
+            port: 8123,
+            database: "logflare_test",
+            read_pool_size: 5
+          }
+        )
+
+      conn = add_access_token(conn, user, "private")
+      path = "/api/backends/#{backend.token}"
+
+      refute get(conn, path)
+             |> json_response(200)
+             |> get_in(["config", "log_read_query_comments"])
+
+      for enabled <- [true, false] do
+        conn
+        |> patch(path, %{config: %{log_read_query_comments: enabled}})
+        |> response(204)
+
+        assert %{
+                 "config" => %{
+                   "log_read_query_comments" => ^enabled,
+                   "database" => "logflare_test",
+                   "read_pool_size" => 5
+                 }
+               } = conn |> get(path) |> json_response(200)
+      end
+    end
+
     test "ClickHouse flush settings round-trip, preserve omitted values, and clear with null", %{
       conn: conn,
       user: user
@@ -860,6 +898,58 @@ defmodule LogflareWeb.Api.BackendControllerTest do
              |> add_access_token(member, "private")
              |> post("/api/backends/#{backend.token}/test")
              |> response(404)
+    end
+  end
+
+  describe "test_unsaved_connection/2" do
+    test "tests the submitted config without saving a backend", %{conn: conn, user: user} do
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.expect(:test_connection, fn %Logflare.Backends.Backend{} = backend ->
+        assert backend.id == nil
+        assert backend.config.url == "https://example.com/logs"
+        :ok
+      end)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/test", %{
+          type: "webhook",
+          config: %{url: "https://example.com/logs"}
+        })
+        |> json_response(200)
+
+      assert response == %{"connected?" => true}
+      assert Logflare.Backends.list_backends(user_id: user.id) == []
+    end
+
+    test "returns the failure reason", %{conn: conn, user: user} do
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.expect(:test_connection, fn _ -> {:error, :econnrefused} end)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/test", %{
+          type: "webhook",
+          config: %{url: "https://example.com/logs"}
+        })
+        |> json_response(200)
+
+      assert response == %{"connected?" => false, "reason" => "econnrefused"}
+    end
+
+    test "returns 422 without testing an invalid config", %{conn: conn, user: user} do
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.reject(:test_connection, 1)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/test", %{type: "webhook", config: %{url: "not-a-url"}})
+        |> json_response(422)
+
+      assert %{"config.url" => [_ | _]} = response["errors"]
     end
   end
 end

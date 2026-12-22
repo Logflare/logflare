@@ -8,7 +8,9 @@ defmodule Logflare.AlertingTest do
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Alerting.AlertWorker
   alias Logflare.Backends.Adaptor.QueryResult
+  alias Logflare.Backends.Adaptor.WebhookAdaptor.Client, as: WebhookClient
   alias Logflare.Backends.QueryError
+  alias Logflare.Sources
   alias Logflare.Utils.Tasks
 
   doctest Logflare.SynEventHandler
@@ -125,6 +127,11 @@ defmodule Logflare.AlertingTest do
       alert_query = alert_query_fixture(user)
       alert_query_fixture(insert(:user))
       assert Alerting.get_alert_query!(alert_query.id).id == alert_query.id
+    end
+
+    test "create_alert_query/2 provisions the alerts system source", %{user: user} do
+      assert {:ok, _} = Alerting.create_alert_query(user, @valid_attrs)
+      assert [%{system_source_type: :alerts}] = Sources.list_system_sources_by_user(user)
     end
 
     test "create_alert_query/1 with valid data creates a alert_query", %{user: user} do
@@ -337,6 +344,19 @@ defmodule Logflare.AlertingTest do
       assert log =~ "error_kind=connection_error"
     end
 
+    test "execute_alert_query refuses alerts that are not BigQuery SQL", %{user: user} do
+      reject(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, 3)
+
+      for language <- [:pg_sql, :lql] do
+        alert_query =
+          insert(:alert, user: user, language: language, query: "select 1 as testing")
+          |> Logflare.Repo.preload([:user])
+
+        assert {:error, "Only BigQuery SQL alerts can run"} =
+                 Alerting.execute_alert_query(alert_query)
+      end
+    end
+
     test "execute_alert_query returns an error for empty queries", %{user: user} do
       insert(:endpoint, user: user)
 
@@ -419,6 +439,42 @@ defmodule Logflare.AlertingTest do
                 fired: false,
                 rows: []
               }} = Alerting.run_alert(alert_query)
+    end
+
+    test "run_alert/1 sends results only to enabled destinations", %{user: user} do
+      enabled_backend =
+        insert(:backend,
+          user: user,
+          type: :incidentio,
+          config: %{api_token: "token", alert_source_config_id: "enabled"}
+        )
+
+      disabled_backend =
+        insert(:backend,
+          user: user,
+          type: :incidentio,
+          enabled: false,
+          config: %{api_token: "token", alert_source_config_id: "disabled"}
+        )
+
+      alert_query =
+        insert(:alert,
+          user: user,
+          slack_hook_url: nil,
+          webhook_notification_url: nil,
+          backends: [disabled_backend, enabled_backend]
+        )
+
+      expect(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{"testing" => "123"}])}
+      end)
+
+      expect(WebhookClient, :send, fn req ->
+        assert req[:url] == "https://api.incident.io/v2/alert_events/http/enabled"
+        {:ok, %Tesla.Env{status: 202, body: ""}}
+      end)
+
+      assert {:ok, %{fired: true}} = Alerting.run_alert(alert_query)
     end
   end
 

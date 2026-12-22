@@ -1,5 +1,4 @@
 defmodule LogflareWeb.Api.BackendController do
-  alias LogflareWeb.OpenApiSchemas.BackendConnectionTest
   use LogflareWeb, :controller
   use OpenApiSpex.ControllerSpecs
 
@@ -11,6 +10,8 @@ defmodule LogflareWeb.Api.BackendController do
   alias LogflareWeb.OpenApi.UnprocessableEntity
   alias LogflareWeb.OpenApiSchemas.BackendApiParams
   alias LogflareWeb.OpenApiSchemas.BackendApiSchema
+  alias LogflareWeb.OpenApiSchemas.BackendConnectionTest
+  alias LogflareWeb.OpenApiSchemas.BackendConnectionTestParams
 
   action_fallback(LogflareWeb.Api.FallbackController)
 
@@ -116,15 +117,28 @@ defmodule LogflareWeb.Api.BackendController do
 
   def test_connection(%{assigns: %{user: user}} = conn, %{"token" => token}) do
     with {:ok, backend} <- Backends.fetch_backend_by(token: token, user_id: user.id) do
-      case Backends.test_connection(backend) do
-        :ok ->
-          conn
-          |> json(%{connected?: true})
-
-        {:error, reason} when is_atom(reason) ->
-          conn
-          |> json(%{connected?: false, reason: reason})
-      end
+      render_connection_test(conn, Backends.test_connection(backend))
     end
   end
+
+  operation(:test_unsaved_connection,
+    summary: "Test a backend connection without saving the backend",
+    request_body: BackendConnectionTestParams.params(),
+    responses: %{
+      200 => BackendConnectionTest.response(),
+      422 => UnprocessableEntity.response()
+    }
+  )
+
+  def test_unsaved_connection(%{assigns: %{user: user}} = conn, params) do
+    case Backends.test_unsaved_connection(user, params) do
+      {:error, %Ecto.Changeset{}} = error -> error
+      result -> render_connection_test(conn, result)
+    end
+  end
+
+  defp render_connection_test(conn, :ok), do: json(conn, %{connected?: true})
+
+  defp render_connection_test(conn, {:error, reason}) when is_atom(reason),
+    do: json(conn, %{connected?: false, reason: reason})
 end

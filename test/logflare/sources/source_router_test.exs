@@ -1,12 +1,14 @@
 defmodule Logflare.Sources.SourceRouterTest do
   use Logflare.DataCase
 
+  alias Logflare.Backends
   alias Logflare.Backends.SourceSup
   alias Logflare.LogEvent
   alias Logflare.Lql.Parser
   alias Logflare.Lql.Rules.FilterRule
   alias Logflare.Rules
   alias Logflare.Rules.Rule
+  alias Logflare.Sources
   alias Logflare.Sources.SourceRouter
   alias Logflare.SystemMetrics.AllLogsLogged
 
@@ -773,6 +775,106 @@ defmodule Logflare.Sources.SourceRouterTest do
     end
   end
 
+  describe "batch routing" do
+    test "reads the tree once for a batch of nonmatching events", %{user: user, backend: backend} do
+      source = insert(:source, user: user, rules: [build(:rule, backend: backend)])
+      event = build(:log_event, source: source, message: "unrelated")
+      assert [_ | _] = Rules.Cache.rules_tree_by_source_id(source.id)
+      hits = Cachex.stats!(Rules.Cache).hits
+      reject(&Sources.directive_set?/2)
+
+      assert :ok = SourceRouter.route([event, event], source)
+      assert Cachex.stats!(Rules.Cache).hits == hits + 1
+    end
+
+    test "retries an unavailable tree next batch, not on every event", %{user: user} do
+      source = insert(:source, user: user)
+      event = build(:log_event, source: source)
+      routed = %{event | via_rule_id: 1}
+      id = source.id
+
+      expect(Rules, :rules_tree_by_source_id, fn ^id -> {:error, :database_unavailable} end)
+      assert :ok = SourceRouter.route([routed], source)
+      assert {:error, :database_unavailable} = SourceRouter.route([event, routed, event], source)
+
+      expect(Rules, :rules_tree_by_source_id, fn ^id -> [] end)
+      assert :ok = SourceRouter.route([event], source)
+    end
+
+    test "starts a rule child and repairs the backend cache with one primary read", %{
+      user: user,
+      backend: backend
+    } do
+      source = insert(:source, user: user, rules: [build(:rule, backend: backend)])
+      start_supervised!({SourceSup, source})
+      assert :ok = SourceSup.stop_backend_child(source, backend)
+
+      event = build(:log_event, source: source, message: "testing")
+      id = backend.id
+      Cachex.put!(Backends.Cache, {:get_backend, [id]}, {:cached, nil})
+
+      expect(Backends, :read_backend_from_primary, fn ^id ->
+        Mimic.call_original(Backends, :read_backend_from_primary, [id])
+      end)
+
+      expect(Backends, :ingest_logs, 2, fn [_event], ^source, %{id: ^id} -> {:ok, 1} end)
+
+      assert :ok = SourceRouter.route([event, event], source)
+      assert SourceSup.backend_child_started?(id, source.id)
+      assert %{id: ^id} = Backends.Cache.get_backend(id)
+    end
+  end
+
+  describe "rule backend startup failures" do
+    setup %{user: user} do
+      backend =
+        insert(:backend, user: user, type: :bigquery, config: %{project_id: "test-project"})
+
+      source = insert(:source, user: user, rules: [build(:rule, backend: backend)])
+      start_supervised!({SourceSup, source})
+      refute SourceSup.backend_child_started?(backend.id, source.id)
+      event = build(:log_event, source: source, message: "testing")
+      [source: source, backend: backend, events: [event, event]]
+    end
+
+    test "drops only the copies with primary-confirmed incomplete config", ctx do
+      TestUtils.attach_forwarder([:logflare, :sources, :source_router, :dropped])
+      id = ctx.backend.id
+      expect(Backends, :read_backend_from_primary, fn ^id -> {:ok, ctx.backend} end)
+      reject(&Backends.ingest_logs/3)
+
+      assert :ok = SourceRouter.route(ctx.events, ctx.source)
+
+      for _ <- ctx.events do
+        assert_received {:telemetry_event, [:logflare, :sources, :source_router, :dropped],
+                         %{count: 1}, %{reason: :invalid_backend_config}}
+      end
+    end
+
+    test "retries when the primary is unavailable and uses a corrected config next batch", ctx do
+      id = ctx.backend.id
+      expect(Backends, :read_backend_from_primary, fn ^id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+
+      repaired = %{ctx.backend | config: %{project_id: "test-project", dataset_id: "logs"}}
+      expect(Backends, :read_backend_from_primary, fn ^id -> {:ok, repaired} end)
+      expect(Backends, :ingest_logs, 2, fn [_event], _source, ^repaired -> {:ok, 1} end)
+
+      assert :ok = SourceRouter.route(ctx.events, ctx.source)
+      assert SourceSup.backend_child_started?(id, ctx.source.id)
+    end
+
+    test "an unclassified child startup error stays retryable", ctx do
+      backend = %{ctx.backend | config: %{project_id: "test-project", dataset_id: "logs"}}
+      stub(Backends.Cache, :get_backend, fn _id -> backend end)
+      expect(SourceSup, :start_rule_child, fn _source, ^backend -> {:error, :timeout} end)
+      reject(&Backends.read_backend_from_primary/1)
+
+      assert {:error, :source_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+    end
+  end
+
   describe "RulesTree with an unresolvable rule id" do
     test "does not raise when a matched rule no longer exists", %{user: user, backend: backend} do
       rule = build(:rule, backend: backend, lql_string: "testing")
@@ -782,6 +884,103 @@ defmodule Logflare.Sources.SourceRouterTest do
       expect(Rules, :get_rule, fn _id -> nil end)
 
       assert SourceRouter.route_to_sinks_and_ingest(le, source, SourceRouter.RulesTree) == le
+    end
+  end
+
+  describe "destination failures within a routing batch" do
+    setup %{user: user} do
+      sink = insert(:source, user: user)
+      other = insert(:source, user: user)
+      rules = for target <- [sink, other], do: build(:rule, sink: target.token)
+      source = insert(:source, user: user, rules: rules)
+
+      events =
+        for message <- ["testing first", "testing second"],
+            do: build(:log_event, source: source, message: message)
+
+      [source: source, events: events, sink: sink, other: other]
+    end
+
+    test "delivers cached matches while another matching rule is unavailable", ctx do
+      [healthy, missing] = ctx.source.rules
+      Cachex.put!(Rules.Cache, {:get_rule, [healthy.id]}, {:cached, healthy})
+      missing_id = missing.id
+      pid = self()
+
+      stub(Backends, :ingest_logs, fn [event], _target ->
+        send(pid, {:delivered, event.via_rule_id, event.body["event_message"]})
+        {:ok, 1}
+      end)
+
+      expect(Rules, :get_rule, 2, fn ^missing_id -> {:error, :database_unavailable} end)
+      assert {:error, :database_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+      healthy_id = healthy.id
+      assert_received {:delivered, ^healthy_id, "testing first"}
+      assert_received {:delivered, ^healthy_id, "testing second"}
+      refute_received {:delivered, _, _}
+
+      expect(Rules, :get_rule, fn ^missing_id -> missing end)
+      assert :ok = SourceRouter.route([hd(ctx.events)], ctx.source)
+      assert_received {:delivered, ^healthy_id, "testing first"}
+      assert_received {:delivered, ^missing_id, "testing first"}
+    end
+
+    test "attempts a failing sink once, counts each drop and retries next batch", ctx do
+      TestUtils.attach_forwarder([:logflare, :sources, :source_router, :dropped])
+      sink_id = ctx.sink.id
+      other_id = ctx.other.id
+      pid = self()
+
+      stub(Backends, :ingest_logs, fn [event], target ->
+        send(pid, {:attempt, target.id, event.body["event_message"]})
+        if target.id == sink_id, do: {:error, :source_unavailable}, else: {:ok, 1}
+      end)
+
+      assert {:error, :source_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+      assert_received {:attempt, ^sink_id, "testing first"}
+      refute_received {:attempt, ^sink_id, _}
+      assert_received {:attempt, ^other_id, first}
+      assert_received {:attempt, ^other_id, second}
+      assert [first, second] == ["testing first", "testing second"]
+
+      for _ <- 1..2 do
+        assert_received {:telemetry_event, [:logflare, :sources, :source_router, :dropped],
+                         %{count: 1}, %{reason: :source_unavailable}}
+      end
+
+      assert {:error, :source_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+      assert_received {:attempt, ^sink_id, "testing first"}
+    end
+
+    test "confirms a missing sink once without hiding a different sink's outage", ctx do
+      missing = ctx.sink.token
+      unavailable = ctx.other.token
+
+      expect(Sources.Cache, :get_by_token_or_primary, 2, fn
+        ^missing -> nil
+        ^unavailable -> {:error, :database_unavailable}
+      end)
+
+      assert {:error, :database_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+    end
+
+    test "an attached queue failure does not suppress later copies to a healthy sink", ctx do
+      expect(Backends, :ingest_logs, 4, fn [_event], target ->
+        if target.id == ctx.sink.id, do: {:error, :partial_delivery}, else: {:ok, 1}
+      end)
+
+      assert {:error, :source_unavailable} = SourceRouter.route(ctx.events, ctx.source)
+    end
+
+    test "a validation rejection does not suppress the next event", ctx do
+      expect(Backends, :ingest_logs, 4, fn [event], _target ->
+        case event.body["event_message"] do
+          "testing first" -> {:error, ["invalid event"]}
+          "testing second" -> {:ok, 1}
+        end
+      end)
+
+      assert :ok = SourceRouter.route(ctx.events, ctx.source)
     end
   end
 
@@ -807,6 +1006,143 @@ defmodule Logflare.Sources.SourceRouterTest do
 
       assert_receive {:telemetry_event, [:logflare, :sources, :source_router, :dropped],
                       %{count: 1}, %{reason: :source_unavailable, source_id: ^source_id}}
+    end
+  end
+
+  describe "__LF_ONLY_DEFAULT_BACKENDS directive" do
+    setup %{user: user, backend: backend} do
+      sink = insert(:source, user: user)
+
+      rules = [
+        build(:rule, backend: backend, lql_string: "testing"),
+        build(:rule, sink: sink.token, lql_string: "testing")
+      ]
+
+      source =
+        insert(:source,
+          user: user,
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config,lvl=m.level",
+          rules: rules
+        )
+
+      start_supervised!({SourceSup, source})
+      pid = self()
+
+      stub(Backends, :ingest_logs, fn [le], _source, backend ->
+        send(pid, {:backend_ingest, backend.id, le.body["event_message"]})
+        :ok
+      end)
+
+      stub(Backends, :ingest_logs, fn [le], sink_source ->
+        send(pid, {:sink_ingest, sink_source.id, le.body["event_message"]})
+        :ok
+      end)
+
+      [source: source, sink: sink]
+    end
+
+    test "skips backend rules for flagged events and still routes to sinks", %{
+      source: source,
+      sink: sink
+    } do
+      le = build(:log_event, source: source, message: "testing", excluded_by_user_config: true)
+
+      assert [^le] = SourceRouter.route_to_sinks_and_ingest([le], source)
+      assert ^le = SourceRouter.route_to_sinks_and_ingest(le, source)
+
+      sink_id = sink.id
+      assert_received {:sink_ingest, ^sink_id, "testing"}
+      assert_received {:sink_ingest, ^sink_id, "testing"}
+      refute_received {:backend_ingest, _, _}
+    end
+
+    test "an excluded event does not block a later match for the same backend", %{source: source} do
+      flagged =
+        build(:log_event, source: source, message: "testing first", excluded_by_user_config: true)
+
+      allowed = build(:log_event, source: source, message: "testing second")
+
+      assert :ok = SourceRouter.route([flagged, allowed], source)
+      assert_received {:backend_ingest, _, "testing second"}
+      refute_received {:backend_ingest, _, "testing first"}
+    end
+
+    test "an unavailable backend is checked once while the sink keeps receiving", %{
+      source: source
+    } do
+      expect(Backends.Cache, :get_backend, fn _id -> {:error, :database_unavailable} end)
+      event = build(:log_event, source: source, message: "testing")
+
+      assert {:error, :database_unavailable} = SourceRouter.route([event, event], source)
+      assert_received {:sink_ingest, _, "testing"}
+      assert_received {:sink_ingest, _, "testing"}
+    end
+
+    test "routes events without a boolean true flag to backend rules", %{
+      source: source,
+      backend: backend
+    } do
+      unflagged = build(:log_event, source: source, message: "testing unflagged")
+
+      string_flag =
+        build(:log_event,
+          source: source,
+          message: "testing string",
+          excluded_by_user_config: "true"
+        )
+
+      SourceRouter.route_to_sinks_and_ingest([unflagged, string_flag], source)
+
+      backend_id = backend.id
+      assert_received {:backend_ingest, ^backend_id, "testing unflagged"}
+      assert_received {:backend_ingest, ^backend_id, "testing string"}
+    end
+
+    test "routes flagged events to a default ingest backend rule", %{user: user} do
+      default = insert(:backend, user: user, default_ingest?: true)
+      rule = build(:rule, backend: default, lql_string: "testing")
+
+      source =
+        insert(:source,
+          user: user,
+          labels: "__LF_ONLY_DEFAULT_BACKENDS=excluded_by_user_config",
+          rules: [rule]
+        )
+
+      start_supervised!({SourceSup, source}, id: :default_rule_source)
+
+      le = build(:log_event, source: source, message: "testing", excluded_by_user_config: true)
+      SourceRouter.route_to_sinks_and_ingest([le], source)
+
+      default_id = default.id
+      assert_received {:backend_ingest, ^default_id, "testing"}
+    end
+
+    test "routes flagged events to backend rules when the source has no directive", %{
+      user: user,
+      backend: backend
+    } do
+      rule = build(:rule, backend: backend, lql_string: "testing")
+      source = insert(:source, user: user, labels: "lvl=m.level", rules: [rule])
+      start_supervised!({SourceSup, source}, id: :no_directive_source)
+
+      le = build(:log_event, source: source, message: "testing", excluded_by_user_config: true)
+      SourceRouter.route_to_sinks_and_ingest([le], source)
+
+      backend_id = backend.id
+      assert_received {:backend_ingest, ^backend_id, "testing"}
+    end
+  end
+
+  describe "already routed events" do
+    test "do not resolve the directive path", %{user: user} do
+      source = insert(:source, user: user, labels: "lvl=m.level")
+      le = %{build(:log_event, source: source, message: "testing") | via_rule_id: 1}
+
+      reject(&Sources.get_directive_path/2)
+
+      assert [^le] = SourceRouter.route_to_sinks_and_ingest([le], source)
+      assert ^le = SourceRouter.route_to_sinks_and_ingest(le, source)
     end
   end
 end

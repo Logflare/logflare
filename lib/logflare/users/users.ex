@@ -274,8 +274,8 @@ defmodule Logflare.Users do
   end
 
   defp toggle_system_monitoring(%{system_monitoring: false} = user) do
-    [user_id: user.id, system_source: true]
-    |> Sources.list_sources()
+    user.id
+    |> Sources.list_monitoring_sources_by_user()
     |> Enum.each(&Supervisor.stop_source(&1.token))
   end
 
@@ -345,8 +345,6 @@ defmodule Logflare.Users do
   end
 
   def delete_user(user) do
-    Supervisor.delete_all_user_sources(user)
-
     case user |> delete_user_and_backends() |> invalidate_query_context() do
       {:ok, _user} = response ->
         BigQuery.delete_dataset(user)
@@ -359,10 +357,17 @@ defmodule Logflare.Users do
   end
 
   defp delete_user_and_backends(user) do
-    Repo.transact(fn ->
-      Backends.delete_user_backends(user)
-      Repo.delete(user)
-    end)
+    Repo.transact(fn -> do_delete_user_and_backends(user) end)
+  end
+
+  defp do_delete_user_and_backends(user) do
+    Backends.delete_user_backends(user)
+    sources = user |> Ecto.assoc(:sources) |> Repo.all()
+
+    with {:ok, deleted} <- Repo.delete(user) do
+      Repo.after_commit(fn -> Enum.each(sources, &Supervisor.stop_source/1) end)
+      {:ok, deleted}
+    end
   end
 
   defp update_user_by_email(user, auth_params) do
