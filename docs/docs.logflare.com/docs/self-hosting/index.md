@@ -106,7 +106,7 @@ Once the system backend accepts a batch, direct ingestion treats attached backen
 
 A deleted destination or a BigQuery rule destination missing its project or dataset ID, once confirmed on the primary, does not trigger redelivery. Only the affected copies are skipped. Incomplete rule destinations emit `logflare.sources.source_router.dropped.count` with reason `invalid_backend_config`. Other rule startup failures remain retryable. The stale acknowledgement setting (`SPOOL_ACK_STALE`) does not override a known failure.
 
-Use `/ready` for readiness probes. It always performs every check, database included, and returns `503` as soon as graceful shutdown begins so load balancers can stop routing new traffic to the instance.
+Use `/ready` for readiness probes. It always performs every check, database included, and returns `503` as soon as graceful shutdown begins so load balancers can stop routing new traffic to the instance. With `SPOOL_MODE=consumer`, `/ready` also returns `503` until the spool consumer's startup waits have passed.
 
 Environment variables that influence the logic are prefixed with `LOGFLARE_HEALTH_*`. Refer to above table for customizing the values.
 

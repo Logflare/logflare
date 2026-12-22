@@ -493,7 +493,9 @@ All three probes hit the service port (default `4000`).
   node-local health, so database outages do not trigger liveness restarts.
 - `readinessProbe` uses `/ready`, which always runs every check, database included,
   and fails as soon as a `SIGTERM` starts Logflare's 15 second shutdown grace
-  period, so Kubernetes drops the pod from the Service while it drains.
+  period, so Kubernetes drops the pod from the Service while it drains. With
+  `SPOOL_MODE=consumer` it also fails until the spool consumer can receive, so a
+  rollout waits for the replacement pod to start consuming.
 - Keep `readinessProbe.periodSeconds` x `readinessProbe.failureThreshold` well
   under that grace period, and leave liveness on `/health` so a draining pod is
   not restarted.

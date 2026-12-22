@@ -83,11 +83,10 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
 
   require Logger
 
-  alias Logflare.Backends.ConsolidatedSupWorker
+  alias Logflare.Backends
   alias Logflare.Backends.Spool.Encoder
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.SpoolAck
-  alias Logflare.KeyValues.CacheWarmer
   alias Logflare.Readiness
   alias Logflare.Repo
   alias Logflare.Utils.Tasks
@@ -536,8 +535,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   # never the GenStage process itself. handle is nil when the crash happened
   # before a queue message was successfully retrieved.
   defp safe_fetch_next({queue_url, bucket, queue_mod, storage_mod}, ref, parent) do
-    if ConsolidatedSupWorker.ready?() and CacheWarmer.ready?() and admitted?(ref) and
-         Process.alive?(parent) and not Readiness.draining?() do
+    if Backends.spool_consumer_started?() and admitted?(ref) and Process.alive?(parent) and
+         not Readiness.draining?() do
       do_fetch_next(queue_url, bucket, queue_mod, storage_mod)
     else
       :empty
