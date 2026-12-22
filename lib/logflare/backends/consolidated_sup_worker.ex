@@ -22,6 +22,7 @@ defmodule Logflare.Backends.ConsolidatedSupWorker do
 
   @default_interval 30_000
   @startup_retry_interval 1_000
+  @startup_report_interval 30_000
   @ready_key {__MODULE__, :ready?}
 
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -45,7 +46,13 @@ defmodule Logflare.Backends.ConsolidatedSupWorker do
     # goes on to start the spool consumer.
     :persistent_term.put(@ready_key, false)
 
-    {:ok, %{interval: Keyword.get(opts, :interval, @default_interval)}, {:continue, :check}}
+    state = %{
+      interval: Keyword.get(opts, :interval, @default_interval),
+      started_at: System.monotonic_time(:millisecond),
+      next_report_ms: nil
+    }
+
+    {:ok, state, {:continue, :check}}
   end
 
   @impl GenServer
@@ -56,99 +63,102 @@ defmodule Logflare.Backends.ConsolidatedSupWorker do
 
   @spec run_check(map()) :: {:noreply, map()}
   defp run_check(state) do
-    if safely("Consolidated pipeline check failed", [], &do_check/0) == :ok do
-      :persistent_term.put(@ready_key, true)
-    end
-
-    Process.send_after(self(), :check, next_check_in(state))
+    state = check_pipelines(state)
+    delay = if ready?(), do: state.interval, else: min(state.interval, @startup_retry_interval)
+    Process.send_after(self(), :check, delay)
     {:noreply, state}
   end
 
-  @spec next_check_in(map()) :: non_neg_integer()
-  defp next_check_in(%{interval: interval}) do
-    if ready?(), do: interval, else: min(interval, @startup_retry_interval)
-  end
+  # A metadata outage must not exhaust ConsolidatedSup's restart budget and
+  # take down the pipelines that are still running.
+  @spec check_pipelines(map()) :: map()
+  defp check_pipelines(state) do
+    reconcile()
 
-  # The metadata database can be unavailable at boot. Crashing on it would use up the
-  # restart intensity of ConsolidatedSup and take the running pipelines down.
-  @spec safely(String.t(), keyword(), (-> term())) :: :ok | :error
-  defp safely(message, metadata, fun) do
-    fun.()
-    :ok
+    unless ready?(), do: :persistent_term.put(@ready_key, true)
+
+    if state.next_report_ms do
+      Logger.info("Consolidated pipeline startup recovered after #{elapsed_ms(state)}ms")
+    end
+
+    %{state | next_report_ms: nil}
   catch
     kind, reason ->
-      Logger.warning(
-        message,
-        [error_string: Exception.format(kind, reason, __STACKTRACE__)] ++ metadata
-      )
-
-      :error
+      error = Exception.format(kind, reason, __STACKTRACE__)
+      report_failure(state, error)
   end
 
-  defp do_check do
-    expected_backend_ids = list_expected_backend_ids()
-    running_backend_ids = list_running_backend_ids()
+  @spec report_failure(map(), String.t()) :: map()
+  defp report_failure(state, error) do
+    elapsed = elapsed_ms(state)
 
-    for backend_id <- expected_backend_ids,
-        backend_id not in running_backend_ids do
-      safely("Failed to start consolidated pipeline", [backend_id: backend_id], fn ->
-        start_pipeline(backend_id)
+    cond do
+      ready?() ->
+        Logger.warning("Consolidated pipeline check failed", error_string: error)
+        state
+
+      elapsed >= (state.next_report_ms || @startup_report_interval) ->
+        Logger.error("Spool receives still paused after #{elapsed}ms: pipeline startup failed",
+          error_string: error
+        )
+
+        %{state | next_report_ms: elapsed + @startup_report_interval}
+
+      is_nil(state.next_report_ms) ->
+        Logger.warning("Consolidated pipeline startup failed; retrying", error_string: error)
+        %{state | next_report_ms: @startup_report_interval}
+
+      true ->
+        state
+    end
+  end
+
+  @spec elapsed_ms(map()) :: integer()
+  defp elapsed_ms(state), do: System.monotonic_time(:millisecond) - state.started_at
+
+  @spec reconcile() :: :ok
+  defp reconcile do
+    expected = expected_backends()
+    running = MapSet.new(ConsolidatedSup.list_pipelines(), fn {id, _pid} -> id end)
+
+    for {id, backend} <- expected, id not in running do
+      safely("Failed to start consolidated pipeline", id, fn ->
+        Backends.maybe_start_consolidated_pipeline(backend)
       end)
     end
 
-    for backend_id <- running_backend_ids,
-        backend_id not in expected_backend_ids do
-      stop_pipeline(backend_id)
+    for id <- running, not Map.has_key?(expected, id) do
+      safely("Failed to stop consolidated pipeline", id, fn -> stop_pipeline(id) end)
     end
+
+    :ok
   end
 
-  defp list_expected_backend_ids do
-    default_backend_ids =
-      case SingleTenant.get_default_clickhouse_backend() do
-        nil -> []
-        backend -> [backend.id]
-      end
+  @spec safely(String.t(), integer(), (-> term())) :: term()
+  defp safely(message, backend_id, fun) do
+    fun.()
+  catch
+    kind, reason ->
+      Logger.warning(message,
+        backend_id: backend_id,
+        error_string: Exception.format(kind, reason, __STACKTRACE__)
+      )
+  end
 
-    backend_ids =
+  @spec expected_backends() :: map()
+  defp expected_backends do
+    backends =
       Backends.list_backends(has_sources_or_rules: true)
       |> Enum.filter(&Adaptor.consolidated_ingest?/1)
-      |> Enum.map(& &1.id)
+      |> Map.new(&{&1.id, &1})
 
-    default_backend_ids
-    |> Enum.concat(backend_ids)
-    |> MapSet.new()
-  end
-
-  defp list_running_backend_ids do
-    ConsolidatedSup.list_pipelines()
-    |> Enum.map(fn {backend_id, _pid} -> backend_id end)
-    |> MapSet.new()
-  end
-
-  defp start_pipeline(backend_id) do
-    case Backends.Cache.get_backend(backend_id) do
-      nil ->
-        Logger.warning("Cannot start consolidated pipeline: backend not found",
-          backend_id: backend_id
-        )
-
-      backend ->
-        case ConsolidatedSup.start_pipeline(backend) do
-          {:ok, _pid} ->
-            Logger.info("Started consolidated pipeline", backend_id: backend_id)
-
-          {:error, {:already_started, _pid}} ->
-            :ok
-
-          {:error, reason} ->
-            Logger.warning("Failed to start consolidated pipeline",
-              backend_id: backend_id,
-              reason: inspect(reason)
-            )
-        end
+    case SingleTenant.get_default_clickhouse_backend() do
+      nil -> backends
+      backend -> Map.put(backends, backend.id, backend)
     end
   end
 
+  @spec stop_pipeline(integer()) :: :ok | {:error, :not_found}
   defp stop_pipeline(backend_id) do
     reason =
       if Backends.Cache.get_backend(backend_id),

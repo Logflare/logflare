@@ -2,6 +2,7 @@ defmodule Logflare.Backends.ConsolidatedSupWorkerTest do
   use Logflare.DataCase, async: false
 
   import Ecto.Query
+  import ExUnit.CaptureLog
   import Mimic
 
   alias Logflare.Backends
@@ -10,7 +11,9 @@ defmodule Logflare.Backends.ConsolidatedSupWorkerTest do
   alias Logflare.Repo
   alias Logflare.SingleTenant
 
-  setup :set_mimic_global
+  setup do
+    on_exit(fn -> :persistent_term.erase({ConsolidatedSupWorker, :ready?}) end)
+  end
 
   describe "ConsolidatedSupWorker" do
     setup do
@@ -74,10 +77,7 @@ defmodule Logflare.Backends.ConsolidatedSupWorkerTest do
       {_source, backend} = setup_clickhouse_test()
       ConsolidatedSup.stop_pipeline(backend)
 
-      on_exit(fn ->
-        ConsolidatedSup.stop_pipeline(backend.id)
-        :persistent_term.erase({ConsolidatedSupWorker, :ready?})
-      end)
+      on_exit(fn -> ConsolidatedSup.stop_pipeline(backend.id) end)
 
       [backend: backend]
     end
@@ -137,6 +137,69 @@ defmodule Logflare.Backends.ConsolidatedSupWorkerTest do
       assert ConsolidatedSup.pipeline_running?(backend)
     end
 
+    test "rate limits startup failures, escalates a prolonged pause and reports recovery" do
+      stub(Backends, :list_backends, fn _ -> raise "database down" end)
+
+      log =
+        capture_log(fn ->
+          worker = start_supervised!({ConsolidatedSupWorker, [interval: :timer.minutes(5)]})
+          :sys.get_state(worker)
+          send(worker, :check)
+          :sys.get_state(worker)
+          refute ConsolidatedSupWorker.ready?()
+
+          :sys.replace_state(worker, fn state ->
+            %{state | started_at: state.started_at - 31_000}
+          end)
+
+          send(worker, :check)
+          send(worker, :check)
+          :sys.get_state(worker)
+          refute ConsolidatedSupWorker.ready?()
+
+          stub(Backends, :list_backends, fn _ -> [] end)
+          send(worker, :check)
+          :sys.get_state(worker)
+          assert ConsolidatedSupWorker.ready?()
+        end)
+
+      assert length(Regex.scan(~r/Consolidated pipeline startup failed/, log)) == 1
+      assert length(Regex.scan(~r/Spool receives still paused/, log)) == 1
+      assert log =~ "Consolidated pipeline startup recovered"
+    end
+
+    test "a failed periodic check does not revoke readiness" do
+      worker = start_supervised!({ConsolidatedSupWorker, [interval: :timer.minutes(5)]})
+      :sys.get_state(worker)
+      assert ConsolidatedSupWorker.ready?()
+
+      stub(Backends, :list_backends, fn _ -> raise "database down" end)
+
+      log =
+        capture_log(fn ->
+          send(worker, :check)
+          :sys.get_state(worker)
+        end)
+
+      assert log =~ "Consolidated pipeline check failed"
+      assert ConsolidatedSupWorker.ready?()
+    end
+
+    test "a failed stale pipeline cleanup does not block readiness", %{backend: backend} do
+      {:ok, _pid} = ConsolidatedSup.start_pipeline(backend)
+      stub(Backends, :list_backends, fn _ -> [] end)
+      stub(Backends.Cache, :get_backend, fn _ -> raise "cache unavailable" end)
+
+      log =
+        capture_log(fn ->
+          worker = start_supervised!({ConsolidatedSupWorker, [interval: :timer.minutes(5)]})
+          :sys.get_state(worker)
+          assert ConsolidatedSupWorker.ready?()
+        end)
+
+      assert log =~ "Failed to stop consolidated pipeline"
+    end
+
     test "one backend that cannot start does not block the others or readiness", %{
       backend: backend
     } do
@@ -144,13 +207,21 @@ defmodule Logflare.Backends.ConsolidatedSupWorkerTest do
 
       stub(Backends, :list_backends, fn _opts -> [broken, backend] end)
 
-      stub(Backends.Cache, :get_backend, fn id ->
-        if id == broken.id, do: raise("bad backend"), else: backend
+      test_pid = self()
+
+      stub(Backends, :maybe_start_consolidated_pipeline, fn
+        ^broken ->
+          send(test_pid, :broken_attempted)
+          raise "bad backend"
+
+        ^backend ->
+          Mimic.call_original(Backends, :maybe_start_consolidated_pipeline, [backend])
       end)
 
       worker = start_supervised!({ConsolidatedSupWorker, [interval: :timer.minutes(5)]})
       :sys.get_state(worker)
 
+      assert_received :broken_attempted
       assert ConsolidatedSup.pipeline_running?(backend)
       assert ConsolidatedSupWorker.ready?()
     end
