@@ -87,7 +87,7 @@ jobs:
       run: docker load --input /tmp/logflare-image/logflare-image.tar
       working-directory: .
 
-    - uses: actions/setup-node@v4
+    - uses: actions/setup-node@v7
       with:
         node-version: lts/*
         cache: npm
