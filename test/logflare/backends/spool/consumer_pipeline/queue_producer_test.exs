@@ -445,6 +445,9 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   describe "metadata admission" do
     @describetag :metadata_probe
 
+    # The first probe runs on the first poll with demand, which can be a full
+    # poll interval (1s) after startup, so the first wait must exceed it.
+
     test "does not receive at startup until both primary and replica pools are available" do
       replicas = Application.fetch_env!(:logflare, :read_replicas)
       on_exit(fn -> Application.put_env(:logflare, :read_replicas, replicas) end)
@@ -469,7 +472,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       producer = start_producer()
       Task.async(fn -> GenStage.stream([{producer, max_demand: 1}]) |> Enum.take(1) end)
 
-      assert_receive {:probe, Repo}, 1_000
+      assert_receive {:probe, Repo}, 2_000
       assert_receive {:probe, :spool_test_replica}, 1_000
       refute_receive :queue_received
 
@@ -502,7 +505,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
       try do
         producer = listen_for_receives()
-        assert_receive {:probe_started, first}, 1_000
+        assert_receive {:probe_started, first}, 2_000
         QueueProducer.require_probe(:sys.get_state(producer).state.in_flight_ref)
         send(first, :return_success)
 
@@ -529,7 +532,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       end)
 
       listen_for_receives()
-      assert_receive {:blocked, task}, 1_000
+      assert_receive {:blocked, task}, 2_000
       monitor = Process.monitor(task)
       stub(Repo, :metadata_pools_available?, fn _timeout -> true end)
       assert_receive {:DOWN, ^monitor, :process, ^task, :killed}, 2_000
@@ -545,7 +548,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       end)
 
       producer = listen_for_receives()
-      assert_receive :probed, 1_000
+      assert_receive :probed, 2_000
       assert_receive :queue_received, 1_000
       assert_receive :queue_received, 2_000
       refute_received :probed
