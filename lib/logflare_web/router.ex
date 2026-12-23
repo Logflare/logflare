@@ -405,8 +405,11 @@ defmodule LogflareWeb.Router do
 
     get("/dashboard", AdminController, :dashboard)
     get("/accounts", AdminController, :accounts)
-    live("/cluster", Admin.ClusterLive, :index)
-    live("/partner", Admin.PartnerLive, :index)
+
+    live_session :admin, on_mount: @common_on_mount_hooks do
+      live("/cluster", Admin.ClusterLive, :index)
+      live("/partner", Admin.PartnerLive, :index)
+    end
 
     get("/plans", AdminPlanController, :index)
     get("/plans/new", AdminPlanController, :new)
