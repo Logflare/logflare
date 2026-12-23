@@ -405,8 +405,11 @@ defmodule LogflareWeb.Router do
 
     get("/dashboard", AdminController, :dashboard)
     get("/accounts", AdminController, :accounts)
-    live("/cluster", Admin.ClusterLive, :index)
-    live("/partner", Admin.PartnerLive, :index)
+
+    live_session :admin, on_mount: @common_on_mount_hooks do
+      live("/cluster", Admin.ClusterLive, :index)
+      live("/partner", Admin.PartnerLive, :index)
+    end
 
     get("/plans", AdminPlanController, :index)
     get("/plans/new", AdminPlanController, :new)
@@ -450,7 +453,6 @@ defmodule LogflareWeb.Router do
 
   scope "/webhooks", LogflareWeb do
     pipe_through(:api)
-    post("/cloudflare/v1", CloudflareControllerV1, :event)
     # post "/vercel", VercelController, :event
     # Stripe webhooks are handled by Stripe.WebhookPlug in the endpoint
   end
@@ -514,6 +516,7 @@ defmodule LogflareWeb.Router do
         only: [:index, :show, :create, :update, :delete]
       )
 
+      post("/test", Api.BackendController, :test_unsaved_connection)
       post("/:token/test", Api.BackendController, :test_connection)
     end
 

@@ -16,7 +16,9 @@ defmodule Logflare.KeyValues.CacheWarmer do
   @pt_warmed_at {__MODULE__, :warmed_at}
   @pt_filter_built_at {__MODULE__, :filter_built_at}
   @pt_recent_since {__MODULE__, :recent_since}
-  @retry_task {__MODULE__, :filter_retry_task}
+  @pt_ready_timeout_reported {__MODULE__, :ready_timeout_reported}
+  @filter_retry_task {__MODULE__, :filter_retry_task}
+  @warm_retry_task {__MODULE__, :warm_retry_task}
   @warm_limit Application.compile_env!(:logflare, [__MODULE__, :warm_limit])
   @filter_rebuild_interval to_timeout(hour: 12)
   @filter_page_size 10_000
@@ -24,42 +26,46 @@ defmodule Logflare.KeyValues.CacheWarmer do
   @retry_base_delay to_timeout(second: 1)
   @retry_max_delay to_timeout(minute: 5)
   @put_chunk 500
+  @default_ready_timeout to_timeout(minute: 5)
 
   @impl true
   def execute(_state) do
-    if filter_due?() and not filter_retrying?(), do: refresh_filter_or_retry()
+    if filter_due?() and not retrying?(@filter_retry_task),
+      do: run_or_retry(@filter_retry_task, &refresh_filter/0)
 
-    if initialized?() do
-      warm_recent_or_log()
-    else
-      warm_on_startup()
+    cond do
+      initialized?() -> warm_recent_or_log()
+      retrying?(@warm_retry_task) -> :ok
+      true -> run_or_retry(@warm_retry_task, &warm_on_startup/0)
     end
 
     :ignore
   end
 
-  defp refresh_filter_or_retry do
-    with :error <- refresh_filter() do
-      {:ok, pid} = Task.start_link(fn -> retry_filter(@retry_base_delay) end)
-      Process.put(@retry_task, pid)
+  @spec run_or_retry(term(), (-> :ok | :error)) :: term()
+  defp run_or_retry(task_key, fun) do
+    with :error <- fun.() do
+      {:ok, pid} = Task.start_link(fn -> retry(fun, @retry_base_delay) end)
+      Process.put(task_key, pid)
     end
   end
 
-  defp filter_retrying? do
-    case Process.get(@retry_task) do
+  defp retrying?(task_key) do
+    case Process.get(task_key) do
       nil -> false
       pid -> Process.alive?(pid)
     end
   end
 
-  defp retry_filter(delay) do
+  defp retry(fun, delay) do
     Process.sleep(div(delay, 2) + :rand.uniform(div(delay, 2)))
 
-    with :error <- refresh_filter() do
-      retry_filter(min(delay * 2, @retry_max_delay))
+    with :error <- fun.() do
+      retry(fun, min(delay * 2, @retry_max_delay))
     end
   end
 
+  @spec refresh_filter() :: :ok | :error
   defp refresh_filter do
     {:ok, _count} = Repo.apply_with_replica(__MODULE__, :rebuild_filter, [])
     sweep()
@@ -78,6 +84,7 @@ defmodule Logflare.KeyValues.CacheWarmer do
       Logger.error("Error warming recent KeyValues: #{Exception.message(e)}")
   end
 
+  @spec warm_on_startup() :: :ok | :error
   defp warm_on_startup do
     started_at = DateTime.utc_now()
     {:ok, :ok} = Repo.apply_with_replica(__MODULE__, :warm_top_n, [])
@@ -85,7 +92,9 @@ defmodule Logflare.KeyValues.CacheWarmer do
     :persistent_term.put(@pt_warmed_at, DateTime.utc_now())
     :persistent_term.put(@pt_key, true)
   rescue
-    e -> Logger.error("Error performing full KeyValues.Cache warming: #{inspect(e)}")
+    e ->
+      Logger.error("Error performing full KeyValues.Cache warming: #{inspect(e)}")
+      :error
   end
 
   @doc """
@@ -235,6 +244,59 @@ defmodule Logflare.KeyValues.CacheWarmer do
   @spec warmed_at() :: DateTime.t() | nil
   def warmed_at do
     :persistent_term.get(@pt_warmed_at, nil)
+  end
+
+  @doc """
+  True once the `KeyFilter` is built and the first full warm has succeeded, or once the node has
+  been up for the `:ready_timeout` config (default 5 minutes), which is logged once.
+  """
+  @spec ready?() :: boolean()
+  def ready? do
+    built = KeyFilter.built?()
+    warmed = initialized?()
+
+    cond do
+      built and warmed ->
+        true
+
+      # Deliberate failover: if the key values cannot be loaded, the consumer receives anyway and
+      # events go out unenriched, so everyone gets full logs. That is preferred to blocking all
+      # ingestion, because log usage can be refunded afterwards.
+      uptime_ms() >= ready_timeout() ->
+        report_ready_timeout(built, warmed)
+
+      true ->
+        false
+    end
+  end
+
+  # ready?/0 is polled by the spool consumer, so the report is latched.
+  @spec report_ready_timeout(boolean(), boolean()) :: true
+  defp report_ready_timeout(built, warmed) do
+    unless :persistent_term.get(@pt_ready_timeout_reported, false) do
+      :persistent_term.put(@pt_ready_timeout_reported, true)
+
+      Logger.error(
+        "KeyValues cache was not ready #{ready_timeout()}ms after the node started " <>
+          "(filter built: #{built}, warmed: #{warmed}). The spool consumer receives without it."
+      )
+    end
+
+    true
+  end
+
+  defp uptime_ms do
+    System.convert_time_unit(
+      System.monotonic_time() - :erlang.system_info(:start_time),
+      :native,
+      :millisecond
+    )
+  end
+
+  defp ready_timeout do
+    :logflare
+    |> Application.get_env(__MODULE__, [])
+    |> Keyword.get(:ready_timeout, @default_ready_timeout)
   end
 
   defp initialized? do

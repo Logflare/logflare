@@ -5,6 +5,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
   alias Broadway.Message
   alias Logflare.Backends
+  alias Logflare.Backends.ConsolidatedSupWorker
   alias Logflare.Backends.Spool.ConsumerPipeline
   alias Logflare.Backends.Spool.ConsumerPipeline.QueueProducer
   alias Logflare.Backends.Spool.Encoder
@@ -12,6 +13,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
   alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.Backends.Spool.Storage.GCS, as: StorageMod
+  alias Logflare.KeyValues.CacheWarmer
   alias Logflare.Readiness
   alias Logflare.Repo
   alias Logflare.TestUtils
@@ -20,6 +22,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
 
   setup context do
     unless context[:metadata_probe], do: stub(Repo, :metadata_pools_available?, fn _ -> true end)
+    stub(CacheWarmer, :ready?, fn -> true end)
 
     original = Application.get_env(:logflare, :spool)
 
@@ -90,8 +93,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
   end
 
   # This producer emits one raw, still-encoded segment per Broadway item —
-  # content parsing (binary_to_term) now happens downstream in
-  # ConsumerPipeline.handle_message/3 — so tests that care about a file's
+  # content parsing (binary_to_term) happens downstream in
+  # ConsumerPipeline.handle_batch/4 — so tests that care about a file's
   # actual contents decode the emitted segments themselves.
   defp segment_records(%{segment: segment}), do: :erlang.binary_to_term(segment)
 
@@ -442,6 +445,64 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
     end
   end
 
+  describe "consolidated pipeline admission" do
+    test "does not receive until the consolidated pipelines have been started" do
+      test_pid = self()
+      {:ok, ready} = Agent.start_link(fn -> false end)
+
+      stub(ConsolidatedSupWorker, :ready?, fn ->
+        send(test_pid, :readiness_checked)
+        Agent.get(ready, & &1)
+      end)
+
+      listen_for_receives()
+
+      # Two checks prove that the producer keeps polling rather than giving up.
+      assert_receive :readiness_checked, 1_000
+      assert_receive :readiness_checked, 2_000
+      refute_received :queue_received
+
+      Agent.update(ready, fn _ -> true end)
+      assert_receive :queue_received, 3_000
+    end
+  end
+
+  describe "key-value cache admission" do
+    test "does not receive until the key-value cache is ready" do
+      test_pid = self()
+      {:ok, ready} = Agent.start_link(fn -> false end)
+
+      stub(CacheWarmer, :ready?, fn ->
+        send(test_pid, :readiness_checked)
+        Agent.get(ready, & &1)
+      end)
+
+      listen_for_receives()
+
+      assert_receive :readiness_checked, 1_000
+      assert_receive :readiness_checked, 2_000
+      refute_received :queue_received
+
+      Agent.update(ready, fn _ -> true end)
+      assert_receive :queue_received, 3_000
+    end
+
+    test "a ready key-value cache does not bypass the consolidated pipeline check" do
+      test_pid = self()
+
+      stub(ConsolidatedSupWorker, :ready?, fn ->
+        send(test_pid, :readiness_checked)
+        false
+      end)
+
+      listen_for_receives()
+
+      assert_receive :readiness_checked, 1_000
+      assert_receive :readiness_checked, 2_000
+      refute_received :queue_received
+    end
+  end
+
   describe "metadata admission" do
     @describetag :metadata_probe
 
@@ -466,8 +527,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
         {:ok, []}
       end)
 
-      producer = start_producer()
-      Task.async(fn -> GenStage.stream([{producer, max_demand: 1}]) |> Enum.take(1) end)
+      start_producer() |> poll_with_demand()
 
       assert_receive {:probe, Repo}, 1_000
       assert_receive {:probe, :spool_test_replica}, 1_000
@@ -571,17 +631,22 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
       {:ok, []}
     end)
 
-    producer = start_producer()
-    Task.async(fn -> GenStage.stream([{producer, max_demand: 1}]) |> Enum.take(1) end)
+    start_producer() |> poll_with_demand()
+  end
+
+  # A poll that runs before any demand arrives does nothing, and the next one is a full
+  # interval away. Messages from one process arrive in order, so subscribing and asking
+  # from here guarantees that this poll sees the demand.
+  defp poll_with_demand(producer) do
+    from = {self(), make_ref()}
+    send(producer, {:"$gen_producer", from, {:subscribe, nil, [max_demand: 1]}})
+    send(producer, {:"$gen_producer", from, {:ask, 1}})
+    send(producer, :poll)
     producer
   end
 
   describe "source registration" do
-    # MemoryMonitor.register_source/1 is no longer called from this producer at
-    # all — it can't be, since nothing here parses a segment to find a
-    # source_id anymore. Registration moved to
-    # ConsumerPipeline.handle_message/3 (covered in consumer_pipeline_test.exs);
-    # this just pins down that the producer stays out of it.
+    # Only ConsumerPipeline.handle_batch/4 has the decoded source IDs.
     test "the producer never registers sources itself — that moved downstream with parsing" do
       test_pid = self()
       stub(MemoryMonitor, :register_source, fn sid -> send(test_pid, {:registered, sid}) end)
@@ -814,8 +879,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducerTest do
     # Content that passes CRC but isn't valid ETF is no longer a whole-file
     # decode_error here: this producer never parses segment content, so the
     # poison is emitted as-is and isolated to its own Broadway message by
-    # ConsumerPipeline.handle_message/3 (covered in consumer_pipeline_test.exs).
-    # The file itself still acks normally.
+    # ConsumerPipeline.handle_batch/4 (covered in consumer_pipeline_test.exs).
     test "emits an unparseable segment as-is, not decode_error, and does not ack it directly" do
       stub_ack_nack(self())
       stub_queue([queue_message("h1", "0/corrupt.v3.etf")])

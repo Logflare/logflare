@@ -18,6 +18,14 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   metadata connectivity. Failed probes reuse the empty-queue backoff. Already
   loaded segments can still drain while new receives are paused.
 
+  Receives also wait for `ConsolidatedSupWorker.ready?/0`. Before then, events for a
+  consolidated backend have no queue, so their batch would fail and the message would
+  only come back after its visibility timeout.
+
+  They wait for `KeyValues.CacheWarmer.ready?/0` too. Before then, key-value lookups can
+  return `nil` for keys that exist, so events would be written without enrichment. That
+  wait ends at the warmer's `:ready_timeout` even if the cache is not ready.
+
   ## Empty-queue backoff
 
   `poll_backoff_ms` doubles (capped at `@max_backoff`) after an empty
@@ -63,8 +71,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   A spool file is one or more length+CRC32-framed chunks, compressed once
   as a whole. `decode_content/2` decompresses and splits it into segments;
   parsing each segment's content happens later, in
-  `ConsumerPipeline.handle_message/3`, so it runs with Broadway's
-  processor concurrency. A file whose version tag is newer than this
+  `ConsumerPipeline.handle_batch/4`, so it runs with Broadway's
+  batch processor concurrency. A file whose version tag is newer than this
   build recognizes is left for a node that understands it
   (`{:unsupported_version, _}`) rather than treated as corrupt.
   """
@@ -75,6 +83,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
 
   require Logger
 
+  alias Logflare.Backends
   alias Logflare.Backends.Spool.Encoder
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.SpoolAck
@@ -526,7 +535,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   # never the GenStage process itself. handle is nil when the crash happened
   # before a queue message was successfully retrieved.
   defp safe_fetch_next({queue_url, bucket, queue_mod, storage_mod}, ref, parent) do
-    if admitted?(ref) and Process.alive?(parent) and not Readiness.draining?() do
+    if Backends.spool_consumer_started?() and admitted?(ref) and Process.alive?(parent) and
+         not Readiness.draining?() do
       do_fetch_next(queue_url, bucket, queue_mod, storage_mod)
     else
       :empty
