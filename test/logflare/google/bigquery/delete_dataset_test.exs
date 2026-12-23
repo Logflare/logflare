@@ -2,6 +2,7 @@ defmodule Logflare.Google.BigQuery.DeleteDatasetTest do
   use Logflare.DataCase, async: true
 
   alias GoogleApi.BigQuery.V2.Api.Datasets
+  alias GoogleApi.BigQuery.V2.Model.Dataset
   alias Logflare.Google.BigQuery
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.User
@@ -37,6 +38,7 @@ defmodule Logflare.Google.BigQuery.DeleteDatasetTest do
           bigquery_dataset_id: "my_dataset"
         )
 
+      stub_dataset_labels(%{"logflare_account" => Integer.to_string(user.id)})
       pid = self()
 
       expect(Datasets, :bigquery_datasets_delete, fn _conn, project, dataset, opts ->
@@ -74,6 +76,7 @@ defmodule Logflare.Google.BigQuery.DeleteDatasetTest do
     test "falls back to the account's generated dataset in its own project when none is stored" do
       user = insert(:user, bigquery_project_id: "my-own-project", bigquery_dataset_id: nil)
       own_dataset = User.generate_bq_dataset_id(user.id)
+      stub_dataset_labels(%{"logflare_account" => Integer.to_string(user.id)})
       pid = self()
 
       expect(Datasets, :bigquery_datasets_delete, fn _conn, project, dataset, opts ->
@@ -85,5 +88,42 @@ defmodule Logflare.Google.BigQuery.DeleteDatasetTest do
 
       assert_received {:deleted, "my-own-project", ^own_dataset, [deleteContents: true]}
     end
+
+    test "keeps a dataset in the account's own project that is labeled for another account" do
+      user =
+        insert(:user, bigquery_project_id: "my-own-project", bigquery_dataset_id: "my_dataset")
+
+      stub_dataset_labels(%{"logflare_account" => Integer.to_string(user.id + 1)})
+      reject(Datasets, :bigquery_datasets_delete, 4)
+
+      assert {:error, _reason} = BigQuery.delete_dataset(user)
+    end
+
+    test "keeps a dataset in the account's own project that has no account label" do
+      user =
+        insert(:user, bigquery_project_id: "my-own-project", bigquery_dataset_id: "my_dataset")
+
+      stub_dataset_labels(nil)
+      reject(Datasets, :bigquery_datasets_delete, 4)
+
+      assert {:error, _reason} = BigQuery.delete_dataset(user)
+    end
+
+    test "deletes in the shared project without reading the dataset labels" do
+      user = insert(:user)
+      reject(Datasets, :bigquery_datasets_get, 3)
+
+      expect(Datasets, :bigquery_datasets_delete, fn _conn, _project, _dataset, _opts ->
+        {:ok, %Tesla.Env{status: 204}}
+      end)
+
+      BigQuery.delete_dataset(user)
+    end
+  end
+
+  defp stub_dataset_labels(labels) do
+    expect(Datasets, :bigquery_datasets_get, fn _conn, "my-own-project", _dataset ->
+      {:ok, %Dataset{labels: labels}}
+    end)
   end
 end
