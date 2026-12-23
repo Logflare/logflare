@@ -9,11 +9,15 @@ Pre-requisites:
 
 ### Setup for Supabase Team
 
+Decrypting secrets needs the AWS CLI, [`sops`](https://github.com/getsops/sops) and an AWS profile with the
+`LocalDev` role in the dev account. The profile defaults to `supa-dev`; override it with `SOPS_AWS_PROFILE`.
+
 ```bash
 # install deps
 make setup
 
 # decrypt secrets
+aws sso login --profile supa-dev
 make decrypt.dev
 
 # start dev server
