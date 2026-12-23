@@ -151,8 +151,7 @@ defmodule LogflareWeb.Api.BackendController do
     end
   end
 
-  # Merged by the same changeset an update uses, so a test and a save of the same config agree.
-  # Only the config is taken: a test never changes the backend's type.
+  # Uses the update changeset so a test and a save agree; the type is never changed.
   defp merge_test_config(backend, %{"config" => config}) when is_map(config) do
     params = restore_redacted_headers(%{"config" => config}, backend)
 
@@ -163,13 +162,10 @@ defmodule LogflareWeb.Api.BackendController do
 
   defp merge_test_config(backend, _params), do: {:ok, backend}
 
-  # Credential-bearing header values are served as the redacted sentinel, so a client that edits
-  # one header sends the others back redacted. Swap each for its saved value, matched
-  # case-insensitively, so the sentinel is never saved or tested as a secret. Not every adaptor
-  # does this in `cast_config/2`. A sentinel with no saved value is dropped.
+  # Clients echo redacted header values back; not every adaptor's `cast_config/2` restores them.
   defp restore_redacted_headers(
          %{"config" => %{"headers" => %{} = headers} = config} = params,
-         %Backend{} = backend
+         backend
        ) do
     saved = Headers.normalize_keys(Map.get(backend.config_encrypted || %{}, :headers) || %{})
 
