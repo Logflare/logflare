@@ -725,11 +725,22 @@ defmodule Logflare.Sql do
   defp validate_query_shape(ast, %{dialect: dialect} = data) do
     with :ok <- check_single_query_only(ast),
          :ok <- check_select_statement_only(ast, dialect),
+         :ok <- check_cte_names(ast, dialect),
          :ok <- maybe_check_restricted_functions(ast, dialect, data),
          :ok <- maybe_check_restricted_settings(ast, dialect, data) do
       has_wildcard_in_select(ast)
     end
   end
+
+  # BigQuery reads a quoted name containing dots as a table path, so a dotted CTE name can't be
+  # told apart from a table reference.
+  defp check_cte_names(ast, "bigquery") do
+    if Enum.any?(do_extract_cte_aliases(ast), &String.contains?(&1, ".")),
+      do: {:error, "CTE names cannot contain \".\""},
+      else: :ok
+  end
+
+  defp check_cte_names(_ast, _dialect), do: :ok
 
   defp validate_consumer_query(ast, %{dialect: "bigquery"} = data),
     do: validate_query_shape(ast, data)
@@ -787,14 +798,15 @@ defmodule Logflare.Sql do
 
     qualified_name = name |> AstUtils.object_name_values() |> Enum.join(".")
 
+    # A CTE is referenced by a single-part name, the same rule the rewriter uses.
+    cte_reference? =
+      match?([_part], name) and qualified_name in (cte_names ++ sandboxed_cte_names)
+
     [qualified_name]
     # remove known names
     |> Enum.reject(fn name ->
       cond do
-        name in cte_names ->
-          true
-
-        name in sandboxed_cte_names ->
+        cte_reference? ->
           true
 
         name in source_names ->

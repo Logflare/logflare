@@ -373,8 +373,6 @@ defmodule Logflare.SqlTest do
             #  source names with dots
             {"select val from `my.table.name` where `my.table.name`.val > 5",
              "select val from #{table_dots} where #{table_dots}.val > 5"},
-            {"with `my.table.name` as (select 1 as n) select n from my.table.name",
-             "with `my.table.name` as (select 1 as n) select n from #{table_dots}"},
             # joins
             {"select a from my_table join other_table as f on a = 123",
              "select a from #{table} join #{table_other} as f on a = 123"},
@@ -611,6 +609,80 @@ defmodule Logflare.SqlTest do
                Sql.transform(:bq_sql, {query, "SHOW TABLES"}, user)
 
       assert Keyword.get(Logger.metadata(), :query_string) == query
+    end
+  end
+
+  describe "CTE names" do
+    test "a CTE name only stands in for a single-part table name" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for query <- [
+            "with `other_ds.other_table` as (select 1 as x) select t.x from `other_ds`.`other_table` as t",
+            "with `other-project.other_ds.other_table` as (select 1 as x) select t.x from `other-project`.`other_ds`.`other_table` as t",
+            "with `other_ds.INFORMATION_SCHEMA.TABLES` as (select 1 as x) select t.x from `other_ds`.INFORMATION_SCHEMA.TABLES as t"
+          ] do
+        assert {:error, _reason} = Sql.transform(:bq_sql, query, user)
+      end
+    end
+
+    test "BigQuery CTE names can't contain a dot" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      insert(:source, user: user, name: "my.table.name")
+
+      for query <- [
+            "with `other_ds.other_table` as (select 1 as x) select x from `other_ds.other_table`",
+            "with src as (select a from my_table), `a.b` as (select 1 as x) select a from src",
+            "with `my.table.name` as (select 1 as n) select n from my.table.name"
+          ] do
+        assert {:error, _reason} = Sql.transform(:bq_sql, query, user)
+      end
+
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      consumer_query =
+        "with `other_ds.other_table` as (select a from src) select a from `other_ds.other_table`"
+
+      assert {:error, _reason} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+    end
+
+    test "CTEs, quoted CTE names and dotted source names keep working" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      dotted = insert(:source, user: user, name: "app.web.logs")
+
+      for query <- [
+            "with logs as (select a from my_table) select a from logs",
+            "with `logs` as (select a from my_table) select a from `logs`",
+            "with logs as (select a from `app.web.logs`) select a from logs"
+          ] do
+        assert {:ok, transformed} = Sql.transform(:bq_sql, query, user)
+        refute transformed =~ "app.web.logs"
+      end
+
+      assert {:ok, transformed} = Sql.transform(:bq_sql, "select a from `app.web.logs`", user)
+      assert transformed =~ bq_table_name(dotted)
+
+      cte_query = "with src as (select a from my_table) select a from src"
+      consumer_query = "with `filtered` as (select a from src) select a from `filtered`"
+      assert {:ok, _sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+    end
+
+    test "a Postgres CTE name only stands in for a single-part table name" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      assert {:error, _reason} =
+               Sql.transform(
+                 :pg_sql,
+                 ~s|with "other_schema.other_table" as (select 1 as x) select x from other_schema.other_table|,
+                 user
+               )
+
+      assert {:ok, _sql} =
+               Sql.transform(:pg_sql, "with src as (select 1 as x) select x from src", user)
     end
   end
 
