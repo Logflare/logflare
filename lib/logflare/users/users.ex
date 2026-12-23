@@ -233,11 +233,22 @@ defmodule Logflare.Users do
   end
 
   def update_user_allowed(user, params) do
-    user
-    |> User.user_allowed_changeset(params)
-    |> Repo.update()
+    fn ->
+      user
+      |> lock_stored_fields()
+      |> User.user_allowed_changeset(params)
+      |> Repo.update()
+    end
+    |> Repo.transact()
     |> invalidate_billing_plan_cache(user)
     |> update_system_sources(user.system_monitoring)
+  end
+
+  # Callers may hold an older copy of the user (from the cache, or loaded at the start of a
+  # request), and settings are validated against each other, so validation uses the stored row.
+  defp lock_stored_fields(%User{id: id} = user) do
+    stored = Repo.one!(from(u in User, where: u.id == ^id, lock: "FOR UPDATE"))
+    Map.merge(user, Map.take(stored, User.__schema__(:fields)))
   end
 
   @spec invalidate_billing_plan_cache({:ok, User.t()} | {:error, Ecto.Changeset.t()}, User.t()) ::

@@ -334,7 +334,7 @@ defmodule Logflare.Google.BigQuery do
     conn = GenUtils.get_conn()
 
     dataset_id =
-      user.bigquery_dataset_id || Integer.to_string(user.id) <> GCPConfig.dataset_id_append()
+      resolved_dataset_id(user.id, user.bigquery_dataset_id, user.bigquery_project_id)
 
     project_id = user.bigquery_project_id || GCPConfig.default_project_id()
 
@@ -388,11 +388,21 @@ defmodule Logflare.Google.BigQuery do
     end
   end
 
+  defp resolved_dataset_id(user_id, dataset_id, project_id) do
+    # Accounts on the shared project always use the dataset named after their id; a stored
+    # dataset name applies only to an account's own project.
+    if is_nil(project_id) or GCPConfig.default_project?(project_id) do
+      User.generate_bq_dataset_id(user_id)
+    else
+      dataset_id || User.generate_bq_dataset_id(user_id)
+    end
+  end
+
   defp patch(_dataset_id, [], _project_id, _user_id), do: :noop
 
   defp patch(dataset_id, emails, project_id, user_id) do
     conn = GenUtils.get_conn()
-    dataset_id = dataset_id || Integer.to_string(user_id) <> GCPConfig.dataset_id_append()
+    dataset_id = resolved_dataset_id(user_id, dataset_id, project_id)
 
     access_emails =
       Enum.map(emails, fn x ->
