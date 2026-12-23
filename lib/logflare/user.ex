@@ -155,6 +155,7 @@ defmodule Logflare.User do
     |> cast(attrs, @user_allowed_fields)
     |> cast_assoc(:team)
     |> default_validations(user)
+    |> validate_shared_project_dataset(user)
   end
 
   @doc false
@@ -210,15 +211,50 @@ defmodule Logflare.User do
     |> validate_gcp_project(:bigquery_project_id, user_id: user.id)
   end
 
+  defp validate_shared_project_dataset(changeset, %__MODULE__{} = user) do
+    project_id = get_field(changeset, :bigquery_project_id)
+    shared_project? = is_nil(project_id) or GCPConfig.default_project?(project_id)
+    own_dataset_id = generate_bq_dataset_id(user.id)
+
+    # Accounts on the shared project use the dataset named after their id, so a custom name
+    # needs the account's own project. Leaving an own project clears a stored custom name
+    # rather than failing the update.
+    cond do
+      not shared_project? ->
+        changeset
+
+      custom_dataset_id?(get_change(changeset, :bigquery_dataset_id), own_dataset_id) ->
+        add_error(
+          changeset,
+          :bigquery_dataset_id,
+          "can only be customized with your own BigQuery project"
+        )
+
+      Map.has_key?(changeset.changes, :bigquery_project_id) and
+          custom_dataset_id?(get_field(changeset, :bigquery_dataset_id), own_dataset_id) ->
+        put_change(changeset, :bigquery_dataset_id, nil)
+
+      true ->
+        changeset
+    end
+  end
+
+  defp custom_dataset_id?(nil, _own_dataset_id), do: false
+  defp custom_dataset_id?(dataset_id, own_dataset_id), do: dataset_id != own_dataset_id
+
   @spec validate_own_gcp_project(Ecto.Changeset.t()) :: Ecto.Changeset.t()
   defp validate_own_gcp_project(changeset) do
     if SingleTenant.single_tenant?() do
       changeset
     else
-      validate_exclusion(changeset, :bigquery_project_id, [bq_project_id()],
-        message: "must be a Google Cloud project you own"
-      )
+      validate_change(changeset, :bigquery_project_id, &refuse_default_project/2)
     end
+  end
+
+  defp refuse_default_project(field, project_id) do
+    if GCPConfig.default_project?(project_id),
+      do: [{field, "must be a Google Cloud project you own"}],
+      else: []
   end
 
   @spec parse_bigquery_additional_projects(t()) :: [String.t()]

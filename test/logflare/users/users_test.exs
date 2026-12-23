@@ -312,6 +312,27 @@ defmodule Logflare.UsersTest do
       assert Users.get_by(api_key: u1.api_key).email_preferred == nil
     end
 
+    test "validates against the stored settings when given an older copy of the user" do
+      user = insert(:user, bigquery_project_id: "my-own-project")
+      reject(BigQuery, :create_dataset, 4)
+
+      {:ok, _user} = Users.update_user_allowed(user, %{"bigquery_dataset_id" => "custom_dataset"})
+      {:ok, _user} = Users.update_user_allowed(user, %{"bigquery_project_id" => nil})
+
+      stored = Repo.reload!(user)
+      assert stored.bigquery_project_id == nil
+      assert stored.bigquery_dataset_id == nil
+    end
+
+    test "keeps the caller's loaded associations on the returned user" do
+      user = :user |> insert() |> Repo.preload(:team)
+
+      {:ok, updated} = Users.update_user_allowed(user, %{"email_preferred" => "pref@example.com"})
+
+      assert Ecto.assoc_loaded?(updated.team)
+      assert updated.email_preferred == "pref@example.com"
+    end
+
     test "can create system sources and update cache info", %{user: user} do
       {:ok, user} = Users.update_user_allowed(user, %{"system_monitoring" => true})
 
@@ -502,6 +523,28 @@ defmodule Logflare.UsersTest do
                changeset.errors[:bigquery_dataset_id]
     end
 
+    test "refuses the shared Logflare project named by its project number" do
+      user = insert(:user)
+      project_number = Application.get_env(:logflare, Logflare.Google)[:project_number]
+      reject(BigQuery, :create_dataset, 4)
+
+      changeset = User.user_allowed_changeset(user, %{bigquery_project_id: project_number})
+
+      assert {"must be a Google Cloud project you own", _} =
+               changeset.errors[:bigquery_project_id]
+    end
+
+    test "refuses the shared Logflare project ID written with different case or spacing" do
+      user = insert(:user)
+      reject(BigQuery, :create_dataset, 4)
+
+      variant = " " <> String.upcase(User.bq_project_id()) <> " "
+      changeset = User.user_allowed_changeset(user, %{bigquery_project_id: variant})
+
+      assert {"must be a Google Cloud project you own", _} =
+               changeset.errors[:bigquery_project_id]
+    end
+
     test "creates the dataset in another project", %{user: user} do
       expect(BigQuery, :create_dataset, 1, fn _user_id, _dataset_id, _location, project_id ->
         assert project_id == "my-own-project"
@@ -510,6 +553,75 @@ defmodule Logflare.UsersTest do
 
       changeset = User.user_allowed_changeset(user, %{bigquery_project_id: "my-own-project"})
       refute Keyword.has_key?(changeset.errors, :bigquery_project_id)
+    end
+  end
+
+  describe "User.user_allowed_changeset/2 bigquery_dataset_id" do
+    test "rejects a custom dataset name on the shared project" do
+      user = insert(:user)
+
+      changeset =
+        User.user_allowed_changeset(user, %{bigquery_dataset_id: "custom_dataset"})
+
+      refute changeset.valid?
+
+      assert {"can only be customized with your own BigQuery project", _} =
+               changeset.errors[:bigquery_dataset_id]
+    end
+
+    test "accepts the account's own generated dataset name on the shared project" do
+      user = insert(:user)
+
+      changeset =
+        User.user_allowed_changeset(user, %{
+          bigquery_dataset_id: User.generate_bq_dataset_id(user.id)
+        })
+
+      refute Keyword.has_key?(changeset.errors, :bigquery_dataset_id)
+    end
+
+    test "clears a stored custom dataset name when the account's own project is removed" do
+      user =
+        insert(:user,
+          bigquery_project_id: "my-own-project",
+          bigquery_dataset_id: "custom_dataset"
+        )
+
+      reject(BigQuery, :create_dataset, 4)
+
+      changeset = User.user_allowed_changeset(user, %{bigquery_project_id: nil})
+
+      assert changeset.valid?
+      assert Ecto.Changeset.fetch_change(changeset, :bigquery_dataset_id) == {:ok, nil}
+    end
+
+    test "keeps the account's own generated dataset name when its own project is removed" do
+      user = insert(:user, bigquery_project_id: "my-own-project")
+
+      user = %{user | bigquery_dataset_id: User.generate_bq_dataset_id(user.id)}
+
+      reject(BigQuery, :create_dataset, 4)
+
+      changeset = User.user_allowed_changeset(user, %{bigquery_project_id: nil})
+
+      assert changeset.valid?
+      assert Ecto.Changeset.fetch_change(changeset, :bigquery_dataset_id) == :error
+    end
+
+    test "accepts a custom dataset name when the account has its own project" do
+      user = insert(:user)
+
+      expect(BigQuery, :create_dataset, 1, fn _user_id, _dataset_id, _location, _project_id ->
+        {:ok, %{}}
+      end)
+
+      changeset =
+        User.user_allowed_changeset(user, %{
+          bigquery_project_id: "my-own-project",
+          bigquery_dataset_id: "my_custom_dataset"
+        })
+
+      refute Keyword.has_key?(changeset.errors, :bigquery_dataset_id)
     end
   end
 
