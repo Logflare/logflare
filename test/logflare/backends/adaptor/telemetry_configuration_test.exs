@@ -14,6 +14,7 @@ defmodule Logflare.Backends.Adaptor.TelemetryConfigurationTest do
   alias Logflare.Backends.Adaptor.S3Adaptor
   alias Logflare.Backends.Adaptor.SyslogAdaptor
   alias Logflare.Backends.Adaptor.WebhookAdaptor
+  alias Logflare.Backends.Adaptor.VictoriaMetricsAdaptor
   alias Logflare.Backends.Backend
   alias Logflare.Sources.Source
 
@@ -111,7 +112,13 @@ defmodule Logflare.Backends.Adaptor.TelemetryConfigurationTest do
   end
 
   defp start_pipeline(adaptor, source, backend)
-       when adaptor in [WebhookAdaptor, DatadogAdaptor, LokiAdaptor, IncidentioAdaptor] do
+       when adaptor in [
+              WebhookAdaptor,
+              DatadogAdaptor,
+              LokiAdaptor,
+              IncidentioAdaptor,
+              VictoriaMetricsAdaptor
+            ] do
     adaptor.start_link({source, backend})
   end
 
