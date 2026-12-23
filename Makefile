@@ -1,7 +1,3 @@
-GCLOUD_LOCATION ?= us-central1
-GCLOUD_KEYRING ?= logflare-keyring-us-central1
-GCLOUD_KEY ?= logflare-secrets-key
-GCLOUD_PROJECT ?= logflare-staging
 # One key per region, so decryption still works when a region is unavailable
 SOPS_KMS_ARNS ?= arn:aws:kms:ap-southeast-1:436098097459:alias/sops-local-dev,arn:aws:kms:eu-central-1:436098097459:alias/sops-local-dev,arn:aws:kms:us-east-1:436098097459:alias/sops-local-dev
 SOPS_AWS_PROFILE ?= supa-dev
@@ -32,7 +28,7 @@ else
 endif
 
 # Tool validation
-REQUIRED_TOOLS := docker git gcloud
+REQUIRED_TOOLS := docker git aws sops
 
 define check_tool
 	@if command -v $(1) >/dev/null 2>&1; then \
@@ -210,33 +206,20 @@ stripe:
 #
 #     make decrypt.dev # Decrypt local dev secrets
 #     make encrypt.dev # Encrypt local dev secrets
-#     make encrypt.dev.aws # Encrypt local dev secrets with AWS KMS (needs sops)
 
-.dev.env: cloudbuild/.dev.env.enc
-	@gcloud kms decrypt --ciphertext-file=$< --plaintext-file=$@ \
-		--location=${GCLOUD_LOCATION} \
-		--keyring=${GCLOUD_KEYRING} \
-		--key=${GCLOUD_KEY} \
-		--project=${GCLOUD_PROJECT}
+.dev.env: .dev.env.enc
+	@AWS_PROFILE=${SOPS_AWS_PROFILE} sops decrypt --input-type json --output-type binary --output $@ $<
 	@echo "$@ has been decrypted"
 
 decrypt.dev: .dev.env
 
 encrypt.dev:
-	@gcloud kms encrypt --ciphertext-file=cloudbuild/.dev.env.enc --plaintext-file=.dev.env \
-		--location=${GCLOUD_LOCATION} \
-		--keyring=${GCLOUD_KEYRING} \
-		--key=${GCLOUD_KEY} \
-		--project=${GCLOUD_PROJECT}
-	@echo "cloudbuild/.dev.env.enc has been encrypted"
-
-encrypt.dev.aws:
 	@AWS_PROFILE=${SOPS_AWS_PROFILE} sops encrypt --input-type binary --output-type json \
 		--kms ${SOPS_KMS_ARNS} \
 		--output .dev.env.enc .dev.env
 	@echo ".dev.env.enc has been encrypted"
 
-.PHONY: decrypt.dev encrypt.dev encrypt.dev.aws
+.PHONY: decrypt.dev encrypt.dev
 
 # OpenTelemetry Protobufs
 
