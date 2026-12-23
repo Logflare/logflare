@@ -38,6 +38,42 @@ defmodule Logflare.PartnerTest do
       assert user.partner_id == partner.id
       assert Repo.preload(user, :partner).partner.id == partner.id
     end
+
+    test "keeps the partner's metadata except the query datasets key" do
+      partner = insert(:partner)
+
+      metadata = %{"project_ref" => "abc", User.query_datasets_key() => ["reports"]}
+
+      assert {:ok, user} =
+               Partners.create_user(partner, %{
+                 "email" => TestUtils.gen_email(),
+                 "metadata" => metadata
+               })
+
+      assert Repo.reload!(user).metadata == %{"project_ref" => "abc"}
+    end
+
+    test "creates the user on the default BigQuery dataset" do
+      partner = insert(:partner)
+
+      assert {:ok, user} =
+               Partners.create_user(partner, %{
+                 "email" => TestUtils.gen_email(),
+                 "bigquery_dataset_id" => "reports"
+               })
+
+      user = Repo.reload!(user)
+      assert user.bigquery_project_id == nil
+      assert user.bigquery_dataset_id == nil
+      assert user.partner_id == partner.id
+    end
+
+    test "creates a user without metadata" do
+      partner = insert(:partner)
+
+      assert {:ok, user} = Partners.create_user(partner, %{"email" => TestUtils.gen_email()})
+      assert Repo.reload!(user).metadata == nil
+    end
   end
 
   describe "get_partner_by_uuid/1" do

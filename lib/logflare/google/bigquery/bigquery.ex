@@ -327,6 +327,24 @@ defmodule Logflare.Google.BigQuery do
   end
 
   @doc """
+  Returns true when the dataset carries the `logflare_account` label that `create_dataset/4` sets
+  for this account. Returns false when the label is missing or names another account, and when
+  the dataset can't be read.
+  """
+  @spec account_dataset?(User.id(), String.t(), String.t()) :: boolean()
+  def account_dataset?(user_id, project_id, dataset_id) do
+    GenUtils.get_conn()
+    |> Api.Datasets.bigquery_datasets_get(project_id, dataset_id)
+    |> case do
+      {:ok, %Model.Dataset{labels: %{"logflare_account" => account}}} ->
+        account == to_string(user_id)
+
+      _other ->
+        false
+    end
+  end
+
+  @doc """
   Deletes dataset for the given user.
   """
   @spec delete_dataset(User.t()) :: ok_err_tup
@@ -338,19 +356,36 @@ defmodule Logflare.Google.BigQuery do
 
     project_id = user.bigquery_project_id || GCPConfig.default_project_id()
 
-    conn
-    |> Api.Datasets.bigquery_datasets_delete(project_id, dataset_id, deleteContents: true)
-    |> GenUtils.maybe_parse_google_api_result()
+    # In the shared project the dataset name is always derived from the account id. In an
+    # account's own project the name is stored, so only a dataset created for this account is
+    # deleted along with it.
+    if GCPConfig.default_project?(project_id) or
+         account_dataset?(user.id, project_id, dataset_id) do
+      conn
+      |> Api.Datasets.bigquery_datasets_delete(project_id, dataset_id, deleteContents: true)
+      |> GenUtils.maybe_parse_google_api_result()
+    else
+      {:error, :not_account_dataset}
+    end
   end
 
   @spec patch_dataset_labels(User.t()) :: {:ok, :patched} | {:error, :not_patched}
   def patch_dataset_labels(%User{} = user) do
-    conn = GenUtils.get_conn()
-
     dataset_id =
-      user.bigquery_dataset_id || Integer.to_string(user.id) <> GCPConfig.dataset_id_append()
+      resolved_dataset_id(user.id, user.bigquery_dataset_id, user.bigquery_project_id)
 
     project_id = user.bigquery_project_id || GCPConfig.default_project_id()
+
+    if GCPConfig.default_project?(project_id) or
+         account_dataset?(user.id, project_id, dataset_id) do
+      do_patch_dataset_labels(user, project_id, dataset_id)
+    else
+      {:error, :not_patched}
+    end
+  end
+
+  defp do_patch_dataset_labels(user, project_id, dataset_id) do
+    conn = GenUtils.get_conn()
 
     %Plan{name: plan} =
       user
@@ -401,8 +436,21 @@ defmodule Logflare.Google.BigQuery do
   defp patch(_dataset_id, [], _project_id, _user_id), do: :noop
 
   defp patch(dataset_id, emails, project_id, user_id) do
-    conn = GenUtils.get_conn()
     dataset_id = resolved_dataset_id(user_id, dataset_id, project_id)
+    project_id = project_id || GCPConfig.default_project_id()
+
+    # The patch rewrites the dataset's access list and account label, so in an account's own
+    # project it only touches a dataset that was created for that account.
+    if GCPConfig.default_project?(project_id) or
+         account_dataset?(user_id, project_id, dataset_id) do
+      patch_dataset(dataset_id, emails, project_id, user_id)
+    else
+      :noop
+    end
+  end
+
+  defp patch_dataset(dataset_id, emails, project_id, user_id) do
+    conn = GenUtils.get_conn()
 
     access_emails =
       Enum.map(emails, fn x ->
@@ -450,7 +498,7 @@ defmodule Logflare.Google.BigQuery do
     {:ok, _response} =
       Api.Datasets.bigquery_datasets_patch(
         conn,
-        project_id || GCPConfig.default_project_id(),
+        project_id,
         dataset_id,
         body: body
       )

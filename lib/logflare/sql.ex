@@ -766,14 +766,20 @@ defmodule Logflare.Sql do
 
   defp check_all_sources_allowed(_kv, {:error, _} = err, _data), do: err
 
-  defp check_all_sources_allowed({"Table", %{"name" => name}}, _acc, %{
-         source_names: source_names,
-         user_project_id: user_project_id,
-         logflare_project_id: logflare_project_id,
-         sandboxed_query_ast: sandboxed_query_ast,
-         ast: ast
-       })
+  defp check_all_sources_allowed(
+         {"Table", %{"name" => name}},
+         _acc,
+         %{
+           source_names: source_names,
+           user_project_id: user_project_id,
+           logflare_project_id: logflare_project_id,
+           sandboxed_query_ast: sandboxed_query_ast,
+           ast: ast
+         } = data
+       )
        when is_list(name) do
+    user_query_datasets = Map.get(data, :user_query_datasets, [])
+
     cte_names = do_extract_cte_aliases(ast)
 
     sandboxed_cte_names =
@@ -800,7 +806,7 @@ defmodule Logflare.Sql do
           true
 
         user_project_id not in [nil, logflare_project_id] ->
-          project_fully_qualified_name?(name, user_project_id)
+          project_dataset_name?(name, user_project_id, user_query_datasets)
 
         # all else are unknown
 
@@ -1347,6 +1353,20 @@ defmodule Logflare.Sql do
     case String.split(table_name, project_id <> ".", parts: 2) do
       ["", rest] -> rest |> String.split(".") |> dataset_and_table?()
       _parts -> false
+    end
+  end
+
+  # returns true if the name is fully qualified with the project id prefix and names one of the
+  # given datasets.
+  @spec project_dataset_name?(String.t(), String.t(), [String.t()]) :: boolean()
+  defp project_dataset_name?(table_name, project_id, datasets) do
+    case String.split(table_name, project_id <> ".", parts: 2) do
+      ["", rest] ->
+        parts = String.split(rest, ".")
+        dataset_and_table?(parts) and hd(parts) in datasets
+
+      _parts ->
+        false
     end
   end
 

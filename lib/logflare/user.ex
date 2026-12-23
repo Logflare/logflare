@@ -5,6 +5,7 @@ defmodule Logflare.User do
   use TypedEctoSchema
 
   import Ecto.Changeset
+  import Logflare.Utils.Guards, only: [is_non_empty_binary: 1]
 
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
@@ -47,6 +48,7 @@ defmodule Logflare.User do
   @default_user_api_quota 150
 
   @default_dataset_location "US"
+  @query_datasets_key "bigquery_query_datasets"
   @valid_bq_dataset_locations [
     "US",
     "EU",
@@ -299,33 +301,52 @@ defmodule Logflare.User do
     do: changeset
 
   def validate_gcp_project(changeset, field, options) do
-    validate_change(changeset, field, fn _, bigquery_project_id ->
-      dataset_id =
-        changeset.changes[:bigquery_dataset_id] ||
-          "#{options[:user_id]}" <> GCPConfig.dataset_id_append()
+    project_id = get_field(changeset, :bigquery_project_id)
 
-      location = changeset.changes[:bigquery_dataset_location] || @default_dataset_location
-
-      project_id = bigquery_project_id || bq_project_id()
-
-      case BigQuery.create_dataset(
-             options[:user_id],
-             dataset_id,
-             location,
-             project_id
-           ) do
-        {:ok, _} ->
-          []
-
-        {:error, %Tesla.Env{status: 409}} ->
-          []
-
-        {:error, message} ->
-          error_message = BigQuery.GenUtils.get_tesla_error_message(message)
-          [{field, options[:message] || "#{error_message}"}]
-      end
-    end)
+    if gcp_dataset_changed?(changeset, project_id) do
+      check_gcp_dataset(changeset, field, project_id, options)
+    else
+      changeset
+    end
   end
+
+  # The dataset an account writes to is the stored name in the stored project, so either one
+  # changing points the account at a different dataset.
+  defp gcp_dataset_changed?(_changeset, nil), do: false
+  defp gcp_dataset_changed?(%{changes: %{bigquery_project_id: _}}, _project_id), do: true
+
+  defp gcp_dataset_changed?(%{changes: %{bigquery_dataset_id: _}}, project_id),
+    do: not GCPConfig.default_project?(project_id)
+
+  defp gcp_dataset_changed?(_changeset, _project_id), do: false
+
+  defp check_gcp_dataset(changeset, field, project_id, options) do
+    user_id = options[:user_id]
+
+    dataset_id =
+      get_field(changeset, :bigquery_dataset_id) || "#{user_id}" <> GCPConfig.dataset_id_append()
+
+    location = get_field(changeset, :bigquery_dataset_location) || @default_dataset_location
+
+    case BigQuery.create_dataset(user_id, dataset_id, location, project_id) do
+      {:ok, _} ->
+        changeset
+
+      {:error, %Tesla.Env{status: 409}} ->
+        if BigQuery.account_dataset?(user_id, project_id, dataset_id),
+          do: changeset,
+          else: add_error(changeset, :bigquery_dataset_id, existing_dataset_message(user_id))
+
+      {:error, message} ->
+        error_message = BigQuery.GenUtils.get_tesla_error_message(message)
+        add_error(changeset, field, options[:message] || "#{error_message}")
+    end
+  end
+
+  defp existing_dataset_message(user_id),
+    do:
+      "already exists in this project. To use it, add the label logflare_account=#{user_id} " <>
+        "to the dataset in BigQuery."
 
   @spec validate_bq_dataset_id(Ecto.Changeset.t()) :: Ecto.Changeset.t()
   def validate_bq_dataset_id(changeset) do
@@ -353,6 +374,39 @@ defmodule Logflare.User do
   def bq_project_id do
     GCPConfig.default_project_id()
   end
+
+  @doc """
+  Returns the datasets in the account's own BigQuery project that its queries may name: the
+  dataset it writes to, plus any `"project.dataset"` entry under the `"bigquery_query_datasets"`
+  metadata key whose project is the account's current project. That key is not part of the
+  account settings form, so only an admin can set it.
+  """
+  @spec bigquery_query_datasets(t()) :: [String.t()]
+  def bigquery_query_datasets(%__MODULE__{} = user) do
+    [
+      user.bigquery_dataset_id || generate_bq_dataset_id(user)
+      | extra_query_datasets(user.metadata, user.bigquery_project_id)
+    ]
+  end
+
+  @doc "The metadata key listing extra datasets an account's queries may name."
+  @spec query_datasets_key() :: String.t()
+  def query_datasets_key, do: @query_datasets_key
+
+  # Entries name their project so that changing the account's project drops them.
+  defp extra_query_datasets(%{@query_datasets_key => entries}, project_id)
+       when is_list(entries) and is_non_empty_binary(project_id) do
+    prefix = project_id <> "."
+
+    for entry <- entries,
+        is_non_empty_binary(entry),
+        String.starts_with?(entry, prefix),
+        dataset = String.replace_prefix(entry, prefix, ""),
+        dataset != "" and not String.contains?(dataset, "."),
+        do: dataset
+  end
+
+  defp extra_query_datasets(_metadata, _project_id), do: []
 
   def generate_bq_dataset_id(%__MODULE__{id: id}), do: generate_bq_dataset_id(id)
 

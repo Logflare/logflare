@@ -7,6 +7,7 @@ defmodule Logflare.SqlTest do
 
   alias Logflare.SingleTenant
   alias Logflare.Sql
+  alias Logflare.User
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.AdaptorSupervisor
@@ -642,12 +643,13 @@ defmodule Logflare.SqlTest do
 
     test "fully qualified names must start with exactly the user's bigquery project" do
       user = insert(:user, bigquery_project_id: "ogflare-project-id")
+      own_dataset = User.generate_bq_dataset_id(user)
 
       for name <- [
             "#{@logflare_project_id}.other_dataset.other_table",
             "#{@logflare_project_id}.region-us.INFORMATION_SCHEMA.SCHEMATA",
-            "xogflare-project-id.other_dataset.other_table",
-            "ogflare-project-id.other_dataset",
+            "xogflare-project-id.#{own_dataset}.other_table",
+            "ogflare-project-id.#{own_dataset}",
             "ogflare-project-id..other_table"
           ] do
         assert {:error, "can't find source " <> _} =
@@ -655,8 +657,8 @@ defmodule Logflare.SqlTest do
       end
 
       for name <- [
-            "ogflare-project-id.my_dataset.my_table",
-            "ogflare-project-id.region-us.INFORMATION_SCHEMA.SCHEMATA"
+            "ogflare-project-id.#{own_dataset}.my_table",
+            "ogflare-project-id.#{own_dataset}.INFORMATION_SCHEMA.TABLES"
           ] do
         assert {:ok, _sql} = Sql.transform(:bq_sql, "select a from `#{name}`", user)
       end
@@ -681,13 +683,67 @@ defmodule Logflare.SqlTest do
       assert {:ok, _sql} =
                Sql.transform(
                  :bq_sql,
-                 "select a from `#{@user_project_id}.my_dataset.my_table`",
+                 "select a from `#{@user_project_id}.#{User.generate_bq_dataset_id(byob_user)}.my_table`",
                  byob_user.id
                )
     end
 
+    test "fully qualified names in the user's project are limited to the user's datasets" do
+      user =
+        insert(:user,
+          bigquery_project_id: @user_project_id,
+          bigquery_dataset_id: "logs",
+          metadata: %{
+            "project_ref" => "abc",
+            "bigquery_query_datasets" => [
+              "#{@user_project_id}.reports",
+              "other-project.archive",
+              "archive"
+            ]
+          }
+        )
+
+      for dataset <- ["logs", "reports"] do
+        assert {:ok, _sql} =
+                 Sql.transform(:bq_sql, "select a from `#{@user_project_id}.#{dataset}.t`", user)
+      end
+
+      for name <- [
+            "#{@user_project_id}.other.t",
+            "#{@user_project_id}.archive.t",
+            "other-project.archive.t",
+            "#{@user_project_id}.region-us.INFORMATION_SCHEMA.SCHEMATA",
+            "#{@user_project_id}.Logs.t"
+          ] do
+        assert {:error, "can't find source " <> _} =
+                 Sql.transform(:bq_sql, "select a from `#{name}`", user)
+      end
+    end
+
+    test "fully qualified names allow only the user's own dataset without extra datasets" do
+      for metadata <- [
+            nil,
+            %{"project_ref" => "abc"},
+            %{"bigquery_query_datasets" => "#{@user_project_id}.reports"},
+            %{"bigquery_query_datasets" => ["reports", "other-project.reports"]}
+          ] do
+        user =
+          insert(:user,
+            bigquery_project_id: @user_project_id,
+            bigquery_dataset_id: "logs",
+            metadata: metadata
+          )
+
+        assert {:ok, _sql} =
+                 Sql.transform(:bq_sql, "select a from `#{@user_project_id}.logs.t`", user)
+
+        assert {:error, "can't find source " <> _} =
+                 Sql.transform(:bq_sql, "select a from `#{@user_project_id}.reports.t`", user)
+      end
+    end
+
     test "fully qualified names accept a domain-scoped user project" do
-      user = insert(:user, bigquery_project_id: "example.com:proj")
+      user = insert(:user, bigquery_project_id: "example.com:proj", bigquery_dataset_id: "ds")
 
       for table <- [
             "`example.com:proj.ds.tbl`",
