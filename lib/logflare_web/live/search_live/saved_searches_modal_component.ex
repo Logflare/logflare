@@ -145,13 +145,16 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
 
   @spec accessible_source_id(map(), integer()) :: integer() | nil
   defp accessible_source_id(assigns, source_id) do
-    if TeamContext.acting_admin?(assigns) do
-      source_id
-    else
-      with %Source{id: id} <-
-             Sources.get_by_user_access(TeamContext.effective_user(assigns), source_id),
-           do: id
-    end
+    accessible_source_id(assigns, source_id, TeamContext.acting_admin?(assigns))
+  end
+
+  @spec accessible_source_id(map(), integer(), boolean()) :: integer() | nil
+  defp accessible_source_id(_assigns, source_id, true), do: source_id
+
+  defp accessible_source_id(assigns, source_id, false) do
+    with %Source{id: id} <-
+           Sources.get_by_user_access(TeamContext.effective_user(assigns), source_id),
+         do: id
   end
 
   @spec list_saved_searches(integer() | nil) :: [SavedSearch.t()]
