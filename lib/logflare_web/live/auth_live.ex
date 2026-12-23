@@ -11,6 +11,7 @@ defmodule LogflareWeb.AuthLive do
 
   use LogflareWeb, :routes
 
+  alias Logflare.Admin
   alias Logflare.Repo
   alias Logflare.Teams.Team
   alias Logflare.Teams.TeamContext
@@ -48,6 +49,14 @@ defmodule LogflareWeb.AuthLive do
     )
 
     {:halt, Phoenix.LiveView.redirect(socket, to: ~p"/auth/login")}
+  end
+
+  def on_mount(:admin, _params, session, socket) do
+    if Admin.admin?(session["current_email"]) do
+      {:cont, socket}
+    else
+      {:halt, Phoenix.LiveView.redirect(socket, to: ~p"/dashboard")}
+    end
   end
 
   def on_mount(:ensure_team_param, params, _session, socket) do
