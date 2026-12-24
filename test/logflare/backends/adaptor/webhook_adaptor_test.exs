@@ -225,6 +225,24 @@ defmodule Logflare.Backends.WebhookAdaptorTest do
       assert log =~ "Skipped webhook batch: all 2 log events were dropped"
     end
 
+    test "quietly discards the batch when the formatter returns :skip", %{source: source} do
+      backend =
+        insert(:backend, type: :webhook, sources: [source], config: %{url: "https://example.com"})
+
+      stub(@subject, :format_payload, fn _config, _events -> :skip end)
+      reject(&@subject.Client.send/1)
+      start_supervised!({SourceSup, source})
+      pipeline = Backends.via_source(source, @subject.Pipeline, backend)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          ref = Broadway.test_batch(pipeline, [build(:log_event, source: source)])
+          assert_receive {:ack, ^ref, [_], []}, 5_000
+        end)
+
+      refute log =~ "Skipped webhook batch"
+    end
+
     test "keeps a user-configured content-type", %{source: source} do
       insert(:backend,
         type: :webhook,
@@ -400,6 +418,44 @@ defmodule Logflare.Backends.WebhookAdaptorTest do
         ] do
       assert %Ecto.Changeset{valid?: false} = Adaptor.cast_and_validate_config(@subject, invalid),
              "invalid: #{inspect(invalid)}"
+    end
+  end
+
+  test "cast_and_validate_config/1 for headers" do
+    for {headers, message} <- [
+          {%{"" => "1"}, "names must be valid HTTP field names"},
+          {%{"x retry" => "1"}, "names must be valid HTTP field names"},
+          {%{"x-retry" => 42}, "values must be strings"},
+          {%{"x-retry" => nil}, "values must be strings"}
+        ] do
+      changeset =
+        Adaptor.cast_and_validate_config(@subject, %{url: "https://example.com", headers: headers})
+
+      assert %{headers: [^message]} = errors_on(changeset)
+    end
+  end
+
+  test "validate_http_url/1" do
+    validate = fn url ->
+      {%{}, %{url: :string}}
+      |> Ecto.Changeset.cast(%{url: url}, [:url])
+      |> @subject.validate_http_url()
+      |> errors_on()
+    end
+
+    assert validate.("http://1.1.1.1/path") == %{}
+    assert %{url: ["can't be blank"]} = validate.(nil)
+    assert %{url: ["remove credentials" <> _]} = validate.("https://user:pass@1.1.1.1")
+    assert %{url: ["URL must not target private" <> _]} = validate.("http://127.0.0.1")
+
+    for url <- [
+          "not-a-url",
+          "ftp://example.com",
+          "https:///path",
+          "https://example.com:65536",
+          "https://example.com/with spaces"
+        ] do
+      assert %{url: ["must be a valid HTTP or HTTPS URL with a host"]} = validate.(url)
     end
   end
 

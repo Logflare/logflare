@@ -84,13 +84,7 @@ defmodule Logflare.Backends.Adaptor.LokiAdaptor do
         headers
       end
 
-    %{
-      url: config.url,
-      headers: headers,
-      format_batch: &format_batch/1,
-      gzip: true,
-      http: "http1"
-    }
+    WebhookAdaptor.http1_batch_config(config.url, headers, &format_batch/1, gzip: true)
   end
 
   @impl Logflare.Backends.Adaptor
