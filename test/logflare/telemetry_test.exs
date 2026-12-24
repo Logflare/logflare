@@ -1,6 +1,8 @@
 defmodule Logflare.TelemetryTest do
   use Logflare.DataCase, async: false
 
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryConnectionSup
   alias Logflare.SystemMetrics.Observer
   alias Logflare.SystemMetrics.Schedulers
   alias Logflare.Telemetry
@@ -26,6 +28,16 @@ defmodule Logflare.TelemetryTest do
   @drop_stale_metric_name [:logflare, :logs, :ingest_logs, :drop_stale]
   @drop_stale_metric_string "logflare.logs.ingest_logs.drop_stale"
 
+  @broadway_exporter :logflare_broadway_metrics_test
+  @broadway_batch_processor_metric_name [:broadway, :batch_processor, :stop, :duration]
+  @broadway_batch_processor_metric_string "broadway.batch_processor.stop.duration"
+  @broadway_duration_metric_names [
+    [:broadway, :batcher, :stop, :duration],
+    [:broadway, :batch_processor, :stop, :duration],
+    [:broadway, :processor, :message, :stop, :duration],
+    [:broadway, :processor, :stop, :duration]
+  ]
+
   @requeue_deduplicated_metric_name [
     :logflare,
     :ingest_event_queue,
@@ -34,6 +46,8 @@ defmodule Logflare.TelemetryTest do
   ]
 
   @ch_read_pool_checkout_event [:logflare, :clickhouse, :read_pool, :checkout]
+  @ch_read_pool_status_event [:logflare, :clickhouse, :read_pool, :pool_status]
+  @ch_read_pool_poll_failure_event [:logflare, :clickhouse, :read_pool, :poll_failure]
   @ch_read_pool_wait_buckets_us [
     50,
     100,
@@ -104,20 +118,174 @@ defmodule Logflare.TelemetryTest do
              end)
     end
 
+    test "tags Finch idle expiry by endpoint, except for S3 drain pools" do
+      event = [:finch, :conn_max_idle_time_exceeded]
+      name = "finch.conn_max_idle_time_exceeded.idle_time"
+      metric = Enum.find(Telemetry.metrics(), &(&1.event_name == event))
+      exporter = :logflare_finch_idle_expiry_metrics_test
+
+      assert %Elixir.Telemetry.Metrics.Counter{tags: [:host, :port]} = metric
+
+      start_supervised!(
+        {OtelMetricExporter,
+         name: exporter,
+         metrics: [metric],
+         export_period: :timer.minutes(5),
+         otlp_protocol: :http_protobuf,
+         otlp_endpoint: "http://127.0.0.1:4318",
+         otlp_headers: %{},
+         otlp_compression: nil}
+      )
+
+      :telemetry.execute(event, %{idle_time: 123_456}, %{
+        scheme: :https,
+        host: "clickhouse.internal",
+        port: 8443
+      })
+
+      # Stands in for a drain pool: Finch emits the event from a pool process registered in
+      # Logflare.FinchS3's Registry.
+      drain_shp = {:https, "private-bucket.s3.amazonaws.com", 443}
+
+      Task.async(fn ->
+        {:ok, _} = Registry.register(Logflare.FinchS3, drain_shp, Finch.HTTP1.Pool)
+
+        :telemetry.execute(event, %{idle_time: 123_456}, %{
+          scheme: :https,
+          host: elem(drain_shp, 1),
+          port: 443
+        })
+      end)
+      |> Task.await()
+
+      assert %{%{host: "clickhouse.internal", port: 8443} => 1} ==
+               MetricStore.get_metrics(exporter)[{:counter, name}]
+    end
+
     test "includes the spool telemetry metrics added for throttling/storage/queue observability" do
       names = Telemetry.metrics() |> Enum.map(& &1.name)
 
       for expected <- [
             [:logflare, :backends, :spool, :throttled, :throttled],
-            [:logflare, :backends, :spool, :storage, :put, :count],
+            [:logflare, :backends, :spool, :consumer, :poll, :probe_required],
+            [:logflare, :backends, :spool, :write_health, :healthy],
+            [:logflare, :backends, :spool, :write_health, :failure_count],
             [:logflare, :backends, :spool, :storage, :get, :count],
-            [:logflare, :backends, :spool, :queue, :publish, :count],
             [:logflare, :backends, :spool, :queue, :receive, :count],
             [:logflare, :backends, :spool, :queue, :ack, :count],
-            [:logflare, :backends, :spool, :queue, :nack, :count],
-            [:logflare, :backends, :spool, :producer, :batch, :count]
+            [:logflare, :backends, :spool, :queue, :nack, :count]
           ] do
         assert expected in names, "expected #{inspect(expected)} to be a defined metric"
+      end
+    end
+
+    test "tags Broadway duration metrics by explicit backend or pipeline metadata" do
+      metrics = broadway_duration_metrics()
+
+      expected_names =
+        case Application.fetch_env!(:logflare, :broadway_message_sample_denominator) do
+          :disabled ->
+            List.delete(@broadway_duration_metric_names, @broadway_processor_message_metric_name)
+
+          _denominator ->
+            @broadway_duration_metric_names
+        end
+
+      assert Enum.sort(Enum.map(metrics, & &1.name)) == Enum.sort(expected_names)
+
+      for metric <- metrics do
+        assert metric.tags == [:backend_type, :pipeline]
+
+        assert metric.tag_values.(%{
+                 context: %{
+                   telemetry_tags: %{backend_type: :clickhouse, source_token: "not-a-tag"}
+                 }
+               }) == %{backend_type: :clickhouse}
+
+        assert metric.tag_values.(%{
+                 context: %{telemetry_tags: %{pipeline: :spool_consumer}}
+               }) == %{pipeline: :spool_consumer}
+
+        for invalid_value <- [nil, true, false] do
+          assert metric.tag_values.(%{
+                   context: %{telemetry_tags: %{backend_type: invalid_value}}
+                 }) == %{pipeline: :unknown}
+        end
+
+        assert metric.tag_values.(%{context: %{backend: %{type: :postgres}}}) == %{
+                 pipeline: :unknown
+               }
+
+        assert metric.tag_values.(%{context: nil}) == %{pipeline: :unknown}
+      end
+    end
+
+    test "aggregates Broadway batch processor durations by backend type" do
+      metric = metric_by_name(@broadway_batch_processor_metric_name)
+
+      start_supervised!(
+        {OtelMetricExporter,
+         name: @broadway_exporter,
+         metrics: [metric],
+         export_period: :timer.minutes(5),
+         otlp_protocol: :http_protobuf,
+         otlp_endpoint: "http://localhost:4318",
+         otlp_headers: %{},
+         otlp_compression: nil}
+      )
+
+      event = [:broadway, :batch_processor, :stop]
+      duration = System.convert_time_unit(10, :millisecond, :native)
+
+      :telemetry.execute(event, %{duration: duration}, %{
+        context: %{telemetry_tags: %{backend_type: :clickhouse}}
+      })
+
+      :telemetry.execute(event, %{duration: duration}, %{
+        context: %{telemetry_tags: %{backend_type: :bigquery}}
+      })
+
+      :telemetry.execute(event, %{duration: duration}, %{
+        context: %{
+          telemetry_tags: %{pipeline: :user_monitoring}
+        }
+      })
+
+      :telemetry.execute(event, %{duration: duration}, %{context: nil})
+
+      assert %{{:distribution, @broadway_batch_processor_metric_string} => distributions} =
+               MetricStore.get_metrics(@broadway_exporter)
+
+      actual_tags = distributions |> Map.keys() |> MapSet.new()
+
+      expected_tags =
+        MapSet.new([
+          %{backend_type: :clickhouse},
+          %{backend_type: :bigquery},
+          %{pipeline: :user_monitoring},
+          %{pipeline: :unknown}
+        ])
+
+      assert MapSet.subset?(expected_tags, actual_tags)
+    end
+
+    test "tags generic pipeline batch metrics by backend or internal pipeline" do
+      metrics =
+        Enum.filter(
+          Telemetry.metrics(),
+          &(&1.name == [:logflare, :backends, :pipeline, :handle_batch, :batch_size])
+        )
+
+      assert length(metrics) == 2
+      assert Enum.all?(metrics, &(&1.tags == [:backend_type, :pipeline]))
+    end
+
+    test "tags dynamic pipeline and retry lookup-miss metrics by backend type" do
+      for name <- [
+            [:logflare, :backends, :dynamic_pipeline, :pipeline_count],
+            [:logflare, :ingest_event_queue, :requeue_lookup_miss, :count]
+          ] do
+        assert metric_by_name(name).tags == [:backend_type]
       end
     end
 
@@ -174,6 +342,22 @@ defmodule Logflare.TelemetryTest do
       assert metric.event_name == [:logflare, :ingest_event_queue, :retry_dropped]
       assert metric.measurement == :count
       assert metric.tags == [:backend_id, :reason]
+    end
+
+    test "defines routed copy drops as a reason-tagged counter" do
+      metric = ch_metric([:logflare, :sources, :source_router, :dropped, :count])
+
+      assert metric.event_name == [:logflare, :sources, :source_router, :dropped]
+      assert metric.measurement == :count
+      assert metric.tags == [:reason]
+    end
+
+    test "defines system log drops as a reason-tagged counter" do
+      metric = ch_metric([:logflare, :user_monitoring, :system_logs, :dropped, :count])
+
+      assert metric.event_name == [:logflare, :user_monitoring, :system_logs, :dropped]
+      assert metric.measurement == :count
+      assert metric.tags == [:reason]
     end
 
     test "defines ClickHouse batch distribution and throughput metrics" do
@@ -244,7 +428,38 @@ defmodule Logflare.TelemetryTest do
       assert query_error.tags == [:backend_id, :read_cluster, :error_kind]
 
       assert failover.event_name == [:logflare, :clickhouse, :read_pool, :failover]
-      assert failover.tags == [:backend_id, :read_cluster]
+      assert failover.tags == [:backend_id, :read_cluster, :class]
+    end
+
+    test "defines ClickHouse read query metrics tagged by query class" do
+      duration = read_pool_metric([:logflare, :clickhouse, :query, :duration])
+      count = read_pool_metric([:logflare, :clickhouse, :query, :count])
+      read_bytes = read_pool_metric([:logflare, :clickhouse, :query, :read_bytes])
+      read_bytes_total = read_pool_metric([:logflare, :clickhouse, :query, :read_bytes, :total])
+      read_rows_total = read_pool_metric([:logflare, :clickhouse, :query, :read_rows, :total])
+      override = read_pool_metric([:logflare, :clickhouse, :read_cluster_override, :count])
+
+      assert duration.event_name == [:logflare, :clickhouse, :query, :stop]
+      assert duration.tags == [:backend_id, :class, :read_cluster]
+      assert 28_000 in duration.reporter_options[:buckets]
+
+      assert %Elixir.Telemetry.Metrics.Counter{} = count
+      assert count.event_name == [:logflare, :clickhouse, :query, :stop]
+      assert count.tags == [:backend_id, :class, :read_cluster, :outcome]
+
+      assert %Elixir.Telemetry.Metrics.Sum{} = read_bytes_total
+      assert %Elixir.Telemetry.Metrics.Sum{} = read_rows_total
+
+      for metric <- [read_bytes, read_bytes_total, read_rows_total] do
+        assert metric.event_name == [:logflare, :clickhouse, :query, :read]
+        assert metric.tags == [:backend_id, :class, :read_cluster]
+      end
+
+      assert 1_073_741_824 in read_bytes.reporter_options[:buckets]
+
+      assert %Elixir.Telemetry.Metrics.Counter{} = override
+      assert override.event_name == [:logflare, :clickhouse, :read_cluster_override]
+      assert override.tags == [:backend_id, :final_label, :rule_index]
     end
 
     test "defines ClickHouse read pool connection lifecycle counts" do
@@ -261,6 +476,10 @@ defmodule Logflare.TelemetryTest do
 
         assert metric.keep.(%{tag: {123, "api_free"}})
         assert metric.keep.(%{tag: {123, nil}})
+        assert metric.keep.(%{tag: {0, "api_free"}})
+        assert metric.keep.(%{tag: {0, nil}})
+        refute metric.keep.(%{tag: {-1, nil}})
+        refute metric.keep.(%{tag: {"0", nil}})
         refute metric.keep.(%{tag: Logflare.Repo})
         refute metric.keep.(%{})
 
@@ -277,6 +496,40 @@ defmodule Logflare.TelemetryTest do
         refute metric.tag_values.(%{tag: {123, "default"}}) ==
                  metric.tag_values.(%{tag: {123, nil}})
       end
+    end
+
+    test "defines ClickHouse read pool checkout failures tagged by reason" do
+      metric = read_pool_metric([:logflare, :clickhouse, :read_pool, :checkout_error])
+
+      assert to_string(metric.__struct__) == "Elixir.Telemetry.Metrics.Sum"
+      assert metric.event_name == [:logflare, :clickhouse, :read_pool, :checkout_error]
+      assert metric.measurement == :count
+      assert metric.tags == [:backend_id, :read_cluster, :reason]
+    end
+
+    test "defines ClickHouse read pool status gauges polled from DBConnection" do
+      ready = read_pool_metric([:logflare, :clickhouse, :read_pool, :ready_conn_count])
+      queued = read_pool_metric([:logflare, :clickhouse, :read_pool, :checkout_queue_length])
+      pool_size = read_pool_metric([:logflare, :clickhouse, :read_pool, :pool_size])
+
+      for metric <- [ready, queued, pool_size] do
+        assert to_string(metric.__struct__) == "Elixir.Telemetry.Metrics.LastValue"
+        assert metric.event_name == @ch_read_pool_status_event
+        assert metric.tags == [:backend_id, :read_cluster]
+      end
+
+      assert ready.measurement == :ready_conn_count
+      assert queued.measurement == :checkout_queue_length
+      assert pool_size.measurement == :pool_size
+    end
+
+    test "defines a ClickHouse read pool poll failure counter tagged by reason" do
+      metric = read_pool_metric(@ch_read_pool_poll_failure_event)
+
+      assert to_string(metric.__struct__) == "Elixir.Telemetry.Metrics.Sum"
+      assert metric.event_name == @ch_read_pool_poll_failure_event
+      assert metric.measurement == :count
+      assert metric.tags == [:backend_id, :read_cluster, :reason]
     end
 
     test "honors configured Broadway processor message duration sampling" do
@@ -351,7 +604,7 @@ defmodule Logflare.TelemetryTest do
 
             distributions ->
               distributions
-              |> Map.fetch!(%{})
+              |> Map.fetch!(%{pipeline: :unknown})
               |> Map.values()
               |> Enum.sum_by(fn {count, _sum} -> count end)
           end
@@ -426,6 +679,53 @@ defmodule Logflare.TelemetryTest do
       assert [{_bucket, {1, 125}}] = distributions |> Map.fetch!(trace_tags) |> Map.to_list()
     end
 
+    test "aggregates spool batches by explicit pipeline tags" do
+      name = [:logflare, :backends, :spool, :pipeline, :handle_batch, :batch_size]
+      metrics = Enum.filter(Telemetry.metrics(), &(&1.name == name))
+      assert length(metrics) == 2
+
+      for metric <- metrics do
+        assert metric.tags == [:pipeline, :batch_trigger]
+        assert metric.keep.(%{pipeline: :spool_producer})
+        assert metric.keep.(%{pipeline: :spool_consumer})
+        refute metric.keep.(%{backend_type: :clickhouse})
+        refute metric.keep.(%{pipeline: :user_monitoring})
+      end
+
+      exporter = :logflare_spool_pipeline_metrics_test
+
+      start_supervised!(
+        {OtelMetricExporter,
+         name: exporter,
+         metrics: metrics,
+         export_period: :timer.minutes(5),
+         otlp_protocol: :http_protobuf,
+         otlp_endpoint: "http://localhost:4318",
+         otlp_headers: %{},
+         otlp_compression: nil}
+      )
+
+      event = [:logflare, :backends, :pipeline, :handle_batch]
+      producer_tags = %{pipeline: :spool_producer, batch_trigger: nil}
+      consumer_tags = %{pipeline: :spool_consumer, batch_trigger: :timeout}
+
+      :telemetry.execute(event, %{batch_size: 3}, producer_tags)
+      :telemetry.execute(event, %{batch_size: 5}, consumer_tags)
+      :telemetry.execute(event, %{batch_size: 999}, %{backend_type: :clickhouse})
+
+      metric_name = "logflare.backends.spool.pipeline.handle_batch.batch_size"
+
+      assert %{
+               {:distribution, ^metric_name} => distributions,
+               {:sum, ^metric_name} => sums
+             } = MetricStore.get_metrics(exporter)
+
+      assert sums == %{producer_tags => 3, consumer_tags => 5}
+      assert MapSet.new(Map.keys(distributions)) == MapSet.new([producer_tags, consumer_tags])
+      assert [{_bucket, {1, 3}}] = distributions |> Map.fetch!(producer_tags) |> Map.to_list()
+      assert [{_bucket, {1, 5}}] = distributions |> Map.fetch!(consumer_tags) |> Map.to_list()
+    end
+
     test "tags stale event drops by backend" do
       [metric] = drop_stale_metrics()
 
@@ -491,6 +791,152 @@ defmodule Logflare.TelemetryTest do
     end
   end
 
+  describe "clickhouse_read_pool_metrics/2" do
+    setup do
+      insert(:plan, name: "Free")
+      {_source, backend} = setup_clickhouse_test()
+      TestUtils.attach_forwarder(@ch_read_pool_status_event)
+      TestUtils.attach_forwarder(@ch_read_pool_poll_failure_event)
+
+      [backend: backend]
+    end
+
+    test "emits ready and queued counts for every active pool, tagged by read cluster", %{
+      backend: backend
+    } do
+      {:ok, _} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
+
+      {:ok, _} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend, "api"))
+
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
+      assert :ok == ConnectionManager.ensure_pool_started(backend, "api")
+
+      Telemetry.clickhouse_read_pool_metrics()
+
+      backend_id = backend.id
+
+      assert_receive {:telemetry_event, @ch_read_pool_status_event, default_measurements,
+                      %{backend_id: ^backend_id, read_cluster: "(unlabeled)"}}
+
+      assert_receive {:telemetry_event, @ch_read_pool_status_event, api_measurements,
+                      %{backend_id: ^backend_id, read_cluster: "api"}}
+
+      for measurements <- [default_measurements, api_measurements] do
+        assert %{ready_conn_count: ready, checkout_queue_length: queued, pool_size: pool_size} =
+                 measurements
+
+        assert is_integer(ready) and ready >= 0
+        assert is_integer(queued) and queued >= 0
+        assert is_integer(pool_size) and pool_size > 0
+      end
+
+      refute_received {:telemetry_event, @ch_read_pool_status_event, _, _}
+    end
+
+    test "emits the configured pool size per read cluster in the same sample" do
+      {_source, backend} =
+        setup_clickhouse_test(config: %{read_pool_size: 7, labeled_read_pool_size: 4})
+
+      {:ok, _} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
+
+      {:ok, _} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend, "api"))
+
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
+      assert :ok == ConnectionManager.ensure_pool_started(backend, "api")
+
+      Telemetry.clickhouse_read_pool_metrics()
+
+      backend_id = backend.id
+
+      assert_receive {:telemetry_event, @ch_read_pool_status_event, %{pool_size: 7},
+                      %{backend_id: ^backend_id, read_cluster: "(unlabeled)"}}
+
+      assert_receive {:telemetry_event, @ch_read_pool_status_event, %{pool_size: 4},
+                      %{backend_id: ^backend_id, read_cluster: "api"}}
+    end
+
+    test "emits nothing when no read pool is running" do
+      Telemetry.clickhouse_read_pool_metrics()
+
+      refute_received {:telemetry_event, @ch_read_pool_status_event, _, _}
+    end
+
+    test "skips a pool that exited between enumeration and poll", %{backend: backend} do
+      {:ok, _} =
+        QueryConnectionSup.start_connection_manager(ConnectionManager.child_spec(backend))
+
+      assert :ok == ConnectionManager.ensure_pool_started(backend)
+      live_pool = ConnectionManager.get_pool_pid(backend)
+
+      dead_pool = spawn(fn -> :ok end)
+      TestUtils.retry_assert(fn -> refute Process.alive?(dead_pool) end)
+
+      Telemetry.clickhouse_read_pool_metrics([
+        {backend.id, "gone", dead_pool, 32},
+        {backend.id, nil, live_pool, 50}
+      ])
+
+      backend_id = backend.id
+
+      assert_receive {:telemetry_event, @ch_read_pool_status_event, _,
+                      %{backend_id: ^backend_id, read_cluster: "(unlabeled)"}}
+
+      refute_received {:telemetry_event, @ch_read_pool_status_event, _, %{read_cluster: "gone"}}
+    end
+
+    test "gives up on a pool that does not answer within the timeout and logs it", %{
+      backend: backend
+    } do
+      stuck_pool = spawn(fn -> Process.sleep(:infinity) end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Telemetry.clickhouse_read_pool_metrics([{backend.id, "stuck", stuck_pool, 32}], 50)
+        end)
+
+      assert log =~ "ClickHouse read pool did not answer the metrics poll"
+
+      backend_id = backend.id
+
+      assert_receive {:telemetry_event, @ch_read_pool_poll_failure_event, %{count: 1},
+                      %{backend_id: ^backend_id, read_cluster: "stuck", reason: :timeout}}
+
+      refute_received {:telemetry_event, @ch_read_pool_status_event, _, _}
+
+      Process.exit(stuck_pool, :kill)
+    end
+
+    test "counts an unexpected result as a poll failure and keeps sweeping", %{
+      backend: backend
+    } do
+      odd_pool =
+        spawn(fn ->
+          receive do
+            {:"$gen_call", from, :get_connection_metrics} -> GenServer.reply(from, :unexpected)
+          end
+        end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert :ok ==
+                   Telemetry.clickhouse_read_pool_metrics([{backend.id, "odd", odd_pool, 32}])
+        end)
+
+      assert log =~ "ClickHouse read pool metrics poll returned an unexpected result"
+
+      backend_id = backend.id
+
+      assert_receive {:telemetry_event, @ch_read_pool_poll_failure_event, %{count: 1},
+                      %{backend_id: ^backend_id, read_cluster: "odd", reason: :unexpected_result}}
+
+      refute_received {:telemetry_event, @ch_read_pool_status_event, _, _}
+    end
+  end
+
   describe "process metrics" do
     test "retrieves and emits top 10 by memory" do
       event = [:logflare, :system, :top_processes, :memory]
@@ -510,6 +956,33 @@ defmodule Logflare.TelemetryTest do
       assert_receive {:telemetry_event, ^event, metrics, meta}
       assert match?(%{length: _}, metrics)
       assert match?(%{name: _}, meta)
+    end
+
+    test "names an unregistered process by its process label" do
+      event = [:logflare, :system, :top_processes, :message_queue]
+      parent = self()
+
+      pid =
+        spawn(fn ->
+          Process.set_label({:ch_read_pool_manager, 123, "(unlabeled)"})
+          send(parent, :labeled)
+          Process.sleep(:infinity)
+        end)
+
+      on_exit(fn -> Process.exit(pid, :kill) end)
+
+      assert_receive :labeled
+      Enum.each(1..5_000, fn _ -> send(pid, :fill_the_mailbox) end)
+
+      TestUtils.attach_forwarder(event)
+      Telemetry.process_message_queue_metrics()
+
+      inspected_pid = inspect(pid)
+
+      expected_single_line_name = "{ch_read_pool_manager,123,<<\"(unlabeled)\">>}"
+
+      assert_receive {:telemetry_event, ^event, %{length: 5_000},
+                      %{pid: ^inspected_pid, name: ^expected_single_line_name}}
     end
   end
 
@@ -649,6 +1122,7 @@ defmodule Logflare.TelemetryTest do
         :log_events,
         :rejected_log_events,
         :pub_sub_rates,
+        :record_usages,
         :team_users,
         :partners,
         :users,
@@ -681,8 +1155,6 @@ defmodule Logflare.TelemetryTest do
                  :miss_rate,
                  :misses,
                  :operations,
-                 :purge,
-                 :stats,
                  :total_heap_size
                ]
 
@@ -697,6 +1169,13 @@ defmodule Logflare.TelemetryTest do
       refute_received _anything_else
     end
   end
+
+  defp broadway_duration_metrics do
+    names = MapSet.new(@broadway_duration_metric_names)
+    Enum.filter(Telemetry.metrics(), &MapSet.member?(names, &1.name))
+  end
+
+  defp metric_by_name(name), do: Enum.find(Telemetry.metrics(), &(&1.name == name))
 
   defp clickhouse_batch_metrics do
     Enum.filter(Telemetry.metrics(), &(&1.name == @clickhouse_batch_metric_name))

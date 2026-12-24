@@ -32,9 +32,11 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
-  alias Logflare.Backends.Backend
   alias Logflare.Backends.Adaptor.HttpBased.Headers
   alias Logflare.Backends.Adaptor.HttpBased.NdjsonFormatter
+  alias Logflare.Backends.Adaptor.IdlePipeline
+  alias Logflare.Backends.Backend
+  alias Logflare.Backends.DynamicPipeline
   alias Logflare.LogEvent
   alias Logflare.Utils
   alias Logflare.Utils.SSRF
@@ -44,30 +46,9 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   @behaviour Logflare.Backends.Adaptor
 
   # Sentinel value substituted for credentials by redact_config/1.
-  @redacted_value "REDACTED"
+  @redacted_value Headers.redacted_value()
 
   @formats ["json", "ndjson"]
-
-  # Header names are case-insensitive. Keep this list intentionally explicit so
-  # adding another credential-bearing header is a reviewed policy change.
-  @sensitive_header_names MapSet.new(~w(
-                            api-key
-                            apikey
-                            authorization
-                            cookie
-                            proxy-authorization
-                            webhook-secret
-                            x-access-token
-                            x-amz-security-token
-                            x-api-key
-                            x-api-token
-                            x-auth-token
-                            x-hub-signature
-                            x-hub-signature-256
-                            x-secret-key
-                            x-signature
-                            x-webhook-secret
-                          ))
 
   @impl Logflare.Backends.Adaptor
   def start_link({source, backend} = args) do
@@ -79,13 +60,21 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
 
   @impl GenServer
   def init({source, backend}) do
-    args = %{
-      config: backend.config,
-      source: source,
-      backend: backend
-    }
+    {:ok, _pipeline_pid} =
+      if IdlePipeline.enabled?(:webhook) do
+        DynamicPipeline.start_link(
+          IdlePipeline.dynamic_pipeline_opts(source, backend, __MODULE__.Pipeline,
+            config: backend.config
+          )
+        )
+      else
+        __MODULE__.Pipeline.start_link(%{
+          config: backend.config,
+          source: source,
+          backend: backend
+        })
+      end
 
-    {:ok, _pipeline_pid} = __MODULE__.Pipeline.start_link(args)
     {:ok, %{}}
   end
 
@@ -253,7 +242,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   @impl Logflare.Backends.Adaptor
   def redact_config(config) do
     config
-    |> Map.update(:headers, %{}, &redact_headers/1)
+    |> Map.update(:headers, %{}, &Headers.redact/1)
     |> Map.update(:url, nil, &redact_url_userinfo/1)
   end
 
@@ -262,20 +251,6 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     config
     |> Adaptor.mask_config_values(except: [:url, :http, :gzip, :format])
     |> Map.update(:url, nil, &redact_url_userinfo/1)
-  end
-
-  defp redact_headers(nil), do: %{}
-
-  defp redact_headers(headers) do
-    for {key, value} <- headers, into: %{}, do: redact_header(key, value)
-  end
-
-  defp redact_header(key, value) do
-    if MapSet.member?(@sensitive_header_names, String.downcase(to_string(key))) do
-      {key, @redacted_value}
-    else
-      {key, value}
-    end
   end
 
   defp redact_url_userinfo(url) when is_binary(url) do
@@ -376,13 +351,15 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
       adaptor =
         cond do
           is_possible_pool(pool_name) ->
-            {Tesla.Adapter.Finch, name: pool_name, receive_timeout: 5_000}
+            {Tesla.Adapter.Finch, name: pool_name, receive_timeout: 5_000, request_timeout: 5_000}
 
           http_opt == "http2" ->
-            {Tesla.Adapter.Finch, name: Logflare.FinchDefault, receive_timeout: 5_000}
+            {Tesla.Adapter.Finch,
+             name: Logflare.FinchDefault, receive_timeout: 5_000, request_timeout: 5_000}
 
           true ->
-            {Tesla.Adapter.Finch, name: Logflare.FinchDefaultHttp1, receive_timeout: 5_000}
+            {Tesla.Adapter.Finch,
+             name: Logflare.FinchDefaultHttp1, receive_timeout: 5_000, request_timeout: 5_000}
         end
 
       reserved = reserved_header_names(opts)
@@ -433,19 +410,33 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     @moduledoc false
     use Broadway
 
+    import Logflare.Utils.Guards, only: [is_atom_value: 1]
+
     require Logger
 
     alias Broadway.Message
-    alias Logflare.Backends.BufferProducer
     alias Logflare.Backends.Adaptor.WebhookAdaptor
     alias Logflare.Backends.Adaptor.WebhookAdaptor.Client
+    alias Logflare.Backends.Backend
+    alias Logflare.Backends.BufferProducer
 
     @batch_timeout if Application.compile_env(:logflare, :env) == :test, do: 10, else: 1_000
     @producer_interval if Application.compile_env(:logflare, :env) == :test, do: 10, else: 1_000
 
-    def start_link(args) do
+    @spec start_link(map() | keyword()) :: Broadway.on_start()
+    def start_link(%{} = args) do
+      name = Backends.via_source(args.source, __MODULE__, args.backend)
+      start_pipeline(args, name, false)
+    end
+
+    def start_link(opts) when is_list(opts) do
+      start_pipeline(Map.new(opts), Keyword.fetch!(opts, :name), true)
+    end
+
+    @spec start_pipeline(map(), tuple(), boolean()) :: Broadway.on_start()
+    defp start_pipeline(args, name, track_activity?) do
       Broadway.start_link(__MODULE__,
-        name: Backends.via_source(args.source, __MODULE__, args.backend),
+        name: name,
         hibernate_after: 5_000,
         spawn_opt: [
           fullsweep_after: 10
@@ -456,6 +447,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
              [
                backend_id: Map.get(args.backend || %{}, :id),
                source_id: args.source.id,
+               track_activity: track_activity?,
                interval: @producer_interval
              ]},
           transformer: {__MODULE__, :transform, []},
@@ -468,6 +460,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
           http: [concurrency: 6, batch_size: 250, batch_timeout: @batch_timeout]
         ],
         context: %{
+          telemetry_tags: %{backend_type: backend_type(args.backend)},
           startup_config: args.config,
           source_id: args.source.id,
           backend_id: Map.get(args.backend || %{}, :id),
@@ -477,6 +470,10 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
         }
       )
     end
+
+    @spec backend_type(Backend.t() | nil) :: atom()
+    defp backend_type(%Backend{type: type}) when is_atom_value(type), do: type
+    defp backend_type(_backend), do: :webhook
 
     # see the implementation for Backends.via_source/2 for how tuples are used to identify child processes
     def process_name({:via, module, {registry, identifier}}, base_name) do
@@ -493,9 +490,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
       :telemetry.execute(
         [:logflare, :backends, :pipeline, :handle_batch],
         %{batch_size: batch_info.size, batch_trigger: batch_info.trigger},
-        %{
-          backend_type: :webhook
-        }
+        context.telemetry_tags
       )
 
       %{metadata: backend_metadata} = backend = Backends.Cache.get_backend(context.backend_id)

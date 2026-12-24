@@ -247,7 +247,7 @@ defmodule Logflare.Mapper.MappingConfigTest do
     end
 
     test "stores a typed output format" do
-      output = OutputFormat.clickhouse_row_binary(:log)
+      output = OutputFormat.ch_row_binary(:log)
       config = MappingConfig.new([Field.string("project")], output: output)
 
       assert config.output == output
@@ -298,12 +298,12 @@ defmodule Logflare.Mapper.MappingConfigTest do
     test "round-trip preserves the output format" do
       config =
         MappingConfig.new([Field.string("project")],
-          output: OutputFormat.clickhouse_row_binary(:log)
+          output: OutputFormat.ch_row_binary(:log)
         )
 
       assert {:ok, json} = MappingConfig.to_json(config)
       assert {:ok, restored} = MappingConfig.from_json(json)
-      assert restored.output == OutputFormat.clickhouse_row_binary(:log)
+      assert restored.output == OutputFormat.ch_row_binary(:log)
     end
 
     test "round-trip preserves pick entries" do
@@ -370,6 +370,53 @@ defmodule Logflare.Mapper.MappingConfigTest do
 
       assert Mapper.map(document, Mapper.compile!(config)) == expected
       assert Mapper.map(document, Mapper.compile!(restored)) == expected
+    end
+
+    test "infer conditions accept from_output and comparison options" do
+      json =
+        Jason.encode!(%{
+          "fields" => [
+            %{"name" => "s", "type" => "string", "path" => "$.s"},
+            %{
+              "name" => "m",
+              "type" => "enum8",
+              "enum_values" => %{"yes" => 1},
+              "infer" => [
+                %{
+                  "result" => "yes",
+                  "all" => [
+                    %{
+                      "from_output" => "s",
+                      "predicate" => "not_in",
+                      "comparison_values" => ["ERROR"],
+                      "case_insensitive" => true,
+                      "coercion" => "lenient"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        })
+
+      assert {:ok, config} = MappingConfig.from_json(json)
+      assert [_s, %{infer: [%{all: [condition]}]}] = config.fields
+      assert condition.from_output == "s"
+      assert condition.case_insensitive
+      assert condition.coercion == "lenient"
+      assert {:ok, _compiled} = Logflare.Mapper.compile(config)
+    end
+
+    test "infer conditions need exactly one of path and from_output" do
+      for {attrs, field} <- [
+            {%{"predicate" => "exists"}, :path},
+            {%{"predicate" => "exists", "path" => "$.a", "from_output" => "s"}, :from_output},
+            {%{"predicate" => "exists", "path" => "$.a", "coercion" => "loose"}, :coercion}
+          ] do
+        changeset = InferCondition.changeset(%InferCondition{}, attrs)
+        refute changeset.valid?
+        assert Keyword.has_key?(changeset.errors, field)
+      end
     end
 
     test "round-trip preserves infer rules" do
@@ -476,10 +523,34 @@ defmodule Logflare.Mapper.MappingConfigTest do
       json =
         Jason.encode!(%{
           "fields" => [%{"name" => "project", "type" => "string"}],
-          "output" => %{"format" => "clickhouse_row_binary"}
+          "output" => %{"format" => "ch_row_binary"}
         })
 
       assert {:error, %Ecto.Changeset{}} = MappingConfig.from_json(json)
+    end
+  end
+
+  describe "MappingConfig.with_timestamp_precision/2" do
+    test "config with timestamp, array timestamp, and non-timestamp fields" do
+      fields = [
+        Field.datetime64("timestamp", path: "$.timestamp", precision: 9),
+        Field.array_datetime64("times", path: "$.times", precision: 9),
+        Field.string("event_message", path: "$.event_message")
+      ]
+
+      for %MappingConfig{output: output} = config <- [
+            MappingConfig.new(fields),
+            MappingConfig.new(fields, output: OutputFormat.ndjson(:log))
+          ] do
+        assert %MappingConfig{
+                 fields: [
+                   %Field{name: "timestamp", precision: 6},
+                   %Field{name: "times", precision: 6},
+                   %Field{name: "event_message", precision: nil}
+                 ],
+                 output: ^output
+               } = MappingConfig.with_timestamp_precision(config, 6)
+      end
     end
   end
 
@@ -510,11 +581,11 @@ defmodule Logflare.Mapper.MappingConfigTest do
     test "serializes the output format" do
       config =
         MappingConfig.new([Field.string("project")],
-          output: OutputFormat.clickhouse_row_binary(:trace)
+          output: OutputFormat.ch_row_binary(:trace)
         )
 
       assert MappingConfig.to_nif_map(config)["output"] == %{
-               "format" => "clickhouse_row_binary",
+               "format" => "ch_row_binary",
                "row_type" => "trace"
              }
     end

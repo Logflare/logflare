@@ -11,6 +11,8 @@ defmodule LogflareWeb.Endpoint do
     websocket: [connect_info: [:user_agent, session: @session_options], compress: true]
   )
 
+  @before_compile LogflareWeb.Plugs.Shutdown
+
   if Application.compile_env(:logflare, :sql_sandbox) do
     plug Phoenix.Ecto.SQL.Sandbox
   end
@@ -26,6 +28,8 @@ defmodule LogflareWeb.Endpoint do
     only: ~w(css fonts images js favicon.ico robots.txt worker.js manifest.json),
     only_matching: ~w(manifest)
   )
+
+  plug(LogflareWeb.Plugs.DocsAssets)
 
   # Code reloading can be explicitly enabled under the
   # :code_reloader configuration of your endpoint.

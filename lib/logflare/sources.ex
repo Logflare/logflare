@@ -4,18 +4,20 @@ defmodule Logflare.Sources do
   """
 
   import Ecto.Query
+  import Logflare.Utils.Guards, only: [is_pos_integer: 1]
 
   alias Logflare.Backends
+  alias Logflare.Backends.IngestEventQueue
   alias Logflare.Billing
   alias Logflare.Billing.Plan
   alias Logflare.Cluster
+  alias Logflare.ContextCache
   alias Logflare.Google.BigQuery
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.Google.BigQuery.SchemaUtils
   alias Logflare.Logs.RejectedLogEvents
   alias Logflare.PubSubRates
   alias Logflare.Repo
-  alias Logflare.SingleTenant
   alias Logflare.SourceSchemas
   alias Logflare.Sources
   alias Logflare.Sources.Source
@@ -23,12 +25,14 @@ defmodule Logflare.Sources do
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
   alias Logflare.Users
+  alias Logflare.Utils.NumberFormat
   alias Logflare.LogEvent
-  alias Number.Delimit
 
   require Logger
 
   @default_bucket_width 60
+  @directive_prefix "__LF_"
+  @only_default_backends_directive "__LF_ONLY_DEFAULT_BACKENDS"
 
   @spec count_sources_by_user(User.t() | pos_integer()) :: non_neg_integer()
   def count_sources_by_user(%User{id: user_id}), do: count_sources_by_user(user_id)
@@ -45,6 +49,15 @@ defmodule Logflare.Sources do
     from(s in Source, where: s.user_id == ^user_id)
     |> Repo.all()
     |> Enum.map(&put_retention_days/1)
+  end
+
+  @spec list_source_catalog_by_user(pos_integer()) :: [Source.t()]
+  def list_source_catalog_by_user(user_id) when is_integer(user_id) do
+    from(s in Source,
+      where: s.user_id == ^user_id,
+      select: struct(s, [:id, :user_id, :name, :token])
+    )
+    |> Repo.all()
   end
 
   @spec list_ingest_sources_by_user(pos_integer(), :all | [pos_integer()]) :: [map()]
@@ -67,7 +80,7 @@ defmodule Logflare.Sources do
     )
   end
 
-  @spec list_system_sources_by_user(User.t()) :: [Source.t()]
+  @spec list_system_sources_by_user(User.t() | pos_integer()) :: [Source.t()]
   def list_system_sources_by_user(%User{id: user_id}), do: list_system_sources_by_user(user_id)
 
   def list_system_sources_by_user(user_id) do
@@ -120,19 +133,32 @@ defmodule Logflare.Sources do
     end
   end
 
+  @type in_transaction() :: (Source.t() -> {:ok, term()} | {:error, term()})
+
   @spec create_source(map(), User.t()) :: {:ok, Source.t()} | {:error, Ecto.Changeset.t()}
-  def create_source(source_params, user) do
+  def create_source(source_params, user),
+    do: create_source_with(source_params, user, &{:ok, &1})
+
+  @doc """
+  Like `create_source/2`, but also runs `in_transaction` on the new source in the insert's
+  transaction. An error from it rolls back the insert. The BigQuery schema is created and the
+  source started only after commit.
+  """
+  @spec create_source_with(map(), User.t(), in_transaction()) ::
+          {:ok, Source.t()} | {:error, term()}
+  def create_source_with(source_params, user, in_transaction) do
     source_params =
       source_params
-      |> Enum.map(fn {k, v} -> {to_string(k), v} end)
-      |> Map.new()
+      |> Map.new(fn {k, v} -> {to_string(k), v} end)
+      |> Map.put_new("default_ingest_backend_enabled?", true)
 
-    with {:ok, source} <-
-           user
-           |> Ecto.build_assoc(:sources)
-           |> Source.update_by_user_changeset(source_params)
-           |> Repo.insert() do
-      if !SingleTenant.postgres_backend?() do
+    changeset =
+      user
+      |> Ecto.build_assoc(:sources)
+      |> Source.update_by_user_changeset(source_params)
+
+    with {:ok, source} <- write_with(&Repo.insert/1, changeset, in_transaction) do
+      if Backends.bigquery_default_backend?() do
         create_big_query_schema_and_start_source(source)
       end
 
@@ -161,29 +187,92 @@ defmodule Logflare.Sources do
     {:ok, source}
   end
 
-  @doc "
-  Create system sources for the user, if they don't exist yet
-  "
+  @doc """
+  Creates the user's missing system sources of `Source.system_source_types/0`.
+
+  Returns the user's system sources of those types. Other system sources, including those of
+  types this release doesn't know, are left as they are.
+  """
+  @spec create_user_system_sources(pos_integer()) :: [Source.t()]
   def create_user_system_sources(user_id) do
-    user = Users.get(user_id)
+    insert_missing_system_sources(user_id)
 
-    for type <- Source.system_source_types() do
-      attrs = %{
-        name: "system.#{type}",
-        system_source: true,
-        system_source_type: type,
-        favorite: true
-      }
-
-      user
-      |> Ecto.build_assoc(:sources)
-      |> Source.changeset(attrs)
-      |> Repo.insert(on_conflict: :nothing, conflict_target: [:user_id, :system_source_type])
-    end
-
-    list_system_sources_by_user(user_id)
+    user_id
+    |> list_monitoring_sources_by_user()
     |> warn_missing_system_sources(user_id)
   end
+
+  @doc """
+  Lists the user's system sources created by system monitoring,
+  i.e. of `Source.system_source_types/0` types.
+  """
+  @spec list_monitoring_sources_by_user(pos_integer()) :: [Source.t()]
+  def list_monitoring_sources_by_user(user_id) do
+    types = Source.system_source_types()
+
+    user_id
+    |> list_system_sources_by_user()
+    |> Enum.filter(&(&1.system_source_type in types))
+  end
+
+  @doc """
+  Creates and starts the missing system sources of `Source.system_source_types/0` for every user
+  with system monitoring on.
+
+  Returns the created sources.
+  """
+  @spec create_missing_system_sources() :: [Source.t()]
+  def create_missing_system_sources do
+    types = Source.system_source_types()
+
+    user_ids =
+      from(u in User,
+        left_join: s in Source,
+        on: s.user_id == u.id and s.system_source_type in ^types,
+        where: u.system_monitoring,
+        group_by: u.id,
+        having: count(s.id) < ^length(types),
+        select: u.id
+      )
+      |> Repo.all()
+
+    for user_id <- user_ids, source <- insert_missing_system_sources(user_id) do
+      Source.Supervisor.reset_source(source.token)
+      source
+    end
+  end
+
+  @spec insert_missing_system_sources(pos_integer()) :: [Source.t()]
+  defp insert_missing_system_sources(user_id) do
+    existing_types = Enum.map(list_system_sources_by_user(user_id), & &1.system_source_type)
+
+    Source.system_source_types()
+    |> Kernel.--(existing_types)
+    |> Enum.map(&insert_system_source(user_id, &1))
+    |> Enum.flat_map(fn
+      {:ok, %Source{id: id} = source} when is_integer(id) -> [source]
+      _conflict_or_error -> []
+    end)
+  end
+
+  defp insert_system_source(user_id, type) do
+    %Source{user_id: user_id}
+    |> Source.changeset(%{
+      name: "system.#{type}",
+      system_source: true,
+      system_source_type: type,
+      favorite: true,
+      default_ingest_backend_enabled?: false
+    })
+    |> Repo.insert(on_conflict: :nothing, conflict_target: [:user_id, :system_source_type])
+  end
+
+  @doc """
+  Creates the `system.alerts` source of the user, if it doesn't exist yet. Returns
+  `{:ok, %Source{id: nil}}` when it already exists.
+  """
+  @spec create_alerts_source(pos_integer()) :: {:ok, Source.t()} | {:error, Ecto.Changeset.t()}
+  def create_alerts_source(user_id), do: insert_system_source(user_id, :alerts)
 
   defp warn_missing_system_sources(sources, user_id) do
     created_sources_types = Enum.map(sources, & &1.system_source_type)
@@ -249,7 +338,8 @@ defmodule Logflare.Sources do
     source = put_retention_days(source)
     updated = put_retention_days(updated)
 
-    if source.retention_days != updated.retention_days and not SingleTenant.postgres_backend?() do
+    if source.retention_days != updated.retention_days and
+         Backends.bigquery_default_backend?() do
       user = Users.Cache.get(updated.user_id)
 
       BigQuery.patch_table_ttl(
@@ -261,7 +351,7 @@ defmodule Logflare.Sources do
     end
 
     if source.bigquery_clustering_fields != updated.bigquery_clustering_fields and
-         not SingleTenant.postgres_backend?() do
+         Backends.bigquery_default_backend?() do
       user = Users.Cache.get(updated.user_id)
 
       fields = String.split(updated.bigquery_clustering_fields || "", ",") ++ ["timestamp"]
@@ -279,11 +369,88 @@ defmodule Logflare.Sources do
 
   defp post_update(res, _prev), do: res
 
-  def update_source_by_user(source, attrs) do
+  def update_source_by_user(source, attrs),
+    do: update_source_by_user_with(source, attrs, &{:ok, &1})
+
+  @doc """
+  Like `update_source_by_user/2`, but also runs `in_transaction` on the updated source in the
+  update's transaction. An error from it rolls back the update. BigQuery table patches run only
+  after commit.
+  """
+  @spec update_source_by_user_with(Source.t(), map(), in_transaction()) ::
+          {:ok, Source.t()} | {:error, term()}
+  def update_source_by_user_with(source, attrs, in_transaction) do
     source
     |> Source.update_by_user_changeset(attrs)
-    |> Repo.update()
+    |> then(&write_with(fn changeset -> Repo.update(changeset) end, &1, in_transaction))
     |> post_update(source)
+  end
+
+  @spec write_with(
+          (Ecto.Changeset.t() -> {:ok, Source.t()} | {:error, Ecto.Changeset.t()}),
+          Ecto.Changeset.t(),
+          in_transaction()
+        ) :: {:ok, Source.t()} | {:error, term()}
+  defp write_with(write, changeset, in_transaction) do
+    Repo.transaction(fn ->
+      with {:ok, source} <- write.(changeset),
+           {:ok, _result} <- in_transaction.(source) do
+        source
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
+  @doc """
+  Counts the user's non-system sources and how many of them participate in default ingest.
+  Leaves out sources that an IaC tool manages (`managed_by` is set), because
+  `set_default_ingest_opt_in/2` skips them.
+  """
+  @spec count_default_ingest_opt_in(pos_integer()) :: %{
+          eligible: non_neg_integer(),
+          opted_in: non_neg_integer()
+        }
+  def count_default_ingest_opt_in(user_id) when is_pos_integer(user_id) do
+    user_id
+    |> default_ingest_eligible_query()
+    |> select([s], %{
+      eligible: count(s.id),
+      opted_in: filter(count(s.id), s.default_ingest_backend_enabled? == true)
+    })
+    |> Repo.one()
+  end
+
+  @doc """
+  Flips default-ingest participation for every non-system source owned by the user.
+  Skips sources that an IaC tool manages (`managed_by` is set), because only the UI
+  calls this function. Returns the number of sources updated.
+  """
+  @spec set_default_ingest_opt_in(pos_integer(), boolean()) :: {:ok, non_neg_integer()}
+  def set_default_ingest_opt_in(user_id, opt_in?)
+      when is_pos_integer(user_id) and is_boolean(opt_in?) do
+    {count, ids} =
+      user_id
+      |> default_ingest_eligible_query()
+      |> where(
+        [s],
+        is_nil(s.default_ingest_backend_enabled?) or
+          s.default_ingest_backend_enabled? != ^opt_in?
+      )
+      |> select([s], s.id)
+      |> Repo.update_all(set: [default_ingest_backend_enabled?: opt_in?])
+
+    ContextCache.bust_keys(Enum.map(ids, &{__MODULE__, &1}))
+
+    {:ok, count}
+  end
+
+  @spec default_ingest_eligible_query(pos_integer()) :: Ecto.Query.t()
+  defp default_ingest_eligible_query(user_id) do
+    from(s in Source,
+      where: s.user_id == ^user_id and (s.system_source == false or is_nil(s.system_source)),
+      where: is_nil(s.managed_by)
+    )
   end
 
   def update_source_by_user(_source, _plan, %{"notifications_every" => ""}) do
@@ -316,13 +483,13 @@ defmodule Logflare.Sources do
     end
   end
 
-  @spec get_by(Keyword.t()) :: Source.t() | nil
+  @spec get_by(Keyword.t()) :: Source.t() | nil | {:error, :database_unavailable}
   def get_by(kw) do
     Repo.get_by(Source, kw)
-    |> put_retention_days()
+    |> hydrate_retention_days()
   end
 
-  @spec get_by_and_preload(Keyword.t()) :: Source.t() | nil
+  @spec get_by_and_preload(Keyword.t()) :: Source.t() | nil | {:error, :database_unavailable}
   def get_by_and_preload(kw) do
     Source
     |> Repo.get_by(kw)
@@ -330,10 +497,11 @@ defmodule Logflare.Sources do
       nil -> nil
       s -> preload_defaults(s)
     end)
-    |> put_retention_days()
+    |> hydrate_retention_days()
   end
 
-  @spec get_by_and_preload(Keyword.t(), Keyword.t()) :: Source.t() | nil
+  @spec get_by_and_preload(Keyword.t(), Keyword.t()) ::
+          Source.t() | nil | {:error, :database_unavailable}
   def get_by_and_preload(kw, preloads) do
     Source
     |> Repo.get_by(kw)
@@ -341,10 +509,10 @@ defmodule Logflare.Sources do
       nil -> nil
       s -> Repo.preload(s, preloads)
     end)
-    |> put_retention_days()
+    |> hydrate_retention_days()
   end
 
-  @spec get_by_user_access(User.t() | TeamUser.t(), atom()) :: Source.t() | nil
+  @spec get_by_user_access(User.t() | TeamUser.t(), integer() | String.t()) :: Source.t() | nil
   def get_by_user_access(user, id) do
     Source
     |> Logflare.Teams.filter_by_user_access(user)
@@ -371,9 +539,8 @@ defmodule Logflare.Sources do
     end
   end
 
-  def delete_source(source) do
-    Repo.delete(source)
-  end
+  @spec delete_source(Source.t()) :: {:ok, Source.t()} | {:error, Ecto.Changeset.t()}
+  def delete_source(%Source{} = source), do: Repo.delete(source)
 
   def node_rate_limiter_failsafe(node_metrics, cluster_size) do
     %{
@@ -399,13 +566,6 @@ defmodule Logflare.Sources do
       %_{bigquery_schema: schema} ->
         schema = SchemaUtils.deep_sort_by_fields_name(schema)
         {:ok, schema}
-    end
-  end
-
-  def get_by_and_preload_rules(kv) do
-    case get_by(kv) do
-      nil -> nil
-      source -> Repo.preload(source, :rules)
     end
   end
 
@@ -445,6 +605,8 @@ defmodule Logflare.Sources do
 
   def refresh_source_metrics_for_ingest(nil), do: nil
 
+  def refresh_source_metrics_for_ingest({:error, :database_unavailable}), do: nil
+
   def refresh_source_metrics_for_ingest(%Source{token: token} = source) do
     rates = PubSubRates.Cache.get_cluster_rates(token)
 
@@ -461,7 +623,7 @@ defmodule Logflare.Sources do
     rates = PubSubRates.Cache.get_cluster_rates(token)
     buffer = PubSubRates.Cache.get_cluster_buffers(source.id)
     inserts = PubSubRates.Cache.get_cluster_inserts(token)
-    inserts_string = Delimit.number_to_delimited(inserts)
+    inserts_string = NumberFormat.delimit(inserts)
 
     rejected_count = RejectedLogEvents.count(source)
     latest = Backends.fetch_latest_timestamp(source)
@@ -554,11 +716,31 @@ defmodule Logflare.Sources do
 
   def put_retention_days(source), do: source
 
+  @doc """
+  Same as `put_retention_days/1`, but returns `{:error, :database_unavailable}` when the user or
+  plan lookup cannot reach the database, so a cached getter skips caching the source instead of
+  caching it without its retention days.
+  """
+  @spec hydrate_retention_days(Source.t() | nil) ::
+          Source.t() | nil | {:error, :database_unavailable}
+  def hydrate_retention_days(%Source{} = source) do
+    with %User{} = user <- Users.Cache.get(source.user_id),
+         %Plan{} = plan <- Billing.Cache.get_plan_by_user(user) do
+      put_retention_days(source, plan)
+    else
+      {:error, :database_unavailable} = error -> error
+    end
+  end
+
+  def hydrate_retention_days(nil), do: nil
+
   @doc "Same as `put_retention_days/1`, but takes an already-fetched plan to avoid re-fetching it per source."
   @spec put_retention_days(Source.t() | nil, Plan.t()) :: Source.t() | nil
   def put_retention_days(%Source{} = source, %Plan{} = plan) do
     %{source | retention_days: source_ttl_to_days(source, plan)}
   end
+
+  def put_retention_days(source, _plan), do: source
 
   @doc """
   Formats a source TTL to the specified unit
@@ -581,8 +763,8 @@ defmodule Logflare.Sources do
   @doc """
   Shuts down idle source supervisors across the cluster.
 
-  This function checks all running SourceSup processes and shuts down those that are idle
-  (no ingest activity and no pending items in their backend queues).
+  A source is idle when it has no recent ingest activity and no pending events in
+  its per-source queues. Shared queues continue draining after the source stops.
   """
   @spec shutdown_idle_sources() :: :ok
   def shutdown_idle_sources do
@@ -643,56 +825,89 @@ defmodule Logflare.Sources do
   @spec extract_labels(map(), LogEvent.t()) :: map()
   def extract_labels(mapping, log_event) do
     for {label, path} <- mapping, into: %{} do
-      {label, get_in(log_event.body, path)}
+      {label, label_value(log_event.body, path)}
     end
   end
 
-  def get_labels_mapping(%{labels: nil}), do: %{}
-  def get_labels_mapping(%{labels: ""}), do: %{}
+  @spec label_value(term(), [String.t()]) :: term()
+  defp label_value(value, []), do: value
+  defp label_value(%{} = map, [key | rest]), do: map |> Map.get(key) |> label_value(rest)
+  defp label_value(_value, _path), do: nil
 
+  @doc """
+  Returns the source's label mapping, without `__LF_` directive labels.
+  """
+  @spec get_labels_mapping(Source.t() | map()) :: %{String.t() => [String.t()]}
   def get_labels_mapping(source) do
-    (source.labels || "")
+    for {label, path} <- parse_labels(source),
+        not String.starts_with?(label, @directive_prefix),
+        into: %{},
+        do: {label, path}
+  end
+
+  @spec only_default_backends_directive() :: String.t()
+  def only_default_backends_directive, do: @only_default_backends_directive
+
+  @doc """
+  Returns the field path of a `__LF_` directive label, or `nil` when unset.
+  """
+  @spec get_directive_path(Source.t() | map(), String.t()) :: [String.t()] | nil
+  def get_directive_path(source, @directive_prefix <> _ = directive) do
+    Enum.find_value(parse_labels(source), fn
+      {^directive, path} -> path
+      _ -> nil
+    end)
+  end
+
+  @doc """
+  Returns true when the directive's field on the event is the boolean `true`.
+  """
+  @spec directive_set?([String.t()] | nil, LogEvent.t()) :: boolean()
+  def directive_set?(nil, _log_event), do: false
+  def directive_set?(path, %LogEvent{body: body}), do: label_value(body, path) == true
+
+  @spec parse_labels(Source.t() | map()) :: [{String.t(), [String.t()]}]
+  defp parse_labels(%{labels: labels}) when labels in [nil, ""], do: []
+
+  defp parse_labels(%{labels: labels}) do
+    labels
     |> String.split(",")
     |> Enum.map(fn label ->
-      String.split(label, "=", parts: 2)
+      label
+      |> String.split("=", parts: 2)
       |> then(fn
         [label, "m." <> path] -> {label, ["metadata" | String.split(path, ".")]}
         [label, path] -> {label, String.split(path, ".")}
         [label] -> {label, [label]}
       end)
     end)
-    |> Map.new()
   end
 
   defp source_idle?(source) do
     metrics = get_source_metrics_for_ingest(source)
-    total_pending = calculate_total_pending(source)
-    has_recent_logs = has_recent_logs_within?(source, 5)
 
-    metrics.avg == 0 and total_pending == 0 and not has_recent_logs
+    metrics.avg == 0 and not pending_per_source_events?(source) and
+      not has_recent_logs_within?(source, 5)
   end
 
-  @spec calculate_total_pending(Source.t()) :: non_neg_integer()
-  defp calculate_total_pending(%Source{id: source_id} = source) do
-    # Get all backends for this source, including default backend
-    user = Users.Cache.get(source.user_id)
-    default_backend = Backends.get_default_backend(user)
-
-    ingest_backends = Backends.Cache.list_backends(source_id: source.id)
+  @spec pending_per_source_events?(Source.t()) :: boolean()
+  defp pending_per_source_events?(%Source{} = source) do
+    ingest_backends = Backends.list_dispatch_backends(source)
 
     rules_backends =
       Backends.Cache.list_backends(rules_source_id: source.id)
       |> Enum.map(&%{&1 | register_for_ingest: false})
 
-    all_backends = [default_backend | ingest_backends] ++ rules_backends
+    backend_queue_keys =
+      (ingest_backends ++ rules_backends)
+      |> Enum.map(&Backends.ingest_queue_key(source, &1))
 
-    # Sum pending items across all backends
-    all_backends
-    |> Enum.reduce(0, fn backend, acc ->
-      case Backends.IngestEventQueue.total_pending({source_id, backend.id}) do
-        count -> acc + count
-      end
-    end)
+    queue_keys = [Backends.system_default_ingest_queue_key(source) | backend_queue_keys]
+
+    queue_keys
+    |> Enum.reject(&IngestEventQueue.consolidated_key?/1)
+    |> Enum.uniq()
+    |> Enum.any?(&(IngestEventQueue.total_pending(&1) > 0))
   end
 
   @spec has_recent_logs_within?(Source.t(), non_neg_integer()) :: boolean()

@@ -247,6 +247,15 @@ defmodule Logflare.Lql.RulesTest do
   end
 
   describe "put_chart_period/2" do
+    test "updates every aggregate without changing filters or aggregate selection" do
+      first = %ChartRule{aggregate: :sum, path: "metadata.latency", period: :minute}
+      second = %ChartRule{aggregate: :avg, path: "metadata.bytes", period: :minute}
+      filter = %FilterRule{path: "event_message", operator: :=, value: "error"}
+
+      assert Rules.put_chart_period([first, filter, second], :hour) ==
+               [%{first | period: :hour}, filter, %{second | period: :hour}]
+    end
+
     test "updates period of existing ChartRule" do
       chart_rule = %ChartRule{aggregate: :count, path: "timestamp", period: :minute}
       filter_rule = %FilterRule{path: "message", operator: :=, value: "error"}
@@ -610,6 +619,30 @@ defmodule Logflare.Lql.RulesTest do
       assert Rules.get_metadata_and_message_filters(result) == [message_filter]
       assert Rules.get_chart_rule(result) == chart_rule
       assert Rules.get_select_rules(result) == [select_rule]
+    end
+  end
+
+  describe "timestamp_filter_bounds/1" do
+    test "returns the tightest bound on each side and nil for an open side" do
+      lower = %FilterRule{path: "timestamp", operator: :>, value: ~N[2026-01-31 00:00:00]}
+
+      tighter_lower = %FilterRule{
+        path: "timestamp",
+        operator: :>=,
+        value: ~N[2026-01-31 06:00:00]
+      }
+
+      upper = %FilterRule{path: "timestamp", operator: :<, value: ~N[2026-02-01 00:00:00]}
+
+      assert Rules.timestamp_filter_bounds([]) == %{min: nil, max: nil}
+
+      assert Rules.timestamp_filter_bounds([lower, tighter_lower]) ==
+               %{min: ~N[2026-01-31 06:00:00], max: nil}
+
+      assert Rules.timestamp_filter_bounds([upper]) == %{min: nil, max: ~N[2026-02-01 00:00:00]}
+
+      assert Rules.timestamp_filter_bounds([lower, upper]) ==
+               %{min: ~N[2026-01-31 00:00:00], max: ~N[2026-02-01 00:00:00]}
     end
   end
 

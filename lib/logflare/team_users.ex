@@ -4,7 +4,9 @@ defmodule Logflare.TeamUsers do
   """
   import Ecto.Query, warn: false
 
+  alias Ecto.Changeset
   alias Logflare.Teams
+  alias Logflare.Teams.Team
   alias Logflare.Billing
   alias Logflare.Repo
   alias Logflare.TeamUsers.TeamUser
@@ -75,15 +77,25 @@ defmodule Logflare.TeamUsers do
         update_team_user(team_user, auth_params)
 
       true ->
-        count = list_team_users_by(team_id: team_id) |> Enum.count()
-        %Billing.Plan{limit_team_users_limit: limit} = Billing.get_plan_by_user(user)
-
-        if count < limit do
-          create_team_user(team_id, auth_params)
-        else
-          {:error, :limit_reached}
-        end
+        create_team_user_within_limit(team_id, user, auth_params)
     end
+  end
+
+  # Locks the team row so concurrent joins count and insert one at a time.
+  defp create_team_user_within_limit(team_id, user, auth_params) do
+    Repo.transaction(fn ->
+      Repo.one!(from t in Team, where: t.id == ^team_id, select: t.id, lock: "FOR UPDATE")
+      count = list_team_users_by(team_id: team_id) |> Enum.count()
+      %Billing.Plan{limit_team_users_limit: limit} = Billing.get_plan_by_user(user)
+
+      with true <- count < limit,
+           {:ok, team_user} <- create_team_user(team_id, auth_params) do
+        team_user
+      else
+        false -> Repo.rollback(:limit_reached)
+        {:error, changeset} -> Repo.rollback(changeset)
+      end
+    end)
   end
 
   def get_team_user!(id), do: Repo.get!(TeamUser, id)
@@ -139,6 +151,17 @@ defmodule Logflare.TeamUsers do
   def update_team_user(%TeamUser{} = team_user, attrs) do
     team_user
     |> TeamUser.changeset(attrs)
+    |> Repo.update()
+  end
+
+  @doc """
+  Updates editable profile fields without changing authentication identity.
+  """
+  @spec update_team_user_profile(TeamUser.t(), map()) ::
+          {:ok, TeamUser.t()} | {:error, Changeset.t()}
+  def update_team_user_profile(%TeamUser{} = team_user, attrs) do
+    team_user
+    |> TeamUser.profile_changeset(attrs)
     |> Repo.update()
   end
 

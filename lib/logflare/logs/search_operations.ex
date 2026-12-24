@@ -9,7 +9,6 @@ defmodule Logflare.Logs.SearchOperations do
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
-  alias Logflare.DateTimeUtils
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.Logs.EventPage
@@ -26,7 +25,7 @@ defmodule Logflare.Logs.SearchOperations do
   alias Logflare.Sources
   alias Logflare.Utils.Chart, as: ChartUtils
   alias Logflare.Utils.LoggerMetadata
-  alias Logflare.Utils.List, as: ListUtils
+  alias Timex.AmbiguousDateTime
 
   @type chart_period :: :day | :hour | :minute | :second
   @type dt_or_ndt :: DateTime.t() | NaiveDateTime.t()
@@ -36,6 +35,7 @@ defmodule Logflare.Logs.SearchOperations do
 
   @default_limit 100
   @default_max_n_chart_ticks 1_000
+  @min_event_page_window_seconds 60
   @tailing_timestamp_filter_minutes 10
   # Note that this is only a timeout for the request, not the query.
   # If the query takes longer to run than the timeout value, the call returns without any results and with the
@@ -55,37 +55,55 @@ defmodule Logflare.Logs.SearchOperations do
   def default_limit, do: @default_limit
 
   @doc """
-  Fetch one extra row as a sentinel to indicate if further pages are available.
-  """
-  @spec fetch_limit :: pos_integer()
-  def fetch_limit, do: @default_limit + 1
-
-  @doc """
   Adds a validated event-page request to a search operation.
 
   The first page does not need a cursor. Other pages require tailing to be false
   and a valid cursor to page from.
+
+  `requested_at` is the request time in microseconds. A next page scans no further than it.
   """
-  @spec new_event_page(map() | SO.t(), EventPage.intent(), EventPage.cursor() | nil) ::
+  @spec new_event_page(
+          map() | SO.t(),
+          EventPage.intent(),
+          EventPage.cursor() | nil,
+          pos_integer() | nil,
+          integer()
+        ) ::
           {:ok, SO.t()} | {:error, :invalid_request | :tailing}
-  def new_event_page(%SO{} = so, :initial, nil) do
+  def new_event_page(
+        so_or_params,
+        intent,
+        cursor,
+        window_seconds,
+        requested_at \\ System.os_time(:microsecond)
+      )
+
+  def new_event_page(%SO{} = so, :initial, nil, nil, _requested_at) do
     {:ok, %{so | event_page_request: %{intent: :initial, cursor: nil}}}
   end
 
-  def new_event_page(%SO{tailing?: false} = so, intent, cursor) do
-    if EventPage.valid_request?(intent, cursor) do
-      {:ok, %{so | event_page_request: %{intent: intent, cursor: cursor}}}
+  def new_event_page(%SO{tailing?: false} = so, intent, cursor, window_seconds, requested_at) do
+    if EventPage.valid_request?(intent, cursor, window_seconds) do
+      request = %{
+        intent: intent,
+        cursor: cursor,
+        window_seconds: window_seconds,
+        requested_at: requested_at
+      }
+
+      {:ok, %{so | event_page_request: request}}
     else
       {:error, :invalid_request}
     end
   end
 
-  def new_event_page(%SO{}, _intent, _cursor), do: {:error, :tailing}
+  def new_event_page(%SO{}, _intent, _cursor, _window_seconds, _requested_at),
+    do: {:error, :tailing}
 
-  def new_event_page(params, intent, cursor) when is_map(params) do
+  def new_event_page(params, intent, cursor, window_seconds, requested_at) when is_map(params) do
     params
     |> SO.new()
-    |> new_event_page(intent, cursor)
+    |> new_event_page(intent, cursor, window_seconds, requested_at)
   end
 
   @spec do_query(SO.t()) :: SO.t()
@@ -134,13 +152,12 @@ defmodule Logflare.Logs.SearchOperations do
     end)
   end
 
-  # Override the default limit; fetch extra row to check if more events are available
   @spec query_for_execution(SO.t()) :: Ecto.Query.t()
   defp query_for_execution(%SO{
          type: :events,
          query: %Ecto.Query{limit: %Ecto.Query.LimitExpr{}} = query
        }),
-       do: limit(query, ^fetch_limit())
+       do: limit(query, ^default_limit())
 
   defp query_for_execution(%SO{query: query}), do: query
 
@@ -251,9 +268,6 @@ defmodule Logflare.Logs.SearchOperations do
     cond do
       so.tailing? and not Enum.empty?(so.lql_ts_filters) ->
         SearchUtils.halt(so, @timestamp_filter_with_tailing)
-
-      ListUtils.at_least?(so.chart_rules, 2) ->
-        SearchUtils.halt(so, "Only one chart rule can be used in a query")
 
       Timex.diff(max_ts, min_ts, chart_period) == 0 and chart_period != :second ->
         msg =
@@ -467,43 +481,109 @@ defmodule Logflare.Logs.SearchOperations do
          } = so
        ) do
     direction = EventPage.direction(intent)
-    timestamp = normalize_event_timestamp(so.backend_type, timestamp)
+    {min_us, max_us} = event_page_bounds(so, direction, timestamp)
 
-    %{so | query: apply_event_page_partition_filter(so.query, so, direction, timestamp)}
+    %{so | query: apply_event_page_window(so.query, so, min_us, max_us)}
   end
 
-  defp apply_event_page_partition_filter(query, %SO{backend_type: :postgres}, _, _), do: query
+  @doc """
+  The timestamp range the chart draws for a set of LQL rules.
 
-  defp apply_event_page_partition_filter(
-         query,
-         %SO{partition_by: :timestamp},
-         direction,
-         timestamp
-       ) do
-    date = timestamp |> event_timestamp_datetime() |> DateTime.to_date()
+  A closed range stays as is. An open bound keeps its value and reaches the open interval
+  length away from it, never past `now`. Without a `t:` filter the chart covers
+  `default_period_tick_count/1` periods back from `now`. Every value shares the wall clock
+  of `now`.
+  """
+  @spec chart_timestamp_range(Rules.lql_rules(), chart_period(), NaiveDateTime.t()) ::
+          Rules.timestamp_range()
+  def chart_timestamp_range(lql_rules, chart_period, %NaiveDateTime{} = now) do
+    period = period_seconds(chart_period)
+    open_interval = SearchOperationHelpers.default_open_interval_length() * period
 
-    case direction do
-      :previous -> where(query, [t], fragment("EXTRACT(DATE FROM ?)", t.timestamp) <= ^date)
-      :next -> where(query, [t], fragment("EXTRACT(DATE FROM ?)", t.timestamp) >= ^date)
+    case Rules.timestamp_filter_bounds(lql_rules) do
+      %{min: nil, max: nil} ->
+        ticks = SearchOperationHelpers.default_period_tick_count(chart_period)
+        %{min: NaiveDateTime.add(now, -ticks * period, :second), max: now}
+
+      %{min: min, max: nil} ->
+        max = Enum.min([NaiveDateTime.add(min, open_interval, :second), now], NaiveDateTime)
+        %{min: min, max: Enum.max([min, max], NaiveDateTime)}
+
+      %{min: nil, max: max} ->
+        %{min: NaiveDateTime.add(max, -open_interval, :second), max: max}
+
+      range ->
+        range
     end
   end
 
-  defp apply_event_page_partition_filter(query, %SO{partition_by: :pseudo}, direction, timestamp) do
-    date = timestamp |> event_timestamp_datetime() |> DateTime.to_date()
+  defp period_seconds(:second), do: 1
+  defp period_seconds(:minute), do: 60
+  defp period_seconds(:hour), do: 3_600
+  defp period_seconds(:day), do: 86_400
+
+  @doc """
+  Seconds a single page request may scan.
+
+  A page request drops the query's own timestamp range so it can page past it. Without a
+  replacement bound the scan runs to the end of the table, which on a partitioned BigQuery
+  table means reading every partition that has ever existed. One page therefore moves by
+  the width of the range currently in view, and the button says so.
+  """
+  @spec event_page_window_seconds(NaiveDateTime.t(), NaiveDateTime.t()) :: pos_integer()
+  def event_page_window_seconds(min, max) do
+    max(NaiveDateTime.diff(max, min, :second), @min_event_page_window_seconds)
+  end
+
+  @spec event_page_bounds(SO.t(), EventPage.direction(), integer()) :: {integer(), integer()}
+  defp event_page_bounds(%SO{event_page_request: request}, direction, timestamp) do
+    window = request.window_seconds * 1_000_000
 
     case direction do
-      :previous -> where(query, partition_date() <= ^date or in_streaming_buffer())
-      :next -> where(query, partition_date() >= ^date or in_streaming_buffer())
+      :previous -> {timestamp - window, timestamp}
+      :next -> {timestamp, max(timestamp, min(timestamp + window, request.requested_at))}
     end
   end
 
-  defp event_timestamp_datetime(timestamp) when is_integer(timestamp),
-    do: DateTime.from_unix!(timestamp, :microsecond)
+  defp apply_event_page_window(query, %SO{backend_type: :postgres}, min_us, max_us) do
+    where(
+      query,
+      [t],
+      t.timestamp >= ^DateTime.from_unix!(min_us, :microsecond) and
+        t.timestamp <= ^DateTime.from_unix!(max_us, :microsecond)
+    )
+  end
 
-  defp event_timestamp_datetime(%DateTime{} = timestamp), do: timestamp
+  defp apply_event_page_window(query, %SO{partition_by: :timestamp}, min_us, max_us) do
+    query
+    |> where(
+      [t],
+      t.timestamp >= fragment("TIMESTAMP_MICROS(?)", ^min_us) and
+        t.timestamp <= fragment("TIMESTAMP_MICROS(?)", ^max_us)
+    )
+    |> where(
+      [t],
+      fragment("EXTRACT(DATE FROM ?)", t.timestamp) >= ^event_page_date(min_us) and
+        fragment("EXTRACT(DATE FROM ?)", t.timestamp) <= ^event_page_date(max_us)
+    )
+  end
 
-  defp event_timestamp_datetime(%NaiveDateTime{} = timestamp),
-    do: DateTime.from_naive!(timestamp, "Etc/UTC")
+  defp apply_event_page_window(query, %SO{partition_by: :pseudo}, min_us, max_us) do
+    query
+    |> where(
+      [t],
+      t.timestamp >= fragment("TIMESTAMP_MICROS(?)", ^min_us) and
+        t.timestamp <= fragment("TIMESTAMP_MICROS(?)", ^max_us)
+    )
+    |> where(
+      (partition_date() >= ^event_page_date(min_us) and
+         partition_date() <= ^event_page_date(max_us)) or in_streaming_buffer()
+    )
+  end
+
+  defp event_page_date(microseconds) do
+    microseconds |> DateTime.from_unix!(:microsecond) |> DateTime.to_date()
+  end
 
   defp apply_bq_aggregate_timestamp_filters(query, so, filters, chart_period) do
     period = to_bq_interval_token(chart_period)
@@ -633,6 +713,8 @@ defmodule Logflare.Logs.SearchOperations do
 
   @spec apply_local_timestamp_correction(SO.t()) :: SO.t()
   def apply_local_timestamp_correction(%SO{} = so) do
+    timezone = so.search_timezone || "Etc/UTC"
+
     lql_ts_filters =
       so.lql_ts_filters
       |> Enum.map(fn
@@ -640,61 +722,103 @@ defmodule Logflare.Logs.SearchOperations do
           pvo
 
         %{path: "timestamp", values: values, operator: :range} = pvo ->
-          values =
-            for value <- values do
-              value
-              |> Timex.to_datetime(so.search_timezone || "Etc/UTC")
-              |> Timex.Timezone.convert("Etc/UTC")
-            end
+          values = for value <- values, do: local_to_utc(value, timezone)
 
           %{pvo | values: values}
 
         %{path: "timestamp", value: value} = pvo ->
-          value =
-            value
-            |> Timex.to_datetime(so.search_timezone || "Etc/UTC")
-            |> Timex.Timezone.convert("Etc/UTC")
-
-          %{pvo | value: value}
+          %{pvo | value: local_to_utc(value, timezone)}
       end)
 
     %{so | lql_ts_filters: lql_ts_filters}
   end
 
-  def apply_numeric_aggs(%SO{query: query, lql_meta_and_msg_filters: filter_rules} = so) do
+  @spec local_to_utc(dt_or_ndt(), String.t()) :: DateTime.t()
+  defp local_to_utc(value, timezone) do
+    case Timex.to_datetime(value, timezone) do
+      %DateTime{} = datetime ->
+        Timex.Timezone.convert(datetime, "Etc/UTC")
+
+      %AmbiguousDateTime{type: :ambiguous, before: first_occurrence} ->
+        Timex.Timezone.convert(first_occurrence, "Etc/UTC")
+
+      %AmbiguousDateTime{type: :gap, before: before_gap} ->
+        shift_through_gap(value, before_gap)
+
+      {:error, reason} ->
+        raise ArgumentError,
+              "cannot convert #{inspect(value)} from #{inspect(timezone)} to UTC: #{inspect(reason)}"
+    end
+  end
+
+  @spec shift_through_gap(dt_or_ndt(), DateTime.t()) :: DateTime.t()
+  defp shift_through_gap(value, %DateTime{} = before_gap) do
+    offset_seconds = before_gap.utc_offset + before_gap.std_offset
+
+    value
+    |> Timex.to_naive_datetime()
+    |> DateTime.from_naive!("Etc/UTC")
+    |> DateTime.add(-offset_seconds, :second)
+  end
+
+  @spec apply_numeric_aggs(SO.t(), [atom()] | nil) :: SO.t()
+  def apply_numeric_aggs(
+        %SO{query: query, lql_meta_and_msg_filters: filter_rules} = so,
+        keys \\ nil
+      ) do
     chart_rule = hd(so.chart_rules)
 
     non_chart_filters = reject_chart_filters(filter_rules, chart_rule)
 
     case so.backend_type do
       :postgres ->
+        query = Lql.apply_filter_rules(query, non_chart_filters, dialect: so.backend_type)
+
         query =
-          query
-          |> Lql.apply_filter_rules(non_chart_filters, dialect: so.backend_type)
-          |> PostgresTransformer.transform_chart_rule(
-            chart_rule.aggregate,
-            chart_rule.path,
-            chart_rule.period,
-            "timestamp"
-          )
+          case keys do
+            nil ->
+              PostgresTransformer.transform_chart_rule(
+                query,
+                chart_rule.aggregate,
+                chart_rule.path,
+                chart_rule.period,
+                "timestamp"
+              )
+
+            keys ->
+              PostgresTransformer.transform_chart_rules(
+                query,
+                Enum.zip(so.chart_rules, keys),
+                "timestamp"
+              )
+          end
 
         %{so | query: query}
 
       :bigquery ->
-        apply_bq_numeric_aggs(so, query, chart_rule, non_chart_filters, filter_rules)
+        apply_bq_numeric_aggs(so, non_chart_filters, keys)
     end
   end
 
-  defp apply_bq_numeric_aggs(so, query, chart_rule, non_chart_filters, filter_rules) do
-    chart_period = chart_rule.period
+  defp apply_bq_numeric_aggs(so, non_chart_filters, keys) do
+    chart_period = chart_period(so)
 
     query =
-      query
+      so.query
       |> Lql.apply_filter_rules(non_chart_filters)
       |> order_by([t, ...], desc: 1)
 
     query = select_timestamp(query, chart_period)
-    query = apply_bq_chart_select(query, chart_rule, so.chart_data_shape_id, filter_rules)
+
+    query =
+      apply_bq_chart_select(
+        query,
+        so.chart_rules,
+        so.chart_data_shape_id,
+        so.lql_meta_and_msg_filters,
+        keys
+      )
+
     query = group_by(query, 1)
 
     %{so | query: query}
@@ -702,9 +826,10 @@ defmodule Logflare.Logs.SearchOperations do
 
   defp apply_bq_chart_select(
          query,
-         %ChartRule{path: "timestamp", aggregate: :count, value_type: :datetime},
+         [%ChartRule{path: "timestamp", aggregate: :count, value_type: :datetime}],
          chart_data_shape_id,
-         _filter_rules
+         _filter_rules,
+         nil
        ) do
     case chart_data_shape_id do
       :elixir_logger_levels -> select_count_log_level(query)
@@ -717,25 +842,29 @@ defmodule Logflare.Logs.SearchOperations do
 
   defp apply_bq_chart_select(
          query,
-         %ChartRule{path: p, aggregate: agg},
+         [%ChartRule{path: p} | _] = chart_rules,
          _chart_data_shape_id,
-         filter_rules
+         filter_rules,
+         keys
        ) do
     last_chart_field =
       p
       |> String.split(".")
       |> List.last()
-      |> String.to_existing_atom()
+
+    {query, table_type} =
+      if String.contains?(p, ".") do
+        {Lql.handle_nested_field_access(query, p), :joined_table}
+      else
+        {query, :base_table}
+      end
 
     q =
-      if String.contains?(p, ".") do
-        query
-        |> Lql.handle_nested_field_access(p)
-        |> select_merge_agg_value(agg, last_chart_field, :joined_table)
-      else
-        query
-        |> select_merge_agg_value(agg, last_chart_field, :base_table)
-      end
+      chart_rules
+      |> Enum.zip(keys || [:value])
+      |> Enum.reduce(query, fn {%ChartRule{aggregate: aggregate}, key}, query ->
+        select_merge_agg_value(query, aggregate, last_chart_field, table_type, key)
+      end)
 
     Enum.reduce(filter_rules, q, fn
       %FilterRule{path: ^p, operator: operator, value: value, modifiers: modifiers}, acc ->
@@ -814,6 +943,8 @@ defmodule Logflare.Logs.SearchOperations do
     Enum.reject(filter_rules, fn %FilterRule{path: path} -> path == chart_path end)
   end
 
+  def add_missing_agg_timestamps(%SO{series: [_, _ | _]} = so), do: so
+
   def add_missing_agg_timestamps(%SO{} = so) do
     chart_period = chart_period(so)
 
@@ -832,42 +963,44 @@ defmodule Logflare.Logs.SearchOperations do
   @spec intersperse_missing_range_timestamps(list(map), dt_or_ndt, dt_or_ndt, chart_period) ::
           list(map)
   def intersperse_missing_range_timestamps(aggs, min, max, chart_period) do
-    use Timex
-
     step_period = String.to_existing_atom("#{chart_period}s")
-    from = DateTimeUtils.truncate(min, chart_period)
-    until = DateTimeUtils.truncate(max, chart_period)
 
-    until =
-      if from == until and step_period == :seconds do
-        Timex.shift(until, seconds: 1)
-      else
-        until
-      end
+    %{min: from, max: until} =
+      SearchOperationHelpers.aggregate_bucket_bounds(min, max, chart_period)
 
-    empty_aggs =
-      Interval.new(
-        from: from,
-        until: until,
-        left_open: false,
-        right_open: false,
-        step: [{step_period, 1}]
-      )
-      |> Enum.to_list()
-      |> Enum.map(fn dt ->
-        ts = dt |> DateTime.from_naive!("Etc/UTC") |> DateTime.to_unix(:microsecond)
-
-        %{
-          "timestamp" => ts,
-          "datetime" => dt,
-          "value" => 0
-        }
-      end)
-
-    [aggs | empty_aggs]
+    [aggs | empty_range_aggs(from, until, step_period)]
     |> List.flatten()
     |> Enum.uniq_by(& &1["timestamp"])
     |> Enum.sort_by(& &1["timestamp"], :desc)
+  end
+
+  @spec empty_range_aggs(dt_or_ndt, dt_or_ndt, atom()) :: list(map)
+  defp empty_range_aggs(from, until, step_period)
+       when from == until and step_period != :seconds,
+       do: []
+
+  defp empty_range_aggs(from, until, step_period) do
+    case Timex.Interval.new(
+           from: from,
+           until: until,
+           left_open: false,
+           right_open: false,
+           step: [{step_period, 1}]
+         ) do
+      %Timex.Interval{} = interval ->
+        Enum.map(interval, fn dt ->
+          ts = dt |> DateTime.from_naive!("Etc/UTC") |> DateTime.to_unix(:microsecond)
+
+          %{
+            "timestamp" => ts,
+            "datetime" => dt,
+            "value" => 0
+          }
+        end)
+
+      {:error, _reason} ->
+        []
+    end
   end
 
   def put_time_stats(%SO{} = so) do

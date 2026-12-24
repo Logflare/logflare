@@ -1,8 +1,13 @@
 defmodule Logflare.RepoTest do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
+  alias Ecto.Adapters.SQL.Sandbox
+  alias Logflare.QueryContext
   alias Logflare.Repo
   alias Logflare.Repo.Replicas
+  alias Logflare.Telemetry
 
   defp start_read_replicas(raw_entries, entry_overrides \\ []) do
     primary_hostname = Keyword.fetch!(Repo.config(), :hostname)
@@ -32,9 +37,14 @@ defmodule Logflare.RepoTest do
     for {_key, config} <- entries do
       assert_receive {[:ecto, :repo, :init], ^telemetry_ref, _, %{repo: Repo, opts: opts}}
 
-      for {k, v} <- config, k != :ssl do
+      for {k, v} <- config,
+          k not in [:ssl, :logflare_auth, :logflare_aws_region] do
         assert Keyword.fetch!(opts, k) == v
       end
+
+      refute Keyword.has_key?(opts, :logflare_connection_role)
+      refute Keyword.has_key?(opts, :logflare_auth)
+      refute Keyword.has_key?(opts, :logflare_aws_region)
 
       assert {Replicas, :after_connect, [_primary_after_connect]} =
                Keyword.fetch!(opts, :after_connect)
@@ -43,22 +53,371 @@ defmodule Logflare.RepoTest do
     start_result
   end
 
-  describe "apply_with_replica/3" do
+  describe "after_commit/1" do
+    setup do
+      owner = Sandbox.start_owner!(Repo, shared: true)
+      on_exit(fn -> Sandbox.stop_owner(owner) end)
+      :ok
+    end
+
+    test "runs immediately outside a transaction and in order after nested commits" do
+      Repo.after_commit(fn -> send(self(), :immediate) end)
+      assert_received :immediate
+
+      assert {:ok, :done} =
+               Repo.transaction(fn ->
+                 Repo.after_commit(fn -> send(self(), {:committed, :first}) end)
+
+                 assert {:ok, :ok} =
+                          Repo.transact(fn ->
+                            Repo.after_commit(fn -> send(self(), {:committed, :second}) end)
+                            {:ok, :ok}
+                          end)
+
+                 refute_received {:committed, _}
+                 :done
+               end)
+
+      assert_receive {:committed, first}
+      assert first == :first
+      assert_receive {:committed, second}
+      assert second == :second
+    end
+
+    test "callback failures preserve the commit result and do not skip later callbacks" do
+      log =
+        capture_log(fn ->
+          assert {:ok, :committed} =
+                   Repo.transact(fn ->
+                     Repo.after_commit(fn -> raise "cache restarting" end)
+                     Repo.after_commit(fn -> exit(:cache_restarting) end)
+                     Repo.after_commit(fn -> throw(:cache_restarting) end)
+                     Repo.after_commit(fn -> send(self(), :still_committed) end)
+                     {:ok, :committed}
+                   end)
+        end)
+
+      assert_received :still_committed
+      assert log =~ "After-commit callback failed"
+      assert log =~ "cache restarting"
+      assert log =~ "cache_restarting"
+      assert {:ok, :next} = Repo.transact(fn -> {:ok, :next} end)
+    end
+
+    test "immediate callbacks isolate failures without hiding the successful write" do
+      log =
+        capture_log(fn ->
+          assert :ok = Repo.after_commit(fn -> raise "cache restarting" end)
+          assert :ok = Repo.after_commit(fn -> send(self(), :next_callback) end)
+        end)
+
+      assert_received :next_callback
+      assert log =~ "After-commit callback failed"
+    end
+
+    test "rollback and exceptions discard callbacks without leaking into later transactions" do
+      assert {:error, :cancelled} =
+               Repo.transaction(fn ->
+                 Repo.after_commit(fn -> send(self(), :stale) end)
+                 Repo.rollback(:cancelled)
+               end)
+
+      assert_raise ArgumentError, "cancelled", fn ->
+        Repo.transact(fn ->
+          Repo.after_commit(fn -> send(self(), :stale) end)
+          raise ArgumentError, "cancelled"
+        end)
+      end
+
+      assert {:ok, :ok} = Repo.transact(fn -> {:ok, :ok} end)
+      refute_received :stale
+    end
+
+    test "Ecto.Multi callbacks run only after a successful commit" do
+      multi =
+        Ecto.Multi.new()
+        |> Ecto.Multi.run(:change, fn _, _ ->
+          Repo.after_commit(fn -> send(self(), :multi_committed) end)
+          refute_received :multi_committed
+          {:ok, :done}
+        end)
+
+      assert {:ok, %{change: :done}} = Repo.transact(multi)
+      assert_receive :multi_committed
+
+      failed =
+        Ecto.Multi.new()
+        |> Ecto.Multi.run(:change, fn _, _ ->
+          Repo.after_commit(fn -> send(self(), :multi_rolled_back) end)
+          {:error, :cancelled}
+        end)
+
+      assert {:error, :change, :cancelled, %{}} = Repo.transact(failed)
+      refute_received :multi_rolled_back
+    end
+  end
+
+  test "query-context cache fills read primary even inside a replica scope" do
+    start_read_replicas(["127.0.0.1"], pool: DBConnection.ConnectionPool, pool_size: 1)
+    owner = Sandbox.start_owner!(Repo, shared: true)
+    on_exit(fn -> Sandbox.stop_owner(owner) end)
+    Cachex.clear!(QueryContext.Cache)
+    on_exit(fn -> Cachex.clear!(QueryContext.Cache) end)
+    user = Logflare.Factory.insert(:user)
+    backend = Logflare.Factory.insert(:backend, user: user)
+
+    Repo.with_replica(fn ->
+      replica = Repo.get_dynamic_repo()
+      assert Repo.query!("SELECT id FROM backends WHERE id = $1", [backend.id]).rows == []
+      assert QueryContext.get_user(user.id).id == user.id
+      assert QueryContext.get_backend(backend.id).id == backend.id
+      assert [cached] = QueryContext.list_backends(user.id)
+      assert cached.id == backend.id
+      assert Repo.get_dynamic_repo() == replica
+    end)
+  end
+
+  test "query metrics distinguish primary and replica pools using the same repo module" do
+    start_read_replicas(["127.0.0.1"], pool: DBConnection.ConnectionPool, pool_size: 1)
+    owner = Sandbox.start_owner!(Repo, shared: true)
+    on_exit(fn -> Sandbox.stop_owner(owner) end)
+
+    metrics =
+      Enum.filter(Telemetry.metrics(), &(&1.event_name == [:logflare, :repo, :query]))
+
+    assert length(metrics) == 4
+    test_pid = self()
+    handler_id = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :repo, :query],
+        fn _, _, metadata, _ ->
+          if metadata.query == "SELECT 1" do
+            for metric <- metrics do
+              send(test_pid, {:query_role, metric.name, metric.tag_values.(metadata)})
+            end
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    for role <- [:primary, :replica] do
+      case role do
+        :primary -> Repo.query!("SELECT 1", [])
+        :replica -> Repo.with_replica(fn -> Repo.query!("SELECT 1", []) end)
+      end
+
+      for metric <- metrics do
+        assert metric.tags == [:role]
+        name = metric.name
+        assert_receive {:query_role, ^name, %{role: ^role}}
+      end
+    end
+  end
+
+  test "parallel preloads retain the query role selected by their caller" do
+    start_read_replicas(["127.0.0.1"], pool: DBConnection.ConnectionPool, pool_size: 2)
+    owner = Sandbox.start_owner!(Repo, shared: true)
+    on_exit(fn -> Sandbox.stop_owner(owner) end)
+    user = %Logflare.User{id: -1}
+    test_pid = self()
+    handler_id = {__MODULE__, make_ref()}
+    metric = Enum.find(Telemetry.metrics(), &(&1.event_name == [:logflare, :repo, :query]))
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:logflare, :repo, :query],
+        fn _, _, metadata, _ ->
+          if metadata.source in ["sources", "backends"] do
+            send(test_pid, {:preload_role, metadata.source, self(), metric.tag_values.(metadata)})
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    for role <- [:primary, :replica] do
+      case role do
+        :primary -> Repo.preload(user, [:sources, :backends])
+        :replica -> Repo.with_replica(fn -> Repo.preload(user, [:sources, :backends]) end)
+      end
+
+      for source <- ["sources", "backends"] do
+        assert_receive {:preload_role, ^source, worker, %{role: ^role}}
+        refute worker == self()
+      end
+    end
+  end
+
+  describe "with_replica/1" do
     test "uses default repo when replicas list is empty" do
       start_read_replicas(_no_replicas = [])
 
       assert Repo.get_dynamic_repo() == Repo
-      assert Repo.apply_with_replica(Repo, :get_dynamic_repo, []) == Repo
+      assert Repo.with_replica(&Repo.get_dynamic_repo/0) == Repo
     end
 
     test "always uses a replica when replicas are configured" do
       start_read_replicas(["127.0.0.1", "::1"])
 
-      repos = for _ <- 1..30, do: Repo.apply_with_replica(Repo, :get_dynamic_repo, [])
+      repos = for _ <- 1..30, do: Repo.with_replica(&Repo.get_dynamic_repo/0)
 
       refute Enum.any?(repos, fn repo -> repo == Repo end),
              "expected every call to use a replica, never the primary"
 
+      assert Repo.get_dynamic_repo() == Repo
+    end
+
+    test "keeps nested reads on the selected replica" do
+      start_read_replicas(["127.0.0.1", "::1"])
+
+      {outer_repo, inner_repo} =
+        Repo.with_replica(fn ->
+          {Repo.get_dynamic_repo(), Repo.with_replica(&Repo.get_dynamic_repo/0)}
+        end)
+
+      assert outer_repo == inner_repo
+      refute outer_repo == Repo
+      assert Repo.get_dynamic_repo() == Repo
+    end
+
+    test "keeps reads on the primary inside an existing transaction" do
+      start_read_replicas(["127.0.0.1"])
+      owner = Sandbox.start_owner!(Repo, shared: true)
+      on_exit(fn -> Sandbox.stop_owner(owner) end)
+
+      assert {:ok, Repo} = Repo.transaction(fn -> Repo.with_replica(&Repo.get_dynamic_repo/0) end)
+    end
+
+    test "emits the selected route" do
+      start_read_replicas(["127.0.0.1"])
+      ref = :telemetry_test.attach_event_handlers(self(), [[:logflare, :repo, :replica_route]])
+      on_exit(fn -> :telemetry.detach(ref) end)
+
+      Repo.with_replica(&Repo.get_dynamic_repo/0)
+
+      assert_receive {[:logflare, :repo, :replica_route], ^ref, %{count: 1},
+                      %{role: :replica, reason: :selected}}
+    end
+  end
+
+  describe "with_primary/1" do
+    test "reads on the primary inside replica scope and restores that scope" do
+      start_read_replicas(["127.0.0.1"])
+
+      Repo.with_replica(fn ->
+        replica = Repo.get_dynamic_repo()
+        refute replica == Repo
+        assert Repo.with_primary(&Repo.get_dynamic_repo/0) == Repo
+        assert Repo.get_dynamic_repo() == replica
+        assert_raise ArithmeticError, fn -> Repo.with_primary(fn -> raise ArithmeticError end) end
+        assert Repo.get_dynamic_repo() == replica
+      end)
+
+      assert Repo.get_dynamic_repo() == Repo
+    end
+
+    test "preserves an existing primary transaction" do
+      owner = Sandbox.start_owner!(Repo, shared: true)
+      on_exit(fn -> Sandbox.stop_owner(owner) end)
+
+      assert {:ok, true} = Repo.transaction(fn -> Repo.with_primary(&Repo.in_transaction?/0) end)
+    end
+  end
+
+  describe "with_read/2" do
+    test "false selects primary even when replicas are configured" do
+      start_read_replicas(["127.0.0.1"])
+
+      assert Repo.with_read(fn -> {:primary, Repo.get_dynamic_repo()} end, false) ==
+               {:primary, Repo}
+
+      assert Repo.get_dynamic_repo() == Repo
+    end
+
+    test "true selects a replica and restores the caller's repo" do
+      start_read_replicas(["127.0.0.1"])
+
+      refute Repo.with_read(&Repo.get_dynamic_repo/0, true) == Repo
+      assert Repo.get_dynamic_repo() == Repo
+    end
+
+    test "true falls back to primary when no replicas are configured" do
+      start_read_replicas([])
+
+      assert Repo.with_read(&Repo.get_dynamic_repo/0, true) == Repo
+      assert Repo.get_dynamic_repo() == Repo
+    end
+
+    test "nested reads retain the replica while false forces primary and restores scope" do
+      start_read_replicas(["127.0.0.1"])
+
+      Repo.with_read(
+        fn ->
+          replica = Repo.get_dynamic_repo()
+          refute replica == Repo
+          assert Repo.with_read(&Repo.get_dynamic_repo/0, true) == replica
+          assert Repo.with_read(&Repo.get_dynamic_repo/0, false) == Repo
+          assert Repo.get_dynamic_repo() == replica
+
+          assert_raise ArithmeticError, fn ->
+            Repo.with_read(fn -> raise ArithmeticError end, false)
+          end
+
+          assert Repo.get_dynamic_repo() == replica
+        end,
+        true
+      )
+
+      assert Repo.get_dynamic_repo() == Repo
+    end
+
+    test "true restores the caller's repo when the read raises" do
+      start_read_replicas(["127.0.0.1"])
+
+      assert_raise ArithmeticError, fn ->
+        Repo.with_read(fn -> raise ArithmeticError end, true)
+      end
+
+      assert Repo.get_dynamic_repo() == Repo
+    end
+
+    for replica? <- [true, false] do
+      @use_replica replica?
+
+      test "#{replica?} preserves an existing primary transaction" do
+        start_read_replicas(["127.0.0.1"])
+        owner = Sandbox.start_owner!(Repo, shared: true)
+        on_exit(fn -> Sandbox.stop_owner(owner) end)
+
+        assert {:ok, {Repo, true}} =
+                 Repo.transaction(fn ->
+                   Repo.with_read(
+                     fn -> {Repo.get_dynamic_repo(), Repo.in_transaction?()} end,
+                     @use_replica
+                   )
+                 end)
+      end
+    end
+
+    test "requires an explicit boolean policy" do
+      for policy <- [nil, :replica, "true"] do
+        assert_raise FunctionClauseError, fn -> Repo.with_read(fn -> :ok end, policy) end
+      end
+    end
+  end
+
+  describe "apply_with_replica/3" do
+    test "delegates to scoped replica routing" do
+      start_read_replicas(["127.0.0.1"])
+
+      refute Repo.apply_with_replica(Repo, :get_dynamic_repo, []) == Repo
       assert Repo.get_dynamic_repo() == Repo
     end
 
@@ -203,35 +562,58 @@ defmodule Logflare.RepoTest do
       for entry <- [
             "postgres://host?pool_size=abc",
             "postgres:///db",
-            "postgres://u:pass@/db"
+            "postgres://u:pass@/db",
+            "postgres://u:pa/ss@host/db"
           ] do
         assert {:error, _reason} = Replicas.parse(entry)
       end
     end
 
-    test "does not leak credentials when a hostless URI is rejected" do
-      error =
-        assert_raise ArgumentError, fn ->
-          Replicas.parse!("postgres://u:supersecret@/db")
-        end
-
-      refute Exception.message(error) =~ "supersecret"
+    test "accepts percent-encoded credentials, IPv6 hosts and uppercase schemes" do
+      assert {:ok, {_, config}} = Replicas.parse("POSTGRES://u:p%2Fss@[::1]:5432/db")
+      assert config[:hostname] == "::1"
+      assert config[:password] == "p/ss"
     end
 
-    test "does not leak credentials when a hostless URI has an unescaped @ in the password" do
+    test "does not leak credentials from hostless or malformed URIs" do
+      for entry <- [
+            "postgres://u:supersecret@/db",
+            "postgres://u:sup@ersecret@/db",
+            "postgres://u:sup/ersecret@/db",
+            "postgres://u:sup/ersecret@host/db",
+            "postgres://u:sup?ersecret@host/db",
+            "postgres://u:sup#ersecret@host/db",
+            "postgres://u:12/ersecret@host/db",
+            "postgres://u:sup@x/ersecret@host/db"
+          ] do
+        error = assert_raise ArgumentError, fn -> Replicas.parse!(entry) end
+        refute Exception.message(error) =~ "ersecret"
+      end
+    end
+
+    test "keeps the host in the error when the query contains an @" do
       error =
         assert_raise ArgumentError, fn ->
-          Replicas.parse!("postgres://u:super@secret@/db")
+          Replicas.parse!("postgres://u:supersecret@host?options=a@b&pool_size=abc")
         end
 
-      refute Exception.message(error) =~ "super"
-      refute Exception.message(error) =~ "secret"
+      assert Exception.message(error) =~ "@host?"
+      refute Exception.message(error) =~ "supersecret"
     end
 
     test "parse!/1 raises without leaking credentials" do
       error =
         assert_raise ArgumentError, fn ->
           Replicas.parse!("postgres://u:supersecret@host?pool_size=abc")
+        end
+
+      refute Exception.message(error) =~ "supersecret"
+    end
+
+    test "parse!/1 redacts credentials in auth validation errors" do
+      error =
+        assert_raise ArgumentError, fn ->
+          Replicas.parse!("postgres://u:supersecret@host?auth=kerberos")
         end
 
       refute Exception.message(error) =~ "supersecret"

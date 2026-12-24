@@ -15,6 +15,7 @@ const ROOT_CACHE_MIN_REFERENCES: usize = 8;
 pub enum CompiledOutput {
     Map,
     ClickHouseRowBinary(crate::clickhouse_rowbinary::CompiledLayout),
+    Ndjson(crate::ndjson::CompiledLayout),
 }
 
 #[derive(Debug)]
@@ -130,8 +131,22 @@ pub struct InferRule {
 
 #[derive(Debug)]
 pub struct InferCondition {
-    pub path: CompiledPath,
+    pub source: ConditionSource,
     pub predicate: Predicate,
+    /// String comparisons ignore case (`case_insensitive: true`).
+    pub case_insensitive: bool,
+    /// Numeric comparisons also accept binaries holding a number (`coercion: "lenient"`).
+    pub lenient_numbers: bool,
+}
+
+/// Where a condition reads its value: a document path, or the resolved value
+/// of an earlier output field (`from_output`).
+#[derive(Debug)]
+pub enum ConditionSource {
+    Path(CompiledPath),
+    Output(usize),
+    /// Temporary: unresolved field name, converted to `Output(usize)` during compilation.
+    OutputName(String),
 }
 
 #[derive(Debug)]
@@ -147,6 +162,7 @@ pub enum Predicate {
     Equals(PredicateValue),
     NotEquals(PredicateValue),
     In(Vec<PredicateValue>),
+    NotIn(Vec<PredicateValue>),
     IsString,
     IsNumber,
     IsList,
@@ -165,6 +181,9 @@ pub enum PredicateValue {
 #[derive(Debug)]
 pub struct Enum8Data {
     pub value_map: HashMap<String, i8>,
+    /// The configured integer values; an integer input outside this set is
+    /// not a valid enum member and falls through to infer rules and default.
+    pub values: HashSet<i8>,
     pub infer_rules: Vec<InferRule>,
 }
 
@@ -197,7 +216,7 @@ fn decode_output<'a>(
         .ok_or_else(|| "output format is required".to_string())?;
 
     match format.as_str() {
-        "clickhouse_row_binary" => {
+        "ch_row_binary" => {
             let row_type = get_string_key(env, output, "row_type")?
                 .ok_or_else(|| "ClickHouse RowBinary output row_type is required".to_string())?;
             let fields_by_name = fields
@@ -207,6 +226,12 @@ fn decode_output<'a>(
                 .collect();
             let layout = crate::clickhouse_rowbinary::compile_layout(&row_type, &fields_by_name)?;
             Ok(CompiledOutput::ClickHouseRowBinary(layout))
+        }
+        "ndjson" => {
+            let row_type = get_string_key(env, output, "row_type")?
+                .ok_or_else(|| "NDJSON output row_type is required".to_string())?;
+            let layout = crate::ndjson::compile_layout(&row_type, fields)?;
+            Ok(CompiledOutput::Ndjson(layout))
         }
         _ => Err(format!("unsupported mapping output format '{format}'")),
     }
@@ -266,12 +291,16 @@ fn visit_paths(fields: &[CompiledField], mut visitor: impl FnMut(&CompiledPath))
         }
         if let Some(enum8) = &field.enum8_data {
             for rule in &enum8.infer_rules {
-                rule.any
-                    .iter()
-                    .for_each(|condition| visitor(&condition.path));
-                rule.all
-                    .iter()
-                    .for_each(|condition| visitor(&condition.path));
+                rule.any.iter().for_each(|condition| {
+                    if let ConditionSource::Path(path) = &condition.source {
+                        visitor(path)
+                    }
+                });
+                rule.all.iter().for_each(|condition| {
+                    if let ConditionSource::Path(path) = &condition.source {
+                        visitor(path)
+                    }
+                });
             }
         }
     }
@@ -289,12 +318,16 @@ fn visit_paths_mut(fields: &mut [CompiledField], mut visitor: impl FnMut(&mut Co
         }
         if let Some(enum8) = &mut field.enum8_data {
             for rule in &mut enum8.infer_rules {
-                rule.any
-                    .iter_mut()
-                    .for_each(|condition| visitor(&mut condition.path));
-                rule.all
-                    .iter_mut()
-                    .for_each(|condition| visitor(&mut condition.path));
+                rule.any.iter_mut().for_each(|condition| {
+                    if let ConditionSource::Path(path) = &mut condition.source {
+                        visitor(path)
+                    }
+                });
+                rule.all.iter_mut().for_each(|condition| {
+                    if let ConditionSource::Path(path) = &mut condition.source {
+                        visitor(path)
+                    }
+                });
             }
         }
     }
@@ -365,6 +398,8 @@ fn decode_fields<'a>(env: Env<'a>, config: Term<'a>) -> Result<Vec<CompiledField
             field.path_source = PathSource::FromOutput(*idx);
         }
 
+        resolve_condition_outputs(&mut field, &name_to_index)?;
+
         let idx = compiled_fields.len();
         name_to_index.insert(field.name.clone(), idx);
         compiled_fields.push(field);
@@ -411,6 +446,18 @@ fn decode_field<'a>(env: Env<'a>, field: Term<'a>) -> Result<CompiledField, Stri
         Some(decode_enum8_data(env, field)?)
     } else {
         None
+    };
+
+    let default = match (&enum8_data, &default) {
+        (Some(data), DefaultValue::Str(label)) => match data.value_map.get(&label.to_lowercase()) {
+            Some(value) => DefaultValue::Int(i64::from(*value)),
+            None => {
+                return Err(format!(
+                    "enum8 field '{name}' default '{label}' is not one of its enum_values"
+                ))
+            }
+        },
+        _ => default,
     };
 
     let filter_nil = decode_filter_nil(env, field);
@@ -801,11 +848,39 @@ fn decode_filters<'a>(env: Env<'a>, field: Term<'a>) -> Result<Option<StringFilt
 
 // ── Enum8-specific decoders ────────────────────────────────────────────────
 
+fn resolve_condition_outputs(
+    field: &mut CompiledField,
+    name_to_index: &HashMap<String, usize>,
+) -> Result<(), String> {
+    let Some(enum8) = &mut field.enum8_data else {
+        return Ok(());
+    };
+    for rule in &mut enum8.infer_rules {
+        for condition in rule.any.iter_mut().chain(rule.all.iter_mut()) {
+            if let ConditionSource::OutputName(name) = &condition.source {
+                let idx = name_to_index.get(name).ok_or_else(|| {
+                    format!(
+                        "condition from_output '{}' references unknown or later field",
+                        name
+                    )
+                })?;
+                condition.source = ConditionSource::Output(*idx);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn decode_enum8_data<'a>(env: Env<'a>, field: Term<'a>) -> Result<Enum8Data, String> {
     let value_map = decode_enum_values(env, field)?;
+    if value_map.is_empty() {
+        return Err("enum8 field requires a non-empty 'enum_values' map".to_string());
+    }
+    let values: HashSet<i8> = value_map.values().copied().collect();
     let infer_rules = decode_infer_rules(env, field)?;
     Ok(Enum8Data {
         value_map,
+        values,
         infer_rules,
     })
 }
@@ -905,18 +980,50 @@ fn decode_conditions<'a>(env: Env<'a>, term: Term<'a>) -> Result<Vec<InferCondit
 }
 
 fn decode_condition<'a>(env: Env<'a>, cond: Term<'a>) -> Result<InferCondition, String> {
-    let path_str =
-        get_string_key(env, cond, "path")?.ok_or_else(|| "condition missing 'path'".to_string())?;
-
-    let path = path::compile(&path_str)
-        .map_err(|e| format!("failed to compile condition path '{}': {}", path_str, e))?;
+    let source = match (
+        get_string_key(env, cond, "path")?,
+        get_string_key(env, cond, "from_output")?,
+    ) {
+        (Some(_), Some(_)) => {
+            return Err("condition must have either 'path' or 'from_output', not both".to_string())
+        }
+        (Some(path_str), None) => ConditionSource::Path(
+            path::compile(&path_str)
+                .map_err(|e| format!("failed to compile condition path '{}': {}", path_str, e))?,
+        ),
+        (None, Some(name)) => ConditionSource::OutputName(name),
+        (None, None) => return Err("condition missing 'path'".to_string()),
+    };
 
     let pred_str = get_string_key(env, cond, "predicate")?
         .ok_or_else(|| "condition missing 'predicate'".to_string())?;
 
     let predicate = parse_predicate(env, cond, &pred_str)?;
 
-    Ok(InferCondition { path, predicate })
+    let case_insensitive = match get_term_key(env, cond, "case_insensitive") {
+        None => false,
+        Some(term) => term
+            .decode::<bool>()
+            .map_err(|_| "case_insensitive must be a boolean".to_string())?,
+    };
+
+    let lenient_numbers = match get_string_key(env, cond, "coercion")?.as_deref() {
+        None | Some("strict") => false,
+        Some("lenient") => true,
+        Some(other) => {
+            return Err(format!(
+                "condition coercion must be 'strict' or 'lenient', got '{}'",
+                other
+            ))
+        }
+    };
+
+    Ok(InferCondition {
+        source,
+        predicate,
+        case_insensitive,
+        lenient_numbers,
+    })
 }
 
 fn parse_predicate<'a>(env: Env<'a>, cond: Term<'a>, pred_str: &str) -> Result<Predicate, String> {
@@ -950,6 +1057,10 @@ fn parse_predicate<'a>(env: Env<'a>, cond: Term<'a>, pred_str: &str) -> Result<P
         "in" => {
             let vals = get_comparison_values(env, cond)?;
             Ok(Predicate::In(vals))
+        }
+        "not_in" => {
+            let vals = get_comparison_values(env, cond)?;
+            Ok(Predicate::NotIn(vals))
         }
         other => Err(format!("unknown predicate: {}", other)),
     }

@@ -19,6 +19,7 @@ defmodule Logflare.Alerting do
   alias Logflare.Endpoints
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.Repo
+  alias Logflare.Sources
   alias Logflare.Teams
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
@@ -102,23 +103,6 @@ defmodule Logflare.Alerting do
     |> Repo.one()
   end
 
-  @doc """
-  Fetches a single alert query by arbitrary conditions, scoped to the
-  alert queries the user has team access to.
-  """
-  @spec fetch_alert_query_by_user_access(User.t() | TeamUser.t(), keyword()) ::
-          {:ok, AlertQuery.t()} | {:error, :not_found}
-  def fetch_alert_query_by_user_access(user_or_team_user, kw) when is_list(kw) do
-    AlertQuery
-    |> Teams.filter_by_user_access(user_or_team_user)
-    |> where([alert_query], ^kw)
-    |> Repo.one()
-    |> case do
-      nil -> {:error, :not_found}
-      alert_query -> {:ok, alert_query}
-    end
-  end
-
   def preload_alert_query(alert) do
     alert
     |> Repo.preload([:user, :backends])
@@ -142,12 +126,16 @@ defmodule Logflare.Alerting do
   def create_alert_query(%User{} = user, attrs \\ %{}) do
     backends = Map.get(attrs, :backends) || Map.get(attrs, "backends")
 
-    user
-    |> Ecto.build_assoc(:alert_queries)
-    |> Repo.preload(:user)
-    |> AlertQuery.changeset(attrs)
-    |> put_backends(backends)
-    |> Repo.insert()
+    with {:ok, alert_query} <-
+           user
+           |> Ecto.build_assoc(:alert_queries)
+           |> Repo.preload(:user)
+           |> AlertQuery.changeset(attrs)
+           |> put_backends(backends)
+           |> Repo.insert(),
+         {:ok, _source} <- Sources.create_alerts_source(user.id) do
+      {:ok, alert_query}
+    end
   end
 
   @doc """
@@ -242,9 +230,11 @@ defmodule Logflare.Alerting do
 
   @doc """
   Schedules the next 5 runs for an alert query based on its cron expression.
-  Inserts AlertWorker jobs into Oban.
+  Inserts AlertWorker jobs into Oban. Disabled alert queries are not scheduled.
   """
   @spec schedule_alert(AlertQuery.t()) :: :ok
+  def schedule_alert(%AlertQuery{enabled: false}), do: :ok
+
   def schedule_alert(%AlertQuery{} = alert_query) do
     case CronParser.parse(alert_query.cron) do
       {:ok, cron_expr} ->
@@ -324,8 +314,7 @@ defmodule Logflare.Alerting do
           send_slack_notification!(alert_query, results)
         end
 
-        # iterate over backends and fire for each
-        for backend <- alert_query.backends do
+        for %{enabled: true} = backend <- alert_query.backends do
           adaptor_mod = Adaptor.get_adaptor(backend)
           adaptor_mod.send_alert(backend, alert_query, results)
 
@@ -387,27 +376,36 @@ defmodule Logflare.Alerting do
   """
   @spec list_execution_history(integer()) :: [Oban.Job.t()]
   def list_execution_history(alert_query_id) do
-    from(j in Oban.Job,
-      where: j.worker == "Logflare.Alerting.AlertWorker",
-      where: fragment("?->>'alert_query_id' = ?", j.args, ^to_string(alert_query_id)),
-      order_by: [desc: j.scheduled_at],
-      limit: 50
-    )
-    |> Repo.all()
+    Repo.with_replica(fn ->
+      from(j in Oban.Job,
+        where: j.worker == "Logflare.Alerting.AlertWorker",
+        where: fragment("?->>'alert_query_id' = ?", j.args, ^to_string(alert_query_id)),
+        order_by: [desc: j.scheduled_at],
+        limit: 50
+      )
+      |> Repo.all()
+    end)
   end
 
   @doc """
   Lists future (upcoming) jobs for an alert query.
+
+  Reads from primary by default so schedule changes are immediately visible.
+  Pass `replica?: true` to opt into stale-tolerant reads.
   """
-  @spec list_future_jobs(integer()) :: [Oban.Job.t()]
-  def list_future_jobs(alert_query_id) do
-    from(j in Oban.Job,
-      where: j.worker == "Logflare.Alerting.AlertWorker",
-      where: fragment("?->>'alert_query_id' = ?", j.args, ^to_string(alert_query_id)),
-      where: j.state in @future_job_states,
-      order_by: [asc: j.scheduled_at]
-    )
-    |> Repo.all()
+  @spec list_future_jobs(integer(), keyword()) :: [Oban.Job.t()]
+  def list_future_jobs(alert_query_id, opts \\ []) do
+    read = fn ->
+      from(j in Oban.Job,
+        where: j.worker == "Logflare.Alerting.AlertWorker",
+        where: fragment("?->>'alert_query_id' = ?", j.args, ^to_string(alert_query_id)),
+        where: j.state in @future_job_states,
+        order_by: [asc: j.scheduled_at]
+      )
+      |> Repo.all()
+    end
+
+    Repo.with_read(read, Keyword.get(opts, :replica?, false))
   end
 
   @doc """
@@ -450,23 +448,18 @@ defmodule Logflare.Alerting do
   """
   @spec execute_alert_query(AlertQuery.t(), use_query_cache: boolean) ::
           {:ok, QueryResult.t()} | {:error, any()}
-  def execute_alert_query(%AlertQuery{user: %User{}} = alert_query, opts \\ []) do
+  def execute_alert_query(alert_query, opts \\ [])
+
+  def execute_alert_query(%AlertQuery{language: language}, _opts) when language != :bq_sql,
+    do: {:error, "Only BigQuery SQL alerts can run"}
+
+  def execute_alert_query(%AlertQuery{user: %User{}} = alert_query, opts) do
     LoggerMetadata.with_metadata(alert_query_logger_metadata(alert_query), fn ->
       Logger.debug("Executing AlertQuery | #{alert_query.name} | #{alert_query.id}")
 
-      endpoints = Endpoints.list_endpoints_by(user_id: alert_query.user_id)
       use_query_cache = Keyword.get(opts, :use_query_cache, true)
 
-      alerts =
-        list_alert_queries_by_user_id(alert_query.user_id)
-        |> Enum.filter(&(&1.id != alert_query.id))
-
-      with {:ok, expanded_query} <-
-             Logflare.Sql.expand_subqueries(
-               alert_query.language,
-               alert_query.query,
-               endpoints ++ alerts
-             ),
+      with {:ok, expanded_query} <- Endpoints.expand_query_subqueries(alert_query),
            {:ok, transformed_query} <-
              Logflare.Sql.transform(alert_query.language, expanded_query, alert_query.user_id),
            {:ok, result} <-

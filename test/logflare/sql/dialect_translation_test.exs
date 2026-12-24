@@ -277,6 +277,14 @@ defmodule Logflare.Sql.DialectTranslationTest do
              String.contains?(pg_query, "metadata ->> 'msg'")
   end
 
+  test "drops a CROSS JOIN against a plain table" do
+    bq_query = "SELECT t.id FROM `c.d.e` t CROSS JOIN `c.d.f` u"
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+    refute String.contains?(String.upcase(pg_query), "CROSS JOIN")
+    refute String.contains?(pg_query, ~s("c.d.f"))
+  end
+
   test "handles CROSS JOIN UNNEST being dropped from AST" do
     bq_query = """
     WITH data AS (
@@ -382,5 +390,84 @@ defmodule Logflare.Sql.DialectTranslationTest do
     # Should contain regular CAST and BIGINT
     assert String.contains?(pg_query, "CAST")
     assert String.contains?(pg_query, "BIGINT") or String.contains?(pg_query, "bigint")
+  end
+
+  test "translates IFNULL to COALESCE" do
+    bq_query = """
+    SELECT
+      IFNULL(m.level, '') AS level,
+      IFNULL(SAFE_CAST(m.status_code AS INT64), 0) AS status
+    FROM `edge_logs` t
+    CROSS JOIN UNNEST(t.metadata) AS m
+    """
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+
+    refute pg_query =~ ~r/ifnull/i
+    assert pg_query =~ ~r/coalesce\(\(body #>> '\{metadata,level\}'\), ''\)/i
+    assert pg_query =~ ~r/coalesce\(cast\(.+ as bigint\), 0\)/i
+  end
+
+  test "reads nested JSON paths as text in COALESCE with a string fallback" do
+    bq_query = """
+    SELECT IFNULL(m.level, '') AS level
+    FROM `edge_logs` t
+    CROSS JOIN UNNEST(t.metadata) AS m
+    """
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+    assert pg_query =~ ~r/coalesce\(\(body #>> '\{metadata,level\}'\), ''\)/i
+  end
+
+  test "keeps JSON access as jsonb in COALESCE without a string fallback" do
+    bq_query = """
+    SELECT COALESCE(m.level, m.severity) AS level
+    FROM `edge_logs` t
+    CROSS JOIN UNNEST(t.metadata) AS m
+    """
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+
+    assert pg_query =~
+             ~r/coalesce\(\(body #> '\{metadata,level\}'\), \(body #> '\{metadata,severity\}'\)\)/i
+  end
+
+  test "translates every BigQuery string literal quote style to a PostgreSQL string literal" do
+    bq_query = ~S|SELECT "hello" AS a, 'x' AS b, """tri""" AS c, r"raw\d" AS d, "it's" AS e|
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+    assert pg_query =~ "'hello' AS a"
+    assert pg_query =~ "'x' AS b"
+    assert pg_query =~ "'tri' AS c"
+    assert pg_query =~ ~S|'raw\d' AS d|
+    assert pg_query =~ "'it''s' AS e"
+    refute pg_query =~ ~s|"hello"|
+  end
+
+  test "translates double-quoted strings in IN lists, BETWEEN bounds and join constraints" do
+    bq_query = """
+    SELECT a.x FROM t a JOIN u b ON b.z = "k"
+    WHERE a.x IN ("a", "b") AND a.y NOT IN ("c") AND a.w BETWEEN "1" AND "5"
+    """
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+    assert pg_query =~ "= 'k'"
+    assert pg_query =~ "IN ('a', 'b')"
+    assert pg_query =~ "NOT IN ('c')"
+    assert pg_query =~ "BETWEEN '1' AND '5'"
+    refute pg_query =~ ~s|"|
+  end
+
+  test "keeps regexp_contains string and raw pattern arguments" do
+    bq_query = ~S|SELECT regexp_contains('abc', r"\d+") AS a, regexp_contains("abc", 'b') AS b|
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+    assert pg_query =~ ~S|'abc' ~ '\d+' AS a|
+    assert pg_query =~ "'abc' ~ 'b' AS b"
+  end
+
+  test "returns an error instead of raising when the query cannot be parsed" do
+    assert {:error, "sql parser error: " <> _} =
+             DialectTranslation.translate_bq_to_pg("SELEC broken")
   end
 end

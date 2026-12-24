@@ -22,7 +22,7 @@ jobs:
     - uses: actions/checkout@v6
 
     - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
+      uses: docker/setup-buildx-action@v4
 
     - name: Build Logflare image
       uses: docker/build-push-action@v6
@@ -60,11 +60,10 @@ jobs:
             project: firefox
           - name: Safari
             project: webkit
-        # One BigQuery job (the backend choice is invisible to the browser, so
-        # a single browser is enough coverage). Added conditionally because it
-        # needs repository secrets (GCP service account), which are
-        # unavailable to pull requests from forks.
-        include: ${{ github.event.pull_request.head.repo.fork != true && fromJSON('[{"backend":"bigquery","browsers":{"name":"Chrome","project":"chromium"}}]') || fromJSON('[]') }}
+        # BigQuery needs the CI service account, which is unavailable on forks
+        # and under repair for manual runs. Manual dispatch still exercises
+        # the Postgres matrix while the workflow remains manual-only.
+        include: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork != true && fromJSON('[{"backend":"bigquery","browsers":{"name":"Chrome","project":"chromium"}}]') || fromJSON('[]') }}
 
     timeout-minutes: 60
 
@@ -79,7 +78,7 @@ jobs:
     - uses: actions/checkout@v6
 
     - name: Download Logflare image
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: logflare-image-${{ github.sha }}
         path: /tmp/logflare-image
@@ -88,7 +87,7 @@ jobs:
       run: docker load --input /tmp/logflare-image/logflare-image.tar
       working-directory: .
 
-    - uses: actions/setup-node@v4
+    - uses: actions/setup-node@v7
       with:
         node-version: lts/*
         cache: npm

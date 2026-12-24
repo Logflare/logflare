@@ -3,9 +3,8 @@ defmodule Logflare.Backends.IngestEventQueue.LogEventPointer do
   A lightweight pointer to a claimed event, returned by
   `Logflare.Backends.IngestEventQueue.pop_pending_pointers/2`.
 
-  `id` is the event's own id — kept as the pointer table's key so a duplicate insert of
-  the same id into the same queue is naturally rejected rather than silently claiming a
-  second pointer for it (see `Logflare.Backends.IngestEventQueue.insert_pointer_batch/3`).
+  `id` is the pointer table key. Consolidated queues use `{source_id, event_id}` so
+  two sources can share the same event without colliding. Other queues use `event_id`.
   `gen_event_id` is the *actual* key the event body lives under in the generation table
   (`tid`) — a fresh, unique reference generated per insert rather than reusing `id`, so
   independent producers that happen to receive duplicate copies of the same event id
@@ -15,6 +14,10 @@ defmodule Logflare.Backends.IngestEventQueue.LogEventPointer do
   `Logflare.Backends.IngestEventQueue.reinsert_pointer/1`) without going through
   round-robin redistribution — the producer that owns `queue_tid` just proved itself
   alive by claiming this.
+
+  `spool_handle` is the spool queue message this event was decoded from (or `nil`) —
+  carried here so `Logflare.Backends.Spool.SpoolAck` can be told this pointer is done
+  without resolving the event body first.
   """
 
   alias Logflare.LogEvent.TypeDetection
@@ -37,7 +40,8 @@ defmodule Logflare.Backends.IngestEventQueue.LogEventPointer do
     :size,
     :retries,
     :event_type,
-    :day_bucket
+    :day_bucket,
+    :spool_handle
   ]
 
   @type t :: %__MODULE__{
@@ -48,6 +52,7 @@ defmodule Logflare.Backends.IngestEventQueue.LogEventPointer do
           size: non_neg_integer(),
           retries: non_neg_integer(),
           event_type: TypeDetection.event_type(),
-          day_bucket: integer()
+          day_bucket: integer(),
+          spool_handle: term()
         }
 end

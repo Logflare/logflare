@@ -6,10 +6,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.IngesterTest do
 
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester
-  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.MappingConfigStore
+  alias Logflare.Mapper.ConfigStore
 
   setup_all do
-    case MappingConfigStore.start_link([]) do
+    case ConfigStore.start_link([]) do
       {:ok, _pid} -> :ok
       {:error, {:already_started, _pid}} -> :ok
     end
@@ -344,6 +344,28 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.IngesterTest do
              }) == :tls_alert
     end
 
+    test "classifies Finch transport errors by their reason" do
+      for {reason, class} <- [
+            timeout: :timeout,
+            econnrefused: :connection_refused,
+            econnreset: :connection_reset,
+            closed: :connection_closed,
+            nxdomain: :dns_error
+          ] do
+        assert Ingester.error_class(%Finch.TransportError{reason: reason}) == class
+
+        assert Ingester.error_class(%Finch.TransportError{reason: reason, phase: :connect}) ==
+                 class
+      end
+
+      assert Ingester.error_class(%Finch.TransportError{
+               reason: {:tls_alert, {:bad_certificate, ""}}
+             }) ==
+               :tls_alert
+
+      assert Ingester.error_class(%Finch.TransportError{reason: :something_else}) == :unknown
+    end
+
     test "classifies bare transport atoms" do
       assert Ingester.error_class(:timeout) == :timeout
       assert Ingester.error_class(:econnrefused) == :connection_refused
@@ -596,6 +618,28 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.IngesterTest do
     setup do
       insert(:plan, name: "Free")
       :ok
+    end
+
+    test "omits authorization when no username is configured" do
+      {backend, table} = ingest_target(%{username: nil, password: nil})
+
+      expect(Finch, :request, fn request, _pool, _opts ->
+        refute List.keymember?(request.headers, "authorization", 0)
+        {:ok, %Finch.Response{status: 200, body: ""}}
+      end)
+
+      assert :ok = Ingester.insert_compressed(backend, table, :log, :zlib.gzip(""))
+    end
+
+    test "sends basic authorization for a username without a password" do
+      {backend, table} = ingest_target(%{username: "default", password: nil})
+
+      expect(Finch, :request, fn request, _pool, _opts ->
+        assert {"authorization", "Basic " <> Base.encode64("default:")} in request.headers
+        {:ok, %Finch.Response{status: 200, body: ""}}
+      end)
+
+      assert :ok = Ingester.insert_compressed(backend, table, :log, :zlib.gzip(""))
     end
 
     test "sync insert uses the primary URL, port, and primary Finch pool" do

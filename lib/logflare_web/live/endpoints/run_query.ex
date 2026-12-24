@@ -2,6 +2,7 @@ defmodule LogflareWeb.Endpoints.RunQuery do
   use LogflareWeb, :html
   use Phoenix.Component
 
+  alias Logflare.Endpoints.FilesystemCachePolicy
   alias LogflareWeb.QueryComponents
 
   attr :form, :map, required: true
@@ -10,18 +11,19 @@ defmodule LogflareWeb.Endpoints.RunQuery do
 
   def query_form(assigns) do
     ~H"""
-    <.form :let={f} for={@form} phx-submit="run-query" class="tw-min-h-[80px]">
+    <.form :let={f} for={@form} id="run" phx-change="validate" phx-submit="run-query" class="tw-min-h-[80px]">
       {hidden_input(f, :query)}
 
       <.inputs_for :let={params_f} field={f[:params]}>
         <div :for={key <- @declared_params}>
           {label(params_f, key, key)}
-          {text_input(params_f, key)}
+          {text_input(params_f, key, phx_debounce: "300")}
         </div>
       </.inputs_for>
 
       <.dynamic_reservation_field :if={Ecto.Changeset.get_field(@endpoint_changeset, :enable_dynamic_reservation)} form={f} class="form-group tw-mt-2" />
 
+      <.filesystem_cache_preview policy={Ecto.Changeset.get_field(@endpoint_changeset, :filesystem_cache_policy)} params={f[:params].value || %{}} />
       {submit("Test query", class: "btn btn-secondary")}
     </.form>
     """
@@ -77,7 +79,7 @@ defmodule LogflareWeb.Endpoints.RunQuery do
         </section>
       </div>
 
-      <.endpoint_call_examples endpoint={@endpoint} declared_params={@declared_params} />
+      <.endpoint_call_examples endpoint={@endpoint} form={@form} declared_params={@declared_params} />
     </aside>
     """
   end
@@ -88,15 +90,47 @@ defmodule LogflareWeb.Endpoints.RunQuery do
 
   def endpoint_test_form(assigns) do
     ~H"""
-    <.form :let={f} for={@form} phx-submit="run-query" aria-label="Test endpoint">
+    <.form :let={f} for={@form} id="endpoint-test-form" phx-change="validate" phx-submit="run-query" aria-label="Test endpoint">
       {hidden_input(f, :query)}
 
       <.parameter_fields form={f} declared_params={@declared_params} dynamic_reservation?={@endpoint.enable_dynamic_reservation} />
       <.sandbox_query_fields :if={@endpoint.sandboxable} form={f} />
+      <.filesystem_cache_preview policy={@endpoint.filesystem_cache_policy} params={f[:params].value || %{}} />
 
       {submit("Test endpoint", class: "btn btn-secondary")}
     </.form>
     """
+  end
+
+  attr :policy, :map, default: nil
+  attr :params, :map, required: true
+
+  @spec filesystem_cache_preview(map()) :: Phoenix.LiveView.Rendered.t()
+  def filesystem_cache_preview(assigns) do
+    assigns =
+      assign(assigns, :decision, FilesystemCachePolicy.resolve(assigns.policy, assigns.params))
+
+    ~H"""
+    <p :if={@policy} id="filesystem-cache-preview" class="tw-my-3 tw-text-sm tw-text-zinc-400">
+      <%= case @decision do %>
+        <% {:ok, %{window_seconds: nil}} -> %>
+          No derived cache hint: provide both time boundaries to calculate a window.
+        <% {:ok, decision} -> %>
+          Derived behavior · Requested window: {format_window(decision.window_seconds)} seconds · {if decision.settings == %{}, do: "Normal filesystem-cache behavior", else: "Existing cache entries only (no cache population)"}
+          <span>Fixed backend/endpoint settings take precedence.</span>
+        <% {:error, {_kind, message}} -> %>
+          {message}
+      <% end %>
+    </p>
+    """
+  end
+
+  @spec format_window(float()) :: String.t()
+  defp format_window(seconds) do
+    seconds
+    |> :erlang.float_to_binary(decimals: 6)
+    |> String.trim_trailing("0")
+    |> String.trim_trailing(".")
   end
 
   attr :form, :map, required: true
@@ -113,7 +147,7 @@ defmodule LogflareWeb.Endpoints.RunQuery do
       <.inputs_for :let={params_f} field={@form[:params]}>
         <div :for={key <- @declared_params} class="tw-mb-3">
           {label(params_f, key, key, class: "tw-mb-1 tw-block tw-text-sm tw-text-white")}
-          {text_input(params_f, key, class: "form-control tw-w-full")}
+          {text_input(params_f, key, class: "form-control tw-w-full", phx_debounce: "300")}
         </div>
       </.inputs_for>
 
@@ -147,6 +181,7 @@ defmodule LogflareWeb.Endpoints.RunQuery do
       {textarea(@form, :sandbox_query,
         placeholder: "SELECT * FROM cte_name WHERE condition...",
         rows: 6,
+        phx_debounce: "300",
         class: "form-control tw-w-full tw-rounded tw-border-zinc-700 tw-bg-zinc-900 tw-p-2 tw-font-mono tw-text-sm tw-text-white"
       )}
 
@@ -166,6 +201,7 @@ defmodule LogflareWeb.Endpoints.RunQuery do
       {label(@form, :reservation, "BigQuery Reservation")}
       {text_input(@form, :reservation,
         class: "form-control",
+        phx_debounce: "300",
         placeholder: "projects/{project}/locations/{location}/reservations/{reservation}"
       )}
     </div>
@@ -173,36 +209,35 @@ defmodule LogflareWeb.Endpoints.RunQuery do
   end
 
   attr :endpoint, :map, required: true
+  attr :form, :map, required: true
   attr :declared_params, :list, default: []
 
   defp endpoint_call_examples(assigns) do
+    reservation =
+      case assigns.form[:reservation].value do
+        value when is_binary(value) and value != "" -> String.replace(value, ["'", "\""], "")
+        _ -> "projects/PROJECT/locations/LOCATION/reservations/RESERVATION"
+      end
+
+    headers =
+      [
+        "-H 'X-API-KEY: YOUR-ACCESS-TOKEN'",
+        if(assigns.endpoint.redact_pii, do: "-H 'LF-ENDPOINT-REDACT-PII: true'"),
+        if(assigns.endpoint.enable_dynamic_reservation,
+          do: "-H 'LF-ENDPOINT-BIGQUERY-RESERVATION: #{reservation}'"
+        ),
+        "-H 'Content-Type: application/json; charset=utf-8'"
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    assigns = assign(assigns, :headers, headers)
+
     ~H"""
     <section id="endpoint-call-examples">
       <h3 class="tw-mb-3 tw-text-xl tw-font-semibold tw-text-white">Call your endpoint</h3>
       <div class="tw-flex tw-flex-col tw-gap-3">
-        <.curl_example title="By UUID" identifier={@endpoint.token} declared_params={@declared_params} />
-        <.curl_example :if={@endpoint.enable_auth} title="By name" identifier={@endpoint.name} declared_params={@declared_params} />
-        <.curl_example
-          title="With per-request PII redaction"
-          identifier={@endpoint.token}
-          headers={[
-            "-H 'X-API-KEY: YOUR-ACCESS-TOKEN'",
-            "-H 'LF-ENDPOINT-REDACT-PII: true'",
-            "-H 'Content-Type: application/json; charset=utf-8'"
-          ]}
-          declared_params={@declared_params}
-        />
-        <.curl_example
-          :if={@endpoint.enable_dynamic_reservation}
-          title="With dynamic BigQuery reservation"
-          identifier={@endpoint.token}
-          headers={[
-            "-H 'X-API-KEY: YOUR-ACCESS-TOKEN'",
-            "-H 'LF-ENDPOINT-BIGQUERY-RESERVATION: projects/PROJECT/locations/LOCATION/reservations/RESERVATION'",
-            "-H 'Content-Type: application/json; charset=utf-8'"
-          ]}
-          declared_params={@declared_params}
-        />
+        <.curl_example title="By UUID" identifier={@endpoint.token} headers={@headers} declared_params={@declared_params} />
+        <.curl_example :if={@endpoint.enable_auth} title="By name" identifier={@endpoint.name} headers={@headers} declared_params={@declared_params} />
       </div>
     </section>
     """
@@ -251,7 +286,7 @@ defmodule LogflareWeb.Endpoints.RunQuery do
         </.alert>
       </div>
 
-      <div :if={@result.kind == :sandbox and @result.status == :error} class="tw-mt-5">
+      <div :if={@result.kind == :sandboxed_endpoint and @result.status == :error} class="tw-mt-5">
         <.alert variant="danger">
           {@result.error}
         </.alert>
@@ -260,7 +295,7 @@ defmodule LogflareWeb.Endpoints.RunQuery do
       <div :if={@result.status == :ok} class="tw-mt-5">
         <div class="tw-mb-2 tw-flex tw-justify-between">
           <h5 class="tw-text-white">
-            {if @result.kind == :sandbox, do: "Sandbox Query Results", else: "Results"}
+            {if @result.kind == :sandboxed_endpoint, do: "Sandbox Query Results", else: "Results"}
           </h5>
           <QueryComponents.query_cost :if={is_integer(@result.total_bytes_processed)} bytes={@result.total_bytes_processed} />
         </div>

@@ -6,7 +6,9 @@ defmodule Logflare.Sources.Source do
   import Logflare.Utils.Guards, only: [is_non_empty_binary: 1]
 
   alias Logflare.Billing
+  alias Logflare.Ecto.OpenEnum
   alias Logflare.Google.BigQuery.GCPConfig
+  alias Logflare.ManagedBy
   alias Logflare.Users
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
 
@@ -44,7 +46,9 @@ defmodule Logflare.Sources.Source do
              :suggested_keys,
              :disable_tailing,
              :bq_storage_write_api,
-             :labels
+             :labels,
+             :managed_by,
+             :managed_by_url
            ]}
 
   defmodule Metrics do
@@ -120,6 +124,7 @@ defmodule Logflare.Sources.Source do
   end
 
   @system_source_types [:metrics, :logs]
+  @system_source_type_values [:metrics, :logs, :traces, :alerts]
   @reserved_drop_field_heads ~w(id event_message timestamp)
 
   typed_schema "sources" do
@@ -140,6 +145,7 @@ defmodule Logflare.Sources.Source do
     field :bq_table_partition_type, Ecto.Enum, values: [:pseudo, :timestamp], default: :timestamp
     field :bq_storage_write_api, :boolean, default: false
     field :custom_event_message_keys, :string
+    field :custom_event_message_keys_parsed, {:array, :any}, virtual: true
     field :log_events_updated_at, :naive_datetime
     field :notifications_every, :integer, default: :timer.hours(4)
     field :lock_schema, :boolean, default: false
@@ -159,8 +165,10 @@ defmodule Logflare.Sources.Source do
     field :transform_drop_fields_parsed, {:array, {:array, :string}}, virtual: true
     field :bigquery_clustering_fields, :string
     field :system_source, :boolean, default: false
-    field :system_source_type, Ecto.Enum, values: @system_source_types
+    field :system_source_type, OpenEnum, values: @system_source_type_values
     field :labels, :string
+    field :managed_by, :string
+    field :managed_by_url, :string
 
     field :default_ingest_backend_enabled?, :boolean,
       source: :default_ingest_backend_enabled,
@@ -198,7 +206,6 @@ defmodule Logflare.Sources.Source do
       :name,
       :description,
       :service_name,
-      :token,
       :public_token,
       :favorite,
       :bigquery_table_ttl,
@@ -238,7 +245,6 @@ defmodule Logflare.Sources.Source do
       :name,
       :description,
       :service_name,
-      :token,
       :public_token,
       :favorite,
       :bigquery_table_ttl,
@@ -264,6 +270,7 @@ defmodule Logflare.Sources.Source do
       :labels
     ])
     |> cast_embed(:notifications, with: &Notifications.changeset/2)
+    |> ManagedBy.cast_and_validate(attrs)
     |> default_validations(source)
   end
 
@@ -277,8 +284,79 @@ defmodule Logflare.Sources.Source do
     |> put_source_ttl_change()
     |> validate_source_ttl(source)
     |> validate_drop_fields()
+    |> validate_transform_rules(:transform_copy_fields, &copy_rule_error/1)
+    |> validate_transform_rules(:transform_key_values, &key_value_rule_error/1)
     |> normalize_and_validate_labels()
   end
+
+  @spec validate_transform_rules(Ecto.Changeset.t(), atom(), (String.t() -> String.t() | nil)) ::
+          Ecto.Changeset.t()
+  defp validate_transform_rules(changeset, field, rule_error) do
+    validate_change(changeset, field, fn ^field, config ->
+      errors =
+        config
+        |> String.split("\n")
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.map(&{&1, rule_error.(&1)})
+        |> Enum.reject(fn {_rule, message} -> is_nil(message) end)
+        |> Enum.map(fn {rule, message} -> "#{message}: #{rule}" end)
+
+      Enum.map(errors, &{field, &1})
+    end)
+  end
+
+  @spec copy_rule_error(String.t()) :: String.t() | nil
+  defp copy_rule_error(rule) do
+    case String.split(rule, ":", parts: 2) do
+      [from, to] -> path_pair_error(from, to, false)
+      _ -> "expected from:to"
+    end
+  end
+
+  @spec key_value_rule_error(String.t()) :: String.t() | nil
+  defp key_value_rule_error(rule) do
+    case String.split(rule, ":", parts: 3) do
+      [from, to] -> path_pair_error(from, to, true)
+      [from, to, accessor] -> accessor_error(accessor) || path_pair_error(from, to, true)
+      _ -> "expected key:destination or key:destination:accessor"
+    end
+  end
+
+  @spec accessor_error(String.t()) :: String.t() | nil
+  defp accessor_error(accessor) do
+    if String.trim(accessor) == "", do: "accessor cannot be empty"
+  end
+
+  @spec path_pair_error(String.t(), String.t(), boolean()) :: String.t() | nil
+  defp path_pair_error(from, to, reject_nested?) do
+    from_path = rule_path(from)
+    to_path = rule_path(to)
+
+    cond do
+      not valid_rule_path?(from_path) or not valid_rule_path?(to_path) ->
+        "paths cannot be empty or contain empty segments"
+
+      from_path == to_path ->
+        "source and destination are the same field"
+
+      reject_nested? and List.starts_with?(to_path, from_path) ->
+        "destination cannot be nested under the lookup field"
+
+      true ->
+        nil
+    end
+  end
+
+  @spec rule_path(String.t()) :: [String.t()]
+  defp rule_path(path) do
+    path
+    |> String.replace_prefix("m.", "metadata.")
+    |> String.split(".")
+  end
+
+  @spec valid_rule_path?([String.t()]) :: boolean()
+  defp valid_rule_path?(path), do: Enum.all?(path, &(&1 != ""))
 
   defp validate_drop_fields(changeset) do
     validate_change(changeset, :transform_drop_fields, fn :transform_drop_fields, config ->
@@ -418,6 +496,35 @@ defmodule Logflare.Sources.Source do
     source_token
     |> Atom.to_string()
     |> String.replace("-", "_")
+  end
+
+  @type custom_event_message_key ::
+          :id | :message | {:query, {:ok, Warpath.Expression.t()} | {:error, term()}}
+
+  @spec parse_custom_event_message_keys(%__MODULE__{}) :: %__MODULE__{}
+  def parse_custom_event_message_keys(%__MODULE__{custom_event_message_keys: keys} = source)
+      when is_binary(keys) do
+    parsed =
+      keys
+      |> String.split(",", trim: true)
+      |> Enum.map(&parse_custom_event_message_key/1)
+
+    %{source | custom_event_message_keys_parsed: parsed}
+  end
+
+  def parse_custom_event_message_keys(%__MODULE__{} = source) do
+    %{source | custom_event_message_keys_parsed: nil}
+  end
+
+  @spec parse_custom_event_message_key(String.t()) :: custom_event_message_key()
+  defp parse_custom_event_message_key(key) do
+    case String.trim(key) do
+      "id" -> :id
+      "message" -> :message
+      "event_message" -> :message
+      "m." <> rest -> {:query, Warpath.Expression.compile("$.metadata.#{rest}")}
+      path -> {:query, Warpath.Expression.compile("$.#{path}")}
+    end
   end
 
   @spec parse_key_values_config(%__MODULE__{}) :: %__MODULE__{}

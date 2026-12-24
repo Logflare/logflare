@@ -27,6 +27,8 @@ Before you can ingest logs, you need to create a source:
 
 After creating a source, click the **Setup** button to retrieve your **Source ID** (UUID), and navigate to **access tokens** to generate an ingestion key - you'll need these credentials to send log events.
 
+Logflare generates the source UUID. It cannot be set when creating a source or changed afterward. Recreating a deleted source with the same name gives it a new UUID.
+
 ### Important: Configure Key Settings After Creation
 
 When you first create a source, it uses default settings that **may not be suitable for all use cases**. We strongly recommend reviewing these settings immediately:
@@ -55,6 +57,10 @@ By default, Logflare automatically detects and adds new fields from incoming eve
 - **Notifications**: Set up alerts for schema changes, errors, or specific log patterns
 
 All source settings can be accessed by clicking the **Edit** or **Settings** button on your source page.
+
+#### Managed by Infrastructure as Code
+
+An infrastructure as code (IaC) tool can manage a source. The web UI then locks the source. See [Managed Resources](../managed-resources.md).
 
 ## API Endpoints
 
@@ -95,6 +101,46 @@ To ingest by batch, send your request with the following JSON body:
 
 Note that if you have multiple sources with the same name, it will result in an error on ingestion and the log event will be discarded.
 
+### Multi-source batching (`__LF_SOURCE`)
+
+A single ingestion request can write different events from the same payload into **different sources** by setting the reserved field `__LF_SOURCE` on each event you want to route explicitly.
+
+- **Value**: The **source UUID** (the same identifier you use for the `source` query parameter or in the dashboard). It must be a valid UUID string.
+
+Example — two sources in one `batch`:
+
+```json
+{
+  "batch": [
+    {
+      "__LF_SOURCE": "9dd9a6f6-8e9b-4fa4-b682-4f2f5cd99da3",
+      "message": "to source A"
+    },
+    {
+      "__LF_SOURCE": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "message": "to source B"
+    }
+  ]
+}
+```
+
+The same routing applies when POSTing a **bare JSON array** (array root with `application/json`).
+
+`__LF_SOURCE` routing is supported on ingestion endpoints that accept JSON request bodies, and on NDJSON payloads such as Cloudflare Logpush (`/logs/cloudflare`), where `__LF_SOURCE` is read from the top level of each line. It is not supported for syslog or the OpenTelemetry (`/v1/*`) endpoints.
+
+```text
+{"__LF_SOURCE": "9dd9a6f6-8e9b-4fa4-b682-4f2f5cd99da3", "ClientIP": "203.0.113.1"}
+{"__LF_SOURCE": "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "ClientIP": "203.0.113.2"}
+```
+
+:::note
+Route a request **either** with the `source`/`source_name` query parameter **or** with `__LF_SOURCE` on every event, not both:
+
+- If a query-parameter source is given, every event is ingested into that source and `__LF_SOURCE` is dropped from each event as a reserved key.
+- Without a query-parameter source, every event must declare `__LF_SOURCE`. Multi-source mode is detected from the **first** event: if it omits `__LF_SOURCE`, the request returns **401**. If any event omits `__LF_SOURCE` or its value is not a source UUID, the whole request is rejected with **400** and no events are ingested. If a declared source does not exist or you do not have access to it, the request returns **401**.
+- Every declared source is checked to be available before any events are written, so a source that is already unavailable is rejected without ingesting anything. A source can still become unavailable after writing has started, so a **503** does not guarantee that nothing was ingested: retrying the whole batch is at-least-once and may duplicate events.
+:::
+
 ## Pipeline Transformations
 
 At ingestion, the pipeline will perform the following in sequence:
@@ -109,9 +155,26 @@ At ingestion, the pipeline will perform the following in sequence:
 
 3. If set, fields will be copied in sequence. See [field copying](#copy-fields) for more details.
 
-4. If set, key-value enrichment will be applied. See [key-value enrichment](#key-value-enrichment) for more details.
+4. If set, events matching the **Drop Log Events** LQL statement are dropped. A dropped event is not counted towards the source's ingest rate and does not count against your API quota.
 
-5. If set, configured fields will be dropped from the event body. See [drop fields](#drop-fields) for more details.
+The remaining steps run when the event is dispatched to backends, before routing rules are evaluated:
+
+5. If set, key-value enrichment will be applied. See [key-value enrichment](#key-value-enrichment) for more details.
+
+6. [Enrichment rules](#enrichment-rules) set fields on matching events.
+
+7. If set, configured fields will be dropped from the event body. See [drop fields](#drop-fields) for more details.
+
+8. The event is validated against the source schema, unless schema validation is disabled.
+
+9. If set, the **Custom Event Message** is applied.
+
+Because the **Drop Log Events** filter runs at ingestion, it is evaluated against the event as sent, plus any copied fields. It cannot match a field that key-value enrichment or an enrichment rule adds.
+
+For sources that spool events, steps 5 to 9 run when the event is read from the spool, with the source's settings at that time. Two consequences are worth knowing:
+
+- Fields listed in **drop fields** are written to the spool and are removed only when the consumer reads the record. If you drop a field because it must not be stored, it is still held in the spool until then.
+- Schema validation failures are not returned to the client. The API accepts the events, and each failure is recorded under the source's rejected events instead.
 
 ### Key Transformation
 
@@ -119,7 +182,7 @@ When logging object, your object keys will be transformed automatically to compl
 
 ### Copy Fields
 
-A source can be configured to copy fields from one path to another. This allows for augmentation of the event at ingestion time before inserting into the underlying backend-ttl
+A source can be configured to copy fields from one path to another. This allows for augmentation of the event before inserting into the underlying backend-ttl
 
 A `:` symbol is used as a delimiter between the source field and destination field. The pattern is `source:destination`. Dot syntax is used for specifying nested paths.
 
@@ -163,7 +226,7 @@ Destination field names must match the BigQuery column name specification, or th
 Key-value enrichment is only available on Pro plans and for self-hosted deployments.
 :::
 
-A source can be configured to enrich events using key-value lookups at ingestion time. Key-value pairs are stored per account and shared across all sources. Each entry has a `key` (string) and a `value` (JSON object). When a rule is configured, the source field's value is used to look up a key in the key-value store, and the stored JSON value (or a sub-value extracted via an accessor path) is set on the destination field.
+A source can be configured to enrich events using key-value lookups when they are dispatched. Key-value pairs are stored per account and shared across all sources. Each entry has a `key` (string) and a `value` (JSON object). When a rule is configured, the source field's value is used to look up a key in the key-value store, and the stored JSON value (or a sub-value extracted via an accessor path) is set on the destination field.
 
 The configuration pattern is `lookup_field:destination_field` or `lookup_field:destination_field:accessor_path`, one rule per line. Dot syntax is supported for nested paths, and `m.` can be used as shorthand for `metadata.`.
 
@@ -215,13 +278,57 @@ Using the same key-value entry above, the incoming event `{ "project": "123abc" 
 { "project": "123abc", "org_id": "456def", "metadata": {"org_name": "Acme"} }
 ```
 
-If no matching key is found, the event is left unchanged. Non-string field values (numbers, booleans, etc.) are stringified before lookup.
+If no matching key is found, the event is left unchanged. Numeric and boolean field values are stringified before lookup. Objects and arrays are not looked up, and the event is left unchanged.
 
 Key-value pairs can be managed via the [Management API](https://logflare.app/swaggerui).
 
 :::note
 Key-value enrichment runs after field copying, so copied fields can be used as lookup sources.
 :::
+
+### Enrichment Rules
+
+An enrichment rule sets fields on every event of a source that meets its conditions. Rules are managed in the source settings, under **Enrichment Rules**. They can also be managed through the Management API: the `enrichment_rules` list on `GET /api/sources` and `GET /api/sources/:token` holds a source's rules in order, and sending `enrichment_rules` with `POST /api/sources` or `PUT /api/sources/:token` replaces all of them.
+
+A rule that sets `event_message` is overwritten when the source also sets **Custom Event Message**, because the custom message is applied after the rules.
+
+Each rule has:
+
+- a **match** mode: an event must meet **all** conditions, or **any** of them.
+- **conditions**, one `field predicate value` per line. Conditions can use fields that the source schema does not have yet, such as a field added by key-value enrichment. The predicates are:
+
+  | Predicate | Value | Matches when the field |
+  |---|---|---|
+  | `equals`, `not_equals` | string, number or boolean | equals, or does not equal, the value. `not_equals` also matches a missing field. |
+  | `greater_than`, `less_than` | number | is a number above, or below, the value |
+  | `in` | comma-separated values | equals one of the values |
+  | `not_in` | comma-separated values | equals none of the values, or is missing |
+  | `exists`, `not_exists` | none | is present, or missing |
+  | `is_empty`, `not_empty` | none | is an empty, or non-empty, string or list |
+
+  Rules see the event after ingestion cleans it, which removes null values, empty strings, and empty lists and maps. A field sent empty is therefore missing by the time rules run: match it with `not_exists`, not `is_empty`.
+
+  Add `/i` to a predicate to ignore case when comparing strings, for example `m.level not_in/i error, fatal`. Numeric comparisons also accept strings holding a number, so a status of `"500"` is greater than `499`.
+
+  The field `@severity_text` is the event's severity as the ClickHouse log mapping derives it: the first non-empty value of `severity_text`, `severityText`, `metadata.level`, `level` or `metadata.parsed.error_severity`, upper-cased, and `INFO` when none is set or the value is not a known severity.
+
+- **set fields**, one `field=value` per line. `true`, `false` and numbers are stored as booleans and numbers. Anything else is a string. The `id`, `event_message` and `timestamp` fields cannot be set.
+
+In both conditions and set fields, dot syntax addresses nested paths, and `m.` is shorthand for `metadata.`.
+
+Enrichment rules run when events are dispatched, before routing rules, so routing rules and drain rules can match the fields they set. With spooling enabled, they run on the spool consumer, not during the ingest request. When several rules match an event, they are applied in the order they were created, so a later rule wins when two set the same field. A path that crosses a non-map value is skipped. Events routed into a source by a routing rule are not enriched again.
+
+For example, combined with the key-value enrichment rule `project:debug_mode:debug_mode`, this rule flags successful responses from projects set to `errors_only`:
+
+```text
+# Match: all conditions
+# Conditions
+debug_mode equals errors_only
+m.response.status_code less_than 400
+
+# Set fields
+excluded_by_user_config=true
+```
 
 ### Drop Fields
 
@@ -248,7 +355,7 @@ becomes:
 { "event_message": "hello" }
 ```
 
-Drop fields runs at the end of the transformation pipeline, so a value can be copied or used for enrichment first and then dropped from its original location:
+Drop fields runs at the end of the transformation pipeline, after enrichment rules, so a value can be copied, used for enrichment or matched by an enrichment rule first and then dropped. Fields set by enrichment rules can be dropped too. For example:
 
 ```text
 # transform_copy_fields

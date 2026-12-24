@@ -3,21 +3,28 @@ defmodule Logflare.ContextCache.Supervisor do
 
   use Supervisor
 
+  alias Logflare.Alerting
   alias Logflare.Auth
   alias Logflare.Backends
   alias Logflare.Billing
   alias Logflare.ContextCache
   alias Logflare.ContextCache.CacheBuster
   alias Logflare.ContextCache.CacheBusterWorker
+  alias Logflare.ContextCache.CatalogCache
   alias Logflare.ContextCache.Tombstones
   alias Logflare.Endpoints
+  alias Logflare.EnrichmentRules
   alias Logflare.GenSingleton
   alias Logflare.KeyValues
   alias Logflare.Partners
+  alias Logflare.QueryContext
+  alias Logflare.RecordUsages
   alias Logflare.Repo
+  alias Logflare.Repo.ConnectionOptions
   alias Logflare.Rules
   alias Logflare.SavedSearches
   alias Logflare.Sources
+  alias Logflare.Sources.Catalog
   alias Logflare.SourceSchemas
   alias Logflare.SystemCache
   alias Logflare.TeamUsers
@@ -53,6 +60,7 @@ defmodule Logflare.ContextCache.Supervisor do
       end
 
     caches ++
+      [RecordUsages.Cache, RecordUsages.Writer] ++
       List.wrap(maybe_transaction_broadcaster) ++
       List.wrap(maybe_cainophile) ++
       List.wrap(maybe_busters)
@@ -71,12 +79,17 @@ defmodule Logflare.ContextCache.Supervisor do
       {Partners.Cache, :partners},
       {Users.Cache, :users},
       {Backends.Cache, :backends},
+      {QueryContext.Cache, :query_context},
+      {Alerting.Cache, :alerting},
       {Sources.Cache, :sources},
+      {CatalogCache, :catalog_generations},
+      {Catalog.Cache, :source_catalog},
       {Billing.Cache, :billing},
       {SourceSchemas.Cache, :source_schemas},
       {Auth.Cache, :auth},
       {Endpoints.Cache, :endpoints},
       {Rules.Cache, :rules},
+      {EnrichmentRules.Cache, :enrichment_rules},
       {KeyValues.Cache, :key_values},
       {SavedSearches.Cache, :saved_searches},
       {Tombstones.Cache, :context_cache_tombstones},
@@ -97,15 +110,16 @@ defmodule Logflare.ContextCache.Supervisor do
   end
 
   defp cainophile_child_spec do
-    hostname = ~c"#{Application.get_env(:logflare, Repo)[:hostname]}"
-    username = Application.get_env(:logflare, Repo)[:username]
-    password = Application.get_env(:logflare, Repo)[:password]
-    database = Application.get_env(:logflare, Repo)[:database]
-    port = Application.get_env(:logflare, Repo)[:port]
-    socket_options = Application.get_env(:logflare, Repo)[:socket_options]
+    cache_buster_config = Application.get_env(:logflare, CacheBuster, [])
 
-    slot = Application.get_env(:logflare, CacheBuster)[:replication_slot]
-    publications = Application.get_env(:logflare, CacheBuster)[:publications]
+    epgsql =
+      ConnectionOptions.prepare_replication_epgsql(
+        Application.get_env(:logflare, Repo, []),
+        cache_buster_config[:db_url_options]
+      )
+
+    slot = cache_buster_config[:replication_slot]
+    publications = cache_buster_config[:publications]
 
     %{
       id: Cainophile.Adapters.Postgres,
@@ -116,14 +130,7 @@ defmodule Logflare.ContextCache.Supervisor do
          [
            [
              register: publisher_name(),
-             epgsql: %{
-               host: hostname,
-               port: port,
-               username: username,
-               database: database,
-               password: password,
-               tcp_opts: socket_options
-             },
+             epgsql: epgsql,
              slot: slot,
              wal_position: {"0", "0"},
              publications: publications

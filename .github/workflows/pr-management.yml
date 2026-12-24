@@ -1,7 +1,7 @@
 name: PR Management
 
 on:
-  pull_request_target:
+  pull_request:
     types: [ opened, reopened ]
 
 permissions:
@@ -9,6 +9,8 @@ permissions:
 
 jobs:
   assign-author:
+    # Fork and Dependabot PRs get a read-only token under `pull_request`, so assigning would fail.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: toshimaru/auto-author-assign@v2.0.1

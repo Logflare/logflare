@@ -73,6 +73,41 @@ Chart aggregations rules will display the aggregated trends in the chart. Chart 
 | c     | `p95`                       | `c:p95(m.latency)` |
 | c     | `p99`                       | `c:p99(m.latency)` |
 
+Combine multiple aggregates in the LQL query to compare them as separate lines in one chart:
+
+```text
+c:p50(m.latency) c:p95(m.latency) c:p99(m.latency) c:group_by(t::minute)
+```
+
+For multiple functions on the same field a shorterhand syntax is available:
+
+```text
+c:{max,p95,p99}(m.response_bytes)
+```
+
+This is equivalent to `c:max(m.response_bytes) c:p95(m.response_bytes) c:p99(m.response_bytes)`.
+
+You can also combine different functions or numeric fields, for example:
+
+```text
+c:avg(m.latency) c:sum(m.response_bytes) c:group_by(t::minute)
+```
+
+All aggregates share the same chart period and filters.
+
+#### AI-assisted search
+
+AI assist can turn a natural-language request into an LQL query and run the search.
+Enter a request in the query field and click the AI Assist button (or press **Ctrl+Enter**/**⌘+Enter**).
+The generated LQL replaces the request in the editor so you can review or refine it.
+
+![An LQL query generated with AI Assist](./ai-assisted-search.png)
+
+AI assist is available on paid plans.
+
+To generate the query, Logflare sends your request and the source schema field names and types
+to the AI model provider. Logflare does not send event messages or query results to the provider.
+
 ## Beyond LQL
 
 Should you need to more powerful operators and aggregation capabilities, you can drop down to your backend querying engine.

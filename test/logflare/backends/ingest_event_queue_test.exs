@@ -1,6 +1,8 @@
 defmodule Logflare.Backends.IngestEventQueueTest do
   use Logflare.DataCase
 
+  import Mimic
+
   alias Logflare.LogEvent
   alias Logflare.PubSubRates
   alias Logflare.Backends.IngestEventQueue.BufferCacheWorker
@@ -9,6 +11,8 @@ defmodule Logflare.Backends.IngestEventQueueTest do
   alias Logflare.Backends.IngestEventQueue.GenerationJanitor
   alias Logflare.Backends.IngestEventQueue.LogEventPointer
   alias Logflare.Backends.IngestEventQueue
+  alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
+  alias Logflare.Backends.Spool.SpoolAck
 
   setup do
     insert(:plan)
@@ -198,6 +202,11 @@ defmodule Logflare.Backends.IngestEventQueueTest do
 
       le = build(:log_event, source: source)
       assert {:error, :not_initialized} = IngestEventQueue.add_to_table(producer_key, [le])
+
+      for no_get_tid <- [true, false] do
+        assert {:error, :not_initialized} =
+                 IngestEventQueue.add_to_table(queues_key, [le], no_get_tid: no_get_tid)
+      end
     end
 
     test "add_to_table/3 does not recurse when the startup queue table is stale", %{
@@ -412,6 +421,37 @@ defmodule Logflare.Backends.IngestEventQueueTest do
 
       assert length(claimed_pointers) + IngestEventQueue.total_pending(target) == 1
     end
+
+    test "move/2 acks a conflicting same-ID row on the target instead of silently overwriting it",
+         %{queue: {sid, bid, _} = queue} do
+      target = {sid, bid, self()}
+      IngestEventQueue.upsert_tid(target)
+
+      moved_handle = "spool-handle-#{System.unique_integer([:positive])}"
+      stranded_handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(moved_handle, QueueMod, "queue-url")
+      SpoolAck.register(stranded_handle, QueueMod, "queue-url")
+
+      le = %{build(:log_event, message: "moved") | spool_handle: moved_handle}
+
+      conflicting = %{
+        build(:log_event, message: "stranded")
+        | id: le.id,
+          spool_handle: stranded_handle
+      }
+
+      :ok = IngestEventQueue.add_to_table(queue, [le])
+      :ok = IngestEventQueue.add_to_table(target, [conflicting])
+
+      assert {:ok, 1} = IngestEventQueue.move(queue, target)
+
+      assert SpoolAck.lookup(stranded_handle) == :error
+
+      assert {:ok, %{count: 1, queue_mod: QueueMod, queue_url: "queue-url"}} =
+               SpoolAck.lookup(moved_handle)
+
+      assert IngestEventQueue.total_pending(target) == 1
+    end
   end
 
   describe "with a queue" do
@@ -459,7 +499,7 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       rows_before = pointer_tid |> :ets.tab2list()
 
       gen_event_id_by_id =
-        Map.new(rows_before, fn {id, _gen_tid, gen_event_id, _, _, _, _} ->
+        Map.new(rows_before, fn {id, _gen_tid, gen_event_id, _, _, _, _, _} ->
           {id, gen_event_id}
         end)
 
@@ -482,6 +522,30 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       remaining_id = ids_after |> MapSet.to_list() |> hd()
       remaining_gen_event_id = Map.fetch!(gen_event_id_by_id, remaining_id)
       assert %LogEvent{} = IngestEventQueue.lookup_event(gen_tid, remaining_gen_event_id)
+    end
+
+    test "drop_pending/2 acks a shared handle's units via a single batched call", %{
+      source: source,
+      source_backend_pid: sbp
+    } do
+      handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(handle, QueueMod, "queue-url")
+
+      events = for _ <- 1..5, do: %{build(:log_event, source: source) | spool_handle: handle}
+      assert :ok = IngestEventQueue.add_to_table(sbp, events)
+
+      test_pid = self()
+
+      stub(SpoolAck, :ack, fn h, n ->
+        send(test_pid, {:ack_call, h, n})
+        :ets.update_counter(:spool_ack, h, {2, -n})
+        :ok
+      end)
+
+      assert {:ok, 5} = IngestEventQueue.drop_pending(sbp, 5)
+
+      assert_receive {:ack_call, ^handle, 5}
+      refute_receive {:ack_call, ^handle, _}
     end
 
     @tag :race
@@ -644,8 +708,32 @@ defmodule Logflare.Backends.IngestEventQueueTest do
 
       assert :ok = IngestEventQueue.add_to_table(key, [le])
       assert {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(key, 1)
-      assert pointer.id == le.id
+      assert pointer.id == {source.id, le.id}
       assert IngestEventQueue.total_pending(key) == 0
+    end
+
+    test "cached sizes survive queue insertion and retry without changing the batch estimate", %{
+      source: source,
+      sbp: sbp
+    } do
+      event =
+        build(:log_event, source: source, metadata: %{"a-long-attribute-name" => "x"})
+        |> LogEvent.cache_sizes()
+
+      assert :ok = IngestEventQueue.add_to_table(sbp, [event])
+      assert {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(sbp, 1)
+      assert pointer.size == :erlang.external_size(event.body)
+      assert pointer.size > event.accounted_bytes
+      assert IngestEventQueue.lookup_event(pointer.tid, pointer.gen_event_id) == event
+
+      retried = %{event | retries: 1}
+      assert :ok = IngestEventQueue.add_to_table(sbp, [retried])
+      assert {:ok, [retry_pointer], _tid} = IngestEventQueue.pop_pending_pointers(sbp, 1)
+      assert retry_pointer.size == pointer.size
+      assert retry_pointer.retries == 1
+
+      assert IngestEventQueue.lookup_event(retry_pointer.tid, retry_pointer.gen_event_id) ==
+               retried
     end
 
     test "pointers carry routing metadata and can resolve the full event via lookup_event/2",
@@ -889,6 +977,53 @@ defmodule Logflare.Backends.IngestEventQueueTest do
     end
   end
 
+  describe "add_to_table/2 SpoolAck reservation" do
+    setup do
+      user = insert(:user)
+      source = insert(:source, user: user)
+      sbp = {source.id, insert(:backend, user: user).id, self()}
+      IngestEventQueue.upsert_tid(sbp)
+      [source: source, sbp: sbp]
+    end
+
+    test "reserves a handle's units before any of its pointers become visible to a claimer",
+         %{source: source, sbp: sbp} do
+      handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(handle, QueueMod, "queue-url")
+
+      test_pid = self()
+
+      stub(SpoolAck, :bump, fn h, n ->
+        send(test_pid, {:bump, h, n, IngestEventQueue.total_pending(sbp)})
+        :ets.update_counter(:spool_ack, h, {2, n})
+        :ok
+      end)
+
+      events = for _ <- 1..3, do: %{build(:log_event, source: source) | spool_handle: handle}
+      assert :ok = IngestEventQueue.add_to_table(sbp, events)
+
+      assert_receive {:bump, ^handle, 3, pending_at_bump_time}
+      assert pending_at_bump_time == 0
+      assert IngestEventQueue.total_pending(sbp) == 3
+    end
+
+    test "bumps once for a batch sharing a handle, compensating a losing insert_new/2 within it",
+         %{source: source, sbp: sbp} do
+      handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(handle, QueueMod, "queue-url")
+
+      winner = %{build(:log_event, source: source) | spool_handle: handle}
+      loser = %{winner | body: Map.put(winner.body, "event_message", "newer")}
+
+      assert :ok = IngestEventQueue.add_to_table(sbp, [winner, loser])
+
+      assert {:ok, %{count: 1, queue_mod: QueueMod, queue_url: "queue-url"}} =
+               SpoolAck.lookup(handle)
+
+      assert IngestEventQueue.total_pending(sbp) == 1
+    end
+  end
+
   describe "pointer reinsertion" do
     setup do
       user = insert(:user)
@@ -1002,7 +1137,7 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       queue_tid = IngestEventQueue.get_tid(sbp)
       [existing_pointer_row] = :ets.lookup(queue_tid, event.id)
 
-      {_, existing_gen_tid, existing_gen_event_id, _, _, _, _} = existing_pointer_row
+      {_, existing_gen_tid, existing_gen_event_id, _, _, _, _, _} = existing_pointer_row
       queues_key = {sid, bid}
       assert :ok = IngestEventQueue.new_generations([queues_key])
       staged_gen_tid = IngestEventQueue.current_generation_tid(queues_key)
@@ -1022,6 +1157,34 @@ defmodule Logflare.Backends.IngestEventQueueTest do
                duplicate
     end
 
+    test "acks the old pointer's spool handle when a newer pointer already exists", %{
+      source: source,
+      sbp: {sid, bid, _pid} = sbp
+    } do
+      handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(handle, QueueMod, "queue-url")
+
+      event = %{build(:log_event, source: source) | spool_handle: handle}
+      assert :ok = IngestEventQueue.add_to_table(sbp, [event])
+      assert {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(sbp, 1)
+
+      duplicate = %{event | body: Map.put(event.body, "event_message", "newer")}
+      assert :ok = IngestEventQueue.add_to_table(sbp, [duplicate])
+      queues_key = {sid, bid}
+      assert :ok = IngestEventQueue.new_generations([queues_key])
+
+      assert {:ok, %{count: 2}} = SpoolAck.lookup(handle)
+
+      assert {:error, :already_exists} =
+               IngestEventQueue.requeue_payload(
+                 queues_key,
+                 %{pointer | retries: pointer.retries + 1},
+                 fn new_pointer -> {:retried, new_pointer} end
+               )
+
+      assert {:ok, %{count: 1}} = SpoolAck.lookup(handle)
+    end
+
     test "replaces a same-ID pointer whose generation payload is gone", %{
       source: source,
       sbp: {sid, bid, _pid} = sbp
@@ -1030,6 +1193,13 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       assert :ok = IngestEventQueue.add_to_table(sbp, [event])
       assert {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(sbp, 1)
 
+      dangling_handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(dangling_handle, QueueMod, "queue-url")
+      SpoolAck.bump(dangling_handle, 1)
+
+      test_pid = self()
+      stub(QueueMod, :ack, fn url, h -> send(test_pid, {:acked, url, h}) end)
+
       stale_gen_tid = :ets.new(:stale_retry_generation, [:set, :public])
       stale_gen_event_id = make_ref()
 
@@ -1037,7 +1207,8 @@ defmodule Logflare.Backends.IngestEventQueueTest do
         pointer
         | tid: stale_gen_tid,
           gen_event_id: stale_gen_event_id,
-          retries: 99
+          retries: 99,
+          spool_handle: dangling_handle
       }
 
       :ets.delete(stale_gen_tid)
@@ -1053,6 +1224,11 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       refute published_pointer.tid == stale_gen_tid
       refute published_pointer.gen_event_id == stale_gen_event_id
       assert published_pointer.retries == 1
+
+      # the dangling row's own unit is acked exactly once, atomically with the
+      # ETS row being reclaimed -- not left outstanding, not double-acked
+      assert_receive {:acked, "queue-url", ^dangling_handle}
+      assert SpoolAck.lookup(dangling_handle) == :error
 
       assert {:ok, [^published_pointer], _tid} =
                IngestEventQueue.pop_pending_pointers(sbp, 1)
@@ -1112,6 +1288,18 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       source = insert(:source, user: user)
       backend = insert(:backend, user: user)
       [source: source, backend: backend]
+    end
+
+    test "reports a missing startup queue for system and attached backends", %{
+      source: source,
+      backend: backend
+    } do
+      events = [build(:log_event, source: source)]
+
+      for key <- [{source.id, nil}, {source.id, backend.id}], no_get_tid <- [true, false] do
+        assert {:error, :not_initialized} =
+                 IngestEventQueue.add_to_table(key, events, no_get_tid: no_get_tid)
+      end
     end
 
     test "distributes events to active queues, skipping startup queue", %{
@@ -1323,6 +1511,27 @@ defmodule Logflare.Backends.IngestEventQueueTest do
     end
   end
 
+  describe "total_size/0" do
+    test "counts events queued across every queue on the node" do
+      backend_queue = {:spool_producer, nil, :erlang.list_to_pid(~c"<0.120.1>")}
+      other_queue = {:spool_producer, nil, :erlang.list_to_pid(~c"<0.120.2>")}
+      on_exit(fn -> Enum.each([backend_queue, other_queue], &IngestEventQueue.delete_queue/1) end)
+
+      before = IngestEventQueue.total_size()
+
+      IngestEventQueue.upsert_tid(backend_queue)
+      IngestEventQueue.upsert_tid(other_queue)
+      :ok = IngestEventQueue.add_to_table(backend_queue, build_list(3, :log_event))
+      :ok = IngestEventQueue.add_to_table(other_queue, build_list(2, :log_event))
+
+      assert IngestEventQueue.total_size() == before + 5
+
+      IngestEventQueue.delete_queue(backend_queue)
+
+      assert IngestEventQueue.total_size() == before + 2
+    end
+  end
+
   describe "`add_to_table/3` distribution with consolidated queues_key" do
     setup do
       user = insert(:user)
@@ -1369,6 +1578,24 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       :ok = IngestEventQueue.add_to_table({:consolidated, backend.id}, events)
 
       assert IngestEventQueue.get_table_size(startup_key) == 5
+    end
+
+    test "an expired startup event does not block a retry on an active producer", %{
+      source: source,
+      backend: backend
+    } do
+      key = {:consolidated, backend.id}
+      active = {:consolidated, backend.id, self()}
+      event = build(:log_event, source: source)
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      :ok = IngestEventQueue.add_to_table(key, [event])
+      generation = IngestEventQueue.current_generation_tid(key)
+      :ok = IngestEventQueue.new_generations([key])
+      :ok = IngestEventQueue.drop_generation(key, generation)
+
+      IngestEventQueue.upsert_tid(active)
+      :ok = IngestEventQueue.add_to_table(key, [event])
+      assert {:ok, [^event]} = IngestEventQueue.pop_pending(active, 1)
     end
 
     test "skips consolidated queues at max capacity when `check_queue_size` is true", %{
@@ -1495,6 +1722,31 @@ defmodule Logflare.Backends.IngestEventQueueTest do
 
     test "returns empty list when no pending events", %{key: key} do
       assert {:ok, []} = IngestEventQueue.pop_pending(key, 10)
+    end
+
+    test "acks a shared handle's units via a single batched call, not once per event", %{
+      key: key,
+      source: source
+    } do
+      handle = "spool-handle-#{System.unique_integer([:positive])}"
+      SpoolAck.register(handle, QueueMod, "queue-url")
+
+      events = for _ <- 1..5, do: %{build(:log_event, source: source) | spool_handle: handle}
+      :ok = IngestEventQueue.add_to_table(key, events)
+
+      test_pid = self()
+
+      stub(SpoolAck, :ack, fn h, n ->
+        send(test_pid, {:ack_call, h, n})
+        :ets.update_counter(:spool_ack, h, {2, -n})
+        :ok
+      end)
+
+      assert {:ok, popped} = IngestEventQueue.pop_pending(key, 5)
+      assert length(popped) == 5
+
+      assert_receive {:ack_call, ^handle, 5}
+      refute_receive {:ack_call, ^handle, _}
     end
 
     test "returns error when queue not initialized" do
@@ -1632,7 +1884,7 @@ defmodule Logflare.Backends.IngestEventQueueTest do
     end
   end
 
-  test "BufferCacheWorker caches buffer lengths every n seconds" do
+  test "BufferCacheWorker caches source and consolidated buffer lengths every n seconds" do
     user = insert(:user)
     source = insert(:source, user: user)
     backend = insert(:backend, user: user)
@@ -1640,19 +1892,27 @@ defmodule Logflare.Backends.IngestEventQueueTest do
 
     table = {source.id, backend.id, pid}
     other_table = {source.id, nil, pid}
+    consolidated_table = {:consolidated, backend.id, pid}
 
     IngestEventQueue.upsert_tid(table)
     IngestEventQueue.upsert_tid(other_table)
+    IngestEventQueue.upsert_tid(consolidated_table)
     start_supervised!({BufferCacheWorker, interval: 100})
 
     le = build(:log_event, source: source)
     IngestEventQueue.add_to_table(table, [le])
     IngestEventQueue.add_to_table(other_table, [le])
+    IngestEventQueue.add_to_table(consolidated_table, [le])
+    node = Node.self()
 
     # Verify worker cached the values automatically (without manual cache calls)
     TestUtils.retry_assert(fn ->
       assert PubSubRates.Cache.get_cluster_buffers(source.id, backend.id) == 1
       assert PubSubRates.Cache.get_cluster_buffers(source.id, nil) == 1
+      assert PubSubRates.Cache.get_cluster_buffers(:consolidated, backend.id) == 1
+
+      assert {:ok, %{^node => %{len: 1}}} =
+               Cachex.get(PubSubRates.Cache, {:consolidated, backend.id, "buffers"})
     end)
   end
 
@@ -1954,7 +2214,7 @@ defmodule Logflare.Backends.IngestEventQueueTest do
               [%LogEventPointer{id: claimed_id, tid: claimed_tid, gen_event_id: gen_event_id}],
               _tid} = IngestEventQueue.pop_pending_pointers(consolidated_key, 1)
 
-      assert claimed_id == le.id
+      assert claimed_id == {le.source_id, le.id}
       assert claimed_tid == gen_tid
       assert IngestEventQueue.lookup_event(claimed_tid, gen_event_id) == nil
 

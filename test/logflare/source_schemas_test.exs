@@ -20,9 +20,9 @@ defmodule Logflare.SourceSchemasTest do
                         string(:utf8),
                         one_of([boolean(), integer(), float(), string(:utf8)])
                       )
-                    ])
-                  ),
-                schema != %{} do
+                    ]),
+                    min_length: 1
+                  ) do
         user = insert(:user)
         source = insert(:source, user: user)
 
@@ -151,6 +151,20 @@ defmodule Logflare.SourceSchemasTest do
              } = params = SourceSchemas.format_schema(schema, :dot)
 
       refute Map.get(params, "test")
+    end
+
+    test "dot notation with a flat schema map" do
+      assert SourceSchemas.format_schema(
+               %{
+                 "metadata" => :map,
+                 "metadata.tags" => {:list, :string},
+                 "metadata.user_id" => :integer
+               },
+               :dot
+             ) == %{
+               "metadata.tags" => "string[]",
+               "metadata.user_id" => "integer"
+             }
     end
 
     test "json schema ", %{

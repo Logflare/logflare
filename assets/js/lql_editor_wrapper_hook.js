@@ -49,11 +49,27 @@ const LqlEditorWrapper = {
     );
     this._completionDisposable = null;
     this._editor = null;
+    this._editorDomNode = null;
     this._editorDisposables = [];
     this._pendingServerValue = null;
     this._lastServerQuerystring = this.el.dataset.querystring ?? "";
-    this._handleSubmitRequest = () => {
-      this.submitSearch();
+    this._triggerAiAssist = () => {
+      this.searchControl()?.querySelector("#ai-search-button")?.click();
+    };
+    this._handleEditorKeydown = (event) => {
+      if (event.key !== "Tab") return;
+
+      const suggestionsVisible = this._editorDomNode?.querySelector(
+        ".suggest-widget.visible"
+      );
+      const inSnippet = this._editor
+        ?.getContribution("snippetController2")
+        ?.isInSnippet();
+
+      // allow tab out of Monaco outside autocomplete and snippet navigation
+      if (!suggestionsVisible && !inSnippet) {
+        event.stopImmediatePropagation();
+      }
     };
     this._handleFieldFocusOut = (event) => {
       trimFieldInput(event.target);
@@ -68,6 +84,12 @@ const LqlEditorWrapper = {
 
       this.disposeEditorBindings();
       this._editor = standaloneEditor;
+      this._editorDomNode = standaloneEditor.getDomNode();
+      this._editorDomNode?.addEventListener(
+        "keydown",
+        this._handleEditorKeydown,
+        true
+      );
       this.applyPendingEditorValue();
 
       const monaco = window.monaco;
@@ -95,6 +117,10 @@ const LqlEditorWrapper = {
         "!suggestWidgetVisible"
       );
 
+      standaloneEditor.addCommand(
+        monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, this._triggerAiAssist
+      );
+
       this._editorDisposables = [
         standaloneEditor.onDidChangeModelContent(() => {}),
         standaloneEditor.onDidFocusEditorText(() => {
@@ -106,7 +132,8 @@ const LqlEditorWrapper = {
       ];
     };
 
-    this.el.addEventListener("lql:submit", this._handleSubmitRequest);
+    this.el.addEventListener("lql:submit", () => this.submitSearch());
+    this.el.addEventListener("lql:ai-submit", () => this.submitAiSearch());
     this.el.addEventListener("lme:editor_mounted", this._handleEditorMounted);
 
     this._fieldsContainer = this.searchControl();
@@ -198,7 +225,23 @@ const LqlEditorWrapper = {
     });
   },
 
+  submitAiSearch() {
+    const querystring = this._editor?.getValue?.() ?? "";
+
+    this.pushEvent("start_ai_search", {
+      querystring,
+      fields: this.collectRecommendedFields(),
+    });
+  },
+
   disposeEditorBindings() {
+    this._editorDomNode?.removeEventListener(
+      "keydown",
+      this._handleEditorKeydown,
+      true
+    );
+    this._editorDomNode = null;
+
     this._editorDisposables.forEach((disposable) => disposable?.dispose?.());
     this._editorDisposables = [];
 

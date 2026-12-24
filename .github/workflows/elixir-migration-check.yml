@@ -2,10 +2,14 @@ name: Elixir Migration Check
 
 on:
   workflow_dispatch:
+  push:
+    branches: ["hotfix/**"]
   pull_request:
     branches: [main]
     paths:
       - "priv/repo/migrations/**"
+      - "mix.exs"
+      - "lib/logflare/ecto/adapters/pglogical_postgres.ex"
 
 permissions:
   contents: read
@@ -48,7 +52,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       clickhouse:
-        image: clickhouse/clickhouse-server:26.2
+        image: clickhouse/clickhouse-server:26.6
         ports:
           - 8123:8123
           - 9000:9000
@@ -67,7 +71,6 @@ jobs:
           --cpus="1.0"
           --shm-size="256m"
           --tmpfs /var/lib/clickhouse:rw,size=1G
-          --tmpfs /var/log/clickhouse-server:rw,size=100M
     env:
       MIX_ENV: test
       SHELL: /bin/bash

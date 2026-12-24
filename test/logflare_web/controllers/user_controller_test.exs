@@ -160,16 +160,64 @@ defmodule LogflareWeb.UserControllerTest do
     end
 
     test "succeeds", %{conn: conn} do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       conn = delete(conn, ~p"/account")
       assert redirected_to(conn, 302) =~ ~p"/auth/login?user_deleted=true"
+    end
+
+    test "deletes the stripe customer of a billing account", %{conn: conn, user: user} do
+      insert(:billing_account, user: user, stripe_customer: "cus_123")
+      TestUtils.stub_set_iam_policy()
+
+      expect(Stripe.Customer, :delete, fn "cus_123" ->
+        {:ok, %{id: "cus_123", deleted: true}}
+      end)
+
+      conn = delete(conn, ~p"/account")
+
+      assert redirected_to(conn, 302) =~ ~p"/auth/login?user_deleted=true"
+      assert Users.get(user.id) == nil
+    end
+
+    test "succeeds when the stripe customer no longer exists", %{conn: conn, user: user} do
+      insert(:billing_account, user: user, stripe_customer: "cus_gone")
+      TestUtils.stub_set_iam_policy()
+
+      expect(Stripe.Customer, :delete, fn "cus_gone" ->
+        {:error,
+         %Stripe.Error{
+           source: :stripe,
+           code: :invalid_request_error,
+           message: "No such customer: 'cus_gone'",
+           extra: %{http_status: 404, raw_error: %{"code" => "resource_missing"}}
+         }}
+      end)
+
+      conn = delete(conn, ~p"/account")
+
+      assert redirected_to(conn, 302) =~ ~p"/auth/login?user_deleted=true"
+      assert Users.get(user.id) == nil
+    end
+
+    test "keeps the account when the stripe customer cannot be deleted", %{
+      conn: conn,
+      user: user
+    } do
+      insert(:billing_account, user: user, stripe_customer: "cus_123")
+
+      expect(Stripe.Customer, :delete, fn "cus_123" ->
+        {:error, %Stripe.Error{message: "api error", source: :network, code: :api_error}}
+      end)
+
+      {conn, log} =
+        with_log([metadata: [:error]], fn -> delete(conn, ~p"/account") end)
+
+      assert redirected_to(conn, 302) =~ ~p"/account/edit"
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "Something went wrong"
+      assert Users.get(user.id)
+      assert log =~ "user audit: user account deletion failed"
+      assert log =~ "api error"
     end
   end
 
@@ -276,13 +324,7 @@ defmodule LogflareWeb.UserControllerTest do
     end
 
     test "logs when user account is deleted", %{conn: conn, user: user} do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       log =
         capture_log([level: :info], fn ->
@@ -349,13 +391,7 @@ defmodule LogflareWeb.UserControllerTest do
     end
 
     test "bug: should be able to delete a partner-provisioned account", %{conn: conn} do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       conn = delete(conn, ~p"/account")
       assert redirected_to(conn, 302) =~ ~p"/auth/login"

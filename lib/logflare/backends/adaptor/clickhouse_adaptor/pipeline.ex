@@ -30,14 +30,15 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.CircuitBreaker
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.EncodedRow
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester
-  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.MappingConfigStore
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BufferProducer
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.IngestEventQueue.LogEventPointer
+  alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.LogEvent
   alias Logflare.LogEvent.TypeDetection
   alias Logflare.Mapper
+  alias Logflare.Mapper.ConfigStore
   alias Logflare.Mapper.OutputContext
   alias Logflare.Utils
 
@@ -83,6 +84,10 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
   def max_batch_size, do: @batch_size
 
   @doc false
+  @spec default_batch_timeout() :: pos_integer()
+  def default_batch_timeout, do: @batch_timeout
+
+  @doc false
   @spec max_in_flight() :: pos_integer()
   def max_in_flight, do: @max_in_flight
 
@@ -102,6 +107,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
     {name, args} = Keyword.pop(args, :name)
     backend = Keyword.fetch!(args, :backend)
     processor_concurrency = processor_concurrency()
+    [batch_size: batch_size, batch_timeout: batch_timeout] = batch_opts(backend)
 
     Broadway.start_link(__MODULE__,
       name: name,
@@ -115,7 +121,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
              consolidated: true,
              id_passing: true,
              max_in_flight: @max_in_flight,
-             seed_batch_size: @batch_size
+             seed_batch_size: batch_size
            ]},
         transformer: {__MODULE__, :transform, [backend_id: backend.id]},
         concurrency: @producer_concurrency
@@ -130,20 +136,44 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
       batchers: [
         ch: [
           concurrency: @batcher_concurrency,
-          batch_size: @batch_size,
-          batch_timeout: @batch_timeout
+          batch_size: batch_size,
+          batch_timeout: batch_timeout
         ]
       ],
-      context: build_processor_context(backend.id)
+      context:
+        Map.put(build_processor_context(backend.id), :telemetry_tags, %{
+          backend_type: backend.type
+        })
     )
   end
+
+  @doc """
+  Returns the batch limits a pipeline started for `backend` uses.
+  """
+  @spec batch_opts(Backend.t()) :: [batch_size: pos_integer(), batch_timeout: pos_integer()]
+  def batch_opts(%Backend{} = backend) do
+    [
+      batch_size: config_value(backend, :batch_size, @batch_size),
+      batch_timeout: config_value(backend, :batch_timeout, @batch_timeout)
+    ]
+  end
+
+  @spec config_value(Backend.t(), atom(), pos_integer()) :: pos_integer()
+  defp config_value(%Backend{config: %{} = config}, key, default) do
+    case Map.get(config, key) do
+      value when is_pos_integer(value) -> value
+      _ -> default
+    end
+  end
+
+  defp config_value(_backend, _key, default), do: default
 
   @doc false
   @spec build_processor_context(pos_integer()) :: map()
   def build_processor_context(backend_id) do
     mapper_configs =
       Map.new(@event_types, fn event_type ->
-        {:ok, compiled, config_id} = MappingConfigStore.get_compiled(event_type)
+        {:ok, compiled, config_id} = ConfigStore.get_compiled(event_type, :ch_row_binary)
 
         {event_type,
          %{
@@ -196,7 +226,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
         %{compiled: compiled, mapping_config_id: mapping_config_id} =
           Map.fetch!(mapper_configs, event_type)
 
-        output_context = OutputContext.clickhouse_row_binary(event, mapping_config_id)
+        output_context = OutputContext.ch_row_binary(event, mapping_config_id)
 
         case Mapper.map_result(event.body, compiled, output_context: output_context) do
           {:ok, row} ->
@@ -274,10 +304,13 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
     decrement_in_flight(successful, failed)
     emit_missing_ids_telemetry(failed)
 
-    Enum.each(successful, fn message ->
+    successful
+    |> Enum.reduce(%{}, fn message, counts ->
       pointer = message_pointer(message)
       IngestEventQueue.delete_id(pointer.tid, pointer.gen_event_id)
+      Map.update(counts, pointer.spool_handle, 1, &(&1 + 1))
     end)
+    |> Enum.each(fn {handle, count} -> SpoolAck.ack(handle, count) end)
 
     if failed != [] do
       failed
@@ -489,6 +522,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
   end
 
   @spec async_insert?(Backend.t(), non_neg_integer()) :: boolean()
+  defp async_insert?(%Backend{config: %{use_async_inserts_only: true}}, _row_count), do: true
+
   defp async_insert?(
          %Backend{
            config: %{use_async_inserts_for_small_batches: true, async_insert_max_rows: max_rows}
@@ -509,7 +544,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
     end
   end
 
-  @spec maybe_requeue_failed(backend_id :: pos_integer(), messages :: [Message.t()]) :: :ok
+  @spec maybe_requeue_failed(backend_id :: non_neg_integer(), messages :: [Message.t()]) :: :ok
   defp maybe_requeue_failed(backend_id, messages) do
     payloads = Enum.map(messages, & &1.data)
 
@@ -522,7 +557,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
   end
 
   @spec requeue_or_shed(
-          backend_id :: pos_integer(),
+          backend_id :: non_neg_integer(),
           retriable :: [EncodedRow.t() | LogEventPointer.t()]
         ) :: :ok
   defp requeue_or_shed(_backend_id, []), do: :ok
@@ -542,7 +577,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
   @typep drop_reason :: :retries_exhausted | :circuit_breaker_open
 
   @spec requeue_retriable(
-          backend_id :: pos_integer(),
+          backend_id :: non_neg_integer(),
           retriable :: [EncodedRow.t() | LogEventPointer.t()]
         ) :: :ok
   defp requeue_retriable(backend_id, retriable) do
@@ -568,7 +603,8 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
     :ok
   end
 
-  @spec requeue_payload(pos_integer(), EncodedRow.t() | LogEventPointer.t()) :: requeue_result()
+  @spec requeue_payload(non_neg_integer(), EncodedRow.t() | LogEventPointer.t()) ::
+          requeue_result()
   defp requeue_payload(backend_id, %EncodedRow{pointer: pointer} = encoded) do
     transfer_retry_payload(backend_id, pointer, encoded)
   end
@@ -580,7 +616,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
     end
   end
 
-  @spec transfer_retry_payload(pos_integer(), LogEventPointer.t(), EncodedRow.t() | LogEvent.t()) ::
+  @spec transfer_retry_payload(
+          non_neg_integer(),
+          LogEventPointer.t(),
+          EncodedRow.t() | LogEvent.t()
+        ) ::
           requeue_result()
   defp transfer_retry_payload(backend_id, pointer, payload) do
     pointer = %{pointer | retries: pointer.retries + 1}
@@ -602,7 +642,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
   defp requeue_transfer_result({:error, :already_exists}), do: :deduplicated
   defp requeue_transfer_result({:error, :not_initialized}), do: :queue_unavailable
 
-  @spec emit_requeue_deduplicated_telemetry(pos_integer(), non_neg_integer()) :: :ok
+  @spec emit_requeue_deduplicated_telemetry(non_neg_integer(), non_neg_integer()) :: :ok
   defp emit_requeue_deduplicated_telemetry(_backend_id, 0), do: :ok
 
   defp emit_requeue_deduplicated_telemetry(backend_id, deduplicated_count) do
@@ -621,7 +661,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
   # A lookup miss means GenerationJanitor dropped the backing generation before the
   # retry could resolve its event. Bounded and rare in practice, but worth
   # surfacing since it's otherwise invisible.
-  @spec emit_requeue_lookup_miss_telemetry(pos_integer(), non_neg_integer()) :: :ok
+  @spec emit_requeue_lookup_miss_telemetry(non_neg_integer(), non_neg_integer()) :: :ok
   defp emit_requeue_lookup_miss_telemetry(_backend_id, 0), do: :ok
 
   defp emit_requeue_lookup_miss_telemetry(backend_id, missing_count) do
@@ -633,11 +673,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
     :telemetry.execute(
       [:logflare, :ingest_event_queue, :requeue_lookup_miss],
       %{count: missing_count},
-      %{backend_id: backend_id}
+      %{backend_id: backend_id, backend_type: :clickhouse}
     )
   end
 
-  @spec emit_requeue_queue_unavailable_telemetry(pos_integer(), non_neg_integer()) :: :ok
+  @spec emit_requeue_queue_unavailable_telemetry(non_neg_integer(), non_neg_integer()) :: :ok
   defp emit_requeue_queue_unavailable_telemetry(_backend_id, 0), do: :ok
 
   defp emit_requeue_queue_unavailable_telemetry(backend_id, dropped_count) do
@@ -655,7 +695,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
 
   @spec drop_failed(
           payloads :: [EncodedRow.t() | LogEventPointer.t()],
-          backend_id :: pos_integer(),
+          backend_id :: non_neg_integer(),
           reason :: drop_reason()
         ) :: :ok
   defp drop_failed([], _backend_id, _reason), do: :ok
@@ -674,10 +714,13 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline do
       %{backend_type: :clickhouse, backend_id: backend_id, reason: reason}
     )
 
-    Enum.each(payloads, fn payload ->
+    payloads
+    |> Enum.reduce(%{}, fn payload, counts ->
       pointer = message_pointer(payload)
       IngestEventQueue.delete_id(pointer.tid, pointer.gen_event_id)
+      Map.update(counts, pointer.spool_handle, 1, &(&1 + 1))
     end)
+    |> Enum.each(fn {handle, count} -> SpoolAck.ack(handle, count) end)
   end
 
   @spec drop_reason_message(drop_reason()) :: String.t()

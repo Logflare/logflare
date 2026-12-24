@@ -4,6 +4,7 @@ defmodule Logflare.Backends.Spool.MemoryMonitorTest do
   alias Logflare.Backends
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.Spool.MemoryMonitor
+  alias Logflare.Sources
   alias Logflare.TestUtils
 
   setup do
@@ -219,11 +220,22 @@ defmodule Logflare.Backends.Spool.MemoryMonitorTest do
       # This is the exact bug the earlier cached_local_pending_buffer_full?/1
       # based check missed: it only ever looks at the system default (nil)
       # queue plus backends explicitly flagged default_ingest?: true — a
-      # perfectly normal, non-default-ingest backend (e.g. ClickHouse) can be
+      # perfectly normal, non-default-ingest backend (e.g. a webhook) can be
       # completely backlogged and it would report "not full" regardless.
-      backend = insert(:backend, user: user, type: :clickhouse, default_ingest?: false)
+      backend =
+        insert(:backend,
+          user: user,
+          type: :webhook,
+          config: %{url: "http://example.com"},
+          default_ingest?: false
+        )
+
       {:ok, _source} = Backends.update_source_backends(source, [backend])
-      backend_table_key = {source.id, backend.id, self()}
+
+      {queue_owner, backend_id} =
+        Backends.ingest_queue_key(source, Backends.get_backend(backend.id))
+
+      backend_table_key = {queue_owner, backend_id, self()}
       IngestEventQueue.upsert_tid(backend_table_key)
 
       fill_queue(backend_table_key)
@@ -232,6 +244,22 @@ defmodule Logflare.Backends.Spool.MemoryMonitorTest do
       force_refresh(pid)
 
       assert MemoryMonitor.consumer_throttled?() == true
+    end
+  end
+
+  describe "database unavailable during backlog refresh" do
+    setup :set_mimic_global
+
+    test "an unavailable source does not crash the refresh cycle" do
+      stub(Sources.Cache, :get_by_id, fn _id -> {:error, :database_unavailable} end)
+
+      pid = start_supervised!(MemoryMonitor)
+      MemoryMonitor.register_source(999_999_998)
+      TestUtils.send_and_wait_for_handling(pid, :refresh)
+
+      assert Process.alive?(pid)
+      assert GenServer.whereis(MemoryMonitor) == pid
+      refute MemoryMonitor.consumer_throttled?()
     end
   end
 end
