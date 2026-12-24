@@ -29,6 +29,12 @@ defmodule Logflare.KeyValues.KeyFilter do
   end
 
   @doc """
+  Whether a filter has been built on this node.
+  """
+  @spec built?() :: boolean()
+  def built?, do: :persistent_term.get(@current, nil) != nil
+
+  @doc """
   Adds a key to a filter being built and to the current filter.
 
   The filter being built is read first, so a swap between the two reads cannot leave the key only

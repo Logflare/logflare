@@ -236,7 +236,7 @@ defmodule LogflareWeb.BertParserTest do
       assert_raise Plug.Parsers.UnsupportedMediaTypeError, fn ->
         conn
         |> put_req_header("content-type", "application/bert")
-        |> post(~p"/webhooks/cloudflare/v1", body)
+        |> post(~p"/api/endpoints/query/some-endpoint", body)
       end
     end
   end
