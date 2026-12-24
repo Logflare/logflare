@@ -28,7 +28,7 @@ The supported integrations are:
 
 ### Alerts System Source
 
-Creating a Query Alert also creates the `system.alerts` system source, if it doesn't exist yet.
+Creating a Query Alert also creates the `system.alerts` system source, if it doesn't exist yet. Each run that returns rows ingests one `kind: issue` event per row into it. The optional `name`, `description` and `severity` columns describe the issue, any other columns except `id`, `timestamp` and `message` are attached as attributes, and `fingerprint` hashes the alert and the columns named in the comma-separated `fingerprint_keys` setting, or the whole row except `id`, `timestamp` and `event_message` when unset. Leave out columns that change between runs, such as counts, so an issue keeps its fingerprint.
 
 ### Scheduling
 
