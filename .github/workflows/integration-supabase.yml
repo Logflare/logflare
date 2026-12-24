@@ -102,7 +102,7 @@ jobs:
       run: npm ci
 
     - name: Cache Playwright ${{ matrix.browsers.name }} browser
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/.cache/ms-playwright
         key: ${{ runner.os }}-playwright-${{ matrix.browsers.project }}-${{ hashFiles('test/e2e/supabase/package-lock.json') }}
