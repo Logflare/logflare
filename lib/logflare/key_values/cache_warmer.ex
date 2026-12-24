@@ -223,9 +223,11 @@ defmodule Logflare.KeyValues.CacheWarmer do
     :persistent_term.put(@pt_recent_since, started_at)
   end
 
-  @spec put_entries([KeyValue.t()]) :: {:ok, boolean()}
+  @spec put_entries([KeyValue.t()]) :: :ok
   defp put_entries(key_values) do
-    Cachex.put_many(Cache, Enum.map(key_values, &to_cache_entry/1), expire: Cache.lookup_ttl())
+    key_values
+    |> Enum.map(&to_cache_entry/1)
+    |> Cache.put_lookups(expire: Cache.lookup_ttl())
   end
 
   defp to_cache_entry(%KeyValue{} = kv) do

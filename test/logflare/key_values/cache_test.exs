@@ -5,9 +5,14 @@ defmodule Logflare.KeyValues.CacheTest do
   import Cachex.Spec, only: [entry: 1]
 
   alias Logflare.ContextCache
+  alias Logflare.ContextCache.CacheBusterWorker
   alias Logflare.KeyValues
   alias Logflare.KeyValues.CacheWarmer
   alias Logflare.KeyValues.KeyFilter
+
+  @old_value %{"org" => %{"id" => "old"}}
+  @new_value %{"org" => %{"id" => "new"}}
+  @provisional_ttl 200
 
   setup do
     :persistent_term.erase({CacheWarmer, :initialized})
@@ -16,6 +21,7 @@ defmodule Logflare.KeyValues.CacheTest do
     :persistent_term.erase({CacheWarmer, :recent_since})
     KeyFilter.rebuild(0, fn _filter -> :ok end)
     on_exit(&KeyFilter.clear/0)
+    put_cache_config(provisional_ttl: @provisional_ttl)
     user = insert(:user)
     [user: user]
   end
@@ -167,6 +173,103 @@ defmodule Logflare.KeyValues.CacheTest do
     assert {:ok, 0} = ContextCache.bust_keys([{KeyValues, user_id: user.id, key: "nonexistent"}])
   end
 
+  test "lookup filled while its key-value changes", %{user: user} do
+    for {change, accessor_path, filled, expected} <- [
+          {:update, nil, @old_value, @new_value},
+          {:update, "org.id", "old", "new"},
+          {:delete, nil, @old_value, nil},
+          {:delete, "org.id", "old", nil},
+          {:insert, nil, nil, @new_value},
+          {:insert, "org.id", nil, "new"}
+        ] do
+      key = "#{change}:#{accessor_path}"
+      if change != :insert, do: insert(:key_value, user: user, key: key, value: @old_value)
+      KeyFilter.add(user.id, key)
+      change_mid_fill(user, key, key, change)
+
+      assert KeyValues.Cache.lookup(user.id, key, accessor_path) == filled
+      outlive_provisional_ttl()
+      assert KeyValues.Cache.lookup(user.id, key, accessor_path) == expected
+    end
+  end
+
+  test "lookup filled while another key-value of the user changes", %{user: user} do
+    insert(:key_value, user: user, key: "proj1", value: @old_value)
+    insert(:key_value, user: user, key: "proj2", value: @old_value)
+    KeyFilter.add(user.id, "proj1")
+    change_mid_fill(user, "proj1", "proj2", :update)
+
+    assert @old_value = KeyValues.Cache.lookup(user.id, "proj1")
+    reject(&KeyValues.lookup/3)
+    assert @old_value = KeyValues.Cache.lookup(user.id, "proj1")
+  end
+
+  test "lookup whose caller exits while its fill races a change", %{user: user} do
+    insert(:key_value, user: user, key: "proj1", value: @old_value)
+    KeyFilter.add(user.id, "proj1")
+    test_pid = self()
+    caller = spawn(fn -> receive do: (:lookup -> KeyValues.Cache.lookup(user.id, "proj1")) end)
+
+    change_mid_fill(user, "proj1", "proj1", :update, fn ->
+      Process.exit(caller, :kill)
+      send(test_pid, {:caller_exited, self()})
+    end)
+
+    send(caller, :lookup)
+    assert_receive {:caller_exited, filler}
+    ref = Process.monitor(filler)
+    assert_receive {:DOWN, ^ref, :process, ^filler, _reason}
+    outlive_provisional_ttl()
+
+    assert @new_value = KeyValues.Cache.lookup(user.id, "proj1")
+  end
+
+  test "lookup of a key-value changed longer than the tombstone ttl ago", %{user: user} do
+    put_cache_config(tombstone_ttl: 1)
+    insert(:key_value, user: user, key: "proj1", value: @old_value)
+    KeyFilter.add(user.id, "proj1")
+    apply_change(user, "proj1", :update)
+    bust(user.id, "proj1")
+    Process.sleep(10)
+
+    assert @new_value = KeyValues.Cache.lookup(user.id, "proj1")
+    reject(&KeyValues.lookup/3)
+    assert @new_value = KeyValues.Cache.lookup(user.id, "proj1")
+  end
+
+  test "lookups of a tombstoned key-value", %{user: user} do
+    insert(:key_value, user: user, key: "proj1", value: @old_value)
+    KeyFilter.add(user.id, "proj1")
+    bust(user.id, "proj1")
+
+    assert @old_value = KeyValues.Cache.lookup(user.id, "proj1")
+    assert "old" = KeyValues.Cache.lookup(user.id, "proj1", "org.id")
+    reject(&KeyValues.lookup/2)
+    reject(&KeyValues.lookup/3)
+    assert @old_value = KeyValues.Cache.lookup(user.id, "proj1")
+    assert "old" = KeyValues.Cache.lookup(user.id, "proj1", "org.id")
+
+    for accessor_path <- [nil, "org.id"],
+        do: assert_provisional_ttl({:lookup, [user.id, "proj1", accessor_path]})
+  end
+
+  test "an extracted value built from a provisional full value", %{user: user} do
+    insert(:key_value, user: user, key: "proj1", value: @new_value)
+    KeyFilter.add(user.id, "proj1")
+    full_key = {:lookup, [user.id, "proj1", nil]}
+
+    for {lookup, accessor_path, provisional, expired} <- [
+          {&KeyValues.Cache.lookup/3, "org.id", "old", "new"},
+          {&KeyValues.Cache.lookup_cached/3, "$.org.id", {:ok, "old"}, :miss}
+        ] do
+      Cachex.put!(KeyValues.Cache, full_key, {:cached, @old_value}, expire: @provisional_ttl)
+
+      assert lookup.(user.id, "proj1", accessor_path) == provisional
+      outlive_provisional_ttl()
+      assert lookup.(user.id, "proj1", accessor_path) == expired
+    end
+  end
+
   describe "lookup_cached/3" do
     test "never queries the database", %{user: user} do
       insert(:key_value, user: user, key: "k1", value: %{"org" => "a"})
@@ -177,6 +280,16 @@ defmodule Logflare.KeyValues.CacheTest do
       assert KeyValues.Cache.lookup_cached(user.id, "k1", nil) == :miss
       assert KeyValues.Cache.lookup_cached(user.id, "k1", "org") == :miss
       assert KeyValues.Cache.lookup_cached(user.id, "absent", "org") == {:ok, nil}
+    end
+
+    test "an extracted value of a tombstoned key", %{user: user} do
+      insert(:key_value, user: user, key: "proj1", value: @old_value)
+      KeyFilter.add(user.id, "proj1")
+      bust(user.id, "proj1")
+      Cachex.put!(KeyValues.Cache, {:lookup, [user.id, "proj1", nil]}, {:cached, @old_value})
+
+      assert KeyValues.Cache.lookup_cached(user.id, "proj1", "org.id") == {:ok, "old"}
+      assert_provisional_ttl({:lookup, [user.id, "proj1", "org.id"]})
     end
 
     test "reads a cached value and builds an extracted value from it", %{user: user} do
@@ -256,6 +369,35 @@ defmodule Logflare.KeyValues.CacheTest do
 
       assert {:cached, %{"v" => "new"}} =
                Cachex.get!(KeyValues.Cache, {:lookup, [user.id, "k1", nil]})
+    end
+
+    test "a key changed while the query runs", %{user: user} do
+      insert(:key_value, user: user, key: "proj1", value: @old_value)
+      KeyFilter.add(user.id, "proj1")
+
+      expect(KeyValues, :lookup_many, fn user_id, keys ->
+        found = call_original(KeyValues, :lookup_many, [user_id, keys])
+        apply_change(user, "proj1", :update)
+        bust(user_id, "proj1")
+        found
+      end)
+
+      assert KeyValues.Cache.prefetch(user.id, ["proj1"]) == :ok
+
+      outlive_provisional_ttl()
+      assert KeyValues.Cache.lookup(user.id, "proj1") == @new_value
+    end
+
+    test "a key tombstoned before the query", %{user: user} do
+      insert(:key_value, user: user, key: "proj1", value: @old_value)
+      KeyFilter.add(user.id, "proj1")
+      bust(user.id, "proj1")
+
+      assert KeyValues.Cache.prefetch(user.id, ["proj1"]) == :ok
+
+      reject(&KeyValues.lookup/3)
+      assert KeyValues.Cache.lookup(user.id, "proj1", "org.id") == "old"
+      assert_provisional_ttl({:lookup, [user.id, "proj1", nil]})
     end
 
     test "skips keys missing from the filter and keys already cached", %{user: user} do
@@ -481,6 +623,58 @@ defmodule Logflare.KeyValues.CacheTest do
       assert is_nil(Cachex.get!(KeyValues.Cache, cache_key))
     end
   end
+
+  defp change_mid_fill(
+         %{id: user_id} = user,
+         filled_key,
+         changed_key,
+         change,
+         on_change \\ fn -> :ok end
+       ) do
+    stub(KeyValues, :lookup, &Mimic.call_original(KeyValues, :lookup, [&1, &2, &3]))
+
+    expect(KeyValues, :lookup, fn ^user_id, ^filled_key, accessor_path ->
+      filled = Mimic.call_original(KeyValues, :lookup, [user_id, filled_key, accessor_path])
+      apply_change(user, changed_key, change)
+      bust(user_id, changed_key)
+      on_change.()
+      filled
+    end)
+  end
+
+  defp bust(user_id, key) do
+    {:noreply, _state} =
+      CacheBusterWorker.handle_cast(
+        {:to_bust, [{KeyValues, user_id: user_id, key: key}], []},
+        %{}
+      )
+  end
+
+  defp apply_change(user, key, :insert),
+    do: insert(:key_value, user: user, key: key, value: @new_value)
+
+  defp apply_change(user, key, :update) do
+    {:ok, kv} = KeyValues.fetch_key_value_by(user_id: user.id, key: key)
+    {:ok, _kv} = KeyValues.update_key_value(kv, %{value: @new_value})
+  end
+
+  defp apply_change(user, key, :delete) do
+    {:ok, kv} = KeyValues.fetch_key_value_by(user_id: user.id, key: key)
+    {:ok, _kv} = KeyValues.delete_key_value(kv)
+  end
+
+  defp put_cache_config(opts) do
+    original = Application.fetch_env!(:logflare, KeyValues.Cache)
+    Application.put_env(:logflare, KeyValues.Cache, Keyword.merge(original, opts))
+    on_exit(fn -> Application.put_env(:logflare, KeyValues.Cache, original) end)
+  end
+
+  defp assert_provisional_ttl(cache_key) do
+    assert {:ok, ttl} = Cachex.ttl(KeyValues.Cache, cache_key)
+    assert ttl > 0 and ttl <= @provisional_ttl
+  end
+
+  defp outlive_provisional_ttl, do: Process.sleep(@provisional_ttl + 10)
 
   defp assert_jittered_ttl(cache_key) do
     {:ok, entry(expiration: ttl)} = Cachex.inspect(KeyValues.Cache, {:entry, cache_key})
