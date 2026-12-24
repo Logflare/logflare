@@ -452,6 +452,24 @@ defmodule Logflare.Sql.DialectTranslationTest do
                "at time zone 'utc') as timestamp)"
   end
 
+  test "does not convert an already projected CTE timestamp a second time" do
+    for field <- ["timestamp", "c.timestamp"] do
+      query =
+        "WITH c AS (SELECT timestamp FROM my_table) SELECT CAST(#{field} AS TIMESTAMP) FROM c"
+
+      assert {:ok, sql} = DialectTranslation.translate_bq_to_pg(query)
+      assert length(Regex.scan(~r/to_timestamp\(/i, sql)) == 1
+      refute sql =~ ~r/timestamp::text/i
+    end
+  end
+
+  test "translates a DATETIME cast nested in TIMESTAMP_TRUNC" do
+    query = "SELECT TIMESTAMP_TRUNC(CAST(timestamp AS DATETIME), HOUR) FROM my_table"
+    assert {:ok, sql} = DialectTranslation.translate_bq_to_pg(query)
+    assert sql =~ ~r/date_trunc\('hour', CAST\(.+ AS TIMESTAMP\)\)/i
+    refute sql =~ ~r/datetime/i
+  end
+
   test "translates CTE CAST and SAFE_CAST of timestamp to DATETIME and TIMESTAMP" do
     bq_query = """
     WITH auth_logs AS (

@@ -320,7 +320,7 @@ defmodule Logflare.Sql.DialectTranslation do
                 }
 
               other_arg ->
-                other_arg
+                pg_traverse_final_pass(other_arg)
             end)
 
           %{v | "args" => %{args_wrapper | "List" => %{list_args | "args" => converted_args}}}
@@ -638,6 +638,14 @@ defmodule Logflare.Sql.DialectTranslation do
     cte_table_names = extract_cte_aliases([ast])
     cte_tables_tree = get_in(ast, ["Query", "with", "cte_tables"])
 
+    # A bare timestamp projection has already been converted to UTC. A qualified
+    # projection (t.timestamp) still selects the raw JSON field.
+    timestamp_ctes =
+      for tree <- cte_tables_tree || [],
+          field <- get_in(tree, ["query", "body", "Select", "projection"]) || [],
+          match?(%{"UnnamedExpr" => %{"Identifier" => %{"value" => "timestamp"}}}, field),
+          do: get_in(tree, ["alias", "name", "value"])
+
     cte_aliases =
       for table <- cte_table_names, into: %{} do
         tree =
@@ -662,6 +670,7 @@ defmodule Logflare.Sql.DialectTranslation do
     |> traverse_convert_identifiers(%{
       alias_path_mappings: alias_path_mappings,
       cte_aliases: cte_aliases,
+      timestamp_ctes: timestamp_ctes,
       cte_from_aliases: cte_from_aliases,
       in_cte_tables_tree: false,
       in_function_or_cast: false,
@@ -1049,6 +1058,16 @@ defmodule Logflare.Sql.DialectTranslation do
         AstUtils.object_name_part_value(value_map)
       end
 
+    timestamp_sources =
+      for from <- from_list,
+          table = get_in(from, ["relation", "Table"]),
+          [name | _] <- [table["name"]],
+          source = AstUtils.object_name_part_value(name),
+          source in data.timestamp_ctes,
+          do: get_in(table, ["alias", "name", "value"]) || source
+
+    data = Map.put(data, :timestamp_sources, timestamp_sources)
+
     alias_path_mappings = get_bq_alias_path_mappings(%{"Query" => v})
 
     data =
@@ -1096,6 +1115,30 @@ defmodule Logflare.Sql.DialectTranslation do
       })
 
     {k, traverse_convert_identifiers(v, data)}
+  end
+
+  defp traverse_convert_identifiers(
+         {"Cast", %{"expr" => expr} = cast},
+         %{in_cte_tables_tree: false, timestamp_sources: [_ | _] = sources} = data
+       ) do
+    converted =
+      case expr do
+        %{"Identifier" => %{"value" => "timestamp"}} ->
+          true
+
+        %{"CompoundIdentifier" => [%{"value" => table}, %{"value" => "timestamp"}]} ->
+          table in sources
+
+        _ ->
+          false
+      end
+
+    # Keep the projected SQL value grouped so the final pass does not treat it as epoch data.
+    if converted and match?(%{"Timestamp" => _}, convert_cast_data_type(cast["data_type"])) do
+      {"Cast", %{cast | "expr" => %{"Nested" => expr}}}
+    else
+      {"Cast", traverse_convert_identifiers(cast, Map.put(data, :in_function_or_cast, true))}
+    end
   end
 
   defp traverse_convert_identifiers({k, v}, data) when k in ["Function", "Cast"] do
