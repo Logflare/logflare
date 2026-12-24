@@ -126,19 +126,25 @@ defmodule Logflare.EnrichmentRules.EnrichmentRule do
   defp validate_set_fields(field, _set_fields),
     do: [{field, "must be a map of field paths to values"}]
 
-  defp set_field_errors(field, path, value) when is_binary(path) do
+  @doc """
+  Checks that a path can be set: it is a valid field path and not a reserved field.
+  """
+  @spec validate_set_path(String.t()) :: :ok | {:error, String.t()}
+  def validate_set_path(path) do
     cond do
-      not valid_path?(path) ->
-        [{field, "has an invalid field path: #{inspect(path)}"}]
+      not valid_path?(path) -> {:error, "has an invalid field path: #{inspect(path)}"}
+      hd(parse_path(path)) in @reserved_heads -> {:error, "cannot set reserved field: #{path}"}
+      true -> :ok
+    end
+  end
 
-      hd(parse_path(path)) in @reserved_heads ->
-        [{field, "cannot set reserved field: #{path}"}]
-
-      not scalar?(value) ->
-        [{field, "value for #{path} must be a string, number or boolean"}]
-
-      true ->
-        []
+  defp set_field_errors(field, path, value) when is_binary(path) do
+    with :ok <- validate_set_path(path),
+         true <- scalar?(value) do
+      []
+    else
+      {:error, message} -> [{field, message}]
+      false -> [{field, "value for #{path} must be a string, number or boolean"}]
     end
   end
 

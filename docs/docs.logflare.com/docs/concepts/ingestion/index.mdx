@@ -141,6 +141,23 @@ Route a request **either** with the `source`/`source_name` query parameter **or*
 - Every declared source is checked to be available before any events are written, so a source that is already unavailable is rejected without ingesting anything. A source can still become unavailable after writing has started, so a **503** does not guarantee that nothing was ingested: retrying the whole batch is at-least-once and may duplicate events.
 :::
 
+### Header enrichment (`lf-enrich-fields`)
+
+The `lf-enrich-fields` request header sets fields on every event of the request. Use it when a proxy or collector knows something about the sender that the events do not carry, such as a tenant or project ID.
+
+```
+POST https://api.logflare.app/api/logs?source=9dd9a6f6-8e9b-4fa4-b682-4f2f5cd99da3
+lf-enrich-fields: project=abc123, m.region=us-east-1
+```
+
+The header works on every ingest endpoint, including the OpenTelemetry endpoints (`/v1/logs`, `/v1/traces` and `/v1/metrics`).
+
+- The header holds comma-separated `field=value` pairs. Values are strings and cannot contain commas.
+- Field paths follow [enrichment rule](#enrichment-rules) set fields: dot syntax for nested paths, and `m.` as shorthand for `metadata.`. The `id`, `event_message` and `timestamp` fields cannot be set.
+- A header field replaces the event's value at that path, so the sender cannot override it from the event body. A path that crosses a non-map value is skipped.
+- The fields are set right after the request is parsed, before the pipeline transformations below. Copy fields, drop filters, key-value enrichment, enrichment rules and routing rules all see them.
+- A malformed header rejects the whole request with **400**, and no events are ingested.
+
 ## Pipeline Transformations
 
 At ingestion, the pipeline will perform the following in sequence:

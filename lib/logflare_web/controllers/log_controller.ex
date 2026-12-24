@@ -102,7 +102,7 @@ defmodule LogflareWeb.LogController do
     case group_events_by_source(events, declared) do
       {grouped, []} ->
         grouped
-        |> ingest_grouped(processor)
+        |> ingest_grouped(processor, ingest_opts(conn))
         |> handle(conn)
 
       {_grouped, errors} ->
@@ -113,21 +113,24 @@ defmodule LogflareWeb.LogController do
   defp dispatch(events, conn, %{source: source}, processor) do
     events
     |> Enum.map(&drop_source_key/1)
-    |> Processor.ingest(processor, source)
+    |> Processor.ingest(processor, source, ingest_opts(conn))
     |> handle(conn)
   end
 
-  defp ingest_grouped(grouped, processor) do
+  defp ingest_grouped(grouped, processor, opts) do
     with :ok <- start_sources(grouped) do
-      IngressGate.with_write(fn -> dispatch_groups(grouped, processor) end)
+      IngressGate.with_write(fn -> dispatch_groups(grouped, processor, opts) end)
     end
   end
 
-  defp dispatch_groups(grouped, processor) do
+  defp dispatch_groups(grouped, processor, opts) do
     grouped
-    |> Enum.map(fn {source, batch} -> Processor.ingest(batch, processor, source) end)
+    |> Enum.map(fn {source, batch} -> Processor.ingest(batch, processor, source, opts) end)
     |> aggregate_results()
   end
+
+  @spec ingest_opts(Plug.Conn.t()) :: keyword()
+  defp ingest_opts(conn), do: [fields: Map.get(conn.assigns, :enrich_fields, [])]
 
   defp start_sources(grouped) do
     Enum.reduce_while(grouped, :ok, fn {source, _batch}, :ok ->
@@ -369,7 +372,7 @@ defmodule LogflareWeb.LogController do
         %ExportTraceServiceRequest{resource_spans: resource_spans}
       ) do
     resource_spans
-    |> Processor.ingest(Logs.OtelTrace, source)
+    |> Processor.ingest(Logs.OtelTrace, source, ingest_opts(conn))
     |> protobuf_response(conn, %ExportTraceServiceResponse{})
   rescue
     exception ->
@@ -384,7 +387,7 @@ defmodule LogflareWeb.LogController do
         %ExportMetricsServiceRequest{resource_metrics: resource_metrics}
       ) do
     resource_metrics
-    |> Processor.ingest(Logs.OtelMetric, source)
+    |> Processor.ingest(Logs.OtelMetric, source, ingest_opts(conn))
     |> protobuf_response(conn, %ExportMetricsServiceResponse{})
   rescue
     exception ->
@@ -399,7 +402,7 @@ defmodule LogflareWeb.LogController do
         %ExportLogsServiceRequest{resource_logs: resource_logs}
       ) do
     resource_logs
-    |> Processor.ingest(Logs.OtelLog, source)
+    |> Processor.ingest(Logs.OtelLog, source, ingest_opts(conn))
     |> protobuf_response(conn, %ExportLogsServiceResponse{})
   rescue
     exception ->
