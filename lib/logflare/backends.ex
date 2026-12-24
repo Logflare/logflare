@@ -12,6 +12,7 @@ defmodule Logflare.Backends do
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BackendRegistry
   alias Logflare.Backends.ConsolidatedSup
+  alias Logflare.Backends.ConsolidatedSupWorker
   alias Logflare.Backends.DefaultIngestRefresher
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.SourceRegistry
@@ -25,6 +26,7 @@ defmodule Logflare.Backends do
   alias Logflare.ContextCache
   alias Logflare.Cluster
   alias Logflare.IngressGate
+  alias Logflare.KeyValues.CacheWarmer
   alias Logflare.LogEvent
   alias Logflare.Logs.DispatchTransforms
   alias Logflare.Logs.RejectedLogEvents
@@ -1344,6 +1346,22 @@ defmodule Logflare.Backends do
   @spec spool_healthcheck_ok?() :: boolean()
   def spool_healthcheck_ok? do
     spool_mode() != :producer or spool_write_healthy?()
+  end
+
+  @doc """
+  Whether the spool consumer may receive from the queue: the node's first consolidated pipeline
+  check has completed and its key-value cache is ready.
+  """
+  @spec spool_consumer_started?() :: boolean()
+  def spool_consumer_started?, do: ConsolidatedSupWorker.ready?() and CacheWarmer.ready?()
+
+  @doc """
+  Whether the spool consumer's startup should gate this node's readiness check. Only
+  `:consumer`-only mode gates on it, since receiving from the queue is all such a node does.
+  """
+  @spec spool_readiness_ok?() :: boolean()
+  def spool_readiness_ok? do
+    spool_mode() != :consumer or spool_consumer_started?()
   end
 
   @doc """

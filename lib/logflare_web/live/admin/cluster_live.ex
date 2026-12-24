@@ -7,6 +7,8 @@ defmodule LogflareWeb.Admin.ClusterLive do
 
   require Logger
 
+  on_mount {LogflareWeb.AuthLive, :admin}
+
   def mount(_params, _session, socket) do
     if connected?(socket) do
       :timer.send_interval(2_000, self(), :update_cluster_status)

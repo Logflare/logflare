@@ -4,7 +4,9 @@ defmodule LogflareWeb.HealthCheckControllerTest do
   """
   use LogflareWeb.ConnCase
 
+  alias Logflare.Backends.ConsolidatedSupWorker
   alias Logflare.Backends.Spool.Health
+  alias Logflare.KeyValues.CacheWarmer
   alias Logflare.Readiness
   alias Logflare.RecordUsages.Cache
   alias Logflare.Repo
@@ -179,6 +181,42 @@ defmodule LogflareWeb.HealthCheckControllerTest do
 
     assert %{"status" => "not_ready"} = conn |> get("/ready") |> json_response(503)
     assert %{"status" => "ok"} = conn |> get("/health") |> json_response(200)
+  end
+
+  describe "spool consumer startup" do
+    setup do
+      start_supervised!(Source.Supervisor)
+      prev_spool_config = Application.get_env(:logflare, :spool)
+
+      on_exit(fn ->
+        if prev_spool_config do
+          Application.put_env(:logflare, :spool, prev_spool_config)
+        else
+          Application.delete_env(:logflare, :spool)
+        end
+      end)
+    end
+
+    test "in :consumer mode, /ready waits until the spool consumer may receive", %{conn: conn} do
+      Application.put_env(:logflare, :spool, mode: :consumer)
+      stub(ConsolidatedSupWorker, :ready?, fn -> true end)
+      stub(CacheWarmer, :ready?, fn -> false end)
+
+      assert %{"status" => "not_ready"} = conn |> get("/ready") |> json_response(503)
+      assert %{"status" => "ok"} = conn |> get("/health") |> json_response(200)
+
+      stub(CacheWarmer, :ready?, fn -> true end)
+
+      assert %{"status" => "ok"} = conn |> get("/ready") |> json_response(200)
+    end
+
+    test "in :both mode, /ready does not wait for the spool consumer", %{conn: conn} do
+      Application.put_env(:logflare, :spool, mode: :both)
+      stub(ConsolidatedSupWorker, :ready?, fn -> false end)
+      stub(CacheWarmer, :ready?, fn -> false end)
+
+      assert %{"status" => "ok"} = conn |> get("/ready") |> json_response(200)
+    end
   end
 
   test "memory check", %{conn: conn} do

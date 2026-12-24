@@ -10,11 +10,7 @@ defmodule Logflare.Users.DeleteUserTest do
   alias Logflare.Users
 
   setup do
-    stub(
-      GoogleApi.CloudResourceManager.V1.Api.Projects,
-      :cloudresourcemanager_projects_set_iam_policy,
-      fn _, _project_number, [body: _body] -> {:ok, %Tesla.Env{status: 200, body: ""}} end
-    )
+    TestUtils.stub_set_iam_policy()
 
     stub(BigQuery, :get_table, fn _source -> {:error, :not_found} end)
     start_supervised!(SourceSupervisor)
