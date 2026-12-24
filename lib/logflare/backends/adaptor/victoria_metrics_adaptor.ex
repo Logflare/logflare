@@ -94,7 +94,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
     {existing_config, @config_types}
     |> Ecto.Changeset.cast(params, fields)
-    |> WebhookAdaptor.unredact_credentials(existing_config)
+    |> WebhookAdaptor.unredact_headers(existing_config)
   end
 
   @impl Logflare.Backends.Adaptor
