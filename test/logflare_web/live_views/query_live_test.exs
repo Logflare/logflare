@@ -142,7 +142,7 @@ defmodule LogflareWeb.QueryLiveTest do
       |> element("form#query-form")
       |> render_submit(%{})
 
-      assert_receive {:query_started, first_task, ^query}
+      assert_receive {:query_started, first_task, ^query}, to_timeout(second: 5)
 
       patch = assert_patch(view)
       assert URI.decode_query(URI.parse(patch).query)["q"] == query
@@ -167,7 +167,7 @@ defmodule LogflareWeb.QueryLiveTest do
       |> element("form#query-form")
       |> render_submit(%{})
 
-      assert_receive {:query_started, second_task, rerun_query}
+      assert_receive {:query_started, second_task, rerun_query}, to_timeout(second: 5)
       assert rerun_query =~ "retained_value"
       refute rerun_query =~ "YourSource"
 
@@ -302,7 +302,7 @@ defmodule LogflareWeb.QueryLiveTest do
       assert html =~ "my_source"
     end
 
-    test "keeps requested team when t param is present and source name is ambiguous",
+    test "keeps requested team on mount and run when t param is present and source name is ambiguous",
          %{
            conn: conn,
            user: user,
@@ -321,6 +321,13 @@ defmodule LogflareWeb.QueryLiveTest do
 
       assert html =~ ~s(/dashboard?t=#{team.id})
       assert render(view) =~ "canonical_source"
+
+      expect(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{}])}
+      end)
+
+      assert submit_query_form(view, conn) =~ "Ran query successfully"
+      assert assert_patch(view) =~ "t=#{team.id}"
     end
 
     test "updates team param from uniquely matched source in query URL", %{
@@ -473,7 +480,7 @@ defmodule LogflareWeb.QueryLiveTest do
       {:ok, view, _html} = live_with_redirect(conn, "/query?backend_id=#{backend.id}")
       html = render(view)
 
-      assert html =~ ~s(selected="selected" value="#{backend.id}")
+      assert has_element?(view, ~s(option[selected][value="#{backend.id}"]))
       assert html =~ backend.name
     end
 

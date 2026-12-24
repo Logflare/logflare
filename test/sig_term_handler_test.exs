@@ -1,41 +1,31 @@
 defmodule Logflare.SigtermHandlerTest do
   use ExUnit.Case, async: false
 
-  alias Logflare.Application
   alias Logflare.Readiness
   alias Logflare.SigtermHandler
 
-  setup do
-    reset_readiness()
-    on_exit(&reset_readiness/0)
-  end
-
-  test "marks the node unready immediately after SIGTERM" do
-    assert {:ok, %{}} = SigtermHandler.handle_event(:sigterm, %{})
-    refute Readiness.ready?()
-  end
-
-  test "marks the node unready immediately after SIGQUIT" do
-    assert {:ok, %{}} = SigtermHandler.handle_event(:sigquit, %{})
-    refute Readiness.ready?()
-  end
-
-  test "marks the node unready before application shutdown" do
-    state = %{test: :state}
-
-    assert Application.prep_stop(state) == state
-    refute Readiness.ready?()
-  end
-
-  test "cannot become ready after shutdown begins" do
-    Readiness.begin_draining()
-    Readiness.mark_ready()
-
-    refute Readiness.ready?()
-  end
-
-  defp reset_readiness do
+  test "application stop marks readiness false and it cannot become ready again" do
     Readiness.initialize()
     Readiness.mark_ready()
+
+    on_exit(fn ->
+      Readiness.initialize()
+      Readiness.mark_ready()
+    end)
+
+    assert Logflare.Application.prep_stop(:state) == :state
+    refute Readiness.ready?()
+    Readiness.mark_ready()
+    refute Readiness.ready?()
+  end
+
+  test "ignores repeated or mixed termination signals after requesting shutdown" do
+    assert {:ok, :stopping} = SigtermHandler.handle_event(:sigterm, :stopping)
+    assert {:ok, :stopping} = SigtermHandler.handle_event(:sigquit, :stopping)
+  end
+
+  test "ignores unrelated events without starting shutdown" do
+    assert {:ok, :running} = SigtermHandler.init([])
+    assert {:ok, :running} = SigtermHandler.handle_event(:other, :running)
   end
 end

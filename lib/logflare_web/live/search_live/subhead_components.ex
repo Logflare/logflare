@@ -37,7 +37,7 @@ defmodule LogflareWeb.SearchLive.SubheadComponents do
           </.link>
         </li>
         <li>
-          <.modal_link component={LogflareWeb.SearchLive.SavedSearchesModalComponent} modal_id={:saved_searches_link} title="Saved Searches" phx-value-source-id={@source.id}>
+          <.modal_link component={LogflareWeb.SearchLive.SavedSearchesModalComponent} modal_id="saved_searches_link" title="Saved Searches" phx-value-source-id={@source.id}>
             <i class="fas fa-bookmark"></i><span class="hide-on-mobile tw-pl-1">saved</span>
           </.modal_link>
         </li>
@@ -59,18 +59,18 @@ defmodule LogflareWeb.SearchLive.SubheadComponents do
         </li>
         <%= if @search_op_error && is_nil(@search_op_log_events) && is_nil(@search_op_log_aggregates) do %>
           <li>
-            <.modal_link component={LogflareWeb.Search.QueryDebugComponent} modal_id={:modal_debug_error_link} title="Query Debugging">
+            <.modal_link component={LogflareWeb.Search.QueryDebugComponent} modal_id="modal_debug_error_link" title="Query Debugging">
               <i class="fas fa-bug"></i><span class="hide-on-mobile"> debug error </span>
             </.modal_link>
           </li>
         <% else %>
           <li>
-            <.modal_link component={LogflareWeb.Search.QueryDebugComponent} modal_id={:modal_debug_log_events_link} title="Query Debugging">
+            <.modal_link component={LogflareWeb.Search.QueryDebugComponent} modal_id="modal_debug_log_events_link" title="Query Debugging">
               <i class="fas fa-bug"></i><span class="hide-on-mobile"> events </span>
             </.modal_link>
           </li>
           <li>
-            <.modal_link component={LogflareWeb.Search.QueryDebugComponent} modal_id={:modal_debug_log_aggregates_link} title="Query Debugging">
+            <.modal_link component={LogflareWeb.Search.QueryDebugComponent} modal_id="modal_debug_log_aggregates_link" title="Query Debugging">
               <i class="fas fa-bug"></i><span class="hide-on-mobile"> aggregate </span>
             </.modal_link>
           </li>

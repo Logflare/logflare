@@ -125,6 +125,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
   # %Finch.Error{} only ever comes from an HTTP/2 pool. Both ClickHouse ingest pools are
   # HTTP/1, where a pool checkout timeout arrives as :pool_timeout via FinchPoolTimeoutNormalizer.
   def error_class(%Finch.Error{reason: reason}), do: transport_error_class(reason)
+  def error_class(%Finch.TransportError{reason: reason}), do: transport_error_class(reason)
   def error_class(%Mint.TransportError{reason: reason}), do: transport_error_class(reason)
   def error_class(reason), do: transport_error_class(reason)
 
@@ -160,11 +161,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
     middleware = [
       {Tesla.Middleware.Headers,
        [{"content-type", "application/octet-stream"}, {"content-encoding", "gzip"}]},
-      {Tesla.Middleware.BasicAuth,
-       %{
-         username: Keyword.get(connection_opts, :username),
-         password: Keyword.get(connection_opts, :password)
-       }},
       {Tesla.Middleware.Retry,
        delay: @initial_delay,
        max_retries: @max_retries,
@@ -173,9 +169,22 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
       FinchPoolTimeoutNormalizer
     ]
 
+    middleware =
+      case connection_opts[:username] do
+        username when is_non_empty_binary(username) ->
+          auth = %{username: username, password: connection_opts[:password]}
+          [{Tesla.Middleware.BasicAuth, auth} | middleware]
+
+        _ ->
+          middleware
+      end
+
     adapter =
       {Tesla.Adapter.Finch,
-       name: finch_pool(async?), pool_timeout: @pool_timeout, receive_timeout: @receive_timeout}
+       name: finch_pool(async?),
+       pool_timeout: @pool_timeout,
+       receive_timeout: @receive_timeout,
+       request_timeout: @receive_timeout}
 
     Tesla.client(middleware, adapter)
   end

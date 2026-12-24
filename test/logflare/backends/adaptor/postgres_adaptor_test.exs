@@ -1,3 +1,30 @@
+defmodule Logflare.Backends.Adaptor.PostgresAdaptorPipelineTelemetryTest do
+  use ExUnit.Case, async: true
+
+  import Mimic
+
+  alias Logflare.Backends.Adaptor.PostgresAdaptor
+  alias Logflare.Backends.Adaptor.PostgresAdaptor.Pipeline
+  alias Logflare.Backends.Backend
+  alias Logflare.Sources.Source
+  alias Logflare.TestUtils
+
+  setup :verify_on_exit!
+
+  test "configures Postgres telemetry tags" do
+    source = %Source{id: 101}
+    backend = %Backend{id: 301, type: :postgres}
+
+    TestUtils.assert_broadway_telemetry_tags(%{backend_type: :postgres}, fn ->
+      Pipeline.start_link(%PostgresAdaptor{
+        source: source,
+        backend: backend,
+        pipeline_name: :postgres_telemetry_tags_test
+      })
+    end)
+  end
+end
+
 defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
   use Logflare.DataCase
 
@@ -10,6 +37,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
   alias Logflare.Backends.AdaptorSupervisor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
+  alias Logflare.Backends.SourceSup
   alias Logflare.Endpoints
   alias Logflare.SystemMetrics.AllLogsLogged
 
@@ -130,7 +158,8 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
 
   describe "with postgres repo" do
     setup %{backend: backend, source: source} do
-      start_supervised!({AdaptorSupervisor, {source, backend}})
+      stub(Logflare.Google.BigQuery, :get_table, fn _ -> {:error, :not_found} end)
+      start_supervised!({SourceSup, source})
 
       on_exit(fn ->
         PostgresAdaptor.destroy_instance({source, backend})

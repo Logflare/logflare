@@ -7,6 +7,8 @@ sidebar_position: 1
 
 Logflare natively supports the storage of log events to BigQuery. Ingested logs are **streamed** into BigQuery, and each source is mapped to a BigQuery table.
 
+When configuring an explicit BigQuery backend, provide both the Google Cloud project ID and the dataset ID. This does not change the defaults for Logflare-managed BigQuery.
+
 ## Behavior and Configuration
 
 On table initialization, Logflare sets optimal configuration automatically to ensure that tables are optimized.
@@ -124,6 +126,8 @@ Find the GCP project ID in the [dashboard](https://console.cloud.google.com/home
 Navigate to the [account preferences](https://logflare.app/account/edit) and add in the GCP project ID.
 
 ![Set BigQuery Project ID](./set-project-id.png)
+
+Logflare creates the dataset in your project. To use a dataset that already exists instead, first add the label `logflare_account` to it, with your Logflare account ID as the value. Logflare refuses an existing dataset without that label. Once labeled, Logflare manages the dataset as if it had created it: it replaces the dataset's access list with your team members and the project's default roles, which removes any other access granted on the dataset, such as authorized views or other users, and deletes the dataset with all its contents if you delete your Logflare account.
 
 #### Step 4 (Optional): Update Source Settings in Logflare
 

@@ -15,9 +15,12 @@ defmodule LogflareWeb.Source.SearchLVTest do
   alias Logflare.Backends.QueryError
   alias Logflare.Google.BigQuery.SchemaUtils
   alias Logflare.Logs.EventPage
+  alias Logflare.Logs.LogEvents
+  alias Logflare.Logs.SearchOperation
   alias Logflare.Logs.SearchQueryExecutor
   alias Logflare.Lql.Rules
   alias Logflare.NaturalLanguageLql.AnthropicClient
+  alias Logflare.SavedSearches
   alias Logflare.SingleTenant
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.Sources.Source.BigQuery.SchemaBuilder
@@ -132,6 +135,102 @@ defmodule LogflareWeb.Source.SearchLVTest do
       conn = conn |> login_user(team_user1.team.user, team_user1)
       {:ok, view, _html} = live(conn, ~p"/sources/#{source.id}/search?t=#{team1.id}")
       assert view |> element(".subhead") |> render() =~ source.name
+    end
+
+    test "invited team user sees the source's saved searches", %{
+      conn: conn,
+      team1: team1,
+      user1: user1,
+      team_user1: team_user1
+    } do
+      source = insert(:source, user: user1)
+      insert(:saved_search, source: source, querystring: "team_saved_query")
+      conn = conn |> login_user(team_user1.team.user, team_user1)
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source.id}/search?t=#{team1.id}")
+
+      view
+      |> element(".subhead a", "saved")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-searches-list")
+
+      assert view |> has_element?("#logflare-modal #saved-searches-list", "team_saved_query")
+    end
+
+    test "invited team user sees nothing for a source only the team owner can access", %{
+      conn: conn,
+      team1: team1,
+      user1: user1,
+      team_user1: team_user1
+    } do
+      source = insert(:source, user: user1)
+      owner_invited_team = insert(:team)
+      insert(:team_user, team: owner_invited_team, email: user1.email)
+      owner_invited_source = insert(:source, user: owner_invited_team.user)
+      insert(:saved_search, source: owner_invited_source, querystring: "owner_invited_query")
+      conn = conn |> login_user(team_user1.team.user, team_user1)
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source.id}/search?t=#{team1.id}")
+
+      view
+      |> element(".subhead a", "saved")
+      |> render_click(%{"source-id" => to_string(owner_invited_source.id)})
+
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-searches-empty")
+
+      refute render(view) =~ "owner_invited_query"
+    end
+
+    test "invited team user can delete the source's saved searches", %{
+      conn: conn,
+      team1: team1,
+      user1: user1,
+      team_user1: team_user1
+    } do
+      source = insert(:source, user: user1)
+      saved_search = insert(:saved_search, source: source, querystring: "team_saved_query")
+      conn = conn |> login_user(team_user1.team.user, team_user1)
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source.id}/search?t=#{team1.id}")
+
+      view
+      |> element(".subhead a", "saved")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-searches-list")
+
+      view
+      |> with_target("#saved-searches-modal")
+      |> render_click("delete_saved_search", %{"id" => saved_search.id})
+
+      refute Logflare.Repo.reload(saved_search).saved_by_user
+      refute view |> has_element?("#logflare-modal #saved-searches-list", "team_saved_query")
+    end
+
+    test "invited team user cannot delete a saved search only the team owner can access", %{
+      conn: conn,
+      team1: team1,
+      user1: user1,
+      team_user1: team_user1
+    } do
+      source = insert(:source, user: user1)
+      owner_invited_team = insert(:team)
+      insert(:team_user, team: owner_invited_team, email: user1.email)
+      owner_invited_source = insert(:source, user: owner_invited_team.user)
+      saved_search = insert(:saved_search, source: owner_invited_source)
+      conn = conn |> login_user(team_user1.team.user, team_user1)
+      {:ok, view, _html} = live(conn, ~p"/sources/#{source.id}/search?t=#{team1.id}")
+
+      view
+      |> element(".subhead a", "saved")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-searches-empty")
+
+      view
+      |> with_target("#saved-searches-modal")
+      |> render_click("delete_saved_search", %{"id" => saved_search.id})
+
+      assert Logflare.Repo.reload(saved_search).saved_by_user
+      assert render(view) =~ "You don&#39;t have permission to delete this saved search"
     end
 
     test "switches team automatically if viewing", %{
@@ -495,7 +594,13 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
       html = render(view)
 
-      assert html =~ "Actual SQL query used when querying for results"
+      assert has_element?(
+               view,
+               "#search-query-debug p",
+               "Actual SQL query used when querying for results"
+             )
+
+      assert has_element?(view, "#search-query-debug a", "Edit as query")
 
       formatted_sql =
         """
@@ -506,6 +611,24 @@ defmodule LogflareWeb.Source.SearchLVTest do
         |> String.trim()
 
       assert html =~ formatted_sql
+    end
+
+    test "subheader - saved searches for an admin viewing another user's source", %{
+      source: source
+    } do
+      insert(:saved_search, source: source, querystring: "source_owner_saved_query")
+      admin = insert(:user, admin: true)
+      conn = build_conn() |> login_user(admin)
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
+
+      view
+      |> element(".subhead a", "saved")
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-searches-list")
+
+      assert view
+             |> has_element?("#logflare-modal #saved-searches-list", "source_owner_saved_query")
     end
 
     test "subheader - saved searches", %{conn: conn, source: source} do
@@ -544,6 +667,95 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
       assert view
              |> has_element?("#logflare-modal #saved-searches-list", saved_search.querystring)
+    end
+
+    test "subheader - saved searches stay listed while new search results refresh them", %{
+      conn: conn,
+      source: source
+    } do
+      saved_search = insert(:saved_search, source: source)
+      test_pid = self()
+      {:ok, hold_refresh} = Agent.start_link(fn -> false end)
+
+      stub(SavedSearches.Cache, :list_saved_searches_by_source, fn source_id ->
+        if Agent.get(hold_refresh, & &1) do
+          send(test_pid, {:refreshing_saved_searches, self()})
+
+          receive do
+            :continue -> :ok
+          end
+        end
+
+        SavedSearches.list_saved_searches_by_source(source_id)
+      end)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
+      %{executor_pid: search_executor_pid} = get_view_assigns(view)
+      allow_sandbox(search_executor_pid)
+
+      view |> element(".subhead a", "saved") |> render_click()
+      TestUtils.wait_for_render(view, "#logflare-modal #saved-search-#{saved_search.id}")
+
+      Agent.update(hold_refresh, fn _ -> true end)
+
+      aggregates =
+        SearchOperation.new(%{
+          source: source,
+          querystring: "",
+          lql_rules: [],
+          tailing?: true,
+          partition_by: :timestamp,
+          type: :aggregates
+        })
+
+      send(view.pid, {:search_result, %{aggregates: aggregates}})
+      assert_receive {:refreshing_saved_searches, refresh}, 1_000
+
+      assert has_element?(view, "#saved-search-#{saved_search.id}")
+
+      send(refresh, :continue)
+    end
+
+    test "ignores a log event modal request with a timestamp that is not a number", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
+      %{executor_pid: search_executor_pid} = get_view_assigns(view)
+      allow_sandbox(search_executor_pid)
+
+      render_hook(view, "show_live_modal", %{
+        "type" => "component",
+        "module-or-template" => "Elixir.LogflareWeb.Search.LogEventViewerComponent",
+        "id" => "log_event_viewer",
+        "title" => "Log Event",
+        "log-event-id" => Ecto.UUID.generate(),
+        "log-event-timestamp" => "not-a-number"
+      })
+
+      assert has_element?(view, ".subhead")
+      refute has_element?(view, ".modal-title")
+    end
+
+    test "ignores an event context request with a timestamp past the end of the supported range",
+         %{conn: conn, source: source} do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/sources/#{source.id}/search")
+      %{executor_pid: search_executor_pid} = get_view_assigns(view)
+      allow_sandbox(search_executor_pid)
+
+      timestamp = DateTime.to_unix(~U[9999-12-31 00:00:00.000000Z], :microsecond)
+
+      render_hook(view, "show_live_modal", %{
+        "type" => "component",
+        "module-or-template" => "Elixir.LogflareWeb.SearchLive.EventContextComponent",
+        "id" => "log_event_context_viewer",
+        "title" => "View Event Context",
+        "log-event-id" => Ecto.UUID.generate(),
+        "log-event-timestamp" => to_string(timestamp)
+      })
+
+      assert has_element?(view, ".subhead")
+      refute has_element?(view, ".modal-title")
     end
 
     test "load page", %{conn: conn, source: source} do
@@ -1160,6 +1372,59 @@ defmodule LogflareWeb.Source.SearchLVTest do
       assert html =~ "some event message"
     end
 
+    @tag source_schema: TestUtils.build_bq_schema(%{"metadata" => %{"latency" => 42}})
+    test "chart controls preserve multiple aggregates and share the chart period", %{
+      conn: conn,
+      source: source
+    } do
+      query = "c:sum(m.latency) c:avg(m.latency) c:group_by(t::minute)"
+
+      {:ok, view, _html} =
+        live_with_redirect(
+          conn,
+          Routes.live_path(conn, SearchLV, source.id, querystring: query, tailing?: false)
+        )
+
+      render_change(view, :chart_controls_update, %{
+        "chart_period" => "hour"
+      })
+
+      assert find_querystring(render(view)) ==
+               "c:{sum,avg}(m.latency) c:group_by(t::hour)"
+
+      refute has_element?(view, "#search_chart_aggregate")
+    end
+
+    @tag source_schema:
+           TestUtils.build_bq_schema(%{
+             "metadata" => %{"method" => "GET", "response_bytes" => 42}
+           })
+    test "shows aggregate and field-specific errors before running incompatible chart queries", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} =
+        live_with_redirect(conn, Routes.live_path(conn, SearchLV, source.id, tailing?: false))
+
+      for aggregates <- [
+            "c:sum(m.method)",
+            "c:avg(m.response_bytes) c:sum(m.method)"
+          ] do
+        render_change(view, :start_search, %{
+          "querystring" =>
+            "t:2026-11-04T04:40:00..2026-11-04T04:50:00 #{aggregates} c:group_by(t::minute)"
+        })
+
+        assert has_element?(
+                 view,
+                 ".message [role='alert']",
+                 "Chart aggregate 'sum' requires a numeric field, but path 'metadata.method' has type ':string'."
+               )
+
+        refute render(view) =~ "Backend error!"
+      end
+    end
+
     test "date picker adjusts chart display interval", %{conn: conn, source: source} do
       query = "t:2025-08-01T00:00:00..2025-08-02T00:00:00"
 
@@ -1489,6 +1754,46 @@ defmodule LogflareWeb.Source.SearchLVTest do
                query |> URI.decode_query() |> Map.take(["tailing?", "tz"])
     end
 
+    test "log event modal stops loading after errors", %{
+      conn: conn,
+      source: source
+    } do
+      for failure <- [:database_unavailable, :exit, :not_found] do
+        stub(LogEvents, :get_event_with_fallback, fn _token, _id, _opts ->
+          case failure do
+            :exit -> exit(:shutdown)
+            reason -> {:error, reason}
+          end
+        end)
+
+        {:ok, view, _html} =
+          live_with_redirect(conn, ~p"/sources/#{source.id}/search")
+
+        %{executor_pid: search_executor_pid} = get_view_assigns(view)
+        allow_sandbox(search_executor_pid)
+
+        TestUtils.wait_for_render(view, "#logs-list-container li[data-event-id]")
+
+        view
+        |> element("#logs-list-container a[phx-value-log-event-id]", "view")
+        |> render_click()
+
+        render_async(view)
+
+        title =
+          if failure == :not_found,
+            do: "Log Event Not Found",
+            else: "Unable to Load Log Event"
+
+        TestUtils.retry_assert(fn ->
+          assert has_element?(view, "#logflare-modal h4", title)
+          refute has_element?(view, "#logflare-modal #shared-loader")
+        end)
+
+        GenServer.stop(view.pid)
+      end
+    end
+
     test "log event modal - loading from cache", %{conn: conn, user: user} do
       schema = TestUtils.build_bq_schema(%{"testing" => "string"})
       source = insert(:source, user: user)
@@ -1532,16 +1837,106 @@ defmodule LogflareWeb.Source.SearchLVTest do
     end
 
     test "shows flash error for malformed query", %{conn: conn, source: source} do
-      assert {:ok, view, _html} =
-               live_with_redirect(
-                 conn,
-                 Routes.live_path(conn, SearchLV, source, querystring: "t:20022")
+      for {query, expected_error} <- [
+            {"t:20022", "Error while parsing timestamp filter"},
+            {"t:2026-11-04T04:50:00..2026-11-04T04:40:00",
+             "Timestamp range start must be before or equal to its end"}
+          ] do
+        assert {:ok, view, _html} =
+                 live_with_redirect(
+                   conn,
+                   Routes.live_path(conn, SearchLV, source,
+                     querystring: query,
+                     tailing?: false
+                   )
+                 )
+
+        assert has_element?(view, ".message [role='alert']", expected_error)
+      end
+    end
+
+    test "dismisses a flash message with its close button", %{conn: conn, source: source} do
+      {:ok, view, _html} =
+        live_with_redirect(
+          conn,
+          Routes.live_path(conn, SearchLV, source, querystring: "t:20022", tailing?: false)
+        )
+
+      assert has_element?(view, ".message [role='alert']", "Error while parsing timestamp filter")
+
+      view
+      |> element(".message a[phx-click='close']")
+      |> render_click()
+
+      refute has_element?(view, ".message [role='alert']")
+    end
+
+    test "ignores a close event with an unknown flash key without creating an atom", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} =
+        live_with_redirect(
+          conn,
+          Routes.live_path(conn, SearchLV, source, querystring: "t:20022", tailing?: false)
+        )
+
+      key = "unknown_flash_#{System.unique_integer([:positive])}"
+
+      view
+      |> element(".message a[phx-click='close']")
+      |> render_click(%{"flash_key" => key})
+
+      assert has_element?(view, ".message [role='alert']", "Error while parsing timestamp filter")
+      assert_raise ArgumentError, fn -> String.to_existing_atom(key) end
+    end
+
+    test "keeps the flash message on a close event without a usable flash key", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} =
+        live_with_redirect(
+          conn,
+          Routes.live_path(conn, SearchLV, source, querystring: "t:20022", tailing?: false)
+        )
+
+      for params <- [%{}, %{"flash_key" => ""}, %{"flash_key" => 123}] do
+        view
+        |> with_target(".message")
+        |> render_click("close", params)
+
+        assert has_element?(
+                 view,
+                 ".message [role='alert']",
+                 "Error while parsing timestamp filter"
                )
+      end
+    end
 
-      %{executor_pid: search_executor_pid} = get_view_assigns(view)
-      allow_sandbox(search_executor_pid)
+    test "jump buttons shift the timestamp range backwards and forwards", %{
+      conn: conn,
+      source: source
+    } do
+      for {direction, expected_range} <- [
+            {"backwards", "t:2026-11-04T04:{35..40}:00"},
+            {"forwards", "t:2026-11-04T04:{45..50}:00"}
+          ] do
+        {:ok, view, _html} =
+          live_with_redirect(
+            conn,
+            ~p"/sources/#{source.id}/search?#{%{querystring: "t:2026-11-04T04:{40..45}:00", tailing?: false, tz: "Etc/UTC"}}"
+          )
 
-      assert render(view) =~ "Error while parsing timestamp filter"
+        view
+        |> element("a[phx-click='#{direction}']")
+        |> render_click()
+
+        %URI{query: query} = view |> assert_patch() |> URI.parse()
+
+        assert %{"querystring" => querystring} = URI.decode_query(query)
+        assert expected_range in String.split(querystring)
+      end
     end
 
     test "shows flash error for query exceeding processed bytes limit", %{
@@ -1929,6 +2324,67 @@ defmodule LogflareWeb.Source.SearchLVTest do
 
     setup [:setup_team_user_session]
 
+    test "multiple aggregates export one query through chart navigation and debug edit links", %{
+      conn: conn,
+      source: source,
+      team_user: team_user
+    } do
+      schema = TestUtils.build_bq_schema(%{"metadata" => %{"latency" => 42}})
+
+      insert(:source_schema,
+        source: source,
+        bigquery_schema: schema,
+        schema_flat_map: SchemaUtils.bq_schema_to_flat_typemap(schema)
+      )
+
+      querystring =
+        "something123 t:2026-11-04T04:18:00..2026-11-04T04:20:00 " <>
+          "c:sum(m.latency) c:avg(m.latency) c:count(*) c:group_by(t::minute)"
+
+      {:ok, view, _html} =
+        live(
+          conn,
+          ~p"/sources/#{source.id}/search?#{%{t: team_user.team_id, querystring: querystring, tailing?: false, tz: "Etc/UTC"}}"
+        )
+
+      TestUtils.wait_for_render(view, "#create-menu button:not([disabled])")
+
+      view
+      |> element(~s|.subhead a[phx-value-id="modal_debug_log_aggregates_link"]|)
+      |> render_click()
+
+      TestUtils.wait_for_render(view, "#search-query-debug a.btn-primary")
+
+      [debug_link] =
+        view
+        |> element("#search-query-debug a", "Edit as query")
+        |> render()
+        |> Floki.parse_fragment!()
+        |> Floki.attribute("href")
+
+      debug_uri = URI.new!(debug_link)
+      assert debug_uri.path == "/query"
+      debug_params = URI.decode_query(debug_uri.query)
+      assert debug_params["t"] == to_string(team_user.team_id)
+
+      view
+      |> element(~s|#create-menu a[phx-value-resource="query"][phx-value-kind="aggregates"]|)
+      |> render_click()
+
+      {redirect_path, _flash} = assert_redirect(view)
+      redirect_uri = URI.new!(redirect_path)
+      assert redirect_uri.path == "/query"
+
+      params = URI.decode_query(redirect_uri.query)
+      assert params["t"] == to_string(team_user.team_id)
+
+      sql = params["q"]
+      assert debug_params["q"] == sql
+      assert sql =~ "SUM("
+      assert sql =~ "AVG("
+      assert sql =~ "COUNT("
+    end
+
     test "create new query from search", %{conn: conn, source: source, team_user: team_user} do
       {:ok, view, _html} =
         live(
@@ -2059,7 +2515,8 @@ defmodule LogflareWeb.Source.SearchLVTest do
     test "run a query", %{conn: conn, source: source} do
       stub(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn conn, _proj_id, opts ->
         # use separate connection pool
-        assert {Tesla.Adapter.Finch, :call, [[name: Logflare.FinchQuery, receive_timeout: _]]} =
+        assert {Tesla.Adapter.Finch, :call,
+                [[name: Logflare.FinchQuery, receive_timeout: _, request_timeout: _]]} =
                  conn.adapter
 
         query = opts[:body].query |> String.downcase()
@@ -3634,5 +4091,26 @@ defmodule LogflareWeb.Source.SearchLVTest do
     |> Floki.find("#lql-editor-hook")
     |> Floki.attribute("data-querystring")
     |> hd()
+  end
+
+  describe "team member of an admin-owned team" do
+    test "cannot mount search for another user's source", %{conn: conn} do
+      insert(:plan)
+      admin = insert(:user, admin: true)
+      team = insert(:team, user: admin)
+      team_source = insert(:source, user: admin)
+      member = insert(:team_user, team: team)
+      foreign = insert(:source, user: insert(:user))
+
+      conn =
+        conn
+        |> login_user(admin, member)
+        |> get(~p"/sources/#{team_source.id}/search?t=#{team.id}")
+
+      conn = %{conn | request_path: ~p"/sources/#{foreign.id}/search"}
+
+      assert {:error, {:redirect, %{to: to}}} = live(conn)
+      assert to == ~p"/dashboard?t=#{team.id}"
+    end
   end
 end

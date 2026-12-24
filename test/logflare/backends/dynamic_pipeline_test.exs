@@ -212,11 +212,7 @@ defmodule Logflare.Backends.DynamicPipelineTest do
 
       refute new_id == ctx.old_id
       assert DynamicPipeline.get_state(name).pipeline_args == new_args
-
-      {:ok, %{start: {Pipeline, :start_link, [started_args]}}} =
-        :supervisor.get_childspec(name, new_id)
-
-      assert Keyword.fetch!(started_args, :backend).name == "replaced"
+      assert %{name: "replaced"} = started_backend(name, new_id)
 
       assert IngestEventQueue.total_pending({source.id, backend.id, producer_pid(new_id)}) == 2
       assert IngestEventQueue.total_pending(sid_bid) == 2
@@ -226,8 +222,10 @@ defmodule Logflare.Backends.DynamicPipelineTest do
          %{name: name, pipeline_args: pipeline_args, source: source, backend: backend} = ctx do
       assert :ok = IngestEventQueue.add_to_table(ctx.old_key, [build(:log_event, source: source)])
 
-      assert :ok = DynamicPipeline.replace_pipelines(name, pipeline_args)
-      assert :ok = DynamicPipeline.replace_pipelines(name, pipeline_args)
+      for backend_name <- ["first", "second"] do
+        new_args = Keyword.put(pipeline_args, :backend, %{backend | name: backend_name})
+        assert :ok = DynamicPipeline.replace_pipelines(name, new_args)
+      end
 
       TestUtils.retry_assert(fn ->
         assert [_new_id] = DynamicPipeline.list_pipelines(name)
@@ -256,19 +254,40 @@ defmodule Logflare.Backends.DynamicPipelineTest do
       refute IngestEventQueue.draining?(ctx.old_key)
     end
 
-    test "keeps the old pipeline and returns an error when a replacement fails to start",
-         %{name: name, pipeline_args: pipeline_args} = ctx do
-      stub(Broadway, :start_link, fn _module, _opts -> {:error, :boom} end)
+    test "args every pipeline was started with",
+         %{name: name, pipeline_args: pipeline_args, old_id: old_id} = ctx do
+      assert :ok = DynamicPipeline.replace_pipelines(name, pipeline_args)
 
-      capture_log(fn ->
-        assert {:error, [{old_id, :boom}]} =
-                 DynamicPipeline.replace_pipelines(name, pipeline_args)
-
-        assert old_id == ctx.old_id
-      end)
-
-      assert DynamicPipeline.list_pipelines(name) == [ctx.old_id]
+      assert [^old_id] = DynamicPipeline.list_pipelines(name)
       refute IngestEventQueue.draining?(ctx.old_key)
+    end
+
+    for {scenario, restart_coordinator?} <- [
+          {"until a later scaling check", false},
+          {"followed by a coordinator restart", true}
+        ] do
+      test "replacement that fails to start #{scenario}",
+           %{name: name, pipeline_args: pipeline_args, backend: backend, old_id: old_id} = ctx do
+        stub(Broadway, :start_link, fn _module, _opts -> {:error, :boom} end)
+        new_args = Keyword.put(pipeline_args, :backend, %{backend | name: "replaced"})
+
+        capture_log(fn ->
+          assert {:error, [{^old_id, :boom}]} = DynamicPipeline.replace_pipelines(name, new_args)
+        end)
+
+        assert [^old_id] = DynamicPipeline.list_pipelines(name)
+        refute IngestEventQueue.draining?(ctx.old_key)
+        assert %{pipeline_args: ^new_args} = DynamicPipeline.get_state(name)
+
+        if unquote(restart_coordinator?), do: restart_coordinator(name)
+        stub(Broadway, :start_link, &call_original(Broadway, :start_link, [&1, &2]))
+
+        TestUtils.retry_assert(fn ->
+          refute Process.alive?(elem(ctx.old_key, 2))
+          assert [new_id] = DynamicPipeline.list_pipelines(name)
+          assert %{name: "replaced"} = started_backend(name, new_id)
+        end)
+      end
     end
   end
 
@@ -290,6 +309,7 @@ defmodule Logflare.Backends.DynamicPipelineTest do
         sid_bid_pid = {source.id, backend.id, producer_pid}
         handle = "spool-handle-#{System.unique_integer([:positive])}"
         SpoolAck.register(handle, QueueMod, "queue-url")
+        on_exit(fn -> :ets.delete(:spool_ack, handle) end)
         le = %{build(:log_event, source: source) | spool_handle: handle}
         assert :ok = IngestEventQueue.add_to_table(sid_bid_pid, [le])
         {id, sid_bid_pid, handle}
@@ -311,20 +331,26 @@ defmodule Logflare.Backends.DynamicPipelineTest do
     # The migration itself must be invisible to SpoolAck -- no extra bump, no
     # premature ack -- for both the migrated pointer and the one already on
     # the surviving shard.
-    assert [{^removed_handle, 1, QueueMod, "queue-url", _registered_at}] =
-             :ets.lookup(:spool_ack, removed_handle)
+    assert {:ok, %{count: 1, queue_mod: QueueMod, queue_url: "queue-url"}} =
+             SpoolAck.lookup(removed_handle)
 
-    assert [{^surviving_handle, 1, QueueMod, "queue-url", _registered_at}] =
-             :ets.lookup(:spool_ack, surviving_handle)
+    assert {:ok, %{count: 1, queue_mod: QueueMod, queue_url: "queue-url"}} =
+             SpoolAck.lookup(surviving_handle)
 
     assert IngestEventQueue.total_pending(surviving_key) == 2
   end
 
-  test "remove_pipeline/1 migrates to a live survivor even when a stale mapper entry is also a candidate",
+  test "remove_pipeline/1 migrates to a live shard or startup queue despite stale mapper entries",
        %{name: name, pipeline_args: pipeline_args} do
+    stub(IngestEventQueue, :pop_pending_pointers, fn _key, _n -> {:ok, [], nil} end)
+
     start_supervised!(
       {DynamicPipeline,
-       name: name, pipeline: Pipeline, pipeline_args: pipeline_args, min_pipelines: 1}
+       name: name,
+       pipeline: Pipeline,
+       pipeline_args: pipeline_args,
+       initial_count: 1,
+       resolve_interval: 60_000}
     )
 
     source = Keyword.fetch!(pipeline_args, :source)
@@ -369,10 +395,17 @@ defmodule Logflare.Backends.DynamicPipelineTest do
 
     assert IngestEventQueue.total_pending({source.id, backend.id}) == 2
 
-    {_id, surviving_sid_bid_pid} =
+    {surviving_id, surviving_sid_bid_pid} =
       Enum.find(shard_producers, fn {id, _key} -> id != removed_id end)
 
     assert IngestEventQueue.total_pending(surviving_sid_bid_pid) == 2
+    assert {:ok, :draining, ^surviving_id} = DynamicPipeline.remove_pipeline(name)
+
+    TestUtils.retry_assert(fn ->
+      assert DynamicPipeline.pipeline_count(name) == 0
+    end)
+
+    assert IngestEventQueue.total_pending({source.id, backend.id, nil}) == 2
   end
 
   test ":initial_count will determine number of pipelines at the start",
@@ -439,7 +472,7 @@ defmodule Logflare.Backends.DynamicPipelineTest do
     end)
   end
 
-  test "error in resolve_count does not crash everything",
+  test "a failing resolve_count keeps an empty pipeline at zero",
        %{name: name, pipeline_args: pipeline_args} do
     assert capture_log(fn ->
              pid =
@@ -457,7 +490,54 @@ defmodule Logflare.Backends.DynamicPipelineTest do
              coordinator = DynamicPipeline.find_coordinator_name(name)
              TestUtils.send_and_wait_for_handling(coordinator, :check)
              assert Process.alive?(pid)
+             assert DynamicPipeline.pipeline_count(name) == 0
            end) =~ "some error"
+  end
+
+  test "starts a shard and acks the startup event when the resolver raises", %{
+    name: name,
+    pipeline_args: pipeline_args
+  } do
+    source = pipeline_args[:source]
+    startup_key = {source.id, pipeline_args[:backend].id, nil}
+    event = build(:log_event, source: source)
+    handle = "startup-#{event.id}"
+    parent = self()
+
+    stub(QueueMod, :ack, fn _url, acked_handle ->
+      send(parent, {:acked, acked_handle})
+      :ok
+    end)
+
+    assert :ok = SpoolAck.register(handle, QueueMod, "queue-url")
+    on_exit(fn -> :ets.delete(:spool_ack, handle) end)
+
+    expect(Logflare.Google.BigQuery, :stream_batch!, fn _, _ ->
+      send(parent, :delivered)
+      {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+    end)
+
+    start_supervised!(
+      {DynamicPipeline,
+       name: name,
+       pipeline: Pipeline,
+       pipeline_args: pipeline_args,
+       min_pipelines: 0,
+       resolve_interval: 30_000,
+       resolve_count: fn _ -> raise "resolver unavailable" end}
+    )
+
+    assert DynamicPipeline.pipeline_count(name) == 0
+    assert :ok = IngestEventQueue.add_to_table(startup_key, [%{event | spool_handle: handle}])
+    assert IngestEventQueue.total_pending(startup_key) == 1
+
+    coordinator = DynamicPipeline.find_coordinator_name(name)
+    TestUtils.send_and_wait_for_handling(coordinator, :check)
+
+    assert DynamicPipeline.pipeline_count(name) == 1
+    assert_receive :delivered, 4_000
+    assert_receive {:acked, ^handle}, 1_000
+    assert IngestEventQueue.total_pending(startup_key) == 0
   end
 
   test "pulls events from startup queue with bigquery pipeline", %{
@@ -575,5 +655,24 @@ defmodule Logflare.Backends.DynamicPipelineTest do
 
   defp producer_pid(pipeline_id) do
     pipeline_id |> Broadway.producer_names() |> hd() |> GenServer.whereis()
+  end
+
+  defp restart_coordinator(name) do
+    coordinator = DynamicPipeline.find_coordinator_name(name)
+    monitor_ref = Process.monitor(coordinator)
+    Process.exit(coordinator, :kill)
+    assert_receive {:DOWN, ^monitor_ref, :process, _pid, :killed}
+
+    TestUtils.retry_assert(fn ->
+      assert restarted = DynamicPipeline.find_coordinator_name(name)
+      assert is_pid(restarted) and restarted != coordinator
+    end)
+  end
+
+  defp started_backend(name, pipeline_id) do
+    {:ok, %{start: {Pipeline, :start_link, [started_args]}}} =
+      :supervisor.get_childspec(name, pipeline_id)
+
+    Keyword.fetch!(started_args, :backend)
   end
 end

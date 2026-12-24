@@ -6,6 +6,8 @@ defmodule LogflareWeb.Api.AlertControllerTest do
   alias LogflareWeb.OpenApiSchemas.AlertApiCreateParams
   alias LogflareWeb.OpenApiSchemas.AlertApiSchema
   alias LogflareWeb.OpenApiSchemas.AlertApiUpdateParams
+  alias LogflareWeb.OpenApiSchemas.ManagedBy
+  alias LogflareWeb.OpenApiSchemas.ManagedByUrl
   alias OpenApiSpex.Schema
 
   setup %{conn: conn} do
@@ -269,10 +271,13 @@ defmodule LogflareWeb.Api.AlertControllerTest do
                |> json_response(400)
     end
 
-    test "rejects non-positive and non-integer backend IDs", %{conn: conn, user: user} do
+    test "rejects non-positive, non-integer and out-of-range backend IDs", %{
+      conn: conn,
+      user: user
+    } do
       alert = insert(:alert, user: user)
 
-      for invalid_id <- [0, -1, 1.5, "1", %{}] do
+      for invalid_id <- [0, -1, 1.5, "1", %{}, 9_223_372_036_854_775_808] do
         assert %{"error" => "backend_ids must contain positive integers"} =
                  conn
                  |> put(~p"/api/alerts/#{alert.token}", %{backend_ids: [invalid_id]})
@@ -329,64 +334,95 @@ defmodule LogflareWeb.Api.AlertControllerTest do
                |> json_response(200)
     end
 
-    test "team member can manage team-owned alerts", %{conn: conn} do
+    test "a key does not reach the alerts of a team its account is a member of", %{conn: conn} do
       member = insert(:user)
       team_user = insert(:team_user, email: member.email)
       owner = team_user.team.user
-      managed_alert = insert(:alert, user: owner, name: "initial")
-      deleted_alert = insert(:alert, user: owner)
+      own_alert = insert(:alert, user: member)
+      team_alert = insert(:alert, user: owner, name: "initial")
       conn = add_access_token(conn, member, "private")
 
-      response =
-        conn
-        |> get(~p"/api/alerts")
-        |> json_response(200)
-
-      assert MapSet.new(Enum.map(response, & &1["token"])) ==
-               MapSet.new([managed_alert.token, deleted_alert.token])
-
-      response =
-        conn
-        |> get(~p"/api/alerts/#{managed_alert.token}")
-        |> json_response(200)
-
-      assert response["token"] == managed_alert.token
-
-      assert conn
-             |> patch(~p"/api/alerts/#{managed_alert.token}", %{name: "updated"})
-             |> text_response(204) == ""
-
-      assert %{"name" => "updated"} =
+      assert [%{"token" => own_token}] =
                conn
-               |> get(~p"/api/alerts/#{managed_alert.token}")
+               |> get(~p"/api/alerts")
                |> json_response(200)
 
+      assert own_token == own_alert.token
+
       assert conn
-             |> delete(~p"/api/alerts/#{deleted_alert.token}")
-             |> text_response(204) == ""
+             |> get(~p"/api/alerts/#{team_alert.token}")
+             |> json_response(404)
+
+      assert conn
+             |> patch(~p"/api/alerts/#{team_alert.token}", %{name: "updated"})
+             |> json_response(404)
+
+      assert conn
+             |> delete(~p"/api/alerts/#{team_alert.token}")
+             |> json_response(404)
+
+      assert %{name: "initial"} = Alerting.get_alert_query_by(id: team_alert.id)
     end
 
-    test "team member can attach a team-owned backend", %{conn: conn} do
+    test "a key cannot attach a backend of a team its account is a member of", %{conn: conn} do
       member = insert(:user)
       team_user = insert(:team_user, email: member.email)
-      owner = team_user.team.user
-      alert = insert(:alert, user: owner)
-      backend = insert(:backend, user: owner)
-      unrelated_backend = insert(:backend)
+      alert = insert(:alert, user: member)
+      own_backend = insert(:backend, user: member)
+      team_backend = insert(:backend, user: team_user.team.user)
       conn = add_access_token(conn, member, "private")
-
-      response =
-        conn
-        |> put(~p"/api/alerts/#{alert.token}", %{backend_ids: [backend.id]})
-        |> json_response(200)
-
-      assert %{"backends" => [%{"id" => backend_id}]} = response
-      assert backend_id == backend.id
 
       assert %{"error" => "Not Found"} =
                conn
-               |> put(~p"/api/alerts/#{alert.token}", %{backend_ids: [unrelated_backend.id]})
+               |> put(~p"/api/alerts/#{alert.token}", %{backend_ids: [team_backend.id]})
                |> json_response(404)
+
+      assert %{"backends" => [%{"id" => backend_id}]} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{backend_ids: [own_backend.id]})
+               |> json_response(200)
+
+      assert backend_id == own_backend.id
+    end
+
+    test "a key cannot create an alert with a backend of a team its account is a member of", %{
+      conn: conn
+    } do
+      member = insert(:user)
+      team_user = insert(:team_user, email: member.email)
+      team_backend = insert(:backend, user: team_user.team.user)
+
+      assert %{"error" => "Not Found"} =
+               conn
+               |> add_access_token(member, "private")
+               |> post(~p"/api/alerts", %{
+                 name: "my alert",
+                 query: "select current_date() as date",
+                 cron: "0 0 1 * *",
+                 backend_ids: [team_backend.id]
+               })
+               |> json_response(404)
+
+      assert Alerting.list_alert_queries(member) == []
+    end
+
+    test "a key cannot send another account's backend on update, even when the alert already links to it",
+         %{conn: conn} do
+      member = insert(:user)
+      team_user = insert(:team_user, email: member.email)
+      team_backend = insert(:backend, user: team_user.team.user)
+      alert = insert(:alert, user: member, backends: [team_backend], name: "linked")
+      conn = add_access_token(conn, member, "private")
+
+      assert %{"error" => "Not Found"} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{
+                 name: "renamed",
+                 backend_ids: [team_backend.id]
+               })
+               |> json_response(404)
+
+      assert %{name: "linked"} = Alerting.get_alert_query_by(id: alert.id)
     end
 
     test "show alert with bad user", %{conn: conn, user: user} do
@@ -425,6 +461,155 @@ defmodule LogflareWeb.Api.AlertControllerTest do
       assert conn
              |> get(~p"/api/alerts/#{alert.token}")
              |> json_response(200)
+    end
+  end
+
+  describe "managed_by" do
+    test "is documented on create, update and read schemas" do
+      for schema <- [AlertApiCreateParams, AlertApiUpdateParams, AlertApiSchema] do
+        assert schema.schema().properties.managed_by == ManagedBy
+        assert schema.schema().properties.managed_by_url == ManagedByUrl
+      end
+
+      assert %Schema{type: :string, nullable: true, maxLength: 2048} = ManagedByUrl.schema()
+
+      assert %Schema{type: :string, nullable: true, maxLength: 64} = ManagedBy.schema()
+    end
+
+    test "create sets it and read returns it", %{conn: conn} do
+      response =
+        conn
+        |> post(~p"/api/alerts", %{
+          name: "managed alert",
+          query: "select current_date() as date",
+          cron: "0 0 1 * *",
+          managed_by: "logflare-iac"
+        })
+        |> json_response(201)
+
+      assert response["managed_by"] == "logflare-iac"
+
+      assert %{"managed_by" => "logflare-iac"} =
+               conn
+               |> get(~p"/api/alerts/#{response["token"]}")
+               |> json_response(200)
+    end
+
+    test "update of a managed alert succeeds and null clears it", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user, name: "initial", managed_by: "logflare-iac")
+
+      assert %{"name" => "adjusted", "managed_by" => "logflare-iac"} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{name: "adjusted"})
+               |> json_response(200)
+
+      assert %{"managed_by" => nil} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{managed_by: nil})
+               |> json_response(200)
+
+      assert Alerting.get_alert_query_by(id: alert.id).managed_by == nil
+    end
+
+    test "rejects an invalid value", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{managed_by: "bad value!"})
+               |> json_response(422)
+    end
+
+    test "managed_by_url is set on create, read, updated and cleared with null", %{conn: conn} do
+      response =
+        conn
+        |> post(~p"/api/alerts", %{
+          name: "managed alert",
+          query: "select current_date() as date",
+          cron: "0 0 1 * *",
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        })
+        |> json_response(201)
+
+      assert response["managed_by_url"] == "https://github.com/acme/infra"
+
+      assert %{"managed_by_url" => "https://github.com/acme/infra"} =
+               conn
+               |> get(~p"/api/alerts/#{response["token"]}")
+               |> json_response(200)
+
+      assert %{"managed_by_url" => "https://github.com/acme/other"} =
+               conn
+               |> put(~p"/api/alerts/#{response["token"]}", %{
+                 managed_by_url: "https://github.com/acme/other"
+               })
+               |> json_response(200)
+
+      assert %{"managed_by" => "logflare-iac", "managed_by_url" => nil} =
+               conn
+               |> put(~p"/api/alerts/#{response["token"]}", %{managed_by_url: nil})
+               |> json_response(200)
+    end
+
+    test "an empty string returns 422 and keeps the stored values", %{conn: conn, user: user} do
+      alert =
+        insert(:alert,
+          user: user,
+          managed_by: "logflare-iac",
+          managed_by_url: "https://github.com/acme/infra"
+        )
+
+      for field <- [:managed_by, :managed_by_url] do
+        assert %{"errors" => %{} = errors} =
+                 conn
+                 |> put(~p"/api/alerts/#{alert.token}", %{field => ""})
+                 |> json_response(422)
+
+        assert Map.has_key?(errors, Atom.to_string(field))
+      end
+
+      assert %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"} =
+               Alerting.get_alert_query_by(id: alert.id)
+    end
+
+    test "accepts an http managed_by_url and rejects another scheme", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      assert %{"managed_by_url" => "http://git.internal/infra"} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{
+                 managed_by_url: "http://git.internal/infra"
+               })
+               |> json_response(200)
+
+      assert %{"errors" => %{"managed_by_url" => [_ | _]}} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{managed_by_url: "ftp://example.com"})
+               |> json_response(422)
+    end
+
+    test "managed_by_url without managed_by returns 422", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user)
+
+      assert %{"errors" => %{"managed_by" => [_ | _]}} =
+               conn
+               |> put(~p"/api/alerts/#{alert.token}", %{
+                 managed_by_url: "https://github.com/acme/infra"
+               })
+               |> json_response(422)
+
+      assert Alerting.get_alert_query_by(id: alert.id).managed_by_url == nil
+    end
+
+    test "delete of a managed alert succeeds", %{conn: conn, user: user} do
+      alert = insert(:alert, user: user, managed_by: "logflare-iac")
+
+      conn
+      |> delete(~p"/api/alerts/#{alert.token}")
+      |> text_response(204)
+
+      refute Alerting.get_alert_query_by(id: alert.id)
     end
   end
 end

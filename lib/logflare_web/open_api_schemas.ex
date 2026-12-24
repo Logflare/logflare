@@ -1,6 +1,35 @@
 defmodule LogflareWeb.OpenApiSchemas do
   alias OpenApiSpex.Schema
 
+  defmodule ManagedBy do
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :string,
+      nullable: true,
+      maxLength: 64,
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+      description:
+        "The tool that manages this resource, for example `logflare-iac`. When set, the web UI cannot edit or delete the resource. The API is not locked. Set to null to unlock the resource; also set managed_by_url to null when it is set. An empty string is rejected.",
+      example: "logflare-iac"
+    })
+  end
+
+  defmodule ManagedByUrl do
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      type: :string,
+      format: :uri,
+      nullable: true,
+      maxLength: 2048,
+      pattern: "^https?://",
+      description:
+        "An absolute http or https URL where the resource is managed, for example the repository of its IaC definition. Needs managed_by. The web UI links to it in the notice of a managed resource. Set to null to clear it. An empty string is rejected.",
+      example: "https://github.com/acme/logflare-infra"
+    })
+  end
+
   defmodule EndpointQuery do
     @properties %{
       result: %Schema{type: :array, items: %Schema{type: :object}},
@@ -58,34 +87,40 @@ defmodule LogflareWeb.OpenApiSchemas do
       query: %Schema{type: :string},
       language: %Schema{type: :string},
       source_mapping: %Schema{type: :object, nullable: true},
+      filesystem_cache_policy: %Schema{type: :object, nullable: true, additionalProperties: true},
       sandboxable: %Schema{type: :boolean, nullable: true},
-      cache_duration_seconds: %Schema{type: :integer},
-      proactive_requerying_seconds: %Schema{type: :integer},
+      cache_duration_seconds: %Schema{type: :integer, nullable: true},
+      proactive_requerying_seconds: %Schema{type: :integer, nullable: true},
       max_limit: %Schema{type: :integer},
       enable_auth: %Schema{type: :boolean},
       redact_pii: %Schema{type: :boolean},
       enable_dynamic_reservation: %Schema{type: :boolean},
       labels: %Schema{type: :string, nullable: true},
-      backend_id: %Schema{type: :integer, nullable: true}
+      backend_id: %Schema{type: :integer, nullable: true},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl
     }
     use LogflareWeb.OpenApi, properties: @properties, required: [:name, :query]
   end
 
   defmodule EndpointApiParams do
     @properties %{
+      filesystem_cache_policy: %Schema{type: :object, nullable: true, additionalProperties: true},
       description: %Schema{type: :string, nullable: true},
       name: %Schema{type: :string},
       query: %Schema{type: :string},
       language: %Schema{type: :string},
       sandboxable: %Schema{type: :boolean, nullable: true},
-      cache_duration_seconds: %Schema{type: :integer},
-      proactive_requerying_seconds: %Schema{type: :integer},
+      cache_duration_seconds: %Schema{type: :integer, nullable: true},
+      proactive_requerying_seconds: %Schema{type: :integer, nullable: true},
       max_limit: %Schema{type: :integer},
       enable_auth: %Schema{type: :boolean},
       redact_pii: %Schema{type: :boolean},
       enable_dynamic_reservation: %Schema{type: :boolean},
       labels: %Schema{type: :string, nullable: true},
-      backend_id: %Schema{type: :integer, nullable: true}
+      backend_id: %Schema{type: :integer, nullable: true},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: [:name, :query]
@@ -124,6 +159,28 @@ defmodule LogflareWeb.OpenApiSchemas do
     use LogflareWeb.OpenApi, properties: @properties, required: [:token, :name]
   end
 
+  defmodule EnrichmentRule do
+    @properties %{
+      match: %Schema{type: :string, enum: ["all", "any"]},
+      conditions: %Schema{
+        type: :array,
+        items: %Schema{
+          type: :object,
+          properties: %{
+            path: %Schema{type: :string},
+            predicate: %Schema{type: :string},
+            value: %Schema{},
+            case_insensitive: %Schema{type: :boolean}
+          },
+          required: [:path, :predicate]
+        }
+      },
+      set_fields: %Schema{type: :object}
+    }
+
+    use LogflareWeb.OpenApi, properties: @properties, required: [:conditions, :set_fields]
+  end
+
   defmodule Source do
     @properties %{
       name: %Schema{type: :string},
@@ -147,8 +204,16 @@ defmodule LogflareWeb.OpenApiSchemas do
       transform_copy_fields: %Schema{type: :string, nullable: true},
       transform_key_values: %Schema{type: :string, nullable: true},
       transform_drop_fields: %Schema{type: :string, nullable: true},
+      enrichment_rules: %Schema{
+        type: :array,
+        items: LogflareWeb.OpenApiSchemas.EnrichmentRule,
+        description: "The source's enrichment rules, in order. Sending it replaces every rule."
+      },
       bigquery_clustering_fields: %Schema{type: :string, nullable: true},
-      default_ingest_backend_enabled?: %Schema{type: :boolean},
+      default_ingest_backend_enabled?: %Schema{
+        type: :boolean,
+        description: "Whether this source sends events to the account's default ingest backends."
+      },
       notifications_every: %Schema{type: :integer},
       lock_schema: %Schema{type: :boolean},
       validate_schema: %Schema{type: :boolean},
@@ -157,7 +222,9 @@ defmodule LogflareWeb.OpenApiSchemas do
       suggested_keys: %Schema{type: :string, nullable: true},
       disable_tailing: %Schema{type: :boolean, nullable: true},
       bq_storage_write_api: %Schema{type: :boolean, nullable: true},
-      labels: %Schema{type: :string, nullable: true}
+      labels: %Schema{type: :string, nullable: true},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: [:name]
@@ -178,8 +245,17 @@ defmodule LogflareWeb.OpenApiSchemas do
       transform_copy_fields: %Schema{type: :string, nullable: true},
       transform_key_values: %Schema{type: :string, nullable: true},
       transform_drop_fields: %Schema{type: :string, nullable: true},
+      enrichment_rules: %Schema{
+        type: :array,
+        items: LogflareWeb.OpenApiSchemas.EnrichmentRule,
+        description: "The source's enrichment rules, in order. Sending it replaces every rule."
+      },
       bigquery_clustering_fields: %Schema{type: :string, nullable: true},
-      default_ingest_backend_enabled?: %Schema{type: :boolean},
+      default_ingest_backend_enabled?: %Schema{
+        type: :boolean,
+        description:
+          "Whether this source sends events to the account's default ingest backends. Defaults to true on creation. Omitting this field on update leaves the current value unchanged."
+      },
       notifications_every: %Schema{type: :integer},
       lock_schema: %Schema{type: :boolean},
       validate_schema: %Schema{type: :boolean},
@@ -189,7 +265,9 @@ defmodule LogflareWeb.OpenApiSchemas do
       disable_tailing: %Schema{type: :boolean, nullable: true},
       enable_spooling: %Schema{type: :boolean, nullable: true},
       bq_storage_write_api: %Schema{type: :boolean, nullable: true},
-      labels: %Schema{type: :string, nullable: true}
+      labels: %Schema{type: :string, nullable: true},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: [:name]
@@ -252,6 +330,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       slack_hook_url: %Schema{type: :string, nullable: true},
       webhook_notification_url: %Schema{type: :string, nullable: true},
       enabled: %Schema{type: :boolean},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl,
       backend_ids: %Schema{
         type: :array,
         items: %Schema{type: :integer, minimum: 1},
@@ -272,6 +352,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       slack_hook_url: %Schema{type: :string, nullable: true},
       webhook_notification_url: %Schema{type: :string, nullable: true},
       enabled: %Schema{type: :boolean},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl,
       backend_ids: %Schema{
         type: :array,
         items: %Schema{type: :integer, minimum: 1},
@@ -294,6 +376,8 @@ defmodule LogflareWeb.OpenApiSchemas do
       slack_hook_url: %Schema{type: :string, nullable: true},
       webhook_notification_url: %Schema{type: :string, nullable: true},
       enabled: %Schema{type: :boolean},
+      managed_by: LogflareWeb.OpenApiSchemas.ManagedBy,
+      managed_by_url: LogflareWeb.OpenApiSchemas.ManagedByUrl,
       backends: %Schema{type: :array, items: LogflareWeb.OpenApiSchemas.BackendApiSchema}
     }
 
@@ -408,6 +492,11 @@ defmodule LogflareWeb.OpenApiSchemas do
         nullable: true,
         description: "Label from read_only_urls used when a query names no cluster",
         example: "prod-a"
+      },
+      log_read_query_comments: %Schema{
+        type: :boolean,
+        description:
+          "Record query-class and routing information in ClickHouse system.query_log. Off for new backends unless enabled; omitting the field from an update preserves the existing value."
       },
       use_async_inserts_for_small_batches: %Schema{type: :boolean, nullable: true},
       use_async_inserts_only: %Schema{
@@ -602,7 +691,11 @@ defmodule LogflareWeb.OpenApiSchemas do
         ]
       },
       metadata: %Schema{type: :object, nullable: true},
-      default_ingest?: %Schema{type: :boolean},
+      default_ingest?: %Schema{
+        type: :boolean,
+        description:
+          "When true, every source in the account with default ingest enabled sends events to this backend. Only backends with a consolidated ingest pipeline can be the default, one per backend type per account."
+      },
       inserted_at: %Schema{type: :string},
       updated_at: %Schema{type: :string}
     }
@@ -617,10 +710,23 @@ defmodule LogflareWeb.OpenApiSchemas do
       description: %Schema{type: :string, nullable: true},
       config: BackendApiSchema.schema().properties.config,
       metadata: %Schema{type: :object, nullable: true},
-      default_ingest?: %Schema{type: :boolean}
+      default_ingest?: %Schema{
+        type: :boolean,
+        description:
+          "When true, every source in the account with default ingest enabled sends events to this backend. Only backends with a consolidated ingest pipeline can be the default, one per backend type per account."
+      }
     }
 
     use LogflareWeb.OpenApi, properties: @properties, required: [:name, :type, :config]
+  end
+
+  defmodule BackendConnectionTestParams do
+    @properties %{
+      type: %Schema{type: :string},
+      config: BackendApiSchema.schema().properties.config
+    }
+
+    use LogflareWeb.OpenApi, properties: @properties, required: [:type, :config]
   end
 
   defmodule BackendConnectionTest do

@@ -3,6 +3,7 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
   use LogflareWeb.ConnCase
   alias Logflare.Backends
   alias Logflare.Backends.IngestEventQueue
+  alias Logflare.ContextCache
   alias Logflare.SystemCache
   alias LogflareWeb.Plugs.BufferLimiter
 
@@ -20,6 +21,13 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
       build_queue_saturation_events(Backends.max_buffer_queue_len() + 500, source: source)
 
     IngestEventQueue.add_to_table(table_key, events)
+  end
+
+  defp fill_consolidated_queue(backend, source, count) do
+    table_key = {:consolidated, backend.id, self()}
+    IngestEventQueue.upsert_tid(table_key)
+    IngestEventQueue.add_to_table(table_key, build_queue_saturation_events(count, source: source))
+    Backends.cache_local_buffer_lens(:consolidated, backend.id)
   end
 
   test "returns 429 when memory utilization is at or over 85%", %{conn: conn, source: source} do
@@ -187,6 +195,57 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
                     %{source_id: ^source_id, source_token: ^source_token}}
   end
 
+  describe "single-tenant ClickHouse system default" do
+    TestUtils.setup_single_tenant(backend_type: :clickhouse)
+
+    test "uses the consolidated default cache", %{
+      conn: conn,
+      source: source
+    } do
+      stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
+      backend = Backends.get_default_backend(%Logflare.User{id: source.user_id})
+
+      over_limit = Backends.max_buffer_queue_len() + 1
+
+      Logflare.PubSubRates.Cache.cache_buffers(source.id, nil, %{
+        Node.self() => %{len: over_limit, queues: [{{source.id, nil, self()}, over_limit}]}
+      })
+
+      conn = conn |> assign(:source, source) |> BufferLimiter.call(%{})
+      refute conn.halted
+
+      assert Backends.system_default_ingest_queue_key(source) == {:consolidated, backend.id}
+
+      Logflare.PubSubRates.Cache.cache_buffers(:consolidated, backend.id, %{
+        Node.self() => %{
+          len: 99,
+          queues: [
+            {{:consolidated, backend.id, self()}, 50},
+            {{:consolidated, backend.id, nil}, 49}
+          ]
+        }
+      })
+
+      conn = conn |> recycle() |> assign(:source, source) |> BufferLimiter.call(%{})
+      refute conn.halted
+
+      Logflare.PubSubRates.Cache.cache_buffers(:consolidated, backend.id, %{
+        Node.self() => %{
+          len: 101,
+          queues: [
+            {{:consolidated, backend.id, self()}, 50},
+            {{:consolidated, backend.id, nil}, 51}
+          ]
+        }
+      })
+
+      conn = conn |> recycle() |> assign(:source, source) |> BufferLimiter.call(%{})
+
+      assert conn.halted
+      assert json_response(conn, 429)
+    end
+  end
+
   describe "default ingest feature" do
     setup do
       user = insert(:user)
@@ -245,6 +304,29 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
         |> BufferLimiter.call(%{})
 
       assert conn.halted == false
+    end
+
+    test "ignores a full backend queue when default_ingest? is nil", %{
+      conn: conn,
+      source: source,
+      backend2: backend
+    } do
+      backend
+      |> Ecto.Changeset.change(default_ingest?: nil)
+      |> Logflare.Repo.update!()
+
+      Backends.clear_list_backends_cache(source.id)
+      table_key = {source.id, backend.id, self()}
+      IngestEventQueue.upsert_tid(table_key)
+      fill_queue(table_key, source)
+      Backends.cache_local_buffer_lens(source.id, backend.id)
+
+      conn =
+        conn
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      refute conn.halted
     end
 
     test "returns 429 when default ingest backend is full", %{
@@ -348,6 +430,38 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
 
       assert conn.halted
       assert json_response(conn, 429)
+    end
+
+    test "ignores a full default ingest backend after it is disabled", %{
+      conn: conn,
+      source: source,
+      backend1: backend
+    } do
+      user_queue_key = {source.id, backend.id, self()}
+      IngestEventQueue.upsert_tid(user_queue_key)
+      fill_queue(user_queue_key, source)
+      Backends.cache_local_buffer_lens(source.id, backend.id)
+
+      limited_conn =
+        conn
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      assert limited_conn.halted
+
+      backend
+      |> Ecto.Changeset.change(enabled: false)
+      |> Logflare.Repo.update!()
+
+      Backends.clear_list_backends_cache(source.id)
+
+      conn =
+        conn
+        |> recycle()
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      refute conn.halted
     end
 
     test "allows request when both system and default ingest buffers have space", %{
@@ -483,6 +597,7 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
 
     test "returns 429 when user-configured ClickHouse default backend is full but system default is not",
          %{conn: conn} do
+      stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
       user = insert(:user)
       source = insert(:source, user: user, default_ingest_backend_enabled?: true)
 
@@ -510,15 +625,9 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
         IngestEventQueue.add_to_table(system_queue_key, [le])
       end
 
-      # Fill CH backend queue over the limit
-      clickhouse_queue_key = {source.id, clickhouse_backend.id, self()}
-      IngestEventQueue.upsert_tid(clickhouse_queue_key)
+      fill_consolidated_queue(clickhouse_backend, source, 51)
 
-      fill_queue(clickhouse_queue_key, source)
-
-      # Cache buffer stats for both backends
       Backends.cache_local_buffer_lens(source.id, nil)
-      Backends.cache_local_buffer_lens(source.id, clickhouse_backend.id)
 
       conn =
         conn
@@ -527,6 +636,122 @@ defmodule LogflareWeb.Plugs.BufferLimiterTest do
 
       assert conn.halted
       assert json_response(conn, 429)
+    end
+  end
+
+  describe "account default ingest backend" do
+    setup do
+      user = insert(:user)
+
+      backend =
+        insert(:backend,
+          user: user,
+          type: :clickhouse,
+          config: %{url: "http://localhost:8123", database: "test_db"},
+          default_ingest?: true
+        )
+
+      conn = build_conn(:post, "/api/logs", %{"message" => "some text"})
+
+      {:ok, conn: conn, user: user, backend: backend}
+    end
+
+    test "returns 429 for an opted-in unlinked source when the default's consolidated queue is full",
+         %{conn: conn, user: user, backend: backend} do
+      stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
+      source = insert(:source, user: user, default_ingest_backend_enabled?: true)
+
+      fill_consolidated_queue(backend, source, 51)
+
+      conn =
+        conn
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      assert conn.halted
+      assert json_response(conn, 429)
+    end
+
+    test "allows an opted-in unlinked source when the default's consolidated queue is below the limit",
+         %{conn: conn, user: user, backend: backend} do
+      stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
+      source = insert(:source, user: user, default_ingest_backend_enabled?: true)
+
+      fill_consolidated_queue(backend, source, 49)
+
+      conn =
+        conn
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      refute conn.halted
+    end
+
+    test "ignores a full unlinked default's consolidated queue while the backend is disabled",
+         %{conn: conn, user: user, backend: backend} do
+      stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
+      source = insert(:source, user: user, default_ingest_backend_enabled?: true)
+
+      fill_consolidated_queue(backend, source, 51)
+
+      limited_conn =
+        conn
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      assert limited_conn.halted
+
+      backend = backend |> Ecto.Changeset.change(enabled: false) |> Logflare.Repo.update!()
+      assert {:ok, _} = ContextCache.bust_keys([{Backends, backend.id}])
+
+      allowed_conn =
+        conn
+        |> recycle()
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      refute allowed_conn.halted
+
+      backend |> Ecto.Changeset.change(enabled: true) |> Logflare.Repo.update!()
+      assert {:ok, _} = ContextCache.bust_keys([{Backends, backend.id}])
+
+      limited_conn =
+        conn
+        |> recycle()
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      assert limited_conn.halted
+      assert json_response(limited_conn, 429)
+    end
+
+    test "checks the default's consolidated queue against the consolidated limit, not the per-source one",
+         %{conn: conn, user: user, backend: backend} do
+      source = insert(:source, user: user, default_ingest_backend_enabled?: true)
+
+      fill_consolidated_queue(backend, source, Backends.max_buffer_queue_len() + 500)
+
+      conn =
+        conn
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      refute conn.halted
+    end
+
+    test "does not gate an opted-out source on the default's consolidated queue",
+         %{conn: conn, user: user, backend: backend} do
+      stub(IngestEventQueue, :max_consolidated_queue_size, fn -> 50 end)
+      source = insert(:source, user: user, default_ingest_backend_enabled?: false)
+
+      fill_consolidated_queue(backend, source, 51)
+
+      conn =
+        conn
+        |> assign(:source, source)
+        |> BufferLimiter.call(%{})
+
+      refute conn.halted
     end
   end
 end

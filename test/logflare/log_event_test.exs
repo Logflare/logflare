@@ -3,6 +3,8 @@ defmodule Logflare.LogEventTest do
   use Logflare.DataCase
   use ExUnitProperties
 
+  alias Logflare.KeyValues.CacheWarmer
+  alias Logflare.KeyValues.KeyFilter
   alias Logflare.LogEvent
   alias Logflare.Sources.Source
   alias Logflare.Utils
@@ -61,7 +63,7 @@ defmodule Logflare.LogEventTest do
                  },
                  "food" => _
                }
-             } = LogEvent.make(%{"food" => 123}, %{source: source})
+             } = make_dispatched(%{"food" => 123}, %{source: source})
     end
 
     test "works with unparsed fallback", %{source: source} do
@@ -79,7 +81,7 @@ defmodule Logflare.LogEventTest do
                  },
                  "food" => _
                }
-             } = LogEvent.make(%{"food" => 123}, %{source: source})
+             } = make_dispatched(%{"food" => 123}, %{source: source})
     end
 
     test "top level", %{source: source} do
@@ -97,7 +99,7 @@ defmodule Logflare.LogEventTest do
                  "field" => 123,
                  "food" => 123
                }
-             } = LogEvent.make(%{"food" => 123}, %{source: source})
+             } = make_dispatched(%{"food" => 123}, %{source: source})
     end
 
     test "multiple", %{source: source} do
@@ -117,7 +119,7 @@ defmodule Logflare.LogEventTest do
                  "field" => 123,
                  "food" => 123
                }
-             } = LogEvent.make(%{"food" => 123}, %{source: source})
+             } = make_dispatched(%{"food" => 123}, %{source: source})
     end
 
     test "dashes in field", %{source: source} do
@@ -130,7 +132,7 @@ defmodule Logflare.LogEventTest do
         }
         |> Source.parse_copy_fields_config()
 
-      assert %LogEvent{body: body} = LogEvent.make(%{"my-food" => 123}, %{source: source})
+      assert %LogEvent{body: body} = make_dispatched(%{"my-food" => 123}, %{source: source})
       assert Map.drop(body, ["id", "timestamp"]) == %{"_my_food" => 123, "field" => 123}
     end
 
@@ -141,7 +143,7 @@ defmodule Logflare.LogEventTest do
 
       assert source.transform_copy_fields_parsed == []
 
-      assert %LogEvent{body: body} = LogEvent.make(%{"food" => 123}, %{source: source})
+      assert %LogEvent{body: body} = make_dispatched(%{"food" => 123}, %{source: source})
       assert Map.drop(body, ["id", "timestamp"]) == %{"food" => 123}
     end
 
@@ -158,7 +160,7 @@ defmodule Logflare.LogEventTest do
         }
         |> Source.parse_copy_fields_config()
 
-      assert %LogEvent{body: body} = LogEvent.make(%{"food" => 123}, %{source: source})
+      assert %LogEvent{body: body} = make_dispatched(%{"food" => 123}, %{source: source})
       assert Map.drop(body, ["id", "timestamp"]) == %{"food" => 123}
     end
 
@@ -172,7 +174,7 @@ defmodule Logflare.LogEventTest do
         "metadata" => %{"flat" => %{"existing_sibling" => 1}, "other" => "kept"}
       }
 
-      assert %LogEvent{body: body} = LogEvent.make(payload, %{source: source})
+      assert %LogEvent{body: body} = make_dispatched(payload, %{source: source})
 
       assert body["metadata"]["flat"]["field"] == 123
       assert body["metadata"]["flat"]["existing_sibling"] == 1
@@ -185,9 +187,32 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_copy_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"food" => 123}, %{source: source})
+               make_dispatched(%{"food" => 123}, %{source: source})
 
       assert body["a"]["b"]["c"]["d"] == 123
+    end
+
+    test "leaves body unchanged when destination path crosses a non-map", %{source: source} do
+      source =
+        %{source | transform_copy_fields: "food:dest.child"}
+        |> Source.parse_copy_fields_config()
+
+      assert %LogEvent{body: body} =
+               make_dispatched(%{"food" => 123, "dest" => "str"}, %{source: source})
+
+      assert Map.drop(body, ["id", "timestamp"]) == %{"food" => 123, "dest" => "str"}
+    end
+
+    test "copies later rules after skipping one that crosses a non-map", %{source: source} do
+      source =
+        %{source | transform_copy_fields: "food:dest.child\nfood:other"}
+        |> Source.parse_copy_fields_config()
+
+      assert %LogEvent{body: body} =
+               make_dispatched(%{"food" => 123, "dest" => "str"}, %{source: source})
+
+      assert body["dest"] == "str"
+      assert body["other"] == 123
     end
 
     test "copies falsey-but-present source values", %{source: source} do
@@ -196,7 +221,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_copy_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"flag" => false}, %{source: source})
+               make_dispatched(%{"flag" => false}, %{source: source})
 
       assert body["flag"] == false
       assert body["dest"] == false
@@ -229,12 +254,15 @@ defmodule Logflare.LogEventTest do
         value: %{"org" => %{"id" => 123, "name" => "Acme"}, "role" => "admin"}
       )
 
+      {:ok, _} = CacheWarmer.rebuild_filter()
+      on_exit(&KeyFilter.clear/0)
+
       [source: source, user: user]
     end
 
     test "nil config is a no-op", %{source: source} do
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "abc"}, %{
+               make_dispatched(%{"project" => "abc"}, %{
                  source: %{source | transform_key_values: nil, transform_key_values_parsed: nil}
                })
 
@@ -246,7 +274,7 @@ defmodule Logflare.LogEventTest do
       source = %{source | transform_key_values: "", transform_key_values_parsed: nil}
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "abc"}, %{source: source})
+               make_dispatched(%{"project" => "abc"}, %{source: source})
 
       assert body["project"] == "abc"
     end
@@ -259,7 +287,7 @@ defmodule Logflare.LogEventTest do
       assert source.transform_key_values_parsed == []
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "abc"}, %{source: source})
+               make_dispatched(%{"project" => "abc"}, %{source: source})
 
       assert body["project"] == "abc"
     end
@@ -270,7 +298,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_key_values_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "123abc"}, %{source: source})
+               make_dispatched(%{"project" => "123abc"}, %{source: source})
 
       assert body["enriched"] == %{"org_id" => "456def", "name" => "Acme"}
     end
@@ -279,7 +307,7 @@ defmodule Logflare.LogEventTest do
       source = %{source | transform_key_values: "project:enriched"}
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "123abc"}, %{source: source})
+               make_dispatched(%{"project" => "123abc"}, %{source: source})
 
       assert body["enriched"] == %{"org_id" => "456def", "name" => "Acme"}
     end
@@ -294,11 +322,32 @@ defmodule Logflare.LogEventTest do
         "metadata" => %{"flat" => %{"existing_sibling" => 1}, "other" => "kept"}
       }
 
-      assert %LogEvent{body: body} = LogEvent.make(payload, %{source: source})
+      assert %LogEvent{body: body} = make_dispatched(payload, %{source: source})
 
       assert body["metadata"]["flat"]["lookup"] == %{"org_id" => "456def", "name" => "Acme"}
       assert body["metadata"]["flat"]["existing_sibling"] == 1
       assert body["metadata"]["other"] == "kept"
+    end
+
+    test "creates missing intermediate maps at destination", %{source: source} do
+      source =
+        %{source | transform_key_values: "project:a.b.c:org_id"}
+        |> Source.parse_key_values_config()
+
+      assert %LogEvent{body: body} = make_dispatched(%{"project" => "123abc"}, %{source: source})
+
+      assert body["a"]["b"]["c"] == "456def"
+    end
+
+    test "leaves body unchanged when destination path crosses a non-map", %{source: source} do
+      source =
+        %{source | transform_key_values: "project:dest.child"}
+        |> Source.parse_key_values_config()
+
+      assert %LogEvent{body: body} =
+               make_dispatched(%{"project" => "123abc", "dest" => "str"}, %{source: source})
+
+      assert Map.drop(body, ["id", "timestamp"]) == %{"project" => "123abc", "dest" => "str"}
     end
 
     test "3-part pattern with dot syntax accessor", %{source: source} do
@@ -307,7 +356,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_key_values_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "123abc"}, %{source: source})
+               make_dispatched(%{"project" => "123abc"}, %{source: source})
 
       assert body["org_id"] == "456def"
     end
@@ -318,7 +367,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_key_values_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "nested_proj"}, %{source: source})
+               make_dispatched(%{"project" => "nested_proj"}, %{source: source})
 
       assert body["metadata"]["org_id"] == 123
     end
@@ -329,7 +378,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_key_values_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "nested_proj"}, %{source: source})
+               make_dispatched(%{"project" => "nested_proj"}, %{source: source})
 
       assert body["metadata"]["org_name"] == "Acme"
     end
@@ -340,7 +389,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_key_values_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "123abc"}, %{source: source})
+               make_dispatched(%{"project" => "123abc"}, %{source: source})
 
       refute Map.has_key?(body, "result")
     end
@@ -351,7 +400,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_key_values_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "123abc", "code" => "xyz789"}, %{source: source})
+               make_dispatched(%{"project" => "123abc", "code" => "xyz789"}, %{source: source})
 
       assert body["org_id"] == "456def"
       assert body["extra"] == "data"
@@ -363,7 +412,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_key_values_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"project" => "no_match"}, %{source: source})
+               make_dispatched(%{"project" => "no_match"}, %{source: source})
 
       refute Map.has_key?(body, "org_id")
     end
@@ -374,7 +423,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_key_values_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"metadata" => %{"project_id" => "123abc"}}, %{source: source})
+               make_dispatched(%{"metadata" => %{"project_id" => "123abc"}}, %{source: source})
 
       assert body["metadata"]["org_id"] == "456def"
     end
@@ -385,9 +434,36 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_key_values_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"count" => 42}, %{source: source})
+               make_dispatched(%{"count" => 42}, %{source: source})
 
       assert body["result"] == "found_it"
+    end
+
+    test "boolean field values are stringified for key lookup", %{source: source, user: user} do
+      insert(:key_value, user: user, key: "true", value: %{"result" => "bool_hit"})
+      {:ok, _} = CacheWarmer.rebuild_filter()
+
+      source =
+        %{source | transform_key_values: "flag:result:result"}
+        |> Source.parse_key_values_config()
+
+      assert %LogEvent{body: body} =
+               make_dispatched(%{"flag" => true}, %{source: source})
+
+      assert body["result"] == "bool_hit"
+    end
+
+    test "map and list field values skip enrichment without raising", %{source: source} do
+      source =
+        %{source | transform_key_values: "project:enriched"}
+        |> Source.parse_key_values_config()
+
+      for value <- [%{"id" => "123abc"}, ["123abc"], [49, 50, 51]] do
+        assert %LogEvent{body: body} =
+                 make_dispatched(%{"project" => value}, %{source: source})
+
+        refute Map.has_key?(body, "enriched")
+      end
     end
   end
 
@@ -396,7 +472,7 @@ defmodule Logflare.LogEventTest do
       source = %{source | transform_drop_fields: nil}
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"keep" => 1, "service" => "router"}, %{source: source})
+               make_dispatched(%{"keep" => 1, "service" => "router"}, %{source: source})
 
       assert body["keep"] == 1
       assert body["service"] == "router"
@@ -408,7 +484,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"service" => "router", "keep" => 1}, %{source: source})
+               make_dispatched(%{"service" => "router", "keep" => 1}, %{source: source})
 
       refute Map.has_key?(body, "service")
       assert body["keep"] == 1
@@ -418,7 +494,7 @@ defmodule Logflare.LogEventTest do
       source = %{source | transform_drop_fields: "service"}
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"service" => "router", "keep" => 1}, %{source: source})
+               make_dispatched(%{"service" => "router", "keep" => 1}, %{source: source})
 
       refute Map.has_key?(body, "service")
       assert body["keep"] == 1
@@ -432,7 +508,7 @@ defmodule Logflare.LogEventTest do
       }
 
       assert %LogEvent{body: body} =
-               LogEvent.make(
+               make_dispatched(
                  %{"service" => "router", "noop" => 1, "keep" => 2},
                  %{source: source}
                )
@@ -448,7 +524,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(
+               make_dispatched(
                  %{"metadata" => %{"user" => %{"id" => 42, "name" => "ada"}}},
                  %{source: source}
                )
@@ -462,7 +538,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(
+               make_dispatched(
                  %{"metadata" => %{"routing" => %{"region" => "us-east"}, "kept" => 1}},
                  %{source: source}
                )
@@ -477,7 +553,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(
+               make_dispatched(
                  %{
                    "service" => "router",
                    "namespace" => "default",
@@ -499,7 +575,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"keep" => 1}, %{source: source})
+               make_dispatched(%{"keep" => 1}, %{source: source})
 
       assert body["keep"] == 1
     end
@@ -510,7 +586,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"service" => "router", "keep" => 1}, %{source: source})
+               make_dispatched(%{"service" => "router", "keep" => 1}, %{source: source})
 
       refute Map.has_key?(body, "service")
       assert body["keep"] == 1
@@ -524,7 +600,7 @@ defmodule Logflare.LogEventTest do
       assert source.transform_drop_fields_parsed == []
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"service" => "router", "keep" => 1}, %{source: source})
+               make_dispatched(%{"service" => "router", "keep" => 1}, %{source: source})
 
       assert body["service"] == "router"
       assert body["keep"] == 1
@@ -536,7 +612,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"service" => "router"}, %{source: source})
+               make_dispatched(%{"service" => "router"}, %{source: source})
 
       assert body["service"] == "router"
     end
@@ -571,7 +647,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"service" => "router"}, %{source: source})
+               make_dispatched(%{"service" => "router"}, %{source: source})
 
       refute Map.has_key?(body, "service")
       assert body["metadata"]["routing"]["service"] == "router"
@@ -582,6 +658,7 @@ defmodule Logflare.LogEventTest do
       user: user
     } do
       insert(:key_value, user: user, key: "router", value: %{"org_id" => "acme"})
+      {:ok, _} = CacheWarmer.rebuild_filter()
 
       source =
         %{
@@ -593,7 +670,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"service" => "router"}, %{source: source})
+               make_dispatched(%{"service" => "router"}, %{source: source})
 
       refute Map.has_key?(body, "service")
       assert body["enriched"] == %{"org_id" => "acme"}
@@ -605,7 +682,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"my-key" => 1, "keep" => 2}, %{source: source})
+               make_dispatched(%{"my-key" => 1, "keep" => 2}, %{source: source})
 
       assert body["_my_key"] == 1
       assert body["keep"] == 2
@@ -615,7 +692,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"my-key" => 1, "keep" => 2}, %{source: source})
+               make_dispatched(%{"my-key" => 1, "keep" => 2}, %{source: source})
 
       refute Map.has_key?(body, "_my_key")
       assert body["keep"] == 2
@@ -623,8 +700,33 @@ defmodule Logflare.LogEventTest do
   end
 
   describe "transform pipeline" do
+    test "make/2 maps the event and leaves every transform for dispatch", %{
+      source: source,
+      user: user
+    } do
+      insert(:key_value, user: user, key: "router", value: %{"org_id" => "acme"})
+      {:ok, _} = CacheWarmer.rebuild_filter()
+
+      source =
+        %{
+          source
+          | transform_copy_fields: "service:metadata.original",
+            transform_key_values: "service:enriched",
+            transform_drop_fields: "service"
+        }
+        |> Source.parse_copy_fields_config()
+        |> Source.parse_key_values_config()
+        |> Source.parse_drop_fields_config()
+
+      assert %LogEvent{body: body} = LogEvent.make(%{"service" => "router"}, %{source: source})
+      assert body["service"] == "router"
+      refute Map.has_key?(body, "metadata")
+      refute Map.has_key?(body, "enriched")
+    end
+
     test "runs all four stages in documented order", %{source: source, user: user} do
       insert(:key_value, user: user, key: "router", value: %{"org_id" => "acme"})
+      {:ok, _} = CacheWarmer.rebuild_filter()
 
       source =
         %{
@@ -638,7 +740,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_drop_fields_config()
 
       assert %LogEvent{body: body} =
-               LogEvent.make(%{"my-key" => "router", "extra" => "data"}, %{source: source})
+               make_dispatched(%{"my-key" => "router", "extra" => "data"}, %{source: source})
 
       assert body["metadata"]["original"] == "router"
       assert body["enriched"] == %{"org_id" => "acme"}
@@ -928,6 +1030,31 @@ defmodule Logflare.LogEventTest do
       end
     end
 
+    test "pre-parsed keys produce the same message as raw keys" do
+      le =
+        LogEvent.make(
+          %{"event_message" => "msg", "metadata" => %{"a" => %{"b" => [1, 2]}, "c" => "d"}},
+          %{source: %Source{}}
+        )
+
+      source = %Source{custom_event_message_keys: "id, message, m.a.b, metadata.c, event_message"}
+      parsed_source = Source.parse_custom_event_message_keys(source)
+
+      assert [:id, :message, {:query, {:ok, _}}, {:query, {:ok, _}}, :message] =
+               parsed_source.custom_event_message_keys_parsed
+
+      expected = "#{le.id} | msg | [1,2] | \"d\" | msg"
+      assert LogEvent.apply_custom_event_message(le, source).body["event_message"] == expected
+
+      assert LogEvent.apply_custom_event_message(le, parsed_source).body["event_message"] ==
+               expected
+    end
+
+    test "invalid paths render a query error placeholder" do
+      le = event_with_message("m.a b, message", %{"message" => "msg"})
+      assert le.body["event_message"] == "json_path_query_error | msg"
+    end
+
     defp event_with_message(pattern, %LogEvent{} = le) do
       @subject.apply_custom_event_message(
         le,
@@ -1047,6 +1174,7 @@ defmodule Logflare.LogEventTest do
       user: user
     } do
       insert(:key_value, user: user, key: "router", value: %{"org_id" => "acme"})
+      {:ok, _} = CacheWarmer.rebuild_filter()
 
       source =
         %{
@@ -1059,7 +1187,7 @@ defmodule Logflare.LogEventTest do
         |> Source.parse_key_values_config()
         |> Source.parse_drop_fields_config()
 
-      le = LogEvent.make(%{"service" => "router"}, %{source: source})
+      le = make_dispatched(%{"service" => "router"}, %{source: source})
       assert le.body["metadata"]["original"] == "router"
       assert le.body["enriched"] == %{"org_id" => "acme"}
       refute Map.has_key?(le.body, "service")
@@ -1145,5 +1273,12 @@ defmodule Logflare.LogEventTest do
 
       assert %LogEvent{via_rule_id: nil} = LogEvent.make_from_spool(record, source)
     end
+  end
+
+  defp make_dispatched(params, %{source: source} = opts) do
+    params
+    |> LogEvent.make(opts)
+    |> LogEvent.apply_copy_fields(source)
+    |> LogEvent.transform(source, nil)
   end
 end

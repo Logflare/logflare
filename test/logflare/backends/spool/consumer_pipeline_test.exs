@@ -5,31 +5,82 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
   import Logflare.Factory
 
   alias Broadway.Message
+  alias Logflare.Backends
+  alias Logflare.Backends.SourceSup
   alias Logflare.Backends.Spool.ConsumerPipeline
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.Queue.PubSub, as: QueueMod
   alias Logflare.Backends.Spool.SpoolAck
+  alias Logflare.Backends.Spool.Storage.GCS, as: StorageMod
+  alias Logflare.Sources
   alias Logflare.TestUtils
 
-  setup :set_mimic_global
+  setup :verify_on_exit!
 
-  defp record(source_id, event_id, extra_body \\ %{}) do
-    body =
-      Map.merge(%{"id" => event_id, "timestamp" => System.system_time(:microsecond)}, extra_body)
+  test "configures spool-consumer telemetry tags" do
+    previous_spool_config = Application.get_env(:logflare, :spool)
+    expect(QueueMod, :resolve, fn "test-queue" -> {:ok, "test-queue"} end)
 
-    %{"source_id" => source_id, "body" => body, "id" => event_id, "event_type" => "log"}
+    Application.put_env(:logflare, :spool,
+      bucket: "test-bucket",
+      queue_name: "test-queue",
+      queue_mod: QueueMod,
+      storage_mod: StorageMod
+    )
+
+    on_exit(fn ->
+      if previous_spool_config do
+        Application.put_env(:logflare, :spool, previous_spool_config)
+      else
+        Application.delete_env(:logflare, :spool)
+      end
+    end)
+
+    TestUtils.assert_broadway_telemetry_tags(%{pipeline: :spool_consumer}, fn ->
+      ConsumerPipeline.start_link(name: :spool_consumer_telemetry_tags_test)
+    end)
   end
 
-  # Build a Broadway.Message as it looks *after* handle_message/3 has parsed
-  # its segment: data is the list of records the segment decoded into (one
-  # segment is one original ingest request's chunk, so usually more than one),
-  # acknowledger is the pipeline no-op.
-  defp segment_message(records) when is_list(records) do
-    %Message{data: records, acknowledger: {ConsumerPipeline, :noop, nil}}
+  defp record(source_id, event_id, extra_body \\ %{}) do
+    now = DateTime.utc_now()
+
+    body =
+      Map.merge(
+        %{"id" => event_id, "timestamp" => DateTime.to_unix(now, :microsecond)},
+        extra_body
+      )
+
+    %{
+      "source_id" => source_id,
+      "body" => body,
+      "id" => event_id,
+      "event_type" => "log",
+      "ingested_at" => DateTime.to_iso8601(now)
+    }
+  end
+
+  # Build a Broadway.Message as it reaches handle_batch/4: data still holds
+  # the encoded segment (one segment is one original ingest request's chunk,
+  # so usually more than one record), acknowledger is the pipeline no-op.
+  defp segment_message(records, handle \\ nil) when is_list(records) do
+    %Message{
+      data: %{segment: :erlang.term_to_binary(records), handle: handle},
+      acknowledger: {ConsumerPipeline, :noop, %{handle: handle}}
+    }
   end
 
   defp line_message(source_id, event_id, extra_body \\ %{}) do
     segment_message([record(source_id, event_id, extra_body)])
+  end
+
+  defp assert_failed_dispatch(message, reason) do
+    TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
+
+    assert [returned] = ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+    assert returned.status == {:failed, :dispatch_error}
+
+    assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :skipped],
+                    %{count: 1}, %{reason: ^reason}}
   end
 
   defp unparsed_message(segment) do
@@ -56,68 +107,121 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
   end
 
   describe "handle_message/3" do
-    test "parses an etf segment into its records" do
+    test "leaves the segment encoded so only a binary crosses the batcher" do
       records = [%{"id" => "e1", "source_id" => 1}, %{"id" => "e2", "source_id" => 2}]
       message = unparsed_message(:erlang.term_to_binary(records))
 
-      assert %Message{status: :ok, data: ^records} =
-               ConsumerPipeline.handle_message(:default, message, %{})
+      assert ConsumerPipeline.handle_message(:default, message, %{}) == message
+    end
+  end
+
+  describe "handle_batch/4 parsing" do
+    setup do
+      stub(Sources.Cache, :get_by_id_or_primary, fn id -> %Sources.Source{id: id} end)
+      :ok
     end
 
-    test "fails only this message when a segment's content cannot be parsed at all" do
-      # Well-formed bytes that passed framing/CRC upstream, but not a valid
-      # Erlang external term — exactly the ArgumentError :erlang.binary_to_term/1
-      # raises on corrupt or format-mismatched spool content. Broadway routes a
-      # failed message straight to ack/3 without it ever reaching handle_batch/4.
-      message = unparsed_message("this is not valid etf")
+    test "invalid bytes and malformed ETF terms fail only their own segments" do
+      expect(Backends, :dispatch_from_spool, fn [%{id: "ok"}], %{id: 1}, "healthy" ->
+        {:ok, 1}
+      end)
 
-      assert %Message{status: {:failed, _reason}} =
-               ConsumerPipeline.handle_message(:default, message, %{})
+      messages = [
+        unparsed_message("this is not valid etf"),
+        unparsed_message(:erlang.term_to_binary(%{source_id: 1})),
+        unparsed_message(:erlang.term_to_binary([%{source_id: 1} | :bad_tail])),
+        segment_message([%{id: "ok", source_id: 1}], "healthy")
+      ]
+
+      assert [bad_bytes, non_list, improper_list, healthy] =
+               ConsumerPipeline.handle_batch(:default, messages, %{}, %{})
+
+      for message <- [bad_bytes, non_list, improper_list] do
+        assert {:failed, %ArgumentError{}} = message.status
+      end
+
+      assert healthy.status == :ok
     end
 
-    test "emits parse telemetry with the segment's event count" do
+    test "preserves parse and dispatch failures and releases only the healthy handle" do
+      stub(Backends, :dispatch_from_spool, fn
+        _, _, "unavailable" -> {:error, :database_unavailable}
+        _, _, "healthy" -> {:ok, 1}
+      end)
+
+      messages = [
+        ConsumerPipeline.transform(%{segment: "invalid", handle: "corrupt"}, []),
+        segment_message([%{source_id: 1}], "unavailable"),
+        segment_message([%{source_id: 1}], "healthy")
+      ]
+
+      assert [corrupt, unavailable, healthy] =
+               ConsumerPipeline.handle_batch(:default, messages, %{}, %{})
+
+      assert {:failed, %ArgumentError{}} = corrupt.status
+      assert unavailable.status == {:failed, :dispatch_error}
+      assert healthy.status == :ok
+
+      expect(SpoolAck, :abandon, fn "corrupt" -> :ok end)
+      expect(SpoolAck, :abandon, fn "unavailable" -> :ok end)
+      expect(SpoolAck, :ack, fn "healthy", 1 -> :ok end)
+      assert :ok = ConsumerPipeline.ack(:noop, [healthy], [corrupt, unavailable])
+    end
+
+    test "emits parse telemetry with each segment's event count" do
       TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :parse])
 
-      records = [%{"id" => "e1"}, %{"id" => "e2"}, %{"id" => "e3"}]
-      message = unparsed_message(:erlang.term_to_binary(records))
+      message = segment_message([%{"id" => "e1"}, %{"id" => "e2"}, %{"id" => "e3"}])
 
-      ConsumerPipeline.handle_message(:default, message, %{})
+      ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
 
       assert_receive {:telemetry_event, [:logflare, :backends, :spool, :consumer, :parse],
                       %{segment_count: 1, event_count: 3, duration: _}, %{}}
     end
 
-    test "registers each parsed record's source with MemoryMonitor" do
+    test "registers each source per handle before any dispatch" do
       test_pid = self()
-      stub(MemoryMonitor, :register_source, fn sid -> send(test_pid, {:registered, sid}) end)
+      stub(MemoryMonitor, :register_source, fn id -> send(test_pid, {:step, id}) end)
 
-      records = [
-        %{"id" => "e1", "source_id" => 1},
-        %{"id" => "e2", "source_id" => 2}
+      stub(Backends, :dispatch_from_spool, fn records, _source, _handle ->
+        send(test_pid, {:step, :dispatch})
+        {:ok, length(records)}
+      end)
+
+      messages = [
+        segment_message([%{"source_id" => 1}, %{source_id: 2}], "first"),
+        segment_message([%{source_id: 1}], "first"),
+        segment_message([%{source_id: 1}], "second")
       ]
 
-      message = unparsed_message(:erlang.term_to_binary(records))
+      ConsumerPipeline.handle_batch(:default, messages, %{}, %{})
 
-      ConsumerPipeline.handle_message(:default, message, %{})
+      steps =
+        for _ <- 1..6 do
+          assert_received {:step, step}
+          step
+        end
 
-      assert_receive {:registered, 1}
-      assert_receive {:registered, 2}
+      {registrations, dispatches} = Enum.split(steps, 3)
+      assert Enum.sort(registrations) == [1, 1, 2]
+      assert dispatches == [:dispatch, :dispatch, :dispatch]
+      refute_received {:step, _}
     end
 
     test "does not register anything for records with no source_id" do
       test_pid = self()
       stub(MemoryMonitor, :register_source, fn sid -> send(test_pid, {:registered, sid}) end)
 
-      message = unparsed_message(:erlang.term_to_binary([%{"id" => "e1"}]))
+      ConsumerPipeline.handle_batch(:default, [segment_message([%{"id" => "e1"}])], %{}, %{})
 
-      ConsumerPipeline.handle_message(:default, message, %{})
-
-      refute_receive {:registered, _}
+      refute_received {:registered, _}
     end
   end
 
   describe "handle_batch/4" do
-    setup do
+    setup context do
+      if context[:dispatch_integration], do: set_mimic_global(context)
+
       insert(:plan)
       user = insert(:user)
       source = insert(:source, user: user)
@@ -125,6 +229,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
     end
 
     test "dispatches events to the correct source by integer source_id", %{source: source} do
+      TestUtils.attach_forwarder([:logflare, :backends, :pipeline, :handle_batch])
       event_id = Ecto.UUID.generate()
       messages = [line_message(source.id, event_id, %{"message" => "hello"})]
 
@@ -135,18 +240,33 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
         {:ok, length(event_params)}
       end)
 
-      ConsumerPipeline.handle_batch(:default, messages, %{}, %{})
+      assert [%Message{status: :ok}] =
+               ConsumerPipeline.handle_batch(
+                 :default,
+                 messages,
+                 %{size: 1, trigger: :timeout},
+                 %{}
+               )
 
+      assert_receive {:telemetry_event, [:logflare, :backends, :pipeline, :handle_batch],
+                      %{batch_size: 1, batch_trigger: :timeout}, metadata}
+
+      assert metadata == %{pipeline: :spool_consumer, batch_trigger: :timeout}
       assert_receive {:dispatched, [params], source_id}
       assert source_id == source.id
       assert params["id"] == event_id
     end
 
-    test "dispatches every record of a multi-record message, not just the first", %{
+    test "preserves record order within and across segments for a source", %{
       source: source
     } do
       ids = Enum.map(1..3, fn _ -> Ecto.UUID.generate() end)
-      messages = [segment_message(Enum.map(ids, &record(source.id, &1)))]
+
+      messages =
+        ids
+        |> Enum.map(&record(source.id, &1))
+        |> Enum.chunk_every(2)
+        |> Enum.map(&segment_message/1)
 
       pid = self()
 
@@ -157,8 +277,7 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
 
       ConsumerPipeline.handle_batch(:default, messages, %{}, %{})
 
-      assert_receive {:dispatched, dispatched_ids}
-      assert MapSet.new(dispatched_ids) == MapSet.new(ids)
+      assert_receive {:dispatched, ^ids}
     end
 
     test "preserves original event IDs from the body field", %{source: source} do
@@ -307,6 +426,114 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
                       %{count: 1}, %{reason: :source_unavailable}}
     end
 
+    test "checks the primary before skipping a negatively cached source", %{source: source} do
+      Cachex.put!(Sources.Cache, {:get_by, [[id: source.id]]}, {:cached, nil})
+      source_id = source.id
+      expect(Backends, :dispatch_from_spool, fn _, %{id: ^source_id}, _ -> {:ok, 1} end)
+
+      message = line_message(source_id, Ecto.UUID.generate())
+
+      assert [%Message{status: :ok}] =
+               ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+
+      assert %Sources.Source{id: ^source_id} = Sources.Cache.get_by_id(source_id)
+    end
+
+    test "retries a negative cache hit when the primary is unavailable", %{source: source} do
+      Cachex.put!(Sources.Cache, {:get_by, [[id: source.id]]}, {:cached, nil})
+
+      stub(Sources, :get_by, fn _kw ->
+        raise DBConnection.ConnectionError, "connection not available"
+      end)
+
+      reject(Backends, :dispatch_from_spool, 3)
+      assert_failed_dispatch(line_message(source.id, Ecto.UUID.generate()), :database_unavailable)
+    end
+
+    test "retries when the source's user cannot be loaded", %{source: source} do
+      stub(Logflare.Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
+      reject(Backends, :dispatch_from_spool, 3)
+      assert_failed_dispatch(line_message(source.id, Ecto.UUID.generate()), :database_unavailable)
+    end
+
+    test "retries a raised connection error like any other dispatch exception", %{source: source} do
+      stub(Backends, :dispatch_from_spool, fn _params, _source, _handle ->
+        raise DBConnection.ConnectionError, "connection not available"
+      end)
+
+      assert_failed_dispatch(line_message(source.id, Ecto.UUID.generate()), :dispatch_error)
+    end
+
+    @tag :dispatch_integration
+    test "a cold SourceSup backend lookup failure retries the segment", %{source: source} do
+      source_id = source.id
+      assert %Sources.Source{} = Sources.Cache.get_by_id(source_id)
+      refute Backends.source_sup_started?(source)
+
+      stub(Backends.Cache, :list_backends, fn
+        [source_id: ^source_id] -> {:error, :database_unavailable}
+        filters -> call_original(Backends.Cache, :list_backends, [filters])
+      end)
+
+      assert_failed_dispatch(line_message(source_id, Ecto.UUID.generate()), :source_unavailable)
+    end
+
+    @tag :dispatch_integration
+    test "a routed sink's metadata outage fails the actual dispatch for redelivery", %{
+      source: source
+    } do
+      sink = insert(:source, user_id: source.user_id)
+      insert(:rule, source: source, sink: sink.token, lql_string: "testing")
+      start_supervised!({SourceSup, source})
+
+      token = sink.token
+
+      stub(Sources.Cache, :get_by_token_or_primary, fn ^token ->
+        {:error, :database_unavailable}
+      end)
+
+      message = line_message(source.id, Ecto.UUID.generate(), %{"event_message" => "testing"})
+      assert_failed_dispatch(message, :database_unavailable)
+
+      stub(Sources.Cache, :get_by_token_or_primary, fn ^token -> nil end)
+
+      assert [%Message{status: :ok}] =
+               ConsumerPipeline.handle_batch(:default, [message], %{}, %{})
+    end
+
+    @tag :dispatch_integration
+    test "a negatively cached sink found on the primary must start before success", %{
+      source: source
+    } do
+      sink = insert(:source, user_id: source.user_id)
+      insert(:rule, source: source, sink: sink.token, lql_string: "testing")
+      start_supervised!({SourceSup, source})
+      Cachex.put!(Sources.Cache, {:get_by, [[token: sink.token]]}, {:cached, nil})
+
+      sink_id = sink.id
+      test_pid = self()
+
+      stub(SourceSup, :prefetch, fn %{id: ^sink_id} ->
+        send(test_pid, :starting_sink)
+        Process.sleep(:infinity)
+      end)
+
+      previous = Application.fetch_env(:logflare, :source_sup_start_timeout)
+      Application.put_env(:logflare, :source_sup_start_timeout, 100)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:logflare, :source_sup_start_timeout, value)
+          :error -> Application.delete_env(:logflare, :source_sup_start_timeout)
+        end
+      end)
+
+      message = line_message(source.id, Ecto.UUID.generate(), %{"event_message" => "testing"})
+      assert_failed_dispatch(message, :source_unavailable)
+      assert_received :starting_sink
+      assert %Sources.Source{id: ^sink_id} = Sources.Cache.get_by(token: sink.token)
+    end
+
     test "skips a message without redelivery when its source was deleted", %{source: source} do
       TestUtils.attach_forwarder([:logflare, :backends, :spool, :consumer, :skipped])
       message = line_message(source.id, Ecto.UUID.generate())
@@ -327,15 +554,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
       failing_handle = "spool-handle-failing-#{System.unique_integer([:positive])}"
       healthy_handle = "spool-handle-healthy-#{System.unique_integer([:positive])}"
 
-      failing = %Message{
-        data: [record(source.id, Ecto.UUID.generate())],
-        acknowledger: {ConsumerPipeline, :noop, %{handle: failing_handle}}
-      }
-
-      healthy = %Message{
-        data: [record(source.id, Ecto.UUID.generate())],
-        acknowledger: {ConsumerPipeline, :noop, %{handle: healthy_handle}}
-      }
+      failing = segment_message([record(source.id, Ecto.UUID.generate())], failing_handle)
+      healthy = segment_message([record(source.id, Ecto.UUID.generate())], healthy_handle)
 
       pid = self()
 
@@ -386,13 +606,13 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
                       [:logflare, :backends, :spool, :consumer, :messages_failed], _, _}
     end
 
-    test "releases a segment's bump only when it succeeds, not when dispatch fails" do
+    test "abandons a failed handle before late completions or a stale sweep can ack it" do
       success_handle = "spool-handle-#{System.unique_integer([:positive])}"
       failed_handle = "spool-handle-#{System.unique_integer([:positive])}"
       SpoolAck.register(success_handle, QueueMod, "queue-url")
       SpoolAck.bump(success_handle, 1)
       SpoolAck.register(failed_handle, QueueMod, "queue-url")
-      SpoolAck.bump(failed_handle, 1)
+      SpoolAck.bump(failed_handle, 2)
 
       test_pid = self()
       stub(QueueMod, :ack, fn url, h -> send(test_pid, {:acked, url, h}) end)
@@ -412,18 +632,17 @@ defmodule Logflare.Backends.Spool.ConsumerPipelineTest do
       assert ConsumerPipeline.ack(:ref, successful, failed) == :ok
 
       assert_receive {:acked, "queue-url", ^success_handle}
-      assert :ets.lookup(:spool_ack, success_handle) == []
+      assert SpoolAck.lookup(success_handle) == :error
 
-      # a dispatch_error never reached any pipeline's own ack/3, so releasing
-      # its bump here would ack a segment that was never actually delivered
-      refute_receive {:acked, "queue-url", ^failed_handle}
-
-      assert [{^failed_handle, 1, QueueMod, "queue-url", _registered_at}] =
-               :ets.lookup(:spool_ack, failed_handle)
+      assert SpoolAck.lookup(failed_handle) == :error
+      SpoolAck.ack(failed_handle, 1)
+      SpoolAck.sweep_stale(0)
+      SpoolAck.flush(1_000)
+      refute_received {:acked, "queue-url", ^failed_handle}
     end
 
     test "returns each message's bytes (not its count) to the producer's in-flight budget" do
-      ref = :atomics.new(1, signed: true)
+      ref = :atomics.new(2, signed: true)
       :atomics.add(ref, 1, 300)
 
       successful = [byte_message(ref, 100)]

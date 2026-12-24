@@ -21,29 +21,23 @@ defmodule LogflareWeb.Api.BackendControllerTest do
                |> json_response(200)
     end
 
-    test "includes team-owned backends", %{conn: conn} do
+    test "leaves out the backends of a team its account is a member of", %{conn: conn} do
       member = insert(:user)
       team_user = insert(:team_user, email: member.email)
-      backend = insert(:backend, user: team_user.team.user)
-      unrelated_backend = insert(:backend)
+      own_backend = insert(:backend, user: member)
+      team_backend = insert(:backend, user: team_user.team.user)
+      conn = add_access_token(conn, member, "private")
 
-      response =
-        conn
-        |> add_access_token(member, "private")
-        |> get(~p"/api/backends")
-        |> json_response(200)
-
-      backend_ids = MapSet.new(Enum.map(response, & &1["id"]))
-      assert backend.id in backend_ids
-      refute unrelated_backend.id in backend_ids
-
-      assert %{"id" => backend_id} =
+      assert [%{"id" => backend_id}] =
                conn
-               |> add_access_token(member, "private")
-               |> get(~p"/api/backends/#{backend.token}")
+               |> get(~p"/api/backends")
                |> json_response(200)
 
-      assert backend_id == backend.id
+      assert backend_id == own_backend.id
+
+      assert conn
+             |> get(~p"/api/backends/#{team_backend.token}")
+             |> json_response(404)
     end
 
     test "can filter on metadata column", %{conn: conn, user: user} do
@@ -518,8 +512,18 @@ defmodule LogflareWeb.Api.BackendControllerTest do
       assert resp == %{"errors" => %{"name" => ["is invalid"]}}
     end
 
-    test "updates `default_ingest?` field", %{conn: conn, user: user} do
-      backend = insert(:backend, user: user, type: :bigquery, default_ingest?: false)
+    test "enabling `default_ingest?` sets the flag without linking any source", %{
+      conn: conn,
+      user: user
+    } do
+      backend =
+        insert(:backend,
+          user: user,
+          type: :clickhouse,
+          config: %{url: "http://localhost:8123", database: "default", port: 8123},
+          default_ingest?: false
+        )
+
       source = insert(:source, user: user, default_ingest_backend_enabled?: true)
 
       conn
@@ -527,19 +531,28 @@ defmodule LogflareWeb.Api.BackendControllerTest do
       |> patch("/api/backends/#{backend.token}", %{default_ingest?: true, source_id: source.id})
       |> response(204)
 
-      response =
-        conn
-        |> add_access_token(user, "private")
-        |> get("/api/backends/#{backend.token}")
-        |> json_response(200)
-
-      assert response["default_ingest?"] == true
-
-      updated_source = Logflare.Sources.get(source.id) |> Logflare.Sources.preload_backends()
-      assert Enum.any?(updated_source.backends, &(&1.id == backend.id))
+      assert %{default_ingest?: true} = Logflare.Backends.get_backend(backend.id)
+      assert [] = Logflare.Sources.list_sources(backend_id: backend.id)
     end
 
-    test "returns error when enabling default_ingest? without source_id", %{
+    test "enabling `default_ingest?` without source_id succeeds", %{conn: conn, user: user} do
+      backend =
+        insert(:backend,
+          user: user,
+          type: :clickhouse,
+          config: %{url: "http://localhost:8123", database: "default", port: 8123},
+          default_ingest?: false
+        )
+
+      conn
+      |> add_access_token(user, "private")
+      |> patch("/api/backends/#{backend.token}", %{default_ingest?: true})
+      |> response(204)
+
+      assert %{default_ingest?: true} = Logflare.Backends.get_backend(backend.id)
+    end
+
+    test "enabling `default_ingest?` on a backend without a consolidated pipeline returns 422", %{
       conn: conn,
       user: user
     } do
@@ -553,9 +566,47 @@ defmodule LogflareWeb.Api.BackendControllerTest do
 
       assert response == %{
                "errors" => %{
-                 "default_ingest?" => ["Please select a source when enabling default ingest"]
+                 "default_ingest?" => ["Backend type bigquery does not support default ingest"]
                }
              }
+    end
+
+    test "enables and disables ClickHouse read query comments without replacing config", %{
+      conn: conn,
+      user: user
+    } do
+      backend =
+        insert(:backend,
+          type: :clickhouse,
+          user: user,
+          config: %{
+            url: "http://localhost:8123",
+            port: 8123,
+            database: "logflare_test",
+            read_pool_size: 5
+          }
+        )
+
+      conn = add_access_token(conn, user, "private")
+      path = "/api/backends/#{backend.token}"
+
+      refute get(conn, path)
+             |> json_response(200)
+             |> get_in(["config", "log_read_query_comments"])
+
+      for enabled <- [true, false] do
+        conn
+        |> patch(path, %{config: %{log_read_query_comments: enabled}})
+        |> response(204)
+
+        assert %{
+                 "config" => %{
+                   "log_read_query_comments" => ^enabled,
+                   "database" => "logflare_test",
+                   "read_pool_size" => 5
+                 }
+               } = conn |> get(path) |> json_response(200)
+      end
     end
 
     test "ClickHouse flush settings round-trip, preserve omitted values, and clear with null", %{
@@ -620,6 +671,40 @@ defmodule LogflareWeb.Api.BackendControllerTest do
       response = conn |> get(path) |> json_response(200)
       assert response["config"]["async_insert_busy_timeout_max_ms"] == nil
       assert response["config"]["async_insert_max_data_size"] == nil
+    end
+
+    test "returns error when another backend of the same type is already the account default", %{
+      conn: conn,
+      user: user
+    } do
+      insert(:backend,
+        user: user,
+        type: :clickhouse,
+        config: %{url: "http://localhost:8123", database: "default", port: 8123},
+        default_ingest?: true
+      )
+
+      backend =
+        insert(:backend,
+          user: user,
+          type: :clickhouse,
+          config: %{url: "http://localhost:8123", database: "default", port: 8123},
+          default_ingest?: false
+        )
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> patch("/api/backends/#{backend.token}", %{default_ingest?: true})
+        |> json_response(422)
+
+      assert response == %{
+               "errors" => %{
+                 "default_ingest?" => [
+                   "another backend of this type is already the default ingest backend for this account"
+                 ]
+               }
+             }
     end
 
     test "partial config update preserves existing fields", %{conn: conn, user: user} do
@@ -813,6 +898,58 @@ defmodule LogflareWeb.Api.BackendControllerTest do
              |> add_access_token(member, "private")
              |> post("/api/backends/#{backend.token}/test")
              |> response(404)
+    end
+  end
+
+  describe "test_unsaved_connection/2" do
+    test "tests the submitted config without saving a backend", %{conn: conn, user: user} do
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.expect(:test_connection, fn %Logflare.Backends.Backend{} = backend ->
+        assert backend.id == nil
+        assert backend.config.url == "https://example.com/logs"
+        :ok
+      end)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/test", %{
+          type: "webhook",
+          config: %{url: "https://example.com/logs"}
+        })
+        |> json_response(200)
+
+      assert response == %{"connected?" => true}
+      assert Logflare.Backends.list_backends(user_id: user.id) == []
+    end
+
+    test "returns the failure reason", %{conn: conn, user: user} do
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.expect(:test_connection, fn _ -> {:error, :econnrefused} end)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/test", %{
+          type: "webhook",
+          config: %{url: "https://example.com/logs"}
+        })
+        |> json_response(200)
+
+      assert response == %{"connected?" => false, "reason" => "econnrefused"}
+    end
+
+    test "returns 422 without testing an invalid config", %{conn: conn, user: user} do
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.reject(:test_connection, 1)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/test", %{type: "webhook", config: %{url: "not-a-url"}})
+        |> json_response(422)
+
+      assert %{"config.url" => [_ | _]} = response["errors"]
     end
   end
 end

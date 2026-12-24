@@ -73,6 +73,13 @@ defmodule LogflareWeb.SearchLive.EventContextComponent do
   end
 
   @impl true
+  def handle_async(:logs, {:ok, %{rows: [], source: _source}}, socket) do
+    {:noreply,
+     socket
+     |> assign(:logs, AsyncResult.ok(socket.assigns.logs, :empty))
+     |> stream(:log_events, [], reset: true)}
+  end
+
   def handle_async(:logs, {:ok, %{rows: rows, source: source}}, socket) do
     before_truncated = rows |> List.first() |> Map.get("rank") == -50
     after_truncated = rows |> List.last() |> Map.get("rank") == 50
@@ -117,12 +124,15 @@ defmodule LogflareWeb.SearchLive.EventContextComponent do
         </div>
       </div>
       <div class="tw-h-[calc(100vh-200px)] tw-overflow-y-auto tw-pr-2 tw-pl-5 -tw-ml-5" id="context_log_events" phx-hook="ScrollIntoView" phx-value-scroll-target={@target_event_id}>
-        <.async_result assign={@logs}>
+        <.async_result :let={result} assign={@logs}>
           <:loading>{live_react_component("Components.Loader", %{}, id: "shared-loader")}</:loading>
           <:failed>
             <div id="context_log_events_error">An error occurred.</div>
           </:failed>
 
+          <div :if={result == :empty} id="context_log_events_empty" class="tw-text-center tw-py-2 tw-text-sm">
+            This event is no longer available.
+          </div>
           <div :if={@is_truncated_before} class="tw-text-center tw-py-2 tw-uppercase tw-text-sm">
             Showing 50 events before selected event
           </div>

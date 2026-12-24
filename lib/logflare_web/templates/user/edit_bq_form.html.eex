@@ -9,7 +9,7 @@
     <%= text_input e, :bigquery_dataset_id, placeholder: "wobbly_wombat", class: "form-control form-control-margin", readonly: true %>
     <%= error_tag e, :bigquery_dataset_id %>
     <small class="form-text text-muted">
-      Optional. Your dataset name. Alphanumberic string, and underscores are valid. Creates a new dataset if it doesn't exist.
+      Optional. Your dataset name. Letters, numbers and underscores are valid. Creates a new dataset if it doesn't exist. To use a dataset that already exists, first add the label <code>logflare_account</code> to it, with your account ID as the value. Logflare then manages that dataset: it replaces its access list with your team members and the project's default roles, removing any other access granted on it, and deletes it with all its contents if you delete your Logflare account.
     </small>
     <%= text_input e, :bigquery_dataset_location, placeholder: "US", class: "form-control form-control-margin", readonly: true %>
     <%= error_tag e, :bigquery_dataset_location %>
@@ -75,7 +75,7 @@
     <%= text_input e, :bigquery_dataset_id, placeholder: "wobbly_wombat", class: "form-control form-control-margin" %>
     <%= error_tag e, :bigquery_dataset_id %>
     <small class="form-text text-muted">
-      Optional. Your dataset name. Alphanumberic string, and underscores are valid. Creates a new dataset if it doesn't exist.
+      Optional. Your dataset name. Letters, numbers and underscores are valid. Creates a new dataset if it doesn't exist. To use a dataset that already exists, first add the label <code>logflare_account</code> to it, with your account ID as the value. Logflare then manages that dataset: it replaces its access list with your team members and the project's default roles, removing any other access granted on it, and deletes it with all its contents if you delete your Logflare account.
     </small>
     <%= text_input e, :bigquery_dataset_location, placeholder: "US", class: "form-control form-control-margin" %>
     <%= error_tag e, :bigquery_dataset_location %>

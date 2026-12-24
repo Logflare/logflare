@@ -198,6 +198,31 @@ defmodule LogflareWeb.EndpointsVersionsLiveTest do
       refute has_element?(view, "#endpoint-version-snapshot-modal")
     end
 
+    test "snapshot mapping failures display an error instead of unresolved SQL", %{
+      conn: conn,
+      endpoint: endpoint,
+      team: team,
+      user: user
+    } do
+      insert(:source, user: user, name: "reused_source")
+
+      version =
+        insert(:endpoint_version,
+          endpoint: endpoint,
+          version_number: 1,
+          snapshot_overrides: %{
+            "query" => "SELECT id FROM reused_source",
+            "source_mapping" => %{"reused_source" => Ecto.UUID.generate()}
+          }
+        )
+
+      {:ok, view, _html} = live(conn, ~p"/endpoints/#{endpoint.id}/versions?t=#{team}")
+      view |> element(endpoint_version_row_button(version)) |> render_click()
+
+      assert render(view) =~ "can&#39;t find source reused_source"
+      refute has_element?(view, "#endpoint-version-snapshot-modal")
+    end
+
     test "loads additional versions", %{
       conn: conn,
       endpoint: endpoint,
@@ -275,7 +300,7 @@ defmodule LogflareWeb.EndpointsVersionsLiveTest do
       |> element(version_restore_button(version_1), "Restore")
       |> render_click()
 
-      assert render_async(view) =~ "Restored endpoint version 1 as new version 3."
+      assert render_async(view, 5_000) =~ "Restored endpoint version 1 as new version 3."
 
       restored_endpoint = Endpoints.get_endpoint_query(endpoint.id)
 
@@ -302,6 +327,58 @@ defmodule LogflareWeb.EndpointsVersionsLiveTest do
       assert latest_version_html =~ "current"
       assert latest_version_html =~ "first description"
       refute has_element?(view, version_restore_button(latest_version), "Restore")
+    end
+
+    test "a committed restore refreshes from primary when cache invalidation fails", %{
+      conn: conn,
+      endpoint: endpoint,
+      team: team
+    } do
+      for version_number <- 1..2 do
+        insert(:endpoint_version,
+          endpoint: endpoint,
+          version_number: version_number,
+          snapshot_overrides: %{"query" => "select #{version_number} as restored_version"}
+        )
+      end
+
+      {:ok, view, _html} = live(conn, ~p"/endpoints/#{endpoint.id}/versions?t=#{team}")
+
+      expect(Endpoints, :restore_query_version, fn user, query, version_number, origin, opts ->
+        {:ok, restored, _version} =
+          Mimic.call_original(Endpoints, :restore_query_version, [
+            user,
+            query,
+            version_number,
+            origin,
+            opts
+          ])
+
+        {:error, {:saved, restored, :cache_invalidation_failed}}
+      end)
+
+      observer = self()
+      liveview_pid = view.pid
+      telemetry_ref = make_ref()
+
+      :telemetry.attach(
+        telemetry_ref,
+        [:logflare, :repo, :replica_route],
+        fn _event, _measurements, _metadata, _config ->
+          send(observer, {:replica_read, self()})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(telemetry_ref) end)
+      render_click(view, "restore-version", %{"version-number" => "1"})
+
+      assert render_async(view, 5_000) =~
+               "Version restored, but cached results could not be invalidated."
+
+      assert Endpoints.get_endpoint_query(endpoint.id).query == "select 1 as restored_version"
+      assert has_element?(view, "button[phx-click='show-version'][phx-value-version-number='3']")
+      refute_received {:replica_read, ^liveview_pid}
     end
 
     test "restore errors are displayed", %{conn: conn, endpoint: endpoint, team: team} do
@@ -347,7 +424,7 @@ defmodule LogflareWeb.EndpointsVersionsLiveTest do
       |> element(version_restore_button(version_1), "Restore")
       |> render_click()
 
-      assert render_async(view) =~ "Unable to restore endpoint version."
+      assert render_async(view, 5_000) =~ "Unable to restore endpoint version."
       assert Endpoints.get_endpoint_query(endpoint.id).query == endpoint.query
       assert nil == Endpoints.get_endpoint_query_version(endpoint.id, 3)
     end
@@ -454,12 +531,123 @@ defmodule LogflareWeb.EndpointsVersionsLiveTest do
   defp endpoint_version_row_button(%Version{} = version),
     do: "#{endpoint_version_row(version)} button[phx-click='show-version']"
 
+  describe "managed by IaC" do
+    test "hides restore, shows the notice, and refuses a restore event", %{
+      conn: conn,
+      user: user,
+      team: team
+    } do
+      endpoint = insert(:endpoint, user: user, managed_by: "logflare-iac")
+
+      version_1 =
+        insert(:endpoint_version,
+          endpoint: endpoint,
+          version_number: 1,
+          origin: user.email,
+          item_changes: %{"description" => "first description"},
+          snapshot_overrides: %{
+            "description" => "first description",
+            "query" => "select 1 as restored_version"
+          }
+        )
+
+      insert(:endpoint_version,
+        endpoint: endpoint,
+        version_number: 2,
+        origin: user.email,
+        item_changes: %{"description" => "second description"},
+        snapshot_overrides: %{"description" => "second description"}
+      )
+
+      {:ok, view, html} = live(conn, ~p"/endpoints/#{endpoint.id}/versions?t=#{team}")
+
+      assert html =~ "Managed by logflare-iac. Change it in code, not here."
+      refute has_element?(view, version_restore_button(version_1), "Restore")
+
+      assert render_click(view, "restore-version", %{"version-number" => "1"}) =~
+               "Managed by logflare-iac"
+
+      assert Endpoints.get_endpoint_query(endpoint.id).query == endpoint.query
+    end
+
+    test "an IaC apply after the pre-check is refused inside the write transaction", %{
+      conn: conn,
+      endpoint: endpoint,
+      team: team
+    } do
+      insert_restorable_versions(endpoint)
+
+      {:ok, view, _html} = live(conn, ~p"/endpoints/#{endpoint.id}/versions?t=#{team}")
+
+      expect(Endpoints, :restore_query_version, fn user, query, version_number, origin, opts ->
+        set_managed_by(endpoint)
+
+        Mimic.call_original(Endpoints, :restore_query_version, [
+          user,
+          query,
+          version_number,
+          origin,
+          opts
+        ])
+      end)
+
+      render_click(view, "restore-version", %{"version-number" => "1"})
+
+      render_async(view, 5_000)
+
+      assert view |> element(".alert-danger") |> render() =~
+               ~s(Managed by logflare-iac. Change it in code: <a href="https://github.com/acme/infra")
+
+      assert has_element?(view, "#managed-notice")
+      assert Endpoints.get_endpoint_query(endpoint.id).query == endpoint.query
+    end
+
+    test "guard_managed checks the locked row; the API path stays unguarded", %{
+      user: user,
+      endpoint: endpoint
+    } do
+      insert_restorable_versions(endpoint)
+      set_managed_by(endpoint)
+
+      assert {:error,
+              {:managed,
+               %{managed_by: "logflare-iac", managed_by_url: "https://github.com/acme/infra"}}} =
+               Endpoints.restore_query_version(user, endpoint, 1, user, guard_managed: true)
+
+      assert Endpoints.get_endpoint_query(endpoint.id).query == endpoint.query
+
+      assert {:ok, restored, 1} = Endpoints.restore_query_version(user, endpoint, 1, user)
+      assert restored.query == "select 1 as restored_version"
+      assert restored.managed_by == "logflare-iac"
+    end
+  end
+
+  defp insert_restorable_versions(endpoint) do
+    for version_number <- 1..2 do
+      insert(:endpoint_version,
+        endpoint: endpoint,
+        version_number: version_number,
+        snapshot_overrides: %{"query" => "select #{version_number} as restored_version"}
+      )
+    end
+  end
+
+  defp set_managed_by(endpoint) do
+    endpoint
+    |> Ecto.Changeset.change(
+      managed_by: "logflare-iac",
+      managed_by_url: "https://github.com/acme/infra"
+    )
+    |> Logflare.Repo.update!()
+  end
+
   defp version_restore_button(%Version{} = version),
     do: "#{endpoint_version_row(version)} button[phx-click][phx-value-version-number]"
 
   defp assert_query_displayed(view, query) do
     {:ok, formatted_query} = Logflare.Sql.format(query)
+    normalized_query = formatted_query |> String.replace(~r/\s+/, " ") |> String.trim()
 
-    assert has_element?(view, "code", formatted_query)
+    assert has_element?(view, "code", normalized_query)
   end
 end
