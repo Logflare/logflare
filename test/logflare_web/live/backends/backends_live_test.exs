@@ -2,6 +2,7 @@ defmodule LogflareWeb.BackendsLiveTest do
   use LogflareWeb.ConnCase
 
   alias Logflare.Backends
+  alias Logflare.Backends.Adaptor.AxiomAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
   alias Logflare.Backends.DynamicPipeline
@@ -437,6 +438,39 @@ defmodule LogflareWeb.BackendsLiveTest do
 
   describe "show" do
     setup :log_in_user_with_source
+
+    test "ignores duplicate connection tests while the adaptor is busy", %{conn: conn, user: user} do
+      backend = insert(:backend, type: :axiom, user: user)
+      backend_id = backend.id
+      test_pid = self()
+
+      expect(AxiomAdaptor, :test_connection, 2, fn %{id: ^backend_id} ->
+        send(test_pid, {:connection_test_started, self()})
+
+        receive do
+          :finish_connection_test -> :ok
+        end
+      end)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}")
+      button = ~s(button[phx-click="test_connection"])
+
+      view |> element(button <> ":not([disabled])") |> render_click()
+      assert_receive {:connection_test_started, first_pid}, to_timeout(second: 1)
+      assert has_element?(view, button <> "[disabled]")
+
+      # Send a click that reached the server before the browser disabled the button.
+      render_click(view, "test_connection")
+
+      # The first task must still own the async assign so releasing it completes the test.
+      send(first_pid, :finish_connection_test)
+      assert render_async(view, to_timeout(second: 1)) =~ "fa-check"
+
+      view |> element(button <> ":not([disabled])") |> render_click()
+      assert_receive {:connection_test_started, retry_pid}, to_timeout(second: 1)
+      send(retry_pid, :finish_connection_test)
+      assert render_async(view, to_timeout(second: 1)) =~ "fa-check"
+    end
 
     test "render backend details", %{conn: conn, source: source, user: user} do
       backend = insert(:backend, sources: [source], user: user)
