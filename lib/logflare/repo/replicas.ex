@@ -154,7 +154,8 @@ defmodule Logflare.Repo.Replicas do
         {:error, "hostname is required"}
 
       # Unescaped reserved characters in the credentials would connect to the wrong host.
-      String.downcase(URI.to_string(uri)) != String.downcase(entry) ->
+      (is_nil(uri.userinfo) and String.contains?(entry, "@")) or
+          String.downcase(URI.to_string(uri)) != String.downcase(entry) ->
         {:error, "reserved characters in the username or password must be percent-encoded"}
 
       true ->

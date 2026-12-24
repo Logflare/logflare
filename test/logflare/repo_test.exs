@@ -563,7 +563,10 @@ defmodule Logflare.RepoTest do
             "postgres://host?pool_size=abc",
             "postgres:///db",
             "postgres://u:pass@/db",
-            "postgres://u:pa/ss@host/db"
+            "postgres://u:pa/ss@host/db",
+            "postgres://u:12/ss@host",
+            "postgres://u:12?ss@host/db",
+            "postgres://u/x:pass@host"
           ] do
         assert {:error, _reason} = Replicas.parse(entry)
       end
