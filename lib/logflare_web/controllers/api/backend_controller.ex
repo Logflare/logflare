@@ -2,7 +2,10 @@ defmodule LogflareWeb.Api.BackendController do
   use LogflareWeb, :controller
   use OpenApiSpex.ControllerSpecs
 
+  alias Ecto.Changeset
   alias Logflare.Backends
+  alias Logflare.Backends.Adaptor.HttpBased.Headers
+  alias Logflare.Backends.Backend
   alias LogflareWeb.OpenApi.Accepted
   alias LogflareWeb.OpenApi.Created
   alias LogflareWeb.OpenApi.List
@@ -11,7 +14,10 @@ defmodule LogflareWeb.Api.BackendController do
   alias LogflareWeb.OpenApiSchemas.BackendApiParams
   alias LogflareWeb.OpenApiSchemas.BackendApiSchema
   alias LogflareWeb.OpenApiSchemas.BackendConnectionTest
+  alias LogflareWeb.OpenApiSchemas.BackendConnectionTestConfigParams
   alias LogflareWeb.OpenApiSchemas.BackendConnectionTestParams
+
+  @redacted_value Headers.redacted_value()
 
   action_fallback(LogflareWeb.Api.FallbackController)
 
@@ -74,7 +80,8 @@ defmodule LogflareWeb.Api.BackendController do
 
   def update(%{assigns: %{user: user}} = conn, %{"token" => token} = params) do
     with {:ok, backend} <- Backends.fetch_backend_by(token: token, user_id: user.id),
-         {:ok, updated} <- Backends.update_backend(backend, params) do
+         {:ok, updated} <-
+           Backends.update_backend(backend, restore_redacted_headers(params, backend)) do
       conn
       |> case do
         %{method: "PATCH"} ->
@@ -108,15 +115,22 @@ defmodule LogflareWeb.Api.BackendController do
 
   operation(:test_connection,
     summary: "Test backend connection",
+    description:
+      "Tests the saved backend. A `config` in the body is merged over the saved config, as an update would merge it, and is not saved.",
     parameters: [token: [in: :path, description: "Backend Token", type: :string]],
+    request_body:
+      {"Config to test in place of the saved values", "application/json",
+       BackendConnectionTestConfigParams, required: false},
     responses: %{
       200 => BackendConnectionTest.response(),
-      404 => NotFound.response()
+      404 => NotFound.response(),
+      422 => UnprocessableEntity.response()
     }
   )
 
-  def test_connection(%{assigns: %{user: user}} = conn, %{"token" => token}) do
-    with {:ok, backend} <- Backends.fetch_backend_by(token: token, user_id: user.id) do
+  def test_connection(%{assigns: %{user: user}} = conn, %{"token" => token} = params) do
+    with {:ok, backend} <- Backends.fetch_backend_by(token: token, user_id: user.id),
+         {:ok, backend} <- merge_test_config(backend, params) do
       render_connection_test(conn, Backends.test_connection(backend))
     end
   end
@@ -136,6 +150,41 @@ defmodule LogflareWeb.Api.BackendController do
       result -> render_connection_test(conn, result)
     end
   end
+
+  # Uses the update changeset so a test and a save agree; the type is never changed.
+  defp merge_test_config(backend, %{"config" => config}) when is_map(config) do
+    params = restore_redacted_headers(%{"config" => config}, backend)
+
+    with {:ok, merged} <- backend |> Backend.changeset(params) |> Changeset.apply_action(:update) do
+      {:ok, Backends.typecast_config_string_map_to_atom_map(merged)}
+    end
+  end
+
+  defp merge_test_config(backend, _params), do: {:ok, backend}
+
+  # Clients echo redacted header values back; not every adaptor's `cast_config/2` restores them.
+  defp restore_redacted_headers(
+         %{"config" => %{"headers" => %{} = headers} = config} = params,
+         backend
+       ) do
+    saved = Headers.normalize_keys(Map.get(backend.config_encrypted || %{}, :headers) || %{})
+
+    restored =
+      Enum.reduce(headers, %{}, fn
+        {key, @redacted_value}, acc ->
+          case Map.fetch(saved, Headers.normalize_key(key)) do
+            {:ok, value} -> Map.put(acc, key, value)
+            :error -> acc
+          end
+
+        {key, value}, acc ->
+          Map.put(acc, key, value)
+      end)
+
+    Map.put(params, "config", Map.put(config, "headers", restored))
+  end
+
+  defp restore_redacted_headers(params, _backend), do: params
 
   defp render_connection_test(conn, :ok), do: json(conn, %{connected?: true})
 
