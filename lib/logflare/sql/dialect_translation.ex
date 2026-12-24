@@ -61,7 +61,7 @@ defmodule Logflare.Sql.DialectTranslation do
     |> bq_to_pg_convert_string_literals()
     |> bq_to_pg_convert_tables()
     |> bq_to_pg_convert_functions()
-    |> bq_to_pg_field_references()
+    |> bq_to_pg_field_references(timestamp_ctes(ast))
     |> pg_traverse_final_pass()
   end
 
@@ -627,8 +627,8 @@ defmodule Logflare.Sql.DialectTranslation do
   defp json_text_operator("Arrow"), do: "LongArrow"
   defp json_text_operator("HashArrow"), do: "HashLongArrow"
 
-  @spec bq_to_pg_field_references(ast :: any()) :: any()
-  defp bq_to_pg_field_references(ast) do
+  @spec bq_to_pg_field_references(map(), [String.t()]) :: map()
+  defp bq_to_pg_field_references(ast, timestamp_ctes) do
     joins = get_in(ast, ["Query", "body", "Select", "from", Access.at(0), "joins"]) || []
     cleaned_joins = Enum.filter(joins, fn join -> get_in(join, ["relation", "UNNEST"]) == nil end)
 
@@ -637,14 +637,6 @@ defmodule Logflare.Sql.DialectTranslation do
     # create mapping of cte tables to field aliases
     cte_table_names = extract_cte_aliases([ast])
     cte_tables_tree = get_in(ast, ["Query", "with", "cte_tables"])
-
-    # A bare timestamp projection has already been converted to UTC. A qualified
-    # projection (t.timestamp) still selects the raw JSON field.
-    timestamp_ctes =
-      for tree <- cte_tables_tree || [],
-          field <- get_in(tree, ["query", "body", "Select", "projection"]) || [],
-          match?(%{"UnnamedExpr" => %{"Identifier" => %{"value" => "timestamp"}}}, field),
-          do: get_in(tree, ["alias", "name", "value"])
 
     cte_aliases =
       for table <- cte_table_names, into: %{} do
@@ -689,6 +681,37 @@ defmodule Logflare.Sql.DialectTranslation do
         ast
     end)
   end
+
+  @spec timestamp_ctes(map()) :: [String.t()]
+  defp timestamp_ctes(ast) do
+    for tree <- get_in(ast, ["Query", "with", "cte_tables"]) || [],
+        projection = get_in(tree, ["query", "body", "Select", "projection"]) || [],
+        Enum.any?(projection, &timestamp_projection?/1),
+        do: get_in(tree, ["alias", "name", "value"])
+  end
+
+  @spec timestamp_projection?(term()) :: boolean()
+  defp timestamp_projection?(%{"UnnamedExpr" => %{"Identifier" => %{"value" => "timestamp"}}}),
+    do: true
+
+  defp timestamp_projection?(%{
+         "ExprWithAlias" => %{"alias" => %{"value" => "timestamp"}, "expr" => expr}
+       }),
+       do: timestamp_expr?(expr)
+
+  defp timestamp_projection?(_), do: false
+
+  @spec timestamp_expr?(term()) :: boolean()
+  defp timestamp_expr?(%{"Identifier" => %{"value" => "timestamp"}}), do: true
+
+  defp timestamp_expr?(%{"Cast" => %{"data_type" => data_type}}),
+    do: match?(%{"Timestamp" => _}, convert_cast_data_type(data_type))
+
+  defp timestamp_expr?(%{"Function" => %{"name" => [%{"Identifier" => %{"value" => name}}]}})
+       when is_non_empty_binary(name),
+       do: String.downcase(name) == "timestamp_trunc"
+
+  defp timestamp_expr?(_), do: false
 
   defp cte_projection_aliases(nil), do: []
 

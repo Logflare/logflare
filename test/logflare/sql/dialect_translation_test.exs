@@ -5,6 +5,12 @@ defmodule Logflare.Sql.DialectTranslationTest do
 
   doctest DialectTranslation
 
+  @outer_timestamp_casts [
+    {"CAST", "TIMESTAMP"},
+    {"CAST", "DATETIME"},
+    {"SAFE_CAST", "DATETIME"}
+  ]
+
   test "translates BigQuery backticks to PostgreSQL double quotes" do
     bq_query = "SELECT `field_name` FROM `table_name`"
 
@@ -453,13 +459,53 @@ defmodule Logflare.Sql.DialectTranslationTest do
   end
 
   test "does not convert an already projected CTE timestamp a second time" do
-    for field <- ["timestamp", "c.timestamp"] do
-      query =
-        "WITH c AS (SELECT timestamp FROM my_table) SELECT CAST(#{field} AS TIMESTAMP) FROM c"
+    cte_queries = [
+      "SELECT timestamp FROM my_table",
+      "SELECT timestamp AS timestamp FROM my_table",
+      "SELECT CAST(t.timestamp AS TIMESTAMP) AS timestamp FROM my_table t",
+      "SELECT CAST(t.timestamp AS DATETIME) AS timestamp FROM my_table t",
+      "SELECT SAFE_CAST(t.timestamp AS DATETIME) AS timestamp FROM my_table t",
+      "SELECT TIMESTAMP_TRUNC(t.timestamp, HOUR) AS timestamp FROM my_table t",
+      "SELECT Timestamp_Trunc(t.timestamp, HOUR) AS timestamp FROM my_table t"
+    ]
+
+    for cte_query <- cte_queries,
+        {cast_fn, target_type} <- @outer_timestamp_casts,
+        field <- ["timestamp", "c.timestamp"] do
+      query = "WITH c AS (#{cte_query}) SELECT #{cast_fn}(#{field} AS #{target_type}) FROM c"
 
       assert {:ok, sql} = DialectTranslation.translate_bq_to_pg(query)
-      assert length(Regex.scan(~r/to_timestamp\(/i, sql)) == 1
-      refute sql =~ ~r/timestamp::text/i
+      assert [_] = Regex.scan(~r/to_timestamp\(/i, sql)
+      assert sql =~ ~r/SELECT CAST\(\(#{Regex.escape(field)}\) AS TIMESTAMP\) FROM c/i
+      [_, outer] = String.split(sql, ") SELECT ", parts: 2)
+      refute outer =~ ~r/timestamp::text/i
+      refute outer =~ ~r/AS BIGINT/i
+      refute sql =~ ~r/\bdatetime\b/i
+      refute sql =~ ~r/safe_cast/i
+    end
+  end
+
+  test "still epoch-converts raw CTE timestamp projections on outer cast" do
+    cte_queries = [
+      "SELECT t.timestamp FROM my_table t",
+      "SELECT t.timestamp AS timestamp FROM my_table t",
+      "SELECT CAST(t.timestamp AS INT64) AS timestamp FROM my_table t"
+    ]
+
+    for cte_query <- cte_queries,
+        {cast_fn, target_type} <- @outer_timestamp_casts,
+        field <- ["timestamp", "c.timestamp"] do
+      query = "WITH c AS (#{cte_query}) SELECT #{cast_fn}(#{field} AS #{target_type}) FROM c"
+
+      assert {:ok, sql} = DialectTranslation.translate_bq_to_pg(query)
+      assert [_] = Regex.scan(~r/to_timestamp\(/i, sql)
+
+      assert String.downcase(sql) =~
+               "cast((to_timestamp(cast(#{field}::text as bigint) / 1000000.0) " <>
+                 "at time zone 'utc') as timestamp)"
+
+      refute sql =~ ~r/\bdatetime\b/i
+      refute sql =~ ~r/safe_cast/i
     end
   end
 
