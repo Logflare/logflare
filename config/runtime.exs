@@ -698,8 +698,8 @@ config :logflare, :context_cache_gossip, %{
 }
 
 # LOGFLARE_READ_REPLICAS: PostgreSQL read replicas for selected cache queries.
-# An empty list uses the primary database. Entries are bare host names, IP literals, or URIs
-# whose omitted options inherit the primary.
+# An empty list uses the primary database. Entries are bare host names, IP literals, or URIs.
+# URIs require a hostname; other omitted options inherit the primary.
 # `auth=aws_iam&aws_region=REGION` enables AWS IAM authentication.
 read_replicas =
   "LOGFLARE_READ_REPLICAS"

@@ -341,26 +341,25 @@ defmodule Logflare.Repo.ConnectionOptions do
 
   @doc false
   @spec redact_url(String.t()) :: String.t()
-  def redact_url(url), do: url |> URI.parse() |> redact_uri() |> URI.to_string()
+  def redact_url(url) do
+    uri = url |> strip_userinfo() |> URI.parse()
+    URI.to_string(%{uri | query: redact_query(uri.query)})
+  end
 
   @doc false
   @spec redact_url_error(String.t(), String.t()) :: String.t()
   def redact_url_error(message, url) do
-    uri = URI.parse(url)
-    redacted_uri = redact_uri(uri)
+    redacted_url = redact_url(url)
 
     message
-    |> String.replace(url, URI.to_string(redacted_uri))
-    |> String.replace(inspect(uri), inspect(redacted_uri))
+    |> String.replace(url, redacted_url)
+    |> String.replace(inspect(URI.parse(url)), inspect(URI.parse(redacted_url)))
   end
 
-  defp redact_uri(uri) do
-    uri
-    |> Map.put(:userinfo, if(uri.userinfo, do: "REDACTED"))
-    |> Map.put(:query, redact_query(uri.query))
-    |> URI.to_string()
-    |> URI.parse()
-  end
+  # `URI.parse/1` misplaces credentials containing unescaped `/`, `?` or `#`. Matching before
+  # the query first keeps the host when only a query value contains `@`.
+  defp strip_userinfo(url),
+    do: Regex.replace(~r{^([a-z][a-z0-9+.-]*://)(?:[^?#]*|.*)@}is, url, "\\1REDACTED@")
 
   defp redact_query(nil), do: nil
 

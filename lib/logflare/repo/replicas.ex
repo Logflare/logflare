@@ -7,9 +7,9 @@ defmodule Logflare.Repo.Replicas do
   `Registry`. If no replicas are configured, the supervisor is skipped entirely.
 
   Each `LOGFLARE_READ_REPLICAS` entry is either a bare host name or IP literal, or a Postgres URI
-  (`postgres://user:pass@host:port/database?ssl=true&pool_size=5`). Supplied
-  connection settings override the primary `Logflare.Repo` configuration; omitted
-  settings inherit the primary's `DB_*` values without copying them into the parsed
+  (`postgres://user:pass@host:port/database?ssl=true&pool_size=5`). URI entries require a
+  hostname. Supplied connection settings override the primary `Logflare.Repo` configuration;
+  omitted settings inherit the primary's `DB_*` values without copying them into the parsed
   result. IP literal hosts also derive the matching socket address family. URIs are
   parsed and validated by `Ecto.Repo.Supervisor.parse_url/1`.
 
@@ -25,6 +25,8 @@ defmodule Logflare.Repo.Replicas do
   `auth=password|aws_iam` and `aws_region` use the same authentication semantics
   as the primary database URL.
   """
+
+  import Logflare.Utils.Guards
 
   alias Logflare.Repo.ConnectionOptions
 
@@ -147,6 +149,21 @@ defmodule Logflare.Repo.Replicas do
   defp parse_uri(entry) do
     uri = URI.parse(entry)
 
+    cond do
+      not is_non_empty_binary(uri.host) ->
+        {:error, "hostname is required"}
+
+      # Unescaped reserved characters in the credentials would connect to the wrong host.
+      (is_nil(uri.userinfo) and String.contains?(entry, "@")) or
+          String.downcase(URI.to_string(uri)) != String.downcase(entry) ->
+        {:error, "reserved characters in the username or password must be percent-encoded"}
+
+      true ->
+        parse_uri_with_host(entry, uri)
+    end
+  end
+
+  defp parse_uri_with_host(entry, uri) do
     {url, inherit_database?} =
       case uri.path do
         v when v not in [nil, "", "/"] ->

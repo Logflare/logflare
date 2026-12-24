@@ -135,8 +135,7 @@ defmodule Logflare.Repo.AwsIamTest do
         Replicas.parse!("postgres://logflare:secret@replica.invalid:1/logflare"),
         Replicas.parse!("postgres://logflare:secret@127.0.0.2:1/logflare"),
         Replicas.parse!("postgres://logflare:secret@explicit.invalid:1/logflare?ssl=true"),
-        Replicas.parse!("postgres://logflare:secret@plaintext.invalid:1/logflare?ssl=false"),
-        Replicas.parse!("postgres:///inherited_database")
+        Replicas.parse!("postgres://logflare:secret@plaintext.invalid:1/logflare?ssl=false")
       ]
 
       telemetry_ref = :telemetry_test.attach_event_handlers(self(), [[:ecto, :repo, :init]])
@@ -154,7 +153,6 @@ defmodule Logflare.Repo.AwsIamTest do
       assert options_by_host["replica.invalid"][:ssl] == inherited_ssl
       assert options_by_host["explicit.invalid"][:ssl] == inherited_ssl
       assert options_by_host["plaintext.invalid"][:ssl] == false
-      assert options_by_host["127.0.0.1"][:ssl] == ssl
 
       expected_ip_ssl = Keyword.put(inherited_ssl, :server_name_indication, :disable)
       assert options_by_host["127.0.0.2"][:ssl] == expected_ip_ssl

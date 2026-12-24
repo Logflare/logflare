@@ -558,18 +558,50 @@ defmodule Logflare.RepoTest do
       refute key1 == key2
     end
 
-    test "an omitted host inherits the primary's, without baking it into the parsed config" do
-      assert {:ok, {key, config}} = Replicas.parse("postgres:///db")
-      refute Keyword.has_key?(config, :hostname)
-      assert key =~ ~r{^-\d+$}
-    end
-
     test "rejects invalid entries" do
       for entry <- [
-            "postgres://host?pool_size=abc"
+            "postgres://host?pool_size=abc",
+            "postgres:///db",
+            "postgres://u:pass@/db",
+            "postgres://u:pa/ss@host/db",
+            "postgres://u:12/ss@host",
+            "postgres://u:12?ss@host/db",
+            "postgres://u/x:pass@host"
           ] do
-        assert {:error, _reason} = Replicas.parse(entry), "expected #{entry} to be rejected"
+        assert {:error, _reason} = Replicas.parse(entry)
       end
+    end
+
+    test "accepts percent-encoded credentials, IPv6 hosts and uppercase schemes" do
+      assert {:ok, {_, config}} = Replicas.parse("POSTGRES://u:p%2Fss@[::1]:5432/db")
+      assert config[:hostname] == "::1"
+      assert config[:password] == "p/ss"
+    end
+
+    test "does not leak credentials from hostless or malformed URIs" do
+      for entry <- [
+            "postgres://u:supersecret@/db",
+            "postgres://u:sup@ersecret@/db",
+            "postgres://u:sup/ersecret@/db",
+            "postgres://u:sup/ersecret@host/db",
+            "postgres://u:sup?ersecret@host/db",
+            "postgres://u:sup#ersecret@host/db",
+            "postgres://u:12/ersecret@host/db",
+            "postgres://u:sup@x/ersecret@host/db"
+          ] do
+        error = assert_raise ArgumentError, fn -> Replicas.parse!(entry) end
+        refute Exception.message(error) =~ "ersecret"
+      end
+    end
+
+    test "keeps the host in the error when the query contains an @" do
+      error =
+        assert_raise ArgumentError, fn ->
+          Replicas.parse!("postgres://u:supersecret@host?options=a@b&pool_size=abc")
+        end
+
+      assert Exception.message(error) =~ "@host?"
+      refute Exception.message(error) =~ "supersecret"
     end
 
     test "parse!/1 raises without leaking credentials" do
