@@ -1,31 +1,24 @@
-# Benchmark for VictoriaMetricsAdaptor.format_batch/1: OTEL metric LogEvents to a
-# snappy-compressed Prometheus remote write payload. Covers label building, series
-# grouping, protobuf encoding and compression. It excludes Broadway, HTTP and VM.
-#
-# The source fixture is inserted into the database, so the app is started against the
-# test database (run `MIX_ENV=test mix ecto.setup` first). Fixtures are
-# inserted inside a shared sandbox checkout, so nothing is committed.
-#
-# Usage:
+# Benchmarks VictoriaMetricsAdaptor.format_batch/1, excluding Broadway and HTTP.
+# Needs the test database: run `MIX_ENV=test mix ecto.setup` first.
 #
 #   MIX_ENV=test mix run bench/victoria_metrics_format_batch.exs
 #
-#   # compare two revisions: save on the first, load on the second
-#   BENCH_SAVE=/tmp/vm_before.benchee BENCH_TAG=before \
-#     MIX_ENV=test mix run bench/victoria_metrics_format_batch.exs
-#   BENCH_LOAD=/tmp/vm_before.benchee \
-#     MIX_ENV=test mix run bench/victoria_metrics_format_batch.exs
-#
-# BENCH_TIME and BENCH_WARMUP override the per-scenario seconds (defaults 5 and 2).
+# Options (env vars):
+#   BATCH_SIZE                 events per batch (default 250)
+#   BENCH_TIME, BENCH_WARMUP   seconds per scenario (defaults 5 and 2)
+#   BENCH_SAVE, BENCH_TAG      save results to a path, under a tag
+#   BENCH_LOAD                 compare against saved results
+#   BENCH_PROFILE_AFTER        profile after the run (default false)
+
+import Logflare.Factory
 
 alias Logflare.Backends.Adaptor.VictoriaMetricsAdaptor
-alias Logflare.Factory
 
 :ok = Ecto.Adapters.SQL.Sandbox.checkout(Logflare.Repo)
 Ecto.Adapters.SQL.Sandbox.mode(Logflare.Repo, {:shared, self()})
 
-Factory.insert(:plan)
-source = Factory.insert(:source, user: Factory.insert(:user), name: "bench-service")
+insert(:plan)
+source = insert(:source, user: insert(:user), name: "bench-service")
 now_ns = System.system_time(:nanosecond)
 
 attributes = fn i ->
@@ -44,36 +37,26 @@ resource = %{
   "service.instance.id" => "checkout-7d9f"
 }
 
-base = fn i, extra ->
-  Map.merge(
-    %{
-      source: source,
-      event_message: "http.server.request.duration",
-      metadata: %{"type" => "metric"},
-      timestamp: now_ns + i * 1_000_000,
-      attributes: attributes.(i),
-      resource: resource,
-      aggregation_temporality: "cumulative"
-    },
-    extra
-  )
+common = fn i ->
+  [
+    source: source,
+    event_message: "http.server.request.duration",
+    timestamp: now_ns + i * 1_000_000,
+    attributes: attributes.(i),
+    resource: resource
+  ]
 end
 
-gauge = fn i -> Factory.build(:log_event, base.(i, %{metric_type: "gauge", value: i * 1.5})) end
+gauge = fn i -> build(:metric_event, [value: i * 1.5] ++ common.(i)) end
 
 histogram = fn i ->
   bounds = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
   counts = Enum.map(0..length(bounds), &rem(i + &1, 7))
 
-  Factory.build(
-    :log_event,
-    base.(i, %{
-      metric_type: "histogram",
-      count: Enum.sum(counts),
-      sum: i * 0.75,
-      bucket_counts: counts,
-      explicit_bounds: bounds
-    })
+  build(
+    :histogram_event,
+    [count: Enum.sum(counts), sum: i * 0.75, bucket_counts: counts, explicit_bounds: bounds] ++
+      common.(i)
   )
 end
 

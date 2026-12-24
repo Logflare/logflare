@@ -185,6 +185,33 @@ defmodule Logflare.Factory do
     end)
   end
 
+  @doc "Builds an OTEL-shaped gauge event. Override `metric_type` for other kinds."
+  def metric_event_factory(attrs) do
+    %{
+      event_message: "metric",
+      metadata: %{"type" => "metric"},
+      metric_type: "gauge",
+      value: 1.0
+    }
+    |> Map.merge(attrs)
+    |> log_event_factory()
+  end
+
+  def histogram_event_factory(attrs) do
+    %{
+      event_message: "latency",
+      metric_type: "histogram",
+      aggregation_temporality: "cumulative",
+      value: nil,
+      count: 10,
+      sum: 500.0,
+      bucket_counts: [2, 5, 3],
+      explicit_bounds: [100.0, 500.0]
+    }
+    |> Map.merge(attrs)
+    |> metric_event_factory()
+  end
+
   @doc """
   Builds queue saturation events without rerunning the full log-event factory for every item.
 

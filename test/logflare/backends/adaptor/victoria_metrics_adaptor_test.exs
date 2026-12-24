@@ -225,19 +225,17 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     end
   end
 
-  describe "format_batch/1" do
+  describe "format_batch" do
     setup do
       insert(:plan)
-      user = insert(:user)
-      source = insert(:source, user: user, name: "myservice")
-      [source: source]
+      [source: insert(:source, user: insert(:user), name: "myservice")]
     end
 
     test "gauge event produces single TimeSeries", %{source: source} do
       le =
-        metric_event(source,
+        build(:metric_event,
+          source: source,
           event_message: "http.server.duration",
-          metric_type: "gauge",
           value: 42.5,
           timestamp: 1_700_000_000_000_000_000,
           attributes: %{"method" => "GET", "status" => "200"}
@@ -308,12 +306,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       }
 
       le =
-        source
-        |> metric_event(
-          metric_type: "gauge",
-          value: 1.0,
-          resource: %{"k8s.pod.name" => "checkout-1"}
-        )
+        :metric_event
+        |> build(source: source, resource: %{"k8s.pod.name" => "checkout-1"})
         |> LogEvent.apply_copy_fields(source)
 
       assert [ts] = decode([le])
@@ -323,7 +317,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     test "sum samples share a series sorted by timestamp", %{source: source} do
       events =
         for {offset, value} <- [{0, 100}, {2, 300}, {1, 200}] do
-          metric_event(source,
+          build(:metric_event,
+            source: source,
             event_message: "requests_total",
             metric_type: "sum",
             value: value,
@@ -343,15 +338,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
     test "histogram event produces _count, _sum, and cumulative _bucket series",
          %{source: source} do
-      le =
-        metric_event(source,
-          event_message: "latency",
-          metric_type: "histogram",
-          count: 10,
-          sum: 500.0,
-          bucket_counts: [2, 5, 3],
-          explicit_bounds: [100.0, 500.0]
-        )
+      le = build(:histogram_event, source: source)
 
       timeseries = decode([le])
       names = Enum.map(timeseries, &label_map(&1)["__name__"])
@@ -369,9 +356,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
     test "formats le bounds as plain decimals", %{source: source} do
       le =
-        metric_event(source,
-          event_message: "latency",
-          metric_type: "histogram",
+        build(:histogram_event,
+          source: source,
           count: 4,
           sum: 1.0,
           bucket_counts: [1, 1, 1, 1, 0],
@@ -384,9 +370,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
     test "maps service resource attributes to job and instance", %{source: source} do
       le =
-        metric_event(source,
-          metric_type: "gauge",
-          value: 1.0,
+        build(:metric_event,
+          source: source,
           resource: %{
             "service.name" => "checkout",
             "service.namespace" => "shop",
@@ -399,12 +384,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     end
 
     test "uses service.name alone as job when there is no namespace", %{source: source} do
-      le =
-        metric_event(source,
-          metric_type: "gauge",
-          value: 1.0,
-          resource: %{"service.name" => "checkout"}
-        )
+      le = build(:metric_event, source: source, resource: %{"service.name" => "checkout"})
 
       assert [ts] = decode([le])
       labels = label_map(ts)
@@ -414,9 +394,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
     test "keeps colliding attributes as exported_ labels", %{source: source} do
       le =
-        metric_event(source,
-          metric_type: "gauge",
-          value: 1.0,
+        build(:metric_event,
+          source: source,
           resource: %{"service.name" => "checkout"},
           attributes: %{
             "source" => "client",
@@ -442,10 +421,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
     test "omits attribute values that cannot be encoded as labels", %{source: source} do
       le =
-        metric_event(source,
+        build(:metric_event,
+          source: source,
           event_message: "jobs",
-          metric_type: "gauge",
-          value: 1.0,
           resource: %{"service.name" => "checkout", "service.instance.id" => <<255>>},
           attributes: %{
             "queue" => "défaut",
@@ -471,10 +449,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
     test "sanitizes metric and label names into Prometheus identifiers", %{source: source} do
       le =
-        metric_event(source,
+        build(:metric_event,
+          source: source,
           event_message: "9lives.req/sec-é:x",
-          metric_type: "gauge",
-          value: 1.0,
           attributes: %{"http.route" => "/", "1st" => "a"}
         )
 
@@ -504,28 +481,22 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       events = [
         build(:log_event, source: source, event_message: "hello"),
         json_delta,
-        metric_event(source, metric_type: "exponential_histogram", count: 1),
-        metric_event(source,
+        build(:metric_event, source: source, metric_type: "exponential_histogram", count: 1),
+        build(:metric_event,
+          source: source,
           metric_type: "sum",
           is_monotonic: true,
-          aggregation_temporality: "delta",
-          value: 1
+          aggregation_temporality: "delta"
         ),
-        metric_event(source,
+        build(:metric_event,
+          source: source,
           metric_type: "sum",
           is_monotonic: false,
           aggregation_temporality: "cumulative",
-          aggregationTemporality: "delta",
-          value: 3
+          aggregationTemporality: "delta"
         ),
-        metric_event(source,
-          metric_type: "histogram",
-          aggregation_temporality: "delta",
-          count: 1,
-          bucket_counts: [1],
-          explicit_bounds: []
-        ),
-        metric_event(source, event_message: "kept", metric_type: "gauge", value: 1.0)
+        build(:histogram_event, source: source, aggregation_temporality: "delta"),
+        build(:metric_event, source: source, event_message: "kept")
       ]
 
       log = capture_log(fn -> assert [_ts] = decode(events) end)
@@ -540,9 +511,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       attach_drop_handler()
 
       malformed = [
-        [event_message: 123, metric_type: "gauge", value: 1.0],
-        [metric_type: "gauge"],
-        [metric_type: "gauge", value: "12"],
+        [event_message: 123],
+        [value: nil],
+        [value: "12"],
         [metric_type: "histogram", count: 1, bucket_counts: ["1"]],
         [metric_type: "histogram", count: 2, bucket_counts: [1, 1], explicit_bounds: ["1"]],
         [
@@ -559,8 +530,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       ]
 
       events =
-        Enum.map(malformed, &metric_event(source, &1)) ++
-          [metric_event(source, event_message: "kept", metric_type: "gauge", value: 1.0)]
+        Enum.map(malformed, &build(:metric_event, [source: source] ++ &1)) ++
+          [build(:metric_event, source: source, event_message: "kept")]
 
       log = capture_log(fn -> assert [_ts] = decode(events) end)
 
@@ -571,7 +542,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     test "sends NaN, infinite and out-of-range values as IEEE specials", %{source: source} do
       events =
         for {name, value} <- [nan: :nan, inf: :infinity, neg: :negative_infinity, big: 10 ** 400] do
-          metric_event(source, event_message: "#{name}", metric_type: "gauge", value: value)
+          build(:metric_event, source: source, event_message: "#{name}", value: value)
         end
 
       values = Map.new(decode(events), &{label_map(&1)["__name__"], hd(&1.samples).value})
@@ -585,14 +556,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     end
 
     test "leaves out _sum when the histogram has no sum", %{source: source} do
-      le =
-        metric_event(source,
-          event_message: "latency",
-          metric_type: "histogram",
-          count: 3,
-          bucket_counts: [1, 2],
-          explicit_bounds: [1.0]
-        )
+      le = build(:histogram_event, source: source, sum: nil)
 
       names = [le] |> decode() |> Enum.map(&label_map(&1)["__name__"]) |> Enum.uniq()
 
@@ -601,27 +565,24 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
     test "always sends a +Inf bucket holding the count", %{source: source} do
       without_buckets =
-        metric_event(source, event_message: "no_buckets", metric_type: "histogram", count: 4)
-
-      with_buckets =
-        metric_event(source,
-          event_message: "overflow",
+        build(:metric_event,
+          source: source,
+          event_message: "no_buckets",
           metric_type: "histogram",
-          count: 9,
-          bucket_counts: [1, 2, 6],
-          explicit_bounds: [1.0, 2.0]
+          count: 4
         )
+
+      with_buckets = build(:histogram_event, source: source)
 
       timeseries = decode([without_buckets, with_buckets])
 
       assert %{"+Inf" => [%{value: 4.0}]} = buckets(timeseries, "no_buckets_bucket")
 
-      assert %{"1" => [%{value: 1.0}], "2" => [%{value: 3.0}], "+Inf" => [%{value: 9.0}]} =
-               buckets(timeseries, "overflow_bucket")
+      assert %{"+Inf" => [%{value: 10.0}]} = buckets(timeseries, "latency_bucket")
     end
 
     test "skips empty label names and values", %{source: source} do
-      le = metric_event(source, metric_type: "gauge", value: 1.0, attributes: %{"kept" => "x"})
+      le = build(:metric_event, source: source, attributes: %{"kept" => "x"})
 
       [ts] =
         [le]
@@ -636,9 +597,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
     test "prefixes exported_ again when the exported name is taken", %{source: source} do
       le =
-        metric_event(source,
-          metric_type: "gauge",
-          value: 1.0,
+        build(:metric_event,
+          source: source,
           attributes: %{"source" => "client", "exported_source" => "proxy"}
         )
 
@@ -652,22 +612,16 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
     end
 
     test "does not warn when every event is sent", %{source: source} do
-      le = metric_event(source, metric_type: "gauge", value: 1.0)
+      le = build(:metric_event, source: source)
 
       refute capture_log(fn -> assert [_ts] = decode([le]) end) =~ "VictoriaMetrics"
     end
-  end
 
-  describe "format_batch/2" do
-    test "merges config labels into every series, overriding attributes" do
-      insert(:plan)
-      source = insert(:source, user: insert(:user))
-
+    test "merges config labels into every series, overriding attributes", %{source: source} do
       le =
-        metric_event(source,
+        build(:metric_event,
+          source: source,
           event_message: "jobs",
-          metric_type: "gauge",
-          value: 1.0,
           attributes: %{"env" => "staging", "queue" => "default"}
         )
 
@@ -679,10 +633,8 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       assert %{"env" => "prod", "deploy_region" => "eu", "queue" => "default"} = label_map(ts)
     end
 
-    test "keeps config labels with reserved names as exported_ labels" do
-      insert(:plan)
-      source = insert(:source, user: insert(:user), name: "configured")
-      le = metric_event(source, metric_type: "gauge", value: 1.0)
+    test "keeps config labels with reserved names as exported_ labels", %{source: source} do
+      le = build(:metric_event, source: source)
 
       [ts] =
         [le]
@@ -690,7 +642,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         |> decode_payload()
 
       labels = label_map(ts)
-      assert %{"source_name" => "configured", "exported_job" => "static"} = labels
+      assert %{"source_name" => "myservice", "exported_job" => "static"} = labels
       assert labels["exported_source"] == "static"
       refute Map.has_key?(labels, "job")
     end
@@ -751,9 +703,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       end)
 
       le =
-        metric_event(source,
+        build(:metric_event,
+          source: source,
           event_message: "pipeline.gauge",
-          metric_type: "gauge",
           value: 2.0,
           attributes: %{"queue" => "default"}
         )
@@ -819,9 +771,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       resource = %{"service.name" => "checkout"}
 
       gauge =
-        metric_event(source,
+        build(:metric_event,
+          source: source,
           event_message: "vm.gauge",
-          metric_type: "gauge",
           value: 42.0,
           timestamp: timestamp_ns,
           attributes: attributes,
@@ -829,10 +781,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         )
 
       histogram =
-        metric_event(source,
+        build(:histogram_event,
+          source: source,
           event_message: "vm.histogram",
-          metric_type: "histogram",
-          aggregation_temporality: "cumulative",
           count: 3,
           sum: 6.25,
           bucket_counts: [1, 1, 1],
@@ -843,7 +794,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         )
 
       unmatched_gauge =
-        metric_event(source, event_message: "other.gauge", metric_type: "gauge", value: 42.0)
+        build(:metric_event, source: source, event_message: "other.gauge", value: 42.0)
 
       assert {:ok, 3} = Backends.ingest_logs([gauge, histogram, unmatched_gauge], source)
 
@@ -887,11 +838,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   defp decode_payload(payload) do
     {:ok, decompressed} = :snappyer.decompress(payload)
     Prometheus.WriteRequest.decode(decompressed).timeseries
-  end
-
-  defp metric_event(source, attrs) do
-    defaults = %{source: source, event_message: "metric", metadata: %{"type" => "metric"}}
-    build(:log_event, Map.merge(defaults, Map.new(attrs)))
   end
 
   defp buckets(timeseries, name) do
