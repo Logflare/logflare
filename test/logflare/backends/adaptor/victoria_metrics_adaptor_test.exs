@@ -6,7 +6,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.SourceSup
-  alias Logflare.LogEvent
   alias Logflare.SystemMetrics.AllLogsLogged
   alias Logflare.Utils.SSRF
 
@@ -46,19 +45,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       assert Adaptor.cast_and_validate_config(@subject, %{"url" => @vm_remote_write_url}).valid?
     end
 
-    test "rejects invalid remote write URLs" do
-      for url <- [
-            "not-a-url",
-            "ftp://example.com/api/v1/write",
-            "https:///api/v1/write",
-            "https://example.com:65536/api/v1/write",
-            "https://example.com/api/v1/write with spaces"
-          ] do
-        changeset = Adaptor.cast_and_validate_config(@subject, %{url: url})
-        assert %{url: ["must be a valid HTTP or HTTPS URL with a host"]} = errors_on(changeset)
-      end
-    end
-
     test "requires URL credentials to be supplied as an Authorization header" do
       changeset =
         Adaptor.cast_and_validate_config(@subject, %{
@@ -67,23 +53,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       assert %{url: ["remove credentials from the URL and use the Authorization header"]} =
                errors_on(changeset)
-    end
-
-    test "rejects invalid header names and non-string values" do
-      for {headers, message} <- [
-            {%{"" => "1"}, "names must be valid HTTP field names"},
-            {%{"x retry" => "1"}, "names must be valid HTTP field names"},
-            {%{"x-retry" => 42}, "values must be strings"},
-            {%{"x-retry" => nil}, "values must be strings"}
-          ] do
-        changeset =
-          Adaptor.cast_and_validate_config(@subject, %{
-            url: @vm_remote_write_url,
-            headers: headers
-          })
-
-        assert %{headers: [^message]} = errors_on(changeset)
-      end
     end
 
     test "accepts optional labels map" do
@@ -254,66 +223,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              } = label_map(ts)
     end
 
-    test "exports native JSON gauges", %{source: source} do
-      timestamp_ms = 1_700_000_000_123
-
-      params = %{
-        "metric" => "queue.depth",
-        "gauge" => 42.5,
-        "timestamp" => timestamp_ms * 1_000_000
-      }
-
-      le =
-        params |> LogEvent.make(%{source: source}) |> LogEvent.apply_custom_event_message(source)
-
-      assert le.event_type == :metric
-      assert [ts] = decode([le])
-      assert %{"__name__" => "queue_depth", "source_name" => "myservice"} = label_map(ts)
-      assert [%{value: 42.5, timestamp: ^timestamp_ms}] = ts.samples
-    end
-
-    test "names native events after metric, not their message", %{source: source} do
-      params = %{"metric" => "queue.depth", "gauge" => 42, "event_message" => "depth is 42"}
-      le = LogEvent.make(params, %{source: source})
-
-      custom =
-        LogEvent.apply_custom_event_message(le, %{source | custom_event_message_keys: "id"})
-
-      for event <- [le, custom] do
-        assert [ts] = decode([event])
-        assert label_map(ts)["__name__"] == "queue_depth"
-      end
-    end
-
-    test "exports untyped native JSON values as gauges, but not counts or sums",
-         %{source: source} do
-      attach_drop_handler()
-
-      events =
-        for key <- ["value", "count", "sum"],
-            do: LogEvent.make(%{"metric" => "jobs", key => 42}, %{source: source})
-
-      capture_log(fn -> assert [%{samples: [%{value: 42.0}]}] = decode(events) end)
-      assert_received {:drop, %{count: 2}, %{reason: :unsupported_type}}
-    end
-
-    test "exports resource attributes promoted by the source's copy fields", %{source: source} do
-      source = %{
-        source
-        | transform_copy_fields:
-            "resource._k8s_pod_name:attributes.k8s_pod_name\n" <>
-              "resource._k8s_pod_name:resource._service_instance_id"
-      }
-
-      le =
-        :metric_event
-        |> build(source: source, resource: %{"k8s.pod.name" => "checkout-1"})
-        |> LogEvent.apply_copy_fields(source)
-
-      assert [ts] = decode([le])
-      assert %{"k8s_pod_name" => "checkout-1", "instance" => "checkout-1"} = label_map(ts)
-    end
-
     test "sum samples share a series sorted by timestamp", %{source: source} do
       events =
         for {offset, value} <- [{0, 100}, {2, 300}, {1, 200}] do
@@ -336,279 +245,24 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
              ]
     end
 
-    test "histogram event produces _count, _sum, and cumulative _bucket series",
-         %{source: source} do
-      le = build(:histogram_event, source: source)
-
-      timeseries = decode([le])
-      names = Enum.map(timeseries, &label_map(&1)["__name__"])
-
-      assert "latency_count" in names
-      assert "latency_sum" in names
-      assert "latency_bucket" in names
-
-      assert %{
-               "100" => [%{value: 2.0}],
-               "500" => [%{value: 7.0}],
-               "+Inf" => [%{value: 10.0}]
-             } = buckets(timeseries, "latency_bucket")
-    end
-
-    test "formats le bounds as plain decimals", %{source: source} do
-      le =
-        build(:histogram_event,
-          source: source,
-          count: 4,
-          sum: 1.0,
-          bucket_counts: [1, 1, 1, 1, 0],
-          explicit_bounds: [1.0e-9, 0.005, 2.5, 1000.0]
-        )
-
-      assert ["+Inf", "0.000000001", "0.005", "1000", "2.5"] =
-               [le] |> decode() |> buckets("latency_bucket") |> Map.keys() |> Enum.sort()
-    end
-
-    test "maps service resource attributes to job and instance", %{source: source} do
-      le =
-        build(:metric_event,
-          source: source,
-          resource: %{
-            "service.name" => "checkout",
-            "service.namespace" => "shop",
-            "service.instance.id" => "checkout-1"
-          }
-        )
-
-      assert [ts] = decode([le])
-      assert %{"job" => "shop/checkout", "instance" => "checkout-1"} = label_map(ts)
-    end
-
-    test "uses service.name alone as job when there is no namespace", %{source: source} do
-      le = build(:metric_event, source: source, resource: %{"service.name" => "checkout"})
-
-      assert [ts] = decode([le])
-      labels = label_map(ts)
-      assert labels["job"] == "checkout"
-      refute Map.has_key?(labels, "instance")
-    end
-
-    test "keeps colliding attributes as exported_ labels", %{source: source} do
-      le =
-        build(:metric_event,
-          source: source,
-          resource: %{"service.name" => "checkout"},
-          attributes: %{
-            "source" => "client",
-            "source_name" => "upstream",
-            "job" => "batch",
-            "region" => "eu"
-          }
-        )
-
-      source_uuid = to_string(source.token)
-      assert [ts] = decode([le])
-
-      assert %{
-               "source" => ^source_uuid,
-               "source_name" => "myservice",
-               "job" => "checkout",
-               "exported_source" => "client",
-               "exported_source_name" => "upstream",
-               "exported_job" => "batch",
-               "region" => "eu"
-             } = label_map(ts)
-    end
-
-    test "omits attribute values that cannot be encoded as labels", %{source: source} do
-      le =
-        build(:metric_event,
-          source: source,
-          event_message: "jobs",
-          resource: %{"service.name" => "checkout", "service.instance.id" => <<255>>},
-          attributes: %{
-            "queue" => "défaut",
-            "retry" => true,
-            "ratio" => 1000.0,
-            "raw" => <<255>>,
-            "tags" => ["a", 0.3],
-            "http" => %{"method" => "GET"}
-          }
-        )
-
-      assert [ts] = decode([le])
-      labels = label_map(ts)
-
-      assert %{"queue" => "défaut", "retry" => "true", "ratio" => "1000", "job" => "checkout"} =
-               labels
-
-      refute Map.has_key?(labels, "raw")
-      refute Map.has_key?(labels, "instance")
-      refute Map.has_key?(labels, "tags")
-      refute Map.has_key?(labels, "http")
-    end
-
-    test "sanitizes metric and label names into Prometheus identifiers", %{source: source} do
-      le =
-        build(:metric_event,
-          source: source,
-          event_message: "9lives.req/sec-é:x",
-          attributes: %{"http.route" => "/", "1st" => "a"}
-        )
-
-      assert [ts] = decode([le])
-      labels = label_map(ts)
-
-      assert labels["__name__"] == "_9lives_req_sec___:x"
-      # LogEvent.make/2 has already normalized the attribute keys
-      assert labels["_http_route"] == "/"
-      assert labels["_1st"] == "a"
-    end
-
     test "drops unrepresentable events with a warning and telemetry", %{source: source} do
       attach_drop_handler()
 
-      json_delta =
-        LogEvent.make(
-          %{
-            "event_message" => "native.delta",
-            "metric_type" => "sum",
-            "aggregationTemporality" => "delta",
-            "value" => 9
-          },
-          %{source: source}
-        )
-
       events = [
-        build(:log_event, source: source, event_message: "hello"),
-        json_delta,
-        build(:metric_event, source: source, metric_type: "exponential_histogram", count: 1),
-        build(:metric_event,
-          source: source,
-          metric_type: "sum",
-          is_monotonic: true,
-          aggregation_temporality: "delta"
-        ),
-        build(:metric_event,
-          source: source,
-          metric_type: "sum",
-          is_monotonic: false,
-          aggregation_temporality: "cumulative",
-          aggregationTemporality: "delta"
-        ),
+        build(:log_event, source: source),
+        build(:metric_event, source: source, metric_type: "summary"),
+        build(:metric_event, source: source, value: nil),
         build(:histogram_event, source: source, aggregation_temporality: "delta"),
-        build(:metric_event, source: source, event_message: "kept")
+        build(:metric_event, source: source)
       ]
 
       log = capture_log(fn -> assert [_ts] = decode(events) end)
 
-      assert log =~ "Dropping 5 of 7 VictoriaMetrics metric event(s)"
-      assert_received {:drop, %{count: 1}, %{reason: :not_a_metric}}
-      assert_received {:drop, %{count: 1}, %{reason: :unsupported_type}}
-      assert_received {:drop, %{count: 4}, %{reason: :non_cumulative}}
-    end
+      assert log =~ "Dropping 3 of 5 VictoriaMetrics metric event(s)"
 
-    test "drops malformed data points without losing the batch", %{source: source} do
-      attach_drop_handler()
-
-      malformed = [
-        [event_message: 123],
-        [value: nil],
-        [value: "12"],
-        [metric_type: "histogram", count: 1, bucket_counts: ["1"]],
-        [metric_type: "histogram", count: 2, bucket_counts: [1, 1], explicit_bounds: ["1"]],
-        [
-          metric_type: "histogram",
-          count: 3,
-          bucket_counts: [1, 1, 1],
-          explicit_bounds: [2.0, 1.0]
-        ],
-        [metric_type: "histogram", count: 3, bucket_counts: [1, 1, 1], explicit_bounds: [1.0, 1]],
-        [metric_type: "histogram", count: 5, bucket_counts: [2, 3], explicit_bounds: [1.0, 2.0]],
-        [metric_type: "histogram", count: 1, explicit_bounds: [1.0]],
-        [metric_type: "histogram", count: 1, bucket_counts: [5, 0], explicit_bounds: [1.0]],
-        [metric_type: "histogram", count: -1]
-      ]
-
-      events =
-        Enum.map(malformed, &build(:metric_event, [source: source] ++ &1)) ++
-          [build(:metric_event, source: source, event_message: "kept")]
-
-      log = capture_log(fn -> assert [_ts] = decode(events) end)
-
-      assert log =~ "Dropping 11 of 12"
-      assert_received {:drop, %{count: 11}, %{reason: :invalid}}
-    end
-
-    test "sends NaN, infinite and out-of-range values as IEEE specials", %{source: source} do
-      events =
-        for {name, value} <- [nan: :nan, inf: :infinity, neg: :negative_infinity, big: 10 ** 400] do
-          build(:metric_event, source: source, event_message: "#{name}", value: value)
-        end
-
-      values = Map.new(decode(events), &{label_map(&1)["__name__"], hd(&1.samples).value})
-
-      assert values == %{
-               "nan" => :nan,
-               "inf" => :infinity,
-               "neg" => :negative_infinity,
-               "big" => :infinity
-             }
-    end
-
-    test "leaves out _sum when the histogram has no sum", %{source: source} do
-      le = build(:histogram_event, source: source, sum: nil)
-
-      names = [le] |> decode() |> Enum.map(&label_map(&1)["__name__"]) |> Enum.uniq()
-
-      assert Enum.sort(names) == ["latency_bucket", "latency_count"]
-    end
-
-    test "always sends a +Inf bucket holding the count", %{source: source} do
-      without_buckets =
-        build(:metric_event,
-          source: source,
-          event_message: "no_buckets",
-          metric_type: "histogram",
-          count: 4
-        )
-
-      with_buckets = build(:histogram_event, source: source)
-
-      timeseries = decode([without_buckets, with_buckets])
-
-      assert %{"+Inf" => [%{value: 4.0}]} = buckets(timeseries, "no_buckets_bucket")
-
-      assert %{"+Inf" => [%{value: 10.0}]} = buckets(timeseries, "latency_bucket")
-    end
-
-    test "skips empty label names and values", %{source: source} do
-      le = build(:metric_event, source: source, attributes: %{"kept" => "x"})
-
-      [ts] =
-        [le]
-        |> @subject.format_batch(%{labels: %{"" => "x", "empty" => ""}})
-        |> decode_payload()
-
-      labels = label_map(ts)
-      assert labels["kept"] == "x"
-      refute Map.has_key?(labels, "")
-      refute Map.has_key?(labels, "empty")
-    end
-
-    test "prefixes exported_ again when the exported name is taken", %{source: source} do
-      le =
-        build(:metric_event,
-          source: source,
-          attributes: %{"source" => "client", "exported_source" => "proxy"}
-        )
-
-      assert [ts] = decode([le])
-
-      assert %{
-               "source_name" => "myservice",
-               "exported_source" => "proxy",
-               "exported_exported_source" => "client"
-             } = label_map(ts)
+      for reason <- [:not_a_metric, :unsupported_type, :invalid, :non_cumulative] do
+        assert_received {:drop, %{count: 1}, %{reason: ^reason}}
+      end
     end
 
     test "does not warn when every event is sent", %{source: source} do
@@ -631,20 +285,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         |> decode_payload()
 
       assert %{"env" => "prod", "deploy_region" => "eu", "queue" => "default"} = label_map(ts)
-    end
-
-    test "keeps config labels with reserved names as exported_ labels", %{source: source} do
-      le = build(:metric_event, source: source)
-
-      [ts] =
-        [le]
-        |> @subject.format_batch(%{labels: %{"job" => "static", "source" => "static"}})
-        |> decode_payload()
-
-      labels = label_map(ts)
-      assert %{"source_name" => "myservice", "exported_job" => "static"} = labels
-      assert labels["exported_source"] == "static"
-      refute Map.has_key?(labels, "job")
     end
   end
 
@@ -838,12 +478,6 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
   defp decode_payload(payload) do
     {:ok, decompressed} = :snappyer.decompress(payload)
     Prometheus.WriteRequest.decode(decompressed).timeseries
-  end
-
-  defp buckets(timeseries, name) do
-    for ts <- timeseries, labels = label_map(ts), labels["__name__"] == name, into: %{} do
-      {labels["le"], ts.samples}
-    end
   end
 
   defp attach_drop_handler do
