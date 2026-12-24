@@ -92,6 +92,20 @@ defmodule LogflareWeb.EmailControllerTest do
       assert redirected_to(conn) =~ "/"
     end
 
+    test "rejects a replayed token", %{conn: conn} do
+      stub(BigQueryAdaptor, :update_iam_policy, fn _user -> :ok end)
+      token = Auth.gen_email_token("replay@logflare.app")
+
+      assert conn
+             |> post(~p"/auth/login/email/verify", %{token: token})
+             |> get_session(:current_email)
+
+      conn = post(build_conn(), ~p"/auth/login/email/verify", %{token: token})
+
+      assert redirected_to(conn) =~ "/auth/login"
+      refute get_session(conn, :current_email)
+    end
+
     test "with expired token redirects with error", %{conn: conn} do
       expect(Phoenix.Token, :verify, fn _endpoint, _salt, _token, _opts -> {:error, :expired} end)
 
@@ -110,44 +124,16 @@ defmodule LogflareWeb.EmailControllerTest do
   end
 
   describe "GET /auth/email/callback/:token" do
-    test "with valid token signs in user", %{conn: conn} do
-      # Successful email sign-in refreshes Google IAM; avoid a real API call.
+    test "renders a confirmation form and leaves the token usable", %{conn: conn} do
       stub(BigQueryAdaptor, :update_iam_policy, fn _user -> :ok end)
+      token = Auth.gen_email_token("preview@logflare.app")
+      path = ~p"/auth/email/callback/#{token}"
 
-      email = "callback@logflare.app"
-      token = Auth.gen_email_token(email)
+      assert html_response(get(conn, path), 200) =~ token
+      assert build_conn() |> dispatch(@endpoint, :head, path) |> Map.get(:status) == 200
 
-      conn = get(conn, ~p"/auth/email/callback/#{token}")
-
-      assert redirected_to(conn) =~ "/"
-    end
-
-    test "rejects a replayed token", %{conn: conn} do
-      stub(BigQueryAdaptor, :update_iam_policy, fn _user -> :ok end)
-      token = Auth.gen_email_token("replay@logflare.app")
-
-      assert conn |> get(~p"/auth/email/callback/#{token}") |> get_session(:current_email)
-
-      conn = get(build_conn(), ~p"/auth/email/callback/#{token}")
-
-      assert redirected_to(conn) =~ "/auth/login"
-      refute get_session(conn, :current_email)
-    end
-
-    test "with expired token redirects with error", %{conn: conn} do
-      expect(Phoenix.Token, :verify, fn _endpoint, _salt, _token, _opts -> {:error, :expired} end)
-
-      conn = get(conn, ~p"/auth/email/callback/expired-token")
-
-      assert redirected_to(conn) =~ "/auth/login"
-      assert conn.assigns.flash["error"] =~ "expired"
-    end
-
-    test "with invalid token redirects with error", %{conn: conn} do
-      conn = get(conn, ~p"/auth/email/callback/not-a-valid-token")
-
-      assert redirected_to(conn) =~ "/auth/login"
-      assert conn.assigns.flash["error"] =~ "error signing in"
+      conn = post(build_conn(), ~p"/auth/login/email/verify", %{token: token})
+      assert get_session(conn, :current_email) == "preview@logflare.app"
     end
   end
 end

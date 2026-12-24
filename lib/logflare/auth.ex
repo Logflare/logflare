@@ -46,15 +46,12 @@ defmodule Logflare.Auth do
   @spec consume_email_token(binary(), pos_integer()) ::
           {:ok, any()} | {:error, :expired | :invalid | :missing | :used}
   def consume_email_token(token, max_age) do
-    now = NaiveDateTime.utc_now(:second)
-    # rows past max_age belong to tokens that no longer verify
-    expired =
-      from(t in "used_email_tokens", where: t.inserted_at < ^NaiveDateTime.add(now, -max_age))
-
-    used = %{token_hash: :crypto.hash(:sha256, token), inserted_at: now}
+    used = %{
+      token_hash: :crypto.hash(:sha256, token),
+      inserted_at: NaiveDateTime.utc_now(:second)
+    }
 
     with {:ok, payload} <- verify_email_token(token, max_age),
-         _ <- Repo.delete_all(expired),
          {1, _} <- Repo.insert_all("used_email_tokens", [used], on_conflict: :nothing) do
       {:ok, payload}
     else
