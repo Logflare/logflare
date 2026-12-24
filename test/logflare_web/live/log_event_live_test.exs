@@ -119,4 +119,50 @@ defmodule LogflareWeb.LogEventLiveTest do
     assert logs =~ "Error loading log event"
     assert logs =~ "Unrecognized name: notthere"
   end
+
+  describe "live navigation between event pages" do
+    setup do
+      stub(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([])}
+      end)
+
+      :ok
+    end
+
+    test "redirects to the dashboard when the source isn't found", %{
+      conn: conn,
+      source: source
+    } do
+      other_source = insert(:source, user: insert(:user))
+      {:ok, view, _html} = live(conn, event_path(source))
+
+      assert {:error, {:redirect, %{to: "/dashboard" <> _}}} =
+               live_redirect(view, to: event_path(other_source))
+    end
+
+    test "opens an event on another of the user's own sources", %{
+      conn: conn,
+      user: user,
+      source: source
+    } do
+      other_source = insert(:source, user: user)
+      {:ok, view, _html} = live(conn, event_path(source))
+
+      assert {:ok, _view, _html} = live_redirect(view, to: event_path(other_source))
+    end
+
+    test "an admin opens an event on another account's source" do
+      admin = insert(:user, admin: true)
+      admin_source = insert(:source, user: admin)
+      other_source = insert(:source, user: insert(:user))
+      conn = login_user(build_conn(), admin)
+      {:ok, view, _html} = live(conn, event_path(admin_source))
+
+      assert {:ok, _view, _html} = live_redirect(view, to: event_path(other_source))
+    end
+  end
+
+  defp event_path(source) do
+    ~p"/sources/#{source.id}/event?#{%{timestamp: "2024-01-10T20:13:03Z", uuid: Ecto.UUID.generate()}}"
+  end
 end

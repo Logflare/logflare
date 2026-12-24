@@ -2,8 +2,8 @@
 # snappy-compressed Prometheus remote write payload. Covers label building, series
 # grouping, protobuf encoding and compression. It excludes Broadway, HTTP and VM.
 #
-# format_batch/1 resolves source names through Sources.Cache, so the app is started
-# against the test database (run `MIX_ENV=test mix ecto.setup` first). Fixtures are
+# The source fixture is inserted into the database, so the app is started against the
+# test database (run `MIX_ENV=test mix ecto.setup` first). Fixtures are
 # inserted inside a shared sandbox checkout, so nothing is committed.
 #
 # Usage:

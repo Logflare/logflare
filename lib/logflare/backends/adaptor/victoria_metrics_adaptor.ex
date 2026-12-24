@@ -20,7 +20,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
 
   Labels on each series:
 
-    * `source` - the source name
+    * `source` and `source_name` - the source UUID and name
     * `job` and `instance` - from the `service.namespace`/`service.name` and
       `service.instance.id` resource attributes, when present
     * data point attributes with non-empty UTF-8 strings, numbers or booleans; list
@@ -28,8 +28,12 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
       keys at ingest (e.g. `http.route` becomes `_http_route`)
     * the optional `labels` config map, which wins over attributes on collision
 
-  Labels the adaptor sets (`__name__`, `le`, `source`, `job`, `instance`) always win.
-  An attribute or config label with one of those names is kept as `exported_<name>`.
+  Other resource attributes and the instrumentation scope are dropped, so streams that
+  differ only in those share a series.
+
+  Labels the adaptor sets (`__name__`, `le`, `source`, `source_name`, `job`, `instance`)
+  always win. An attribute or config label with one of those names is kept as
+  `exported_<name>`.
   """
 
   @behaviour Logflare.Backends.Adaptor
@@ -41,10 +45,9 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   alias Logflare.Backends.Adaptor.WebhookAdaptor
   alias Logflare.Backends.Backend
   alias Logflare.LogEvent
-  alias Logflare.Sources
   alias Logflare.Sources.Source
 
-  @reserved_labels ["__name__", "le", "source", "job", "instance"]
+  @reserved_labels ["__name__", "le", "source", "source_name", "job", "instance"]
   @config_types %{url: :string, headers: :map, labels: :map}
   @max_float 1.7_976_931_348_623_157e308
   # Snappy encoding of an empty WriteRequest. snappyer returns "" for empty input,
@@ -73,14 +76,11 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   @impl Logflare.Backends.Adaptor
   @spec format_batch([LogEvent.t()], map()) :: binary()
   def format_batch(log_events, config) do
-    context = %{
-      source_names: source_names(log_events),
-      static_labels: flat_labels(Map.get(config, :labels))
-    }
+    static_labels = flat_labels(Map.get(config, :labels))
 
     {series, drops} =
       Enum.reduce(log_events, {%{}, %{}}, fn event, {series, drops} ->
-        case labeled_samples(event, context) do
+        case labeled_samples(event, static_labels) do
           {:ok, labeled} -> {Enum.reduce(labeled, series, &add_sample/2), drops}
           {:drop, reason} -> {series, Map.update(drops, reason, 1, &(&1 + 1))}
         end
@@ -171,40 +171,26 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
     Map.update(series, labels, [sample], &[sample | &1])
   end
 
-  defp source_names(log_events) do
-    log_events
-    |> Enum.map(& &1.source_id)
-    |> Enum.uniq()
-    |> Map.new(&{&1, source_name(&1)})
-  end
-
-  defp source_name(source_id) when is_integer(source_id) do
-    case Sources.Cache.get_by_id(source_id) do
-      %{name: name} -> name
-      _ -> "unknown"
-    end
-  end
-
-  defp source_name(_source_id), do: "unknown"
-
-  defp labeled_samples(%{event_type: :metric, body: body} = event, context) do
+  defp labeled_samples(%{event_type: :metric, body: body} = event, static_labels) do
     with {:ok, kind} <- series_kind(body),
-         {:ok, name} <- metric_name(body["event_message"] || body["metric"]),
+         {:ok, name} <- metric_name(body["metric"] || body["event_message"]),
          {:ok, point} <- data_point(kind, body) do
-      labels = series_labels(body, Map.get(context.source_names, event.source_id), context)
+      labels = series_labels(event, static_labels)
       {:ok, samples(point, name, labels, micro_to_ms(body["timestamp"]))}
     end
   end
 
-  defp labeled_samples(_event, _context), do: {:drop, :not_a_metric}
+  defp labeled_samples(_event, _static_labels), do: {:drop, :not_a_metric}
 
   defp series_kind(%{"metric_type" => "gauge"}), do: {:ok, :gauge}
   defp series_kind(%{"metric_type" => "sum"} = body), do: cumulative_kind(body, :value)
   defp series_kind(%{"metric_type" => "histogram"} = body), do: cumulative_kind(body, :histogram)
   defp series_kind(%{"metric_type" => type}) when not is_nil(type), do: {:drop, :unsupported_type}
 
-  defp series_kind(%{"metric" => name, "gauge" => _value}) when is_binary(name) and name != "",
-    do: {:ok, :gauge}
+  defp series_kind(%{"metric" => name} = body)
+       when is_binary(name) and name != "" and
+              (is_map_key(body, "gauge") or is_map_key(body, "value")),
+       do: {:ok, :gauge}
 
   defp series_kind(_body), do: {:drop, :unsupported_type}
 
@@ -319,15 +305,16 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptor do
   defp integer_value(value) when value > 0, do: :infinity
   defp integer_value(_value), do: :negative_infinity
 
-  defp series_labels(body, source_name, context) do
+  defp series_labels(%{body: body} = event, static_labels) do
     adaptor_labels =
       body["resource"]
       |> resource_labels()
-      |> Map.put("source", source_name || "unknown")
+      |> Map.put("source", to_string(event.source_uuid))
+      |> Map.put("source_name", event.source_name)
 
     body["attributes"]
     |> flat_labels()
-    |> Map.merge(context.static_labels)
+    |> Map.merge(static_labels)
     |> export_reserved()
     |> Map.merge(adaptor_labels)
     |> Map.to_list()

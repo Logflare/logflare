@@ -250,7 +250,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       assert %{
                "__name__" => "http_server_duration",
-               "source" => "myservice",
+               "source_name" => "myservice",
                "method" => "GET",
                "status" => "200"
              } = label_map(ts)
@@ -270,8 +270,54 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       assert le.event_type == :metric
       assert [ts] = decode([le])
-      assert %{"__name__" => "queue_depth", "source" => "myservice"} = label_map(ts)
+      assert %{"__name__" => "queue_depth", "source_name" => "myservice"} = label_map(ts)
       assert [%{value: 42.5, timestamp: ^timestamp_ms}] = ts.samples
+    end
+
+    test "names native events after metric, not their message", %{source: source} do
+      params = %{"metric" => "queue.depth", "gauge" => 42, "event_message" => "depth is 42"}
+      le = LogEvent.make(params, %{source: source})
+
+      custom =
+        LogEvent.apply_custom_event_message(le, %{source | custom_event_message_keys: "id"})
+
+      for event <- [le, custom] do
+        assert [ts] = decode([event])
+        assert label_map(ts)["__name__"] == "queue_depth"
+      end
+    end
+
+    test "exports untyped native JSON values as gauges, but not counts or sums",
+         %{source: source} do
+      attach_drop_handler()
+
+      events =
+        for key <- ["value", "count", "sum"],
+            do: LogEvent.make(%{"metric" => "jobs", key => 42}, %{source: source})
+
+      capture_log(fn -> assert [%{samples: [%{value: 42.0}]}] = decode(events) end)
+      assert_received {:drop, %{count: 2}, %{reason: :unsupported_type}}
+    end
+
+    test "exports resource attributes promoted by the source's copy fields", %{source: source} do
+      source = %{
+        source
+        | transform_copy_fields:
+            "resource._k8s_pod_name:attributes.k8s_pod_name\n" <>
+              "resource._k8s_pod_name:resource._service_instance_id"
+      }
+
+      le =
+        source
+        |> metric_event(
+          metric_type: "gauge",
+          value: 1.0,
+          resource: %{"k8s.pod.name" => "checkout-1"}
+        )
+        |> LogEvent.apply_copy_fields(source)
+
+      assert [ts] = decode([le])
+      assert %{"k8s_pod_name" => "checkout-1", "instance" => "checkout-1"} = label_map(ts)
     end
 
     test "sum samples share a series sorted by timestamp", %{source: source} do
@@ -372,15 +418,23 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
           metric_type: "gauge",
           value: 1.0,
           resource: %{"service.name" => "checkout"},
-          attributes: %{"source" => "client", "job" => "batch", "region" => "eu"}
+          attributes: %{
+            "source" => "client",
+            "source_name" => "upstream",
+            "job" => "batch",
+            "region" => "eu"
+          }
         )
 
+      source_uuid = to_string(source.token)
       assert [ts] = decode([le])
 
       assert %{
-               "source" => "myservice",
+               "source" => ^source_uuid,
+               "source_name" => "myservice",
                "job" => "checkout",
                "exported_source" => "client",
+               "exported_source_name" => "upstream",
                "exported_job" => "batch",
                "region" => "eu"
              } = label_map(ts)
@@ -591,7 +645,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
       assert [ts] = decode([le])
 
       assert %{
-               "source" => "myservice",
+               "source_name" => "myservice",
                "exported_source" => "proxy",
                "exported_exported_source" => "client"
              } = label_map(ts)
@@ -636,7 +690,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
         |> decode_payload()
 
       labels = label_map(ts)
-      assert %{"source" => "configured", "exported_job" => "static"} = labels
+      assert %{"source_name" => "configured", "exported_job" => "static"} = labels
       assert labels["exported_source"] == "static"
       refute Map.has_key?(labels, "job")
     end
@@ -715,7 +769,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       assert %{
                "__name__" => "pipeline_gauge",
-               "source" => "pipeline_source",
+               "source_name" => "pipeline_source",
                "queue" => "default",
                "env" => "test"
              } = label_map(ts)
@@ -793,7 +847,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
 
       assert {:ok, 3} = Backends.ingest_logs([gauge, histogram, unmatched_gauge], source)
 
-      params = URI.encode_query(%{"match[]" => ~s({source="#{source.name}"})})
+      params = URI.encode_query(%{"match[]" => ~s({source_name="#{source.name}"})})
 
       TestUtils.retry_assert(@vm_retry, fn ->
         assert {:ok, %{status_code: 200, body: body}} =
@@ -807,7 +861,7 @@ defmodule Logflare.Backends.Adaptor.VictoriaMetricsAdaptorTest do
             assert %{"metric" => labels, "timestamps" => [^timestamp_ms], "values" => [value]} =
                      Jason.decode!(line)
 
-            assert %{"source" => source_name, "job" => "checkout", "env" => "test"} = labels
+            assert %{"source_name" => source_name, "job" => "checkout", "env" => "test"} = labels
             assert source_name == source.name
             {{labels["__name__"], labels["le"]}, value}
           end
