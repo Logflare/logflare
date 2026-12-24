@@ -53,7 +53,7 @@ jobs:
       PGLOGICAL_PRIMARY_URL: postgresql://postgres:postgres@localhost:5433/logflare_test
       PGLOGICAL_REPLICA_URL: postgresql://postgres:postgres@localhost:5434/logflare_test
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Read versions from .tool-versions
         id: v

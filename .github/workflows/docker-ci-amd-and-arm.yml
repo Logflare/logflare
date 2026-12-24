@@ -15,7 +15,7 @@ jobs:
       version: ${{steps.env.outputs.version}}
       short_sha: ${{steps.env.outputs.short_sha}}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Setup outputs
         id: env
         run: |
@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 120
     steps:
       # checkout git commit
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       # Setup docker
       # https://github.com/supabase/postgres/blob/develop/.github/workflows/dockerhub-release.yml#LL41C11-L42C44
       - run: docker context create builders

@@ -23,7 +23,7 @@ jobs:
       erlang: ${{ steps.v.outputs.erlang }}
       rust: ${{ steps.v.outputs.rust }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Read versions from .tool-versions
         id: v
         run: |
@@ -75,7 +75,7 @@ jobs:
       MIX_ENV: test
       SHELL: /bin/bash
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Prepare Telegraf Output Dir
         run: |
