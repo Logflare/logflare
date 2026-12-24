@@ -227,20 +227,21 @@ defmodule LogflareWeb.Api.BackendControllerTest do
       assert response["updated_at"]
     end
 
-    test "rejects invalid Webhook headers in JSON", %{conn: conn, user: user} do
+    test "rejects invalid Webhook and VictoriaMetrics headers in JSON", %{conn: conn, user: user} do
       conn =
         conn
         |> add_access_token(user, "private")
         |> put_req_header("content-type", "application/json")
 
-      for {headers, message} <- [
+      for type <- ["webhook", "victoria_metrics"],
+          {headers, message} <- [
             {%{"x retry" => "1"}, "names must be valid HTTP field names"},
             {%{"x-retry" => 42}, "values must be strings"}
           ] do
         body =
           Jason.encode!(%{
             name: "backend",
-            type: "webhook",
+            type: type,
             config: %{url: "https://example.com", headers: headers}
           })
 
