@@ -37,14 +37,15 @@ defmodule LogflareWeb.Auth.EmailController do
     |> render("email_login.html")
   end
 
-  def verify_token_form(conn, %{"token" => _token} = params) do
-    callback(conn, params)
+  # Link previews and email scanners follow GET links, so only the POST below redeems the token.
+  def callback(conn, %{"token" => token}) do
+    render(conn, "verify_token.html", token: token)
   end
 
-  def callback(conn, %{"token" => token}) do
+  def verify_token_form(conn, %{"token" => token}) do
     token = String.trim(token)
 
-    case Auth.verify_email_token(token, @max_age) do
+    case Auth.consume_email_token(token, @max_age) do
       {:ok, email} ->
         auth_params = %{
           token: token,
