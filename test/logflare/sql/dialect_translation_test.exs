@@ -5,6 +5,12 @@ defmodule Logflare.Sql.DialectTranslationTest do
 
   doctest DialectTranslation
 
+  @outer_timestamp_casts [
+    {"CAST", "TIMESTAMP"},
+    {"CAST", "DATETIME"},
+    {"SAFE_CAST", "DATETIME"}
+  ]
+
   test "translates BigQuery backticks to PostgreSQL double quotes" do
     bq_query = "SELECT `field_name` FROM `table_name`"
 
@@ -430,6 +436,186 @@ defmodule Logflare.Sql.DialectTranslationTest do
 
     assert pg_query =~
              ~r/coalesce\(\(body #> '\{metadata,level\}'\), \(body #> '\{metadata,severity\}'\)\)/i
+  end
+
+  test "translates CAST(timestamp AS DATETIME) on CTE queries to TIMESTAMP with to_timestamp conversion" do
+    bq_query = """
+    WITH auth_logs AS (
+      SELECT t.timestamp, t.id, t.event_message, t.metadata
+      FROM `gotrue.logs.prod` AS t
+    )
+    SELECT CAST(timestamp AS DATETIME) AS timestamp, event_message, metadata
+    FROM auth_logs
+    LIMIT 10
+    """
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+
+    refute pg_query =~ ~r/\bdatetime\b/i
+
+    assert String.downcase(pg_query) =~
+             "cast((to_timestamp(cast(timestamp::text as bigint) / 1000000.0) " <>
+               "at time zone 'utc') as timestamp)"
+  end
+
+  test "does not convert an already projected CTE timestamp a second time" do
+    cte_queries = [
+      "SELECT timestamp FROM my_table",
+      "SELECT timestamp AS timestamp FROM my_table",
+      "SELECT CAST(t.timestamp AS TIMESTAMP) AS timestamp FROM my_table t",
+      "SELECT CAST(t.timestamp AS DATETIME) AS timestamp FROM my_table t",
+      "SELECT SAFE_CAST(t.timestamp AS DATETIME) AS timestamp FROM my_table t",
+      "SELECT TIMESTAMP_TRUNC(t.timestamp, HOUR) AS timestamp FROM my_table t",
+      "SELECT Timestamp_Trunc(t.timestamp, HOUR) AS timestamp FROM my_table t"
+    ]
+
+    for cte_query <- cte_queries,
+        {cast_fn, target_type} <- @outer_timestamp_casts,
+        field <- ["timestamp", "c.timestamp"] do
+      query = "WITH c AS (#{cte_query}) SELECT #{cast_fn}(#{field} AS #{target_type}) FROM c"
+
+      assert {:ok, sql} = DialectTranslation.translate_bq_to_pg(query)
+      assert [_] = Regex.scan(~r/to_timestamp\(/i, sql)
+      assert sql =~ ~r/SELECT CAST\(\(#{Regex.escape(field)}\) AS TIMESTAMP\) FROM c/i
+      [_, outer] = String.split(sql, ") SELECT ", parts: 2)
+      refute outer =~ ~r/timestamp::text/i
+      refute outer =~ ~r/AS BIGINT/i
+      refute sql =~ ~r/\bdatetime\b/i
+      refute sql =~ ~r/safe_cast/i
+    end
+  end
+
+  test "still epoch-converts raw CTE timestamp projections on outer cast" do
+    cte_queries = [
+      "SELECT t.timestamp FROM my_table t",
+      "SELECT t.timestamp AS timestamp FROM my_table t",
+      "SELECT CAST(t.timestamp AS INT64) AS timestamp FROM my_table t"
+    ]
+
+    for cte_query <- cte_queries,
+        {cast_fn, target_type} <- @outer_timestamp_casts,
+        field <- ["timestamp", "c.timestamp"] do
+      query = "WITH c AS (#{cte_query}) SELECT #{cast_fn}(#{field} AS #{target_type}) FROM c"
+
+      assert {:ok, sql} = DialectTranslation.translate_bq_to_pg(query)
+      assert [_] = Regex.scan(~r/to_timestamp\(/i, sql)
+
+      assert String.downcase(sql) =~
+               "cast((to_timestamp(cast(#{field}::text as bigint) / 1000000.0) " <>
+                 "at time zone 'utc') as timestamp)"
+
+      refute sql =~ ~r/\bdatetime\b/i
+      refute sql =~ ~r/safe_cast/i
+    end
+  end
+
+  test "translates a DATETIME cast nested in TIMESTAMP_TRUNC" do
+    query = "SELECT TIMESTAMP_TRUNC(CAST(timestamp AS DATETIME), HOUR) FROM my_table"
+    assert {:ok, sql} = DialectTranslation.translate_bq_to_pg(query)
+    assert sql =~ ~r/date_trunc\('hour', CAST\(.+ AS TIMESTAMP\)\)/i
+    refute sql =~ ~r/datetime/i
+  end
+
+  test "translates CTE CAST and SAFE_CAST of timestamp to DATETIME and TIMESTAMP" do
+    bq_query = """
+    WITH auth_logs AS (
+      SELECT t.timestamp
+      FROM `gotrue.logs.prod` AS t
+    )
+    SELECT
+      CAST(auth_logs.timestamp AS DATETIME) AS qualified_dt,
+      CAST(timestamp AS TIMESTAMP) AS ts,
+      SAFE_CAST(timestamp AS DATETIME) AS safe_dt
+    FROM auth_logs
+    """
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+    downcased = String.downcase(pg_query)
+
+    refute pg_query =~ ~r/\bdatetime\b/i
+    refute pg_query =~ ~r/safe_cast/i
+
+    assert downcased =~
+             "cast((to_timestamp(cast(auth_logs.timestamp::text as bigint) / 1000000.0) " <>
+               "at time zone 'utc') as timestamp) as qualified_dt"
+
+    assert downcased =~
+             "cast((to_timestamp(cast(timestamp::text as bigint) / 1000000.0) " <>
+               "at time zone 'utc') as timestamp) as ts"
+
+    assert downcased =~
+             "cast((to_timestamp(cast(timestamp::text as bigint) / 1000000.0) " <>
+               "at time zone 'utc') as timestamp) as safe_dt"
+  end
+
+  test "translates direct table CAST of timestamp to DATETIME" do
+    assert {:ok, bare_pg} =
+             DialectTranslation.translate_bq_to_pg(
+               "SELECT CAST(timestamp AS DATETIME) FROM my_table"
+             )
+
+    refute bare_pg =~ ~r/\bdatetime\b/i
+
+    assert String.downcase(bare_pg) =~
+             "cast((to_timestamp((body ->> 'timestamp')::bigint / 1000000.0) " <>
+               "at time zone 'utc') as timestamp)"
+
+    assert {:ok, aliased_pg} =
+             DialectTranslation.translate_bq_to_pg(
+               "SELECT CAST(t.timestamp AS DATETIME) FROM my_table t"
+             )
+
+    refute aliased_pg =~ ~r/\bdatetime\b/i
+
+    assert String.downcase(aliased_pg) =~
+             "cast((to_timestamp((t.body ->> 'timestamp')::bigint / 1000000.0) " <>
+               "at time zone 'utc') as timestamp)"
+  end
+
+  test "translates CAST to DATETIME on non-timestamp fields, literals, and precision types" do
+    bq_query = """
+    SELECT
+      CAST(col AS DATETIME) AS dt,
+      CAST('2025-01-01 00:00:00' AS DATETIME) AS lit,
+      CAST(col AS DATETIME(6)) AS dt6
+    FROM my_table
+    """
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+
+    refute pg_query =~ ~r/\bdatetime\b/i
+    refute pg_query =~ ~r/to_timestamp/i
+    assert pg_query =~ ~r/CAST\(\(body ->> 'col'\) AS TIMESTAMP\) AS dt/i
+    assert pg_query =~ ~r/CAST\('2025-01-01 00:00:00' AS TIMESTAMP\) AS lit/i
+    assert pg_query =~ ~r/CAST\(\(body ->> 'col'\) AS TIMESTAMP\(6\)\) AS dt6/i
+  end
+
+  test "does not double-wrap timestamp casts in WHERE clauses" do
+    bq_query = """
+    WITH auth_logs AS (
+      SELECT t.timestamp
+      FROM `gotrue.logs.prod` AS t
+      WHERE CAST(t.timestamp AS TIMESTAMP) > '2025-01-01'
+    )
+    SELECT timestamp
+    FROM auth_logs
+    WHERE CAST(timestamp AS DATETIME) > '2025-01-01'
+    """
+
+    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+    downcased = String.downcase(pg_query)
+
+    refute pg_query =~ ~r/\bdatetime\b/i
+    refute pg_query =~ ~r/::text::text/i
+    assert [_, _] = Regex.scan(~r/to_timestamp/i, pg_query)
+
+    assert downcased =~
+             "where cast((to_timestamp((t.body ->> 'timestamp')::bigint / 1000000.0) " <>
+               "at time zone 'utc') as timestamp) > '2025-01-01'"
+
+    assert downcased =~
+             "where cast((to_timestamp(cast(timestamp::text as bigint) / 1000000.0) " <>
+               "at time zone 'utc') as timestamp) > '2025-01-01'"
   end
 
   test "translates every BigQuery string literal quote style to a PostgreSQL string literal" do

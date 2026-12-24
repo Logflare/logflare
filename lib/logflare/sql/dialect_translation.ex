@@ -61,7 +61,7 @@ defmodule Logflare.Sql.DialectTranslation do
     |> bq_to_pg_convert_string_literals()
     |> bq_to_pg_convert_tables()
     |> bq_to_pg_convert_functions()
-    |> bq_to_pg_field_references()
+    |> bq_to_pg_field_references(timestamp_ctes(ast))
     |> pg_traverse_final_pass()
   end
 
@@ -280,31 +280,10 @@ defmodule Logflare.Sql.DialectTranslation do
     {k, %{v | "expr" => AstUtils.build_cast(compound, %{"Text" => nil}, "DoubleColon")}}
   end
 
-  # Handle other CAST expressions
   defp pg_traverse_final_pass({"Cast" = k, %{"expr" => expr, "data_type" => data_type} = v}) do
-    processed_expr =
-      case expr do
-        %{"Nested" => %{"BinaryOp" => %{"op" => "Arrow"} = bin_op}} ->
-          %{"Nested" => %{"BinaryOp" => %{bin_op | "op" => "LongArrow"}}}
+    converted_data_type = convert_cast_data_type(data_type)
+    processed_expr = process_cast_expr(expr, converted_data_type)
 
-        other ->
-          pg_traverse_final_pass(other)
-      end
-
-    # Convert INT64 to BigInt for PostgreSQL
-    converted_data_type =
-      case data_type do
-        "Int64" ->
-          %{"BigInt" => nil}
-
-        %{"Custom" => %{"ObjectName" => [%{"value" => "INT64"}]}} ->
-          %{"BigInt" => nil}
-
-        other ->
-          other
-      end
-
-    # Convert SafeCast to regular Cast (BigQuery SAFE_CAST to PostgreSQL CAST)
     converted_kind =
       case Map.get(v, "kind") do
         "SafeCast" -> "Cast"
@@ -341,7 +320,7 @@ defmodule Logflare.Sql.DialectTranslation do
                 }
 
               other_arg ->
-                other_arg
+                pg_traverse_final_pass(other_arg)
             end)
 
           %{v | "args" => %{args_wrapper | "List" => %{list_args | "args" => converted_args}}}
@@ -539,6 +518,88 @@ defmodule Logflare.Sql.DialectTranslation do
 
   defp pg_traverse_final_pass(kv), do: kv
 
+  @spec convert_cast_data_type(term()) :: term()
+  defp convert_cast_data_type("Int64"), do: %{"BigInt" => nil}
+
+  defp convert_cast_data_type(%{"Custom" => %{"ObjectName" => [%{"value" => "INT64"}]}}),
+    do: %{"BigInt" => nil}
+
+  defp convert_cast_data_type(%{"Datetime" => precision}),
+    do: %{"Timestamp" => [precision, "None"]}
+
+  defp convert_cast_data_type("Datetime"), do: %{"Timestamp" => [nil, "None"]}
+
+  defp convert_cast_data_type(%{"Custom" => custom} = data_type) do
+    if custom_datetime_type?(custom) do
+      %{"Timestamp" => [nil, "None"]}
+    else
+      data_type
+    end
+  end
+
+  defp convert_cast_data_type(other), do: other
+
+  @spec custom_datetime_type?(term()) :: boolean()
+  defp custom_datetime_type?([[%{"Identifier" => %{"value" => name}}], _modifiers])
+       when is_binary(name),
+       do: String.downcase(name) == "datetime"
+
+  defp custom_datetime_type?([[%{"value" => name}], _modifiers]) when is_binary(name),
+    do: String.downcase(name) == "datetime"
+
+  defp custom_datetime_type?(%{"ObjectName" => [%{"Identifier" => %{"value" => name}}]})
+       when is_binary(name),
+       do: String.downcase(name) == "datetime"
+
+  defp custom_datetime_type?(%{"ObjectName" => [%{"value" => name}]}) when is_binary(name),
+    do: String.downcase(name) == "datetime"
+
+  defp custom_datetime_type?(_), do: false
+
+  @spec process_cast_expr(term(), term()) :: term()
+  defp process_cast_expr(
+         %{
+           "Nested" => %{
+             "BinaryOp" =>
+               %{
+                 "left" => %{"CompoundIdentifier" => [_table, %{"value" => "body"}]},
+                 "op" => op,
+                 "right" => %{"Value" => %{"value" => %{"SingleQuotedString" => "timestamp"}}}
+               } = bin_op
+           }
+         },
+         %{"Timestamp" => _}
+       )
+       when op in ["Arrow", "LongArrow"] do
+    at_time_zone(
+      %{
+        "Nested" => %{
+          "BinaryOp" => %{pg_traverse_final_pass(bin_op) | "op" => "LongArrow"}
+        }
+      },
+      :double_colon
+    )
+  end
+
+  defp process_cast_expr(expr, %{"Timestamp" => _}) do
+    if timestamp_identifier?(expr) do
+      expr
+      |> at_time_zone(:cast)
+      |> pg_traverse_final_pass()
+    else
+      process_cast_expr(expr, nil)
+    end
+  end
+
+  defp process_cast_expr(
+         %{"Nested" => %{"BinaryOp" => %{"op" => "Arrow"} = bin_op}},
+         _data_type
+       ) do
+    %{"Nested" => %{"BinaryOp" => %{bin_op | "op" => "LongArrow"}}}
+  end
+
+  defp process_cast_expr(expr, _data_type), do: pg_traverse_final_pass(expr)
+
   defp dropped_join?(%{"join_operator" => %{"CrossJoin" => _constraint}}), do: true
   defp dropped_join?(%{"relation" => %{"UNNEST" => _unnest}}), do: true
   defp dropped_join?(_join), do: false
@@ -566,8 +627,8 @@ defmodule Logflare.Sql.DialectTranslation do
   defp json_text_operator("Arrow"), do: "LongArrow"
   defp json_text_operator("HashArrow"), do: "HashLongArrow"
 
-  @spec bq_to_pg_field_references(ast :: any()) :: any()
-  defp bq_to_pg_field_references(ast) do
+  @spec bq_to_pg_field_references(map(), [String.t()]) :: map()
+  defp bq_to_pg_field_references(ast, timestamp_ctes) do
     joins = get_in(ast, ["Query", "body", "Select", "from", Access.at(0), "joins"]) || []
     cleaned_joins = Enum.filter(joins, fn join -> get_in(join, ["relation", "UNNEST"]) == nil end)
 
@@ -601,6 +662,7 @@ defmodule Logflare.Sql.DialectTranslation do
     |> traverse_convert_identifiers(%{
       alias_path_mappings: alias_path_mappings,
       cte_aliases: cte_aliases,
+      timestamp_ctes: timestamp_ctes,
       cte_from_aliases: cte_from_aliases,
       in_cte_tables_tree: false,
       in_function_or_cast: false,
@@ -619,6 +681,37 @@ defmodule Logflare.Sql.DialectTranslation do
         ast
     end)
   end
+
+  @spec timestamp_ctes(map()) :: [String.t()]
+  defp timestamp_ctes(ast) do
+    for tree <- get_in(ast, ["Query", "with", "cte_tables"]) || [],
+        projection = get_in(tree, ["query", "body", "Select", "projection"]) || [],
+        Enum.any?(projection, &timestamp_projection?/1),
+        do: get_in(tree, ["alias", "name", "value"])
+  end
+
+  @spec timestamp_projection?(term()) :: boolean()
+  defp timestamp_projection?(%{"UnnamedExpr" => %{"Identifier" => %{"value" => "timestamp"}}}),
+    do: true
+
+  defp timestamp_projection?(%{
+         "ExprWithAlias" => %{"alias" => %{"value" => "timestamp"}, "expr" => expr}
+       }),
+       do: timestamp_expr?(expr)
+
+  defp timestamp_projection?(_), do: false
+
+  @spec timestamp_expr?(term()) :: boolean()
+  defp timestamp_expr?(%{"Identifier" => %{"value" => "timestamp"}}), do: true
+
+  defp timestamp_expr?(%{"Cast" => %{"data_type" => data_type}}),
+    do: match?(%{"Timestamp" => _}, convert_cast_data_type(data_type))
+
+  defp timestamp_expr?(%{"Function" => %{"name" => [%{"Identifier" => %{"value" => name}}]}})
+       when is_non_empty_binary(name),
+       do: String.downcase(name) == "timestamp_trunc"
+
+  defp timestamp_expr?(_), do: false
 
   defp cte_projection_aliases(nil), do: []
 
@@ -988,6 +1081,16 @@ defmodule Logflare.Sql.DialectTranslation do
         AstUtils.object_name_part_value(value_map)
       end
 
+    timestamp_sources =
+      for from <- from_list,
+          table = get_in(from, ["relation", "Table"]),
+          [name | _] <- [table["name"]],
+          source = AstUtils.object_name_part_value(name),
+          source in data.timestamp_ctes,
+          do: get_in(table, ["alias", "name", "value"]) || source
+
+    data = Map.put(data, :timestamp_sources, timestamp_sources)
+
     alias_path_mappings = get_bq_alias_path_mappings(%{"Query" => v})
 
     data =
@@ -1035,6 +1138,30 @@ defmodule Logflare.Sql.DialectTranslation do
       })
 
     {k, traverse_convert_identifiers(v, data)}
+  end
+
+  defp traverse_convert_identifiers(
+         {"Cast", %{"expr" => expr} = cast},
+         %{in_cte_tables_tree: false, timestamp_sources: [_ | _] = sources} = data
+       ) do
+    converted =
+      case expr do
+        %{"Identifier" => %{"value" => "timestamp"}} ->
+          true
+
+        %{"CompoundIdentifier" => [%{"value" => table}, %{"value" => "timestamp"}]} ->
+          table in sources
+
+        _ ->
+          false
+      end
+
+    # Keep the projected SQL value grouped so the final pass does not treat it as epoch data.
+    if converted and match?(%{"Timestamp" => _}, convert_cast_data_type(cast["data_type"])) do
+      {"Cast", %{cast | "expr" => %{"Nested" => expr}}}
+    else
+      {"Cast", traverse_convert_identifiers(cast, Map.put(data, :in_function_or_cast, true))}
+    end
   end
 
   defp traverse_convert_identifiers({k, v}, data) when k in ["Function", "Cast"] do
@@ -1276,6 +1403,8 @@ defmodule Logflare.Sql.DialectTranslation do
   # object-name path segments (table and function names) are not column references
   defp traverse_convert_identifiers({"name" = k, [%{"Identifier" => _} | _] = v}, _data),
     do: {k, v}
+
+  defp traverse_convert_identifiers({"data_type" = k, v}, _data), do: {k, v}
 
   # `@name` query parameters are not column references
   defp traverse_convert_identifiers(
