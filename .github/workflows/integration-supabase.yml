@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v4
@@ -75,7 +75,7 @@ jobs:
       GOOGLE_DATASET_ID_APPEND: _ci_${{ github.run_id }}_${{ github.run_attempt }}_${{ matrix.browsers.project }}
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
 
     - name: Download Logflare image
       uses: actions/download-artifact@v8
