@@ -1,17 +1,6 @@
 <.form
   :let={f}
-  for={
-    if(@backend != nil,
-      do: %{
-        "name" => @backend.name,
-        "type" => @backend.type,
-        "description" => @backend.description,
-        "config" => if(@backend.config, do: Logflare.Utils.stringify_keys(@backend.config), else: nil),
-        "default_ingest?" => @backend.default_ingest?
-      },
-      else: %{}
-    )
-  }
+  for={backend_form_values(@backend, @backend_form_params)}
   as={:backend}
   action="#"
   phx-submit="save_backend"
@@ -205,7 +194,7 @@
                 {label(f_config, :endpoint, "Elasticsearch OTLP Endpoint")}
                 {text_input(f_config, :endpoint,
                   class: "form-control",
-                  value: "https://abc.ingest.us-central1.gcp.elastic.cloud:443/supabase/v1/logs"
+                  value: get_in(@backend_form_params, ["config", "endpoint"]) || "https://abc.ingest.us-central1.gcp.elastic.cloud:443/supabase/v1/logs"
                 )}
                 <small class="form-text text-muted">
                   Elastic managed OTLP endpoint for Supabase log ingestion (ends with /supabase/v1/logs)
@@ -388,7 +377,7 @@
             {label(f_config, :query_user, "ClickHouse Query Username (Optional)")}
             {text_input(f_config, :query_user, class: "form-control")}
             {label(f_config, :query_password, "ClickHouse Query Password (Optional)")}
-            {text_input(f_config, :query_password, class: "form-control", type: "password", value: "")}
+            {text_input(f_config, :query_password, class: "form-control", type: "password", value: get_in(@backend_form_params, ["config", "query_password"]) || "")}
             <small class="form-text text-muted">
               Dedicated credentials used for read queries. Both must be provided; when left empty, the username and password above are used for reads. Leave blank when editing to keep the existing password unchanged; changing the username requires re-entering the password.
             </small>
@@ -476,14 +465,14 @@
           </div>
           <div class="form-group">
             {label(f_config, :storage_region, "Storage Region")}
-            {text_input(f_config, :storage_region, class: "form-control", value: "us-west-2")}
+            {text_input(f_config, :storage_region, class: "form-control", value: get_in(@backend_form_params, ["config", "storage_region"]) || "us-west-2")}
             <small class="form-text text-muted">
               The region where the S3 bucket is located, for example: <code>us-west-2</code>
             </small>
           </div>
           <div class="form-group">
             {label(f_config, :batch_timeout, "Batch Timeout")}
-            {text_input(f_config, :batch_timeout, class: "form-control", type: "number", value: 5_000)}
+            {text_input(f_config, :batch_timeout, class: "form-control", type: "number", value: get_in(@backend_form_params, ["config", "batch_timeout"]) || 5_000)}
             <small class="form-text text-muted">
               The batch timeout in milliseconds.
             </small>
@@ -505,7 +494,7 @@
           </div>
           <div class="form-group">
             {label(f_config, :domain, "Axiom Domain")}
-            {text_input(f_config, :domain, class: "form-control", value: "api.axiom.co")}
+            {text_input(f_config, :domain, class: "form-control", value: get_in(@backend_form_params, ["config", "domain"]) || "api.axiom.co")}
             <small class="form-text text-muted">
               The regionalized Axiom domain, defaults to the domain for the US region
             </small>
@@ -513,7 +502,7 @@
         <% "otlp" -> %>
           <div class="form-group">
             {label(f_config, :endpoint, "Endpoint")}
-            {text_input(f_config, :endpoint, class: "form-control", value: "https://otlp-endpoint.com/v1/logs")}
+            {text_input(f_config, :endpoint, class: "form-control", value: get_in(@backend_form_params, ["config", "endpoint"]) || "https://otlp-endpoint.com/v1/logs")}
             <small class="form-text text-muted">
               Address of the OTLP Endpoint
             </small>
