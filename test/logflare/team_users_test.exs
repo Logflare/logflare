@@ -2,6 +2,7 @@ defmodule Logflare.TeamUsersTest do
   @moduledoc false
   use Logflare.DataCase, async: true
 
+  alias Logflare.Billing
   alias Logflare.Repo
   alias Logflare.TeamUsers
   alias Logflare.Teams.Team
@@ -291,6 +292,24 @@ defmodule Logflare.TeamUsersTest do
       insert(:team_user, team: team)
 
       assert {:error, :limit_reached} = TeamUsers.insert_or_update_team_user(team, @valid_attrs)
+    end
+
+    test "concurrent joins cannot exceed the plan limit", %{team: team} do
+      # widens the gap between counting team users and inserting one
+      stub(Billing, :get_plan_by_user, fn _user ->
+        Process.sleep(100)
+        %Billing.Plan{limit_team_users_limit: 1}
+      end)
+
+      results =
+        for i <- 1..2 do
+          attrs = %{@valid_attrs | email: "race_#{i}@example.com", provider_uid: "race_#{i}"}
+          Task.async(fn -> TeamUsers.insert_or_update_team_user(team, attrs) end)
+        end
+        |> Task.await_many()
+
+      assert [{:error, :limit_reached}, {:ok, %TeamUser{}}] = Enum.sort(results)
+      assert [_] = TeamUsers.list_team_users_by(team_id: team.id)
     end
   end
 end

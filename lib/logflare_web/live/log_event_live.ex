@@ -8,13 +8,33 @@ defmodule LogflareWeb.LogEventLive do
   alias Logflare.Logs.LogEvents
   alias Logflare.SourceSchemas
   alias Logflare.Sources
+  alias Logflare.Teams.TeamContext
+  alias LogflareWeb.Utils
 
   on_mount LogflareWeb.AuthLive
 
   def mount(%{"source_id" => source_id} = params, _session, socket) do
-    source =
-      source_id |> String.to_integer() |> Sources.Cache.get_by_id()
+    case accessible_source(socket.assigns, source_id) do
+      nil ->
+        {:ok,
+         socket
+         |> put_flash(:error, "Source not found")
+         |> redirect(to: ~p"/dashboard" |> Utils.with_team_param(socket.assigns[:team]))}
 
+      source ->
+        {:ok, mount_with_source(socket, source, params)}
+    end
+  end
+
+  defp accessible_source(assigns, source_id) do
+    effective_user = assigns[:team_user] || assigns.user
+
+    if TeamContext.acting_admin?(assigns) or Sources.get_by_user_access(effective_user, source_id) do
+      source_id |> String.to_integer() |> Sources.Cache.get_by_id()
+    end
+  end
+
+  defp mount_with_source(socket, source, params) do
     timestamp =
       if ts = Map.get(params, "timestamp") do
         {:ok, dt, _} = DateTime.from_iso8601(ts)
@@ -42,19 +62,16 @@ defmodule LogflareWeb.LogEventLive do
 
     flat_map = SourceSchemas.source_schema_flatmap_or_default(source)
 
-    socket =
-      socket
-      |> assign(:source, source)
-      |> assign(:source_schema_flat_map, flat_map)
-      |> assign(:log_event, log_event)
-      |> assign(:origin, params["origin"])
-      |> assign(:log_event_id, params["uuid"])
-      |> assign(:lql, lql)
-      |> assign(:tailing?, is_tailing)
-      |> assign(:search_timezone, search_timezone)
-      |> assign(:timestamp, timestamp)
-
-    {:ok, socket}
+    socket
+    |> assign(:source, source)
+    |> assign(:source_schema_flat_map, flat_map)
+    |> assign(:log_event, log_event)
+    |> assign(:origin, params["origin"])
+    |> assign(:log_event_id, params["uuid"])
+    |> assign(:lql, lql)
+    |> assign(:tailing?, is_tailing)
+    |> assign(:search_timezone, search_timezone)
+    |> assign(:timestamp, timestamp)
   end
 
   def render(assigns) do

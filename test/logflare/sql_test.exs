@@ -7,6 +7,7 @@ defmodule Logflare.SqlTest do
 
   alias Logflare.SingleTenant
   alias Logflare.Sql
+  alias Logflare.User
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.AdaptorSupervisor
@@ -372,8 +373,6 @@ defmodule Logflare.SqlTest do
             #  source names with dots
             {"select val from `my.table.name` where `my.table.name`.val > 5",
              "select val from #{table_dots} where #{table_dots}.val > 5"},
-            {"with `my.table.name` as (select 1 as n) select n from my.table.name",
-             "with `my.table.name` as (select 1 as n) select n from #{table_dots}"},
             # joins
             {"select a from my_table join other_table as f on a = 123",
              "select a from #{table} join #{table_other} as f on a = 123"},
@@ -613,6 +612,80 @@ defmodule Logflare.SqlTest do
     end
   end
 
+  describe "CTE names" do
+    test "a CTE name only stands in for a single-part table name" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for query <- [
+            "with `other_ds.other_table` as (select 1 as x) select t.x from `other_ds`.`other_table` as t",
+            "with `other-project.other_ds.other_table` as (select 1 as x) select t.x from `other-project`.`other_ds`.`other_table` as t",
+            "with `other_ds.INFORMATION_SCHEMA.TABLES` as (select 1 as x) select t.x from `other_ds`.INFORMATION_SCHEMA.TABLES as t"
+          ] do
+        assert {:error, _reason} = Sql.transform(:bq_sql, query, user)
+      end
+    end
+
+    test "BigQuery CTE names can't contain a dot" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      insert(:source, user: user, name: "my.table.name")
+
+      for query <- [
+            "with `other_ds.other_table` as (select 1 as x) select x from `other_ds.other_table`",
+            "with src as (select a from my_table), `a.b` as (select 1 as x) select a from src",
+            "with `my.table.name` as (select 1 as n) select n from my.table.name"
+          ] do
+        assert {:error, _reason} = Sql.transform(:bq_sql, query, user)
+      end
+
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      consumer_query =
+        "with `other_ds.other_table` as (select a from src) select a from `other_ds.other_table`"
+
+      assert {:error, _reason} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+    end
+
+    test "CTEs, quoted CTE names and dotted source names keep working" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      dotted = insert(:source, user: user, name: "app.web.logs")
+
+      for query <- [
+            "with logs as (select a from my_table) select a from logs",
+            "with `logs` as (select a from my_table) select a from `logs`",
+            "with logs as (select a from `app.web.logs`) select a from logs"
+          ] do
+        assert {:ok, transformed} = Sql.transform(:bq_sql, query, user)
+        refute transformed =~ "app.web.logs"
+      end
+
+      assert {:ok, transformed} = Sql.transform(:bq_sql, "select a from `app.web.logs`", user)
+      assert transformed =~ bq_table_name(dotted)
+
+      cte_query = "with src as (select a from my_table) select a from src"
+      consumer_query = "with `filtered` as (select a from src) select a from `filtered`"
+      assert {:ok, _sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+    end
+
+    test "a Postgres CTE name only stands in for a single-part table name" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      assert {:error, _reason} =
+               Sql.transform(
+                 :pg_sql,
+                 ~s|with "other_schema.other_table" as (select 1 as x) select x from other_schema.other_table|,
+                 user
+               )
+
+      assert {:ok, _sql} =
+               Sql.transform(:pg_sql, "with src as (select 1 as x) select x from src", user)
+    end
+  end
+
   describe "Bigquery fully qualified" do
     test "able to use fully qualified names in queries" do
       user =
@@ -642,12 +715,13 @@ defmodule Logflare.SqlTest do
 
     test "fully qualified names must start with exactly the user's bigquery project" do
       user = insert(:user, bigquery_project_id: "ogflare-project-id")
+      own_dataset = User.generate_bq_dataset_id(user)
 
       for name <- [
             "#{@logflare_project_id}.other_dataset.other_table",
             "#{@logflare_project_id}.region-us.INFORMATION_SCHEMA.SCHEMATA",
-            "xogflare-project-id.other_dataset.other_table",
-            "ogflare-project-id.other_dataset",
+            "xogflare-project-id.#{own_dataset}.other_table",
+            "ogflare-project-id.#{own_dataset}",
             "ogflare-project-id..other_table"
           ] do
         assert {:error, "can't find source " <> _} =
@@ -655,8 +729,8 @@ defmodule Logflare.SqlTest do
       end
 
       for name <- [
-            "ogflare-project-id.my_dataset.my_table",
-            "ogflare-project-id.region-us.INFORMATION_SCHEMA.SCHEMATA"
+            "ogflare-project-id.#{own_dataset}.my_table",
+            "ogflare-project-id.#{own_dataset}.INFORMATION_SCHEMA.TABLES"
           ] do
         assert {:ok, _sql} = Sql.transform(:bq_sql, "select a from `#{name}`", user)
       end
@@ -681,13 +755,67 @@ defmodule Logflare.SqlTest do
       assert {:ok, _sql} =
                Sql.transform(
                  :bq_sql,
-                 "select a from `#{@user_project_id}.my_dataset.my_table`",
+                 "select a from `#{@user_project_id}.#{User.generate_bq_dataset_id(byob_user)}.my_table`",
                  byob_user.id
                )
     end
 
+    test "fully qualified names in the user's project are limited to the user's datasets" do
+      user =
+        insert(:user,
+          bigquery_project_id: @user_project_id,
+          bigquery_dataset_id: "logs",
+          metadata: %{
+            "project_ref" => "abc",
+            "bigquery_query_datasets" => [
+              "#{@user_project_id}.reports",
+              "other-project.archive",
+              "archive"
+            ]
+          }
+        )
+
+      for dataset <- ["logs", "reports"] do
+        assert {:ok, _sql} =
+                 Sql.transform(:bq_sql, "select a from `#{@user_project_id}.#{dataset}.t`", user)
+      end
+
+      for name <- [
+            "#{@user_project_id}.other.t",
+            "#{@user_project_id}.archive.t",
+            "other-project.archive.t",
+            "#{@user_project_id}.region-us.INFORMATION_SCHEMA.SCHEMATA",
+            "#{@user_project_id}.Logs.t"
+          ] do
+        assert {:error, "can't find source " <> _} =
+                 Sql.transform(:bq_sql, "select a from `#{name}`", user)
+      end
+    end
+
+    test "fully qualified names allow only the user's own dataset without extra datasets" do
+      for metadata <- [
+            nil,
+            %{"project_ref" => "abc"},
+            %{"bigquery_query_datasets" => "#{@user_project_id}.reports"},
+            %{"bigquery_query_datasets" => ["reports", "other-project.reports"]}
+          ] do
+        user =
+          insert(:user,
+            bigquery_project_id: @user_project_id,
+            bigquery_dataset_id: "logs",
+            metadata: metadata
+          )
+
+        assert {:ok, _sql} =
+                 Sql.transform(:bq_sql, "select a from `#{@user_project_id}.logs.t`", user)
+
+        assert {:error, "can't find source " <> _} =
+                 Sql.transform(:bq_sql, "select a from `#{@user_project_id}.reports.t`", user)
+      end
+    end
+
     test "fully qualified names accept a domain-scoped user project" do
-      user = insert(:user, bigquery_project_id: "example.com:proj")
+      user = insert(:user, bigquery_project_id: "example.com:proj", bigquery_dataset_id: "ds")
 
       for table <- [
             "`example.com:proj.ds.tbl`",

@@ -78,4 +78,35 @@ defmodule LogflareWeb.Admin.ClusterLiveTest do
            |> get(~p"/admin/cluster")
            |> redirected_to() == ~p"/auth/login"
   end
+
+  describe "as a non-admin" do
+    setup do
+      stub(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([])}
+      end)
+
+      user = insert(:user, admin: false)
+      %{user: user, source: insert(:source, user: user), conn: login_user(build_conn(), user)}
+    end
+
+    test "live navigation redirects", %{
+      conn: conn,
+      source: source
+    } do
+      {:ok, view, _html} =
+        live(conn, ~p"/sources/#{source.id}/event?#{%{uuid: Ecto.UUID.generate()}}")
+
+      assert {:error, {:redirect, %{to: _}}} = live_redirect(view, to: ~p"/admin/cluster")
+    end
+
+    test "mounting the page redirects to the dashboard", %{
+      conn: conn,
+      user: user
+    } do
+      assert {:error, {:redirect, %{to: "/dashboard"}}} =
+               live_isolated(conn, LogflareWeb.Admin.ClusterLive,
+                 session: %{"current_email" => user.email}
+               )
+    end
+  end
 end

@@ -294,10 +294,11 @@ unreleased work from `main`. The examples below patch `v1.56.0` to `v1.56.1`.
 5. **Cut the release** once CI passes and the fix is verified:
    1. Run the [Docker CI Multi-Platform](https://github.com/Logflare/logflare/actions/workflows/docker-ci-amd-and-arm.yml)
       workflow on `hotfix/1-56-1` to build `supabase/logflare:dev-<short_sha>`.
-   2. Run the [Docker Retag Dev Image to Versioned Image](https://github.com/Logflare/logflare/actions/workflows/docker-retag-versioned.yml)
-      workflow on `hotfix/1-56-1` to publish `supabase/logflare:1.56.1`.
-   3. Create the GitHub release `v1.56.1` targeting `hotfix/1-56-1`, listing
-      the cherry-picked PRs.
+   2. Once that image is published, create the GitHub release `v1.56.1` targeting
+      `hotfix/1-56-1`, listing the cherry-picked PRs. This runs the
+      [Docker Retag Dev Image to Versioned Image](https://github.com/Logflare/logflare/actions/workflows/docker-retag-versioned.yml)
+      workflow, which publishes `supabase/logflare:1.56.1`. If it fails because the
+      dev image was missing, re-run it.
 
 6. **Roll out** `1.56.1` through the usual deployment flow, verifying on dev,
    then staging, then production.
