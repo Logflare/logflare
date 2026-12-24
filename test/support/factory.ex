@@ -197,6 +197,21 @@ defmodule Logflare.Factory do
     |> log_event_factory()
   end
 
+  def histogram_event_factory(attrs) do
+    %{
+      event_message: "latency",
+      metric_type: "histogram",
+      aggregation_temporality: "cumulative",
+      value: nil,
+      count: 10,
+      sum: 500.0,
+      bucket_counts: [2, 5, 3],
+      explicit_bounds: [100.0, 500.0]
+    }
+    |> Map.merge(attrs)
+    |> metric_event_factory()
+  end
+
   @doc """
   Builds queue saturation events without rerunning the full log-event factory for every item.
 
