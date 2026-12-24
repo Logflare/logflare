@@ -279,6 +279,12 @@ defmodule Logflare.Lql.Parser do
 
   # cast without typing, best effort
   @spec maybe_cast_value(FilterRule.t()) :: FilterRule.t()
+  defp maybe_cast_value(%FilterRule{operator: operator} = rule)
+       when operator in [:"~", :string_contains, :list_includes_regexp],
+       do: rule
+
+  defp maybe_cast_value(%{modifiers: %{quoted_string: true}} = rule), do: rule
+
   defp maybe_cast_value(%{value: "true"} = c), do: %{c | value: true}
   defp maybe_cast_value(%{value: "false"} = c), do: %{c | value: false}
 
