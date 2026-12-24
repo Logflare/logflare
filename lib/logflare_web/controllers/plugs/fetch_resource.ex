@@ -26,7 +26,7 @@ defmodule LogflareWeb.Plugs.FetchResource do
         _opts
       )
       when is_map_key(params, "source_name") or is_map_key(params, "collection_name") do
-    name = params["source_name"] || params["collection_name"]
+    name = Map.get(params, "source_name") || Map.get(params, "collection_name")
 
     Sources.Cache.get_by_for_ingest(name: name, user_id: user.id)
     |> assign_source(conn)
