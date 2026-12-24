@@ -448,7 +448,7 @@ defmodule Logflare.Lql.BqIntegrationTest do
 
         {:ok, {sql, _params}} = BigQueryAdaptor.ecto_to_sql(query, [])
 
-        assert sql =~ "WHERE ((f1.a IS NULL) OR NOT (f1.a #{operator} ?))"
+        assert sql =~ "WHERE ((f1.a IS NULL) OR (NOT (f1.a #{operator} ?)))"
       end
     end
 

@@ -9,7 +9,6 @@ defmodule Logflare.Repo.Migrations.AddEncryptedConfigFieldForBackendsTable do
     end
 
     flush()
-    {:ok, pid} = Logflare.Vault.start_link()
 
     # copy configs over
     repo().all(from b in "backends", select: [:id, :config])
@@ -22,11 +21,6 @@ defmodule Logflare.Repo.Migrations.AddEncryptedConfigFieldForBackendsTable do
       )
       |> repo().update_all([])
     end)
-
-    # stop the vault
-    Process.unlink(pid)
-    Process.exit(pid, :kill)
-    :timer.sleep(100)
   end
 
   def down do
