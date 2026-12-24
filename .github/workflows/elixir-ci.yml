@@ -150,7 +150,7 @@ jobs:
           version-type: strict
 
       - name: Restore Mix cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             deps
@@ -196,7 +196,7 @@ jobs:
           toolchain: ${{ needs.versions.outputs.rust }}
 
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo
@@ -207,7 +207,7 @@ jobs:
             cargo-v2-${{ runner.os }}-${{ needs.versions.outputs.rust }}-elixir-${{ github.job }}-
 
       - name: Restore Mix cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             deps
@@ -252,7 +252,7 @@ jobs:
           toolchain: ${{ needs.versions.outputs.rust }}
 
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo
@@ -263,7 +263,7 @@ jobs:
             cargo-v2-${{ runner.os }}-${{ needs.versions.outputs.rust }}-elixir-${{ github.job }}-
 
       - name: Restore Mix cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             deps
@@ -280,7 +280,7 @@ jobs:
           cp -R docs/docs.logflare.com/docs priv/docs
 
       - name: Restore Dialyzer PLT cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: dialyzer
           key: plt-${{ runner.os }}-${{ needs.versions.outputs.erlang }}-${{ needs.versions.outputs.elixir }}-${{ hashFiles('mix.lock') }}
@@ -361,7 +361,7 @@ jobs:
           toolchain: ${{ needs.versions.outputs.rust }}
 
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo
@@ -372,7 +372,7 @@ jobs:
             cargo-v2-${{ runner.os }}-${{ needs.versions.outputs.rust }}-elixir-${{ github.job }}-
 
       - name: Restore Mix cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             deps
@@ -425,7 +425,7 @@ jobs:
           toolchain: ${{ needs.versions.outputs.rust }}
 
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo

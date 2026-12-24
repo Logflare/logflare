@@ -98,7 +98,7 @@ jobs:
           toolchain: ${{ needs.versions.outputs.rust }}
 
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo
@@ -109,7 +109,7 @@ jobs:
             cargo-${{ runner.os }}-
 
       - name: Restore Mix cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             deps
