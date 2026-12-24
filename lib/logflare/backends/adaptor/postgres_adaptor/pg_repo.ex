@@ -6,14 +6,16 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.PgRepo do
   be able to connect to the configured PSQL URL, run migrations and insert data.
   """
 
+  import Ecto.Query
+
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.PostgresAdaptor.PgLogEvent
   alias Logflare.Backends.Adaptor.PostgresAdaptor.SharedRepo
+  alias Logflare.Backends.Adaptor.PostgresAdaptor.Supervisor
   alias Logflare.Backends.Backend
   alias Logflare.LogEvent
   alias Logflare.Sources.Source
-  alias Ecto.Adapters.SQL
 
   @doc """
   Dynamically compiles a new Ecto.Repo module for a given source.
@@ -51,23 +53,13 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.PgRepo do
   end
 
   @doc """
-  Drops the migration table.
+  Drops the events table of the given source and stops the repository of the backend.
   """
-  @spec destroy_instance(Adaptor.source_backend(), timeout()) :: :ok
-  def destroy_instance({source, backend}, timeout \\ 5000) do
-    SharedRepo.with_repo(backend, fn ->
-      do_destroy_instance(source, timeout)
-    end)
-  end
-
-  defp do_destroy_instance(source, timeout) do
-    if Process.whereis(SharedRepo) != nil do
-      if SQL.table_exists?(SharedRepo, table_name(source)) do
-        SharedRepo.down!(source)
-      end
-
-      SharedRepo.stop(timeout)
-    end
+  @spec destroy_instance(Adaptor.source_backend()) :: :ok
+  def destroy_instance({source, backend}) do
+    SharedRepo.with_repo(backend, fn -> SharedRepo.down!(source) end)
+    Supervisor.terminate_child(backend)
+    :ok
   end
 
   @doc """
@@ -103,5 +95,57 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.PgRepo do
       {count, _} = SharedRepo.insert_all(table, event_params, prefix: schema)
       {:ok, count}
     end)
+  end
+
+  @doc """
+  Deletes the events of the given source with a timestamp before `cutoff`, `batch_size`
+  rows at a time, and returns how many were deleted.
+  """
+  @spec delete_log_events_before(Source.t(), Backend.t(), NaiveDateTime.t(), pos_integer()) ::
+          {:ok, non_neg_integer()} | {:error, :cannot_connect}
+  def delete_log_events_before(source, backend, cutoff, batch_size \\ 10_000) do
+    table = table_name(source)
+    schema = backend.config["schema"] || backend.config[:schema]
+
+    SharedRepo.with_repo(backend, fn ->
+      if events_table_exists?(table, schema) do
+        {:ok, delete_batches(table, schema, cutoff, batch_size, 0)}
+      else
+        {:ok, 0}
+      end
+    end)
+  end
+
+  @spec events_table_exists?(binary(), binary() | nil) :: boolean()
+  defp events_table_exists?(table, schema) do
+    from(t in "tables",
+      prefix: "information_schema",
+      where: t.table_name == ^table,
+      where: t.table_schema == fragment("coalesce(?, current_schema())", type(^schema, :string))
+    )
+    |> SharedRepo.exists?()
+  end
+
+  @spec delete_batches(
+          binary(),
+          binary() | nil,
+          NaiveDateTime.t(),
+          pos_integer(),
+          non_neg_integer()
+        ) :: non_neg_integer()
+  defp delete_batches(table, schema, cutoff, batch_size, deleted) do
+    expired_ids =
+      from(e in table, where: e.timestamp < ^cutoff, select: e.id, limit: ^batch_size)
+      |> put_query_prefix(schema)
+
+    {count, _} =
+      from(e in table, where: e.id in subquery(expired_ids))
+      |> put_query_prefix(schema)
+      |> SharedRepo.delete_all()
+
+    case count do
+      ^batch_size -> delete_batches(table, schema, cutoff, batch_size, deleted + count)
+      _ -> deleted + count
+    end
   end
 end
