@@ -684,13 +684,13 @@ defmodule Logflare.Backends do
     result =
       Repo.transact(fn ->
         with {:ok, current} <- lock_backend(backend.id),
-             {:ok, updated} <- persist_backend_config(current, attrs) do
-          {:ok, {current, updated}}
+             {:ok, {updated, enabled_only?}} <- persist_backend_config(current, attrs) do
+          {:ok, {current, updated, enabled_only?}}
         end
       end)
 
     case result do
-      {:ok, {backend, updated}} ->
+      {:ok, {backend, updated, enabled_only?}} ->
         if backend.type == updated.type and backend.user_id == updated.user_id,
           do: QueryContext.invalidate_backend_config(updated),
           else: QueryContext.invalidate_backend(updated)
@@ -701,8 +701,11 @@ defmodule Logflare.Backends do
           default_ingest_flag_changed(updated)
         end
 
-        Enum.each(updated.sources, &restart_source_sup(&1))
-        apply_consolidated_pipeline_change(backend, updated, default_ingest_modified?)
+        if not enabled_only? do
+          Enum.each(updated.sources, &restart_source_sup(&1))
+          apply_consolidated_pipeline_change(backend, updated, default_ingest_modified?)
+        end
+
         notify_backend_config_change(updated, config_modified?)
 
         {:ok, typecast_config_string_map_to_atom_map(updated)}
@@ -742,15 +745,26 @@ defmodule Logflare.Backends do
     end
   end
 
-  @spec persist_backend_config(Backend.t(), map()) :: {:ok, Backend.t()} | {:error, Changeset.t()}
+  @spec persist_backend_config(Backend.t(), map()) ::
+          {:ok, {Backend.t(), boolean()}} | {:error, Changeset.t()}
   defp persist_backend_config(current, attrs) do
     alerts_modified? = Map.has_key?(attrs, :alert_queries)
     current = if alerts_modified?, do: Repo.preload(current, :alert_queries), else: current
 
-    current
-    |> Backend.changeset(attrs)
-    |> maybe_put_backend_alerts(attrs, alerts_modified?)
-    |> Repo.update()
+    changeset =
+      current
+      |> Backend.changeset(attrs)
+      |> maybe_put_backend_alerts(attrs, alerts_modified?)
+
+    unchanged_toggle? =
+      changeset.changes == %{} and Map.has_key?(changeset.params, "enabled") and
+        not Map.has_key?(changeset.params, "config")
+
+    enabled_only? =
+      (Map.keys(changeset.changes) == [:enabled] or unchanged_toggle?) and
+        not Map.has_key?(changeset.params, "default_ingest?")
+
+    with {:ok, updated} <- Repo.update(changeset), do: {:ok, {updated, enabled_only?}}
   end
 
   @spec maybe_put_backend_alerts(Changeset.t(), map(), boolean()) :: Changeset.t()
