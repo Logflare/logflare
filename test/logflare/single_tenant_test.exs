@@ -307,6 +307,27 @@ defmodule Logflare.SingleTenantTest do
       refute_received {:schema_updated, "custom.logs"}
     end
 
+    test "update_supabase_source_schemas/0 seeds the customer-analytics sources" do
+      test_pid = self()
+
+      stub(Schema, :update, fn _pid, log_event, source ->
+        send(test_pid, {:schema_updated, source.name, Map.keys(log_event.body)})
+        :ok
+      end)
+
+      {:ok, _} = SingleTenant.create_customer_analytics_sources()
+
+      SingleTenant.update_supabase_source_schemas()
+
+      assert_received {:schema_updated, "customer-analytics.logs", log_fields}
+      assert_received {:schema_updated, "customer-analytics.traces", trace_fields}
+      assert_received {:schema_updated, "customer-analytics.metrics", metric_fields}
+
+      assert ~w(trace_id span_id severity_text attributes resource) -- log_fields == []
+      assert ~w(trace_id span_id parent_span_id kind start_time end_time) -- trace_fields == []
+      assert ~w(metric_type value attributes resource) -- metric_fields == []
+    end
+
     test "update_supabase_source_schemas/0 logs skipped sources" do
       SingleTenant.create_supabase_sources()
 

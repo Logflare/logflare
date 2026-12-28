@@ -1370,6 +1370,64 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       assert conn.halted == false
     end
+
+    test "customer-analytics CTEs expose OTel fields", %{conn: conn, user: user} do
+      trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+      events = %{
+        "customer-analytics.logs" => %{
+          "event_message" => "payment retry",
+          "severity_text" => "WARN",
+          "trace_id" => trace_id,
+          "span_id" => "00f067aa0ba902b7"
+        },
+        "customer-analytics.traces" => %{
+          "event_message" => "POST /checkout",
+          "trace_id" => trace_id,
+          "span_id" => "00f067aa0ba902b7",
+          "parent_span_id" => "",
+          "kind" => "server"
+        },
+        "customer-analytics.metrics" => %{
+          "event_message" => "checkout.orders.paid",
+          "metric_type" => "sum",
+          "value" => 49.5
+        }
+      }
+
+      for {name, event} <- events do
+        source = Sources.get_by(name: name, user_id: user.id) |> Sources.preload_defaults()
+        Backends.ingest_logs([event], source)
+      end
+
+      queries = [
+        {"select severity_text, trace_id, span_id from customer_logs",
+         %{"severity_text" => "WARN", "trace_id" => trace_id, "span_id" => "00f067aa0ba902b7"}},
+        {"select trace_id, span_id, parent_span_id, kind from customer_traces",
+         %{"trace_id" => trace_id, "span_id" => "00f067aa0ba902b7", "kind" => "server"}},
+        {"select event_message, metric_type, value from customer_metrics",
+         %{"event_message" => "checkout.orders.paid", "metric_type" => "sum", "value" => 49.5}}
+      ]
+
+      for {sql, expected} <- queries do
+        params = %{
+          iso_timestamp_start:
+            DateTime.utc_now() |> DateTime.add(-3, :day) |> DateTime.to_iso8601(),
+          sql: sql
+        }
+
+        TestUtils.retry_assert(fn ->
+          conn =
+            conn
+            |> recycle()
+            |> put_req_header("x-api-key", user.api_key)
+            |> get(~p"/endpoints/query/logs.all?#{params}")
+
+          assert [row] = json_response(conn, 200)["result"]
+          assert Map.take(row, Map.keys(expected)) == expected
+        end)
+      end
+    end
   end
 
   describe "PII redaction" do

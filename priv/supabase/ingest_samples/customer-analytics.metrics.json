@@ -1,0 +1,22 @@
+{
+  "event_message": "checkout.orders.paid",
+  "project": "default",
+  "metadata": {
+    "type": "metric"
+  },
+  "metric_type": "sum",
+  "value": 49.5,
+  "unit": "USD",
+  "start_time": 1700000000000000000,
+  "attributes": {
+    "currency": "usd"
+  },
+  "resource": {
+    "service": {
+      "name": "checkout-api"
+    }
+  },
+  "scope": {
+    "name": "checkout"
+  }
+}
