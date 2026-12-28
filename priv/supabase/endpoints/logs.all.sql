@@ -187,7 +187,7 @@ select
   t.id,
   t.event_message,
   t.metric_type,
-  t.value,
+  cast(t.value as float64) as value,
   t.attributes,
   t.resource
 from `customer-analytics.metrics` as t

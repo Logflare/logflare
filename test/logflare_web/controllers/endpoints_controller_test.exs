@@ -1406,7 +1406,8 @@ defmodule LogflareWeb.EndpointsControllerTest do
         {"select trace_id, span_id, parent_span_id, kind from customer_traces",
          %{"trace_id" => trace_id, "span_id" => "00f067aa0ba902b7", "kind" => "server"}},
         {"select event_message, metric_type, value from customer_metrics",
-         %{"event_message" => "checkout.orders.paid", "metric_type" => "sum", "value" => 49.5}}
+         %{"event_message" => "checkout.orders.paid", "metric_type" => "sum", "value" => 49.5}},
+        {"select sum(value) as total from customer_metrics", %{"total" => 49.5}}
       ]
 
       for {sql, expected} <- queries do
