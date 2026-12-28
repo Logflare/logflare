@@ -149,7 +149,7 @@ defmodule LogflareWeb.AuthControllerTest do
     end
   end
 
-  describe "GET /auth/email/callback/:token - allowed signup domains" do
+  describe "POST /auth/login/email/verify - allowed signup domains" do
     setup do
       stub(SignupDomains, :allowed_domains, fn -> ["supabase.com", "supabase.io"] end)
       :ok
@@ -159,7 +159,7 @@ defmodule LogflareWeb.AuthControllerTest do
       email = "newuser_#{System.unique_integer([:positive])}@supabase.io"
       token = Auth.gen_email_token(email)
 
-      conn = get(conn, "/auth/email/callback/#{token}")
+      conn = post(conn, "/auth/login/email/verify", %{token: token})
 
       assert redirected_to(conn, 302) =~ "/sources/new"
       assert Logflare.Users.get_by(email: email)
@@ -169,7 +169,7 @@ defmodule LogflareWeb.AuthControllerTest do
       email = "newuser_#{System.unique_integer([:positive])}@example.com"
       token = Auth.gen_email_token(email)
 
-      conn = get(conn, "/auth/email/callback/#{token}")
+      conn = post(conn, "/auth/login/email/verify", %{token: token})
 
       assert redirected_to(conn, 302) == ~p"/auth/login"
 
@@ -183,7 +183,7 @@ defmodule LogflareWeb.AuthControllerTest do
       user = insert(:user, provider: "email", email: "existing@example.com")
       token = Auth.gen_email_token(user.email)
 
-      conn = get(conn, "/auth/email/callback/#{token}")
+      conn = post(conn, "/auth/login/email/verify", %{token: token})
 
       assert redirected_to(conn, 302) == ~p"/dashboard"
     end
@@ -199,7 +199,7 @@ defmodule LogflareWeb.AuthControllerTest do
       conn =
         conn
         |> put_session(:invite_token, invite_token)
-        |> get("/auth/email/callback/#{email_token}")
+        |> post("/auth/login/email/verify", %{token: email_token})
 
       assert redirected_to(conn, 302) == ~p"/dashboard"
       assert Logflare.TeamUsers.get_team_user_by(email: invitee_email).team_id == team.id
