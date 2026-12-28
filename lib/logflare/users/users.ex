@@ -113,6 +113,19 @@ defmodule Logflare.Users do
     |> maybe_put_bigquery_defaults()
   end
 
+  @doc "Gets a user by email. Ignores upper and lower case."
+  @spec get_by_email(String.t() | nil) :: User.t() | nil
+  def get_by_email(email) do
+    email
+    |> user_by_email_query()
+    |> Repo.one()
+    |> maybe_put_bigquery_defaults()
+  end
+
+  defp user_by_email_query(email) do
+    from u in User, where: fragment("lower(?)", u.email) == fragment("lower(?)", ^email)
+  end
+
   def get_by_and_preload(kw) do
     get_by(kw)
     |> preload_defaults()
@@ -360,7 +373,7 @@ defmodule Logflare.Users do
           ) ->
         update_user_by_provider_id(user, auth_params)
 
-      user = Repo.get_by(User, email: auth_params.email) ->
+      user = Repo.one(user_by_email_query(auth_params.email)) ->
         update_user_by_email(user, auth_params)
 
       SignupDomains.allowed?(auth_params.email) ->

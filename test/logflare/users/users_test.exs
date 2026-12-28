@@ -437,7 +437,31 @@ defmodule Logflare.UsersTest do
     end
   end
 
+  describe "get_by_email/1" do
+    test "ignores upper and lower case", %{user: %{id: user_id} = user} do
+      assert %User{id: ^user_id} = Users.get_by_email(String.upcase(user.email))
+      assert %User{id: ^user_id} = Users.get_by_email(String.downcase(user.email))
+    end
+
+    test "returns nil for an unknown or missing email" do
+      assert Users.get_by_email("unknown@example.com") == nil
+      assert Users.get_by_email(nil) == nil
+    end
+  end
+
   describe "insert_or_update_user/1" do
+    test "finds an existing user when the case of the email differs", %{user: user} do
+      params = %{
+        provider: "github",
+        email: String.upcase(user.email),
+        provider_uid: Ecto.UUID.generate(),
+        token: user.token
+      }
+
+      assert {:ok_found_user, updated} = Users.insert_or_update_user(params)
+      assert updated.id == user.id
+    end
+
     test "if user exists with provider_uid, updates it", %{user: u1} do
       name = TestUtils.random_string()
 

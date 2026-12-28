@@ -24,14 +24,19 @@ defmodule Logflare.TeamUsers do
     Repo.all(TeamUser)
   end
 
-  def list_team_users_by_and_preload(kv) do
-    query =
-      from t in TeamUser,
-        where: ^kv,
-        select: t,
-        preload: [:team]
+  @doc "Lists the team users with an email. Ignores upper and lower case."
+  @spec list_team_users_by_email_and_preload(String.t() | nil) :: [TeamUser.t()]
+  def list_team_users_by_email_and_preload(email) do
+    email
+    |> team_users_by_email_query()
+    |> preload(:team)
+    |> Repo.all()
+  end
 
-    Repo.all(query)
+  defp team_users_by_email_query(email) do
+    from t in TeamUser,
+      where: fragment("lower(?)", t.email) == fragment("lower(?)", ^email),
+      order_by: t.id
   end
 
   def list_team_users_by(kv) do
@@ -74,7 +79,10 @@ defmodule Logflare.TeamUsers do
         update_team_user(team_user, auth_params)
 
       team_user =
-          from(u in TeamUser, where: u.team_id == ^team_id and u.email == ^auth_params.email)
+          auth_params.email
+          |> team_users_by_email_query()
+          |> where(team_id: ^team_id)
+          |> first()
           |> Repo.one() ->
         update_team_user(team_user, auth_params)
 

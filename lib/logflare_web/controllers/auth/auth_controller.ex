@@ -62,10 +62,9 @@ defmodule LogflareWeb.AuthController do
 
   def invited_signin(conn, auth_params, invited_by_team_id) do
     team = Teams.get_team!(invited_by_team_id) |> Teams.preload_user()
-    invited_by_user = team.user
-    invitee_exists_as_owner? = invited_by_user.email == auth_params.email
+    invitee = Users.get_by_email(auth_params.email)
 
-    if invitee_exists_as_owner? do
+    if invitee && invitee.id == team.user_id do
       conn
       |> put_flash(:error, "You are already the owner for this account!")
       |> put_session(:invite_token, nil)
@@ -149,8 +148,8 @@ defmodule LogflareWeb.AuthController do
   end
 
   defp signin(conn, auth_params) do
-    team_users = TeamUsers.list_team_users_by_and_preload(email: auth_params.email)
-    user = Users.get_by(email: auth_params.email)
+    team_users = TeamUsers.list_team_users_by_email_and_preload(auth_params.email)
+    user = Users.get_by_email(auth_params.email)
     handle_sign_in(team_users, user, conn, auth_params)
   end
 

@@ -36,14 +36,21 @@ defmodule Logflare.TeamUsersTest do
     end
   end
 
-  describe "list_team_users_by_and_preload/1" do
+  describe "list_team_users_by_email_and_preload/1" do
     test "returns team users with team preloaded" do
       team = insert(:team)
       team_user = insert(:team_user, team: team)
       team_user_id = team_user.id
 
       assert [%TeamUser{id: ^team_user_id, team: %Team{}}] =
-               TeamUsers.list_team_users_by_and_preload(email: team_user.email)
+               TeamUsers.list_team_users_by_email_and_preload(team_user.email)
+    end
+
+    test "ignores upper and lower case" do
+      %{id: team_user_id} = insert(:team_user, team: insert(:team), email: "Jane@Example.com")
+
+      assert [%TeamUser{id: ^team_user_id}] =
+               TeamUsers.list_team_users_by_email_and_preload("jane@example.COM")
     end
   end
 
@@ -319,6 +326,14 @@ defmodule Logflare.TeamUsersTest do
 
     test "creates a new team user when no match exists and under limit", %{team: team} do
       assert {:ok, %TeamUser{}} = TeamUsers.insert_or_update_team_user(team, @valid_attrs)
+    end
+
+    test "updates an existing team user when the case of the email differs", %{team: team} do
+      team_user = insert(:team_user, team: team, provider: "google", email: "jane@example.com")
+      params = %{email: "Jane@Example.com", provider: "github", provider_uid: "uid-github"}
+
+      assert {:ok, updated} = TeamUsers.insert_or_update_team_user(team, params)
+      assert updated.id == team_user.id
     end
 
     test "updates existing team user matched by provider_uid", %{team: team} do
