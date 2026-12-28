@@ -76,7 +76,8 @@ defmodule Logflare.Sql.DialectTransformer.BigQuery do
       logflare_project_id: GCPConfig.default_project_id(),
       user_project_id: user_project_id,
       logflare_dataset_id: User.generate_bq_dataset_id(user),
-      user_dataset_id: user_dataset_id
+      user_dataset_id: user_dataset_id,
+      user_query_datasets: User.bigquery_query_datasets(user)
     })
   end
 end

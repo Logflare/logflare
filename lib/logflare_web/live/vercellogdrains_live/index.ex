@@ -21,7 +21,8 @@ defmodule LogflareWeb.VercelLogDrainsLive do
   end
 
   @impl true
-  def handle_params(%{"configurationId" => _config_id} = params, _uri, socket) do
+  def handle_params(%{"configurationId" => config_id} = params, _uri, socket)
+      when is_binary(config_id) do
     contacting_vercel()
     send(self(), {:init_socket, params})
 
@@ -151,13 +152,18 @@ defmodule LogflareWeb.VercelLogDrainsLive do
     user_id = socket.assigns.user.id
 
     socket =
-      case Vercel.get_auth!(auth_id) |> Vercel.delete_auth() do
-        {:ok, _resp} ->
+      with %Vercel.Auth{} = auth <- Vercel.get_user_auth(socket.assigns.user, auth_id),
+           {:ok, _resp} <- Vercel.delete_auth(auth) do
+        socket
+        |> assign_user(user_id)
+        |> assign_auths()
+        |> init_socket()
+        |> put_flash(:info, "Integration deleted!")
+      else
+        nil ->
           socket
-          |> assign_user(user_id)
-          |> assign_auths()
-          |> init_socket()
-          |> put_flash(:info, "Integration deleted!")
+          |> clear_flash()
+          |> put_flash(:error, "Integration not found!")
 
         {:error, resp} ->
           unknown_error_socket(socket, resp)
@@ -167,13 +173,13 @@ defmodule LogflareWeb.VercelLogDrainsLive do
   end
 
   def handle_info({:select_auth, %{"fields" => %{"installation" => auth_id}}}, socket) do
-    auth = Vercel.get_auth!(auth_id)
+    auth = Vercel.get_user_auth(socket.assigns.user, auth_id)
 
     {:noreply, init_socket(socket, auth)}
   end
 
   def handle_info({:init_socket, %{"configurationId" => config_id}}, socket) do
-    auth = Vercel.get_auth_by(installation_id: config_id)
+    auth = Vercel.get_user_auth_by_installation(socket.assigns.user, config_id)
 
     socket =
       if auth do

@@ -2,6 +2,7 @@ defmodule Logflare.SystemMetrics.ClusterTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
+  import Mimic
   alias Logflare.SystemMetrics.Cluster
 
   describe "finch/0" do
@@ -14,6 +15,12 @@ defmodule Logflare.SystemMetrics.ClusterTest do
 
         Process.sleep(100)
       end) =~ ":gen_statem"
+    end
+
+    test "does not raise when a pool restarts mid-check" do
+      stub(Finch, :get_pool_status, fn _pool, _url -> raise ArgumentError, "unknown registry" end)
+
+      assert Cluster.finch()
     end
   end
 end

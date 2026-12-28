@@ -47,6 +47,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
     field(:backend_token, String.t())
     field(:source_token, atom())
     field(:pipeline_name, tuple())
+    field(:telemetry_tags, %{backend_type: atom()})
   end
 
   @impl Logflare.Backends.Adaptor
@@ -192,7 +193,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
 
   @impl Logflare.Backends.Adaptor
   def transform_query(query, :bq_sql, context) do
-    if should_transform_bigquery_to_postgres?() do
+    if SingleTenant.bigquery_sql_on_postgres?() do
       schema_prefix = Map.get(context, :schema_prefix)
       Sql.translate(:bq_sql, :pg_sql, query, schema_prefix)
     else
@@ -213,8 +214,8 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
     changeset
     |> validate_format(:url, ~r/(?:postgres|postgresql)\:\/\/.+/)
     |> then(fn changeset ->
-      url = get_change(changeset, :url)
-      hostname = get_change(changeset, :hostname)
+      url = get_field(changeset, :url)
+      hostname = get_field(changeset, :hostname)
 
       if url == nil and hostname == nil do
         msg = "either connection url or separate connection credentials must be provided"
@@ -355,12 +356,6 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
 
     {:ok, _pipeline_pid} = Pipeline.start_link(state)
     {:ok, state}
-  end
-
-  @spec should_transform_bigquery_to_postgres?() :: boolean()
-  defp should_transform_bigquery_to_postgres? do
-    # Only transform BigQuery SQL -> PostgreSQL in SingleTenant Supabase mode with PostgreSQL backend enabled
-    SingleTenant.supabase_mode?() and SingleTenant.postgres_backend?()
   end
 
   @spec pg_meta(list()) :: map()

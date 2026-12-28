@@ -1,7 +1,7 @@
 defmodule LogflareWeb.GlobalLogMetricsLV do
   @moduledoc false
   alias Logflare.SystemMetrics.AllLogsLogged
-  import Number.Delimit, only: [number_to_delimited: 1]
+  alias Logflare.Utils.NumberFormat
   use Phoenix.LiveView, layout: {LogflareWeb.SharedView, :live_widget}
 
   def render(assigns) do
@@ -34,11 +34,11 @@ defmodule LogflareWeb.GlobalLogMetricsLV do
 
     log_count =
       total_logs_logged_cluster()
-      |> number_to_delimited()
+      |> NumberFormat.delimit()
 
     total_logs_per_second =
       get_logs_per_second_cluster()
-      |> number_to_delimited()
+      |> NumberFormat.delimit()
 
     socket
     |> assign(:log_count, log_count)
