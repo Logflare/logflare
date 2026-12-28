@@ -7,6 +7,7 @@ defmodule LogflareWeb.Search.QueryDebugComponent do
   alias LogflareWeb.Utils
   alias LogflareWeb.QueryComponents
   alias Logflare.Teams
+  alias Logflare.Teams.TeamContext
 
   def update(assigns, socket) do
     {:ok, assign(socket, assigns)}
@@ -79,7 +80,7 @@ defmodule LogflareWeb.Search.QueryDebugComponent do
           </div>
         </div>
         <div>
-          <%= if @user.admin do %>
+          <%= if TeamContext.acting_admin?(assigns) do %>
             <ul class="list-group">
               <h5 class="header-margin">BigQuery</h5>
               <p>Viewable by Logflare admin only.</p>

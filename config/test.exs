@@ -41,6 +41,8 @@ config :logflare, Logflare.Repo,
 
 config :logflare, :postgres_backend_adapter, pool_size: 1
 
+config :logflare, :clickhouse_table_suffix, "test"
+
 config :logflare, Logflare.Repo.Migrator, replication_sets: []
 
 config :logflare, Logflare.PubSub, pool_size: 10

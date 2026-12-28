@@ -37,6 +37,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
   alias Logflare.Backends.AdaptorSupervisor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
+  alias Logflare.Backends.SourceSup
   alias Logflare.Endpoints
   alias Logflare.SystemMetrics.AllLogsLogged
 
@@ -157,7 +158,8 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
 
   describe "with postgres repo" do
     setup %{backend: backend, source: source} do
-      start_supervised!({AdaptorSupervisor, {source, backend}})
+      stub(Logflare.Google.BigQuery, :get_table, fn _ -> {:error, :not_found} end)
+      start_supervised!({SourceSup, source})
 
       on_exit(fn ->
         PostgresAdaptor.destroy_instance({source, backend})

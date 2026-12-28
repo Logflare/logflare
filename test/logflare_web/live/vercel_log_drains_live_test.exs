@@ -80,6 +80,30 @@ defmodule LogflareWeb.VercelLogDrainsLiveTest do
       assert render_click(view, "delete_auth", %{"id" => "not-an-id"}) =~
                "Integration not found!"
     end
+
+    test "keeps the integration and shows the error when the Vercel request fails", %{
+      conn: conn,
+      first_auth: first_auth
+    } do
+      stub(Vercel.Client, :delete_configuration, fn _client, _installation_id ->
+        {:error, :timeout}
+      end)
+
+      {:ok, view, _html} = live(conn, ~p"/integrations/vercel/edit")
+
+      {html, log} =
+        ExUnit.CaptureLog.with_log(
+          [format: "$message $metadata", metadata: [:error_string]],
+          fn ->
+            render_click(view, "delete_auth", %{"id" => to_string(first_auth.id)})
+          end
+        )
+
+      assert html =~ "Something went wrong"
+      assert log =~ "Unknown Vercel API error."
+      assert log =~ "error_string=:timeout"
+      assert Repo.get(Auth, first_auth.id)
+    end
   end
 
   describe "select_auth" do
