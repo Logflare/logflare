@@ -217,7 +217,7 @@ defmodule LogflareWeb.BackendsLive do
         %{"backend_id" => backend_id, "enabled" => enabled},
         socket
       ) do
-    effective_user = socket.assigns[:team_user] || socket.assigns.user
+    effective_user = TeamContext.effective_user(socket.assigns)
     enabled? = enabled == "true"
 
     socket =
