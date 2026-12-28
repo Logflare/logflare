@@ -620,6 +620,16 @@ defmodule Logflare.Sql.DialectTranslation do
     end)
   end
 
+  # Joined tables are referenced by alias like the FROM table, so their aliases and names
+  # count as FROM tables too. Each join carries its table under "relation", as a FROM item
+  # does. UNNEST joins are left out: alias_path_mappings resolves their aliases.
+  defp with_joins(from_list) do
+    Enum.flat_map(from_list, fn from ->
+      table_joins = Enum.filter(Map.get(from, "joins", []), &is_map_key(&1["relation"], "Table"))
+      [from | table_joins]
+    end)
+  end
+
   defp cte_projection_aliases(nil), do: []
 
   defp cte_projection_aliases(tree) do
@@ -974,7 +984,7 @@ defmodule Logflare.Sql.DialectTranslation do
        ) do
     # TODO: refactor
     aliases =
-      for from <- from_list,
+      for from <- with_joins(from_list),
           value = get_in(from, ["relation", "Table", "alias", "name", "value"]),
           value != nil do
         value
@@ -982,7 +992,7 @@ defmodule Logflare.Sql.DialectTranslation do
 
     # values
     values =
-      for from <- from_list,
+      for from <- with_joins(from_list),
           value_map = (get_in(from, ["relation", "Table", "name"]) || []) |> hd(),
           value_map != nil do
         AstUtils.object_name_part_value(value_map)
@@ -1012,14 +1022,14 @@ defmodule Logflare.Sql.DialectTranslation do
        ) do
     # TODO: refactor
     aliases =
-      for from <- from_list,
+      for from <- with_joins(from_list),
           value = get_in(from, ["relation", "Table", "alias", "name", "value"]),
           value != nil do
         value
       end
 
     values =
-      for from <- from_list,
+      for from <- with_joins(from_list),
           value_map = (get_in(from, ["relation", "Table", "name"]) || []) |> hd(),
           value_map != nil do
         AstUtils.object_name_part_value(value_map)
