@@ -188,7 +188,7 @@ defmodule LogflareWeb.AuthControllerTest do
       assert redirected_to(conn, 302) == ~p"/dashboard"
     end
 
-    test "rejects an invited team member on another domain", %{conn: conn} do
+    test "adds an invited team member on another domain without an own account", %{conn: conn} do
       owner = insert(:user, email: "owner@supabase.com")
       team = insert(:team, user: owner)
       invitee_email = "invitee_#{System.unique_integer([:positive])}@example.com"
@@ -201,12 +201,9 @@ defmodule LogflareWeb.AuthControllerTest do
         |> put_session(:invite_token, invite_token)
         |> get("/auth/email/callback/#{email_token}")
 
-      assert redirected_to(conn, 302) == ~p"/auth/login"
-
-      assert Phoenix.Flash.get(conn.assigns.flash, :error) =~
-               "restricted to approved email domains"
-
-      refute Logflare.TeamUsers.get_team_user_by(email: invitee_email)
+      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert Logflare.TeamUsers.get_team_user_by(email: invitee_email).team_id == team.id
+      refute Logflare.Users.get_by(email: invitee_email)
     end
 
     test "does not create an account for a team user on another domain", %{conn: conn} do

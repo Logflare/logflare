@@ -5,8 +5,9 @@ defmodule Logflare.Users.SignupDomains do
   The list comes from the `LOGFLARE_SIGNUP_ALLOWED_DOMAINS` environment variable, for
   example `supabase.com,supabase.io`. An empty list allows every domain.
 
-  Only a new user or a new team member is checked. An existing account can sign in from
-  any domain. The match is exact and case-insensitive: `mail.supabase.com` does not
+  Only a new account is checked. An existing account can sign in from any domain. A person
+  who accepts a team invite can join that team from any domain, but cannot create an own
+  account. The match is exact and case-insensitive: `mail.supabase.com` does not
   match `supabase.com`.
   """
 

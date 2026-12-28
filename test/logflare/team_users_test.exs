@@ -140,13 +140,11 @@ defmodule Logflare.TeamUsersTest do
                TeamUsers.insert_or_update_team_user(team, params)
     end
 
-    test "rejects a new team user on another domain", %{team: team} do
-      params = %{email: "member@example.com", provider: "email", provider_uid: "uid-rejected"}
+    test "creates an invited team user on another domain", %{team: team} do
+      params = %{email: "member@example.com", provider: "email", provider_uid: "uid-invited"}
 
-      assert {:error, :signup_domain_not_allowed} =
+      assert {:ok, %TeamUser{email: "member@example.com"}} =
                TeamUsers.insert_or_update_team_user(team, params)
-
-      refute TeamUsers.get_team_user_by(email: "member@example.com")
     end
 
     test "updates an existing team user on another domain", %{team: team} do
@@ -172,7 +170,7 @@ defmodule Logflare.TeamUsersTest do
 
       params = %{email: "outsider@example.com", provider: "github", provider_uid: "1234567"}
 
-      assert {:error, :signup_domain_not_allowed} =
+      assert {:error, %Ecto.Changeset{errors: [provider_uid: _]}} =
                TeamUsers.insert_or_update_team_user(team, params)
 
       assert %TeamUser{email: "member@example.com", provider: "google"} =

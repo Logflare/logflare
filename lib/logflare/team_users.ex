@@ -10,7 +10,6 @@ defmodule Logflare.TeamUsers do
   alias Logflare.Billing
   alias Logflare.Repo
   alias Logflare.TeamUsers.TeamUser
-  alias Logflare.Users.SignupDomains
 
   @doc """
   Returns the list of team_users.

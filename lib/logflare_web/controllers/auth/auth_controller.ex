@@ -96,11 +96,6 @@ defmodule LogflareWeb.AuthController do
         |> put_session(:invite_token, nil)
         |> redirect(to: Routes.auth_path(conn, :login))
 
-      {:error, :signup_domain_not_allowed} ->
-        conn
-        |> put_session(:invite_token, nil)
-        |> reject_signup_domain()
-
       {:error, _changeset} ->
         conn
         |> put_flash(
