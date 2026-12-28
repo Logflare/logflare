@@ -38,8 +38,8 @@ defmodule Logflare.Users.SignupDomains do
   def parse!(value) when is_binary(value) do
     value
     |> String.split(",", trim: true)
+    |> Enum.reject(&(String.trim(&1) == ""))
     |> Enum.map(&normalize_domain/1)
-    |> Enum.reject(&(&1 == ""))
     |> Enum.uniq()
     |> Enum.map(&validate_domain!/1)
   end

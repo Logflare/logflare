@@ -25,6 +25,8 @@ defmodule Logflare.Users.SignupDomainsTest do
 
     test "raises for an entry that is not a domain name" do
       invalid_values = [
+        "@",
+        "supabase.com, @",
         "supabase.com;supabase.io",
         "*.supabase.com",
         "https://supabase.com",
