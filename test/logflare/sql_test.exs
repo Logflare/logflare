@@ -2778,6 +2778,21 @@ defmodule Logflare.SqlTest do
       assert {:ok, %{1 => "p", 2 => "p"}} = Sql.parameter_positions(bq_query)
     end
 
+    test "parameters in comments and string literals have no position" do
+      bq_query = """
+      select @p as a, '@p' as b, "@p" as c
+      -- where x = @p
+      /* and y = @p */
+      from my_source where y = @p
+      """
+
+      {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, bq_query)
+      placeholders = Regex.scan(~r/\$\d+::text/, translated)
+
+      assert {:ok, %{1 => "p", 2 => "p"} = positions} = Sql.parameter_positions(bq_query)
+      assert map_size(positions) == length(placeholders)
+    end
+
     test "parameters compared with Eq are not cast to jsonb" do
       for bq_query <- [
             "select id from my_source where project = @project",
