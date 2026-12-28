@@ -14,6 +14,41 @@ defmodule Logflare.Lql.ParserTest do
   @default_schema SchemaBuilder.initial_table_schema()
 
   describe "parse/1" do
+    test "preserves distinct chart aggregates and shares the last chart period" do
+      query = "c:sum(m.latency) c:group_by(t::second) c:avg(m.latency) c:group_by(t::hour)"
+
+      assert {:ok,
+              [
+                %ChartRule{aggregate: :sum, path: "metadata.latency", period: :hour} = sum,
+                %ChartRule{aggregate: :avg, path: "metadata.latency", period: :hour} = avg
+              ]} = Parser.parse(query)
+
+      assert Lql.encode!([sum, avg]) ==
+               "c:{sum,avg}(m.latency) c:group_by(t::hour)"
+
+      assert {:ok, [^sum, ^avg]} = Parser.parse(Lql.encode!([sum, avg]))
+
+      assert {:ok, [%ChartRule{aggregate: :count, path: "timestamp", period: :hour}]} =
+               Parser.parse("c:group_by(t::hour)")
+    end
+
+    test "deduplicates repeated aggregates without dropping other fields" do
+      assert {:ok,
+              [
+                %ChartRule{aggregate: :sum, path: "metadata.latency", period: :minute},
+                %ChartRule{aggregate: :sum, path: "metadata.bytes", period: :minute}
+              ]} =
+               Parser.parse("c:sum(m.latency) c:sum(m.bytes) c:sum(m.latency)")
+
+      assert {:ok,
+              [
+                %ChartRule{aggregate: :max, path: "metadata.latency", period: :minute},
+                %ChartRule{aggregate: :p95, path: "metadata.latency", period: :minute},
+                %ChartRule{aggregate: :sum, path: "metadata.bytes", period: :minute}
+              ]} =
+               Parser.parse("c:max(m.latency) c:{p95, max}(m.latency) c:sum(m.bytes)")
+    end
+
     test "parse empty string" do
       assert {:ok, []} == Parser.parse("")
     end
@@ -120,6 +155,93 @@ defmodule Logflare.Lql.ParserTest do
   setup :verify_on_exit!
 
   describe "LQL parsing" do
+    test "expands grouped chart aggregates with whitespace around commas" do
+      schema = build_schema(%{"metadata" => %{"response_bytes" => 42}})
+
+      rules =
+        for aggregate <- [:max, :p95, :p99] do
+          %ChartRule{aggregate: aggregate, path: "metadata.response_bytes", period: :hour}
+        end
+
+      encoded =
+        "c:{max,p95,p99}(m.response_bytes) " <>
+          "c:group_by(t::hour)"
+
+      for prefix <- ["c", "chart"],
+          aggregates <- ["max,p95,p99", "max ,p95 , p99", " max, p95 , p99 "] do
+        query = "#{prefix}:{#{aggregates}}(m.response_bytes) c:group_by(t::hour)"
+
+        assert {:ok, ^rules} = Parser.parse(query)
+        assert {:ok, typed_rules} = Parser.parse(query, schema)
+        assert typed_rules == Enum.map(rules, &%{&1 | value_type: :integer})
+        assert Lql.encode!(typed_rules) == encoded
+      end
+    end
+
+    test "validates the field type of every chart aggregate" do
+      schema = build_schema(%{"metadata" => %{"latency" => 10.0, "bytes" => 42}})
+
+      assert {:ok,
+              [
+                %ChartRule{
+                  aggregate: :p50,
+                  path: "metadata.latency",
+                  value_type: :float,
+                  period: :hour
+                },
+                %ChartRule{
+                  aggregate: :sum,
+                  path: "metadata.bytes",
+                  value_type: :integer,
+                  period: :hour
+                }
+              ]} =
+               Parser.parse("c:p50(m.latency) c:sum(m.bytes) c:group_by(t::hour)", schema)
+
+      for query <- ["c:sum(m.bytes) c:avg(m.missing)", "c:avg(m.missing) c:sum(m.bytes)"] do
+        assert {:error, :field_not_found, _, _} = Parser.parse(query, schema)
+      end
+    end
+
+    test "rejects numeric aggregates on string fields" do
+      schema = build_schema(%{"metadata" => %{"method" => "GET", "bytes" => 42}})
+
+      for aggregate <- [:sum, :avg],
+          query <- [
+            "c:#{aggregate}(m.method)",
+            "c:#{aggregate}(m.method) c:max(m.bytes)",
+            "c:max(m.bytes) c:#{aggregate}(m.method)",
+            "c:{count,#{aggregate}}(m.method)",
+            "c:{#{aggregate},count}(m.method)"
+          ] do
+        assert Parser.parse(query, schema) ==
+                 {:error,
+                  "Chart aggregate '#{aggregate}' requires a numeric field, but path 'metadata.method' has type ':string'."}
+      end
+    end
+
+    test "rejects numeric aggregates on timestamp and array fields" do
+      schema = %{
+        "timestamp" => :datetime,
+        "metadata.bytes" => {:list, :integer}
+      }
+
+      for path <- Map.keys(schema) do
+        assert {:error, error} = Parser.parse("c:sum(#{path})", schema)
+        assert error =~ "Chart aggregate 'sum' requires a numeric field"
+        assert error =~ "path '#{path}'"
+      end
+    end
+
+    test "preserves non-numeric count, distinct count, max, and BigQuery percentile inputs" do
+      schema = build_schema(%{"metadata" => %{"method" => "GET"}})
+
+      for aggregate <- [:count, :countd, :max, :p50] do
+        assert {:ok, [%ChartRule{aggregate: ^aggregate, value_type: :string}]} =
+                 Parser.parse("c:#{aggregate}(m.method)", schema)
+      end
+    end
+
     test "other top-level fields" do
       schema = build_schema(%{"a" => "t", "b" => %{"c" => %{"d" => "test"}}})
       qs = ~S|a:testing b.c.d:"nested"|
@@ -392,6 +514,35 @@ defmodule Logflare.Lql.ParserTest do
              ] = rules
     end
 
+    test "timestamp filters reject reversed bounds in both parser entry points" do
+      for query <- [
+            "t:2026-{11..10}-{04..31}",
+            "t:1710683822..1710683222",
+            "t:2026-11-04T04:40:00Z..2026-11-04T05:00:00+01:00",
+            "t:2026-11-04T04:40:00.000002..2026-11-04T04:40:00.000001"
+          ] do
+        assert {:error, "Timestamp range start must be before or equal to its end"} =
+                 Parser.parse(query)
+
+        assert {:error, "Timestamp range start must be before or equal to its end"} =
+                 Parser.parse(query, @default_schema)
+      end
+    end
+
+    test "timestamp ranges preserve forward and equal bounds after offset normalization" do
+      for {query, expected} <- [
+            {"t:2026-11-04T05:00:00+01:00..2026-11-04T04:40:00Z",
+             [~N[2026-11-04 04:00:00], ~N[2026-11-04 04:40:00]]},
+            {"t:2026-11-04T05:40:00+01:00..2026-11-04T04:40:00Z",
+             [~N[2026-11-04 04:40:00], ~N[2026-11-04 04:40:00]]}
+          ] do
+        assert {:ok, [%FilterRule{operator: :range, values: ^expected}]} = Parser.parse(query)
+
+        assert {:ok, [%FilterRule{operator: :range, values: ^expected}]} =
+                 Parser.parse(query, @default_schema)
+      end
+    end
+
     test "timestamp filters reject range with mixed timestamp origin" do
       assert {:error, "Timestamp range cannot mix timestamps with and without timezone offsets"} =
                Parser.parse(
@@ -411,6 +562,10 @@ defmodule Logflare.Lql.ParserTest do
     end
 
     test "timestamp shorthands" do
+      now = ~U[2025-03-15 12:34:59Z]
+      stub(Timex, :now, fn -> now end)
+      stub(Timex, :today, fn -> DateTime.to_date(now) end)
+
       assert {:ok,
               [
                 %FilterRule{
@@ -421,9 +576,7 @@ defmodule Logflare.Lql.ParserTest do
                 }
               ]} = Parser.parse("timestamp:now", @default_schema)
 
-      # use diff to reduce test flakiness
-      assert NaiveDateTime.diff(to_naive(now_ndt()), to_naive(now_out), :millisecond) |> abs() <=
-               150
+      assert to_naive(now_out) == to_naive(now)
 
       for {qs, shorthand, start_value, end_value} <- [
             {"t:today", "today", today_dt(),
@@ -492,13 +645,8 @@ defmodule Logflare.Lql.ParserTest do
                   }
                 ]} = Parser.parse(qs, @default_schema)
 
-        # use diff to reduce test flakiness
-        assert NaiveDateTime.diff(to_naive(start_value), to_naive(start_out), :millisecond)
-               |> abs() <=
-                 1500
-
-        assert NaiveDateTime.diff(to_naive(end_value), to_naive(end_out), :millisecond) |> abs() <=
-                 1500
+        assert to_naive(start_out) == to_naive(start_value)
+        assert to_naive(end_out) == to_naive(end_value)
       end
     end
 

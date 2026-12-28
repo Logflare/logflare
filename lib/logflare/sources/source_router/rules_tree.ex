@@ -24,11 +24,21 @@ defmodule Logflare.Sources.SourceRouter.RulesTree do
 
   @impl true
   def matching_rules(event, source) do
-    rule_set = Rules.Cache.rules_tree_by_source_id(source.id)
+    with rule_set when is_list(rule_set) <- Rules.Cache.rules_tree_by_source_id(source.id) do
+      rules = matching_rules_from_tree(event, rule_set)
 
-    matching_rule_ids(event, rule_set)
-    |> Rules.Cache.get_rules()
-    |> Enum.reject(&is_nil/1)
+      if {:error, :database_unavailable} in rules,
+        do: {:error, :database_unavailable},
+        else: rules
+    end
+  end
+
+  @doc "Ignores deleted rules but keeps lookup errors alongside healthy matches for batch routing."
+  @spec matching_rules_from_tree(LogEvent.t(), t()) :: [
+          Rule.t() | {:error, :database_unavailable}
+        ]
+  def matching_rules_from_tree(event, tree) do
+    event |> matching_rule_ids(tree) |> Rules.Cache.get_rules() |> Enum.reject(&is_nil/1)
   end
 
   @doc """

@@ -71,7 +71,12 @@ defmodule Logflare.Logs.OtelTrace do
     }
   end
 
-  defp handle_event(event, %{span_id: span_id, trace_id: trace_id}, resource, scope) do
+  defp handle_event(
+         event,
+         %{span_id: span_id, trace_id: trace_id, status: status},
+         resource,
+         scope
+       ) do
     metadata = %{"type" => "event"}
 
     %{
@@ -79,13 +84,20 @@ defmodule Logflare.Logs.OtelTrace do
       "metadata" => metadata,
       "resource" => resource,
       "scope" => scope,
-      "parent_span_id" => Base.encode16(span_id),
+      "parent_span_id" => Base.encode16(span_id, case: :lower),
       "trace_id" => Base.encode16(trace_id, case: :lower),
       "attributes" => Otel.handle_attributes(event.attributes),
       "timestamp" => event.time_unix_nano,
       "project" => Otel.resource_project(resource)
     }
+    |> put_event_severity(status)
   end
+
+  @spec put_event_severity(map(), Status.t() | nil) :: map()
+  defp put_event_severity(le_event, %Status{code: :STATUS_CODE_ERROR}),
+    do: Map.put(le_event, "severity_text", "ERROR")
+
+  defp put_event_severity(le_event, _status), do: le_event
 
   @spec span_status(Status.t() | nil) :: %{String.t() => String.t()}
   defp span_status(%Status{code: code, message: message}),

@@ -37,8 +37,7 @@ defmodule LogflareWeb.QueryLive do
           <li>Smaller time ranges load faster</li>
           <li>Endpoint and alert queries can be referenced using <code>`MyEndpointName`</code> for query composition</li>
         </ul>
-        <a href="https://docs.logflare.app/backends/bigquery#querying-in-bigquery">Read the docs</a>
-        to find out more about querying Logflare with BigQuery SQL
+        <a href="https://docs.logflare.app/backends/bigquery#querying-in-bigquery">Read the docs</a> to find out more about querying Logflare with BigQuery SQL
       </p>
     </section>
     <section class="mx-auto container pt-3 tw-flex tw-flex-col tw-gap-4">

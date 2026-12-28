@@ -2,6 +2,7 @@ defmodule LogflareWeb.SourceBackendsLiveTest do
   @moduledoc false
   use LogflareWeb.ConnCase
   import Phoenix.LiveViewTest
+  alias Logflare.Sources
   alias LogflareWeb.SourceBackendsLive
 
   setup do
@@ -63,5 +64,23 @@ defmodule LogflareWeb.SourceBackendsLiveTest do
                backends: [backend.id]
              }
            }) =~ "connected: 0"
+  end
+
+  test "a managed source disables save and refuses a backend change", %{conn: conn, user: user} do
+    source = insert(:source, user_id: user.id, managed_by: "logflare-iac")
+    backend = insert(:postgres_backend, user: user)
+
+    {:ok, view, _html} =
+      live_isolated(conn, SourceBackendsLive, session: %{"source_id" => source.id})
+
+    assert has_element?(view, "button[type=submit][disabled]", "Save")
+
+    assert render_hook(view, "save", %{"source" => %{"backends" => [to_string(backend.id)]}}) =~
+             "Managed by logflare-iac"
+
+    assert Sources.get(source.id)
+           |> Sources.preload_backends()
+           |> Map.get(:backends) ==
+             []
   end
 end

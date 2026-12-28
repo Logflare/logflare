@@ -6,11 +6,21 @@ defmodule Logflare.AuthTest do
   alias Logflare.OauthAccessTokens.OauthAccessToken
   alias Logflare.OauthAccessTokens.PartnerOauthAccessToken
   alias Logflare.Partners.Partner
+  alias Logflare.Repo
   alias Logflare.User
 
   setup do
     user = Factory.insert(:user)
     [user: user, team: Factory.insert(:team, user: user), partner: Factory.insert(:partner)]
+  end
+
+  describe "consume_email_token/2" do
+    test "accepts a token once" do
+      token = Auth.gen_email_token("once@logflare.app")
+
+      assert {:ok, "once@logflare.app"} = Auth.consume_email_token(token, 60)
+      assert {:error, :used} = Auth.consume_email_token(token, 60)
+    end
   end
 
   describe "api access tokens" do
@@ -28,6 +38,19 @@ defmodule Logflare.AuthTest do
 
       assert Auth.list_valid_access_tokens(user) |> length() == 3
       assert Auth.list_valid_access_tokens(partner) |> length() == 2
+    end
+
+    test "new tokens have unknown usage and ignore caller-supplied usage", context do
+      for owner <- [context.user, context.team] do
+        assert {:ok, token} =
+                 Auth.create_access_token(owner, %{
+                   last_used_at: ~U[2000-01-01 00:00:00.000000Z]
+                 })
+
+        token = Repo.reload!(token)
+        refute Ecto.assoc_loaded?(token.usage)
+        assert Repo.preload(token, :usage).usage == nil
+      end
     end
 
     test "user token attrs rejects partner scope via changeset error", %{user: user} do

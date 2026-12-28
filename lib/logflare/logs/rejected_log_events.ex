@@ -24,6 +24,8 @@ defmodule Logflare.Logs.RejectedLogEvents do
 
   use Logflare.Cache
 
+  import Logflare.Utils.Guards, only: [is_pos_integer: 1]
+
   alias Logflare.Cache.CachexOps
   alias Logflare.Sources.Source
   alias Logflare.LogEvent, as: LE
@@ -65,16 +67,22 @@ defmodule Logflare.Logs.RejectedLogEvents do
   end
 
   @doc """
-  Expected to be called only in Logs context
+  Records a rejected event against its source. Best effort: an event whose source cannot
+  be resolved, or a cache that will not take the write, is skipped rather than raised on,
+  so recording never fails the caller's dispatch.
   """
   @spec ingest(LE.t()) :: :ok
-  def ingest(%LE{source_id: source_id, valid: false, id: id} = le) do
-    source = Sources.Cache.get_by_id(source_id)
-    Cachex.put!(@cache, {source.token, id}, le)
-    Cachex.incr(@cache, counter_name(source.token))
+  def ingest(%LE{source_id: source_id, valid: false, id: id} = le)
+      when is_pos_integer(source_id) do
+    with %Source{token: token} <- Sources.Cache.get_by_id(source_id),
+         {:ok, _} <- Cachex.put(@cache, {token, id}, le) do
+      Cachex.incr(@cache, counter_name(token))
+    end
 
     :ok
   end
+
+  def ingest(%LE{valid: false}), do: :ok
 
   def query(token) when is_atom(token) do
     filter = {:==, {:element, 1, :key}, {:const, token}}

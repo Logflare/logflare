@@ -93,6 +93,19 @@ defmodule Logflare.KeyValuesTest do
     assert upserted.inserted_at == inserted_at
   end
 
+  test "bulk_upsert_key_values/2 with unchanged values", %{user: user} do
+    entries = [%{key: "a", value: %{"n" => "1"}}, %{key: "b", value: %{"n" => "2"}}]
+    assert {2, _} = KeyValues.bulk_upsert_key_values(user.id, entries)
+    before = Logflare.Repo.all(KeyValues.KeyValue)
+
+    resent = [%{key: "a", value: %{"n" => "1"}}, %{key: "b", value: %{"n" => "changed"}}]
+    assert {1, _} = KeyValues.bulk_upsert_key_values(user.id, resent)
+
+    assert %{updated_at: unchanged_at} = Enum.find(before, &(&1.key == "a"))
+    assert %{updated_at: ^unchanged_at} = Logflare.Repo.get_by!(KeyValues.KeyValue, key: "a")
+    assert %{"n" => "changed"} = KeyValues.lookup(user.id, "b")
+  end
+
   test "prune_usages/1", %{user: user} do
     insert(:key_value, user: user, key: "stale")
     %{id: fresh_id} = insert(:key_value, user: user, key: "fresh")
@@ -177,6 +190,41 @@ defmodule Logflare.KeyValuesTest do
     assert [%{key: "k3"}] = KeyValues.list_key_values(user_id: user.id)
   end
 
+  test "bulk_upsert_key_values/2 emits inserted, updated and unchanged counts", %{user: user} do
+    attach_events([[:logflare, :key_values, :upsert]])
+
+    KeyValues.bulk_upsert_key_values(user.id, [
+      %{key: "a", value: %{"v" => "1"}},
+      %{key: "b", value: %{"v" => "1"}}
+    ])
+
+    assert_received {:telemetry, [:logflare, :key_values, :upsert],
+                     %{inserted: 2, updated: 0, unchanged: 0}}
+
+    assert {2, nil} =
+             KeyValues.bulk_upsert_key_values(user.id, [
+               %{key: "a", value: %{"v" => "2"}},
+               %{key: "b", value: %{"v" => "1"}},
+               %{key: "c", value: %{"v" => "1"}}
+             ])
+
+    assert_received {:telemetry, [:logflare, :key_values, :upsert],
+                     %{inserted: 1, updated: 1, unchanged: 1}}
+  end
+
+  test "bulk deletes emit the deleted count", %{user: user} do
+    attach_events([[:logflare, :key_values, :delete]])
+    insert(:key_value, user: user, key: "k1", value: %{"org" => "shared"})
+    insert(:key_value, user: user, key: "k2", value: %{"org" => "shared"})
+    insert(:key_value, user: user, key: "k3", value: %{"org" => "other"})
+
+    KeyValues.bulk_delete_by_keys(user.id, ["k3", "missing"])
+    assert_received {:telemetry, [:logflare, :key_values, :delete], %{count: 1}}
+
+    KeyValues.bulk_delete_by_values(user.id, "org", ["shared"])
+    assert_received {:telemetry, [:logflare, :key_values, :delete], %{count: 2}}
+  end
+
   describe "list_key_values_query/1" do
     test "returns a query scoped to user", %{user: user} do
       for i <- 1..3, do: insert(:key_value, user: user, key: "k#{i}")
@@ -227,5 +275,21 @@ defmodule Logflare.KeyValuesTest do
       assert {1, _} = KeyValues.bulk_delete_by_values(user.id, "$.org.id", ["abc"])
       assert [%{key: "k2"}] = KeyValues.list_key_values(user_id: user.id)
     end
+  end
+
+  defp attach_events(events) do
+    handler_id = "kv-write-#{inspect(make_ref())}"
+    test_pid = self()
+
+    :telemetry.attach_many(
+      handler_id,
+      events,
+      fn event, measurements, _meta, pid ->
+        if self() == pid, do: send(pid, {:telemetry, event, measurements})
+      end,
+      test_pid
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
   end
 end

@@ -57,9 +57,35 @@ defmodule Logflare.Logs.OtelTraceTest do
       le_event = Enum.find(batch, fn params -> params["metadata"]["type"] == "event" end)
 
       assert le_event["event_message"] == event.name
-      assert le_event["parent_span_id"] == Base.encode16(span.span_id)
+      assert le_event["parent_span_id"] == Base.encode16(span.span_id, case: :lower)
 
       assert le_event["timestamp"] == event.time_unix_nano
+    end
+
+    test "span event rows join back to their span on lowercase hex IDs", %{
+      resource_spans: resource_spans,
+      source: source
+    } do
+      span_id = <<0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89>>
+
+      trace_id =
+        <<0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45,
+          0x67, 0x89>>
+
+      event = %Event{name: "exception", time_unix_nano: 1_761_200_000_000_000_001}
+
+      batch =
+        resource_spans
+        |> update_span(&%{&1 | span_id: span_id, trace_id: trace_id, events: [event]})
+        |> OtelTrace.handle_batch(source)
+
+      le_span = find_type(batch, "span")
+      le_event = find_type(batch, "event")
+
+      assert le_event["parent_span_id"] == "abcdef0123456789"
+      assert le_event["parent_span_id"] == le_span["span_id"]
+      assert le_event["trace_id"] == "fedcba9876543210abcdef0123456789"
+      assert le_event["trace_id"] == le_span["trace_id"]
     end
 
     test "maps each OTEL span kind to its canonical low-cardinality value", %{source: source} do
@@ -180,6 +206,58 @@ defmodule Logflare.Logs.OtelTraceTest do
 
       for key <- ["status.code", "status.message", "events"] do
         refute Map.has_key?(mapped["span_attributes"], key)
+      end
+    end
+
+    test "span event rows on an Error span carry ERROR severity", %{
+      resource_spans: resource_spans,
+      source: source
+    } do
+      event = %Event{name: "mcp.error.cause", time_unix_nano: 1_761_200_000_000_000_001}
+      status = %Status{code: :STATUS_CODE_ERROR, message: "upstream failed"}
+      compiled = Mapper.compile!(OtelDefaults.for_type(:log, :map))
+
+      batch =
+        resource_spans
+        |> update_span(&%{&1 | status: status, events: [event]})
+        |> OtelTrace.handle_batch(source)
+
+      le_event = find_type(batch, "event")
+      assert le_event["severity_text"] == "ERROR"
+
+      mapped = Mapper.map(le_event, compiled)
+      assert mapped["severity_text"] == "ERROR"
+      assert mapped["severity_number"] == 17
+
+      refute Map.has_key?(find_type(batch, "span"), "severity_text")
+    end
+
+    test "span event rows on a non-Error span carry no severity", %{
+      resource_spans: resource_spans,
+      source: source
+    } do
+      event = %Event{name: "exception", time_unix_nano: 1_761_200_000_000_000_001}
+      compiled = Mapper.compile!(OtelDefaults.for_type(:log, :map))
+
+      statuses = [
+        %Status{code: :STATUS_CODE_OK, message: ""},
+        %Status{code: :STATUS_CODE_UNSET, message: ""},
+        %Status{code: 7, message: ""},
+        nil
+      ]
+
+      for status <- statuses do
+        le_event =
+          resource_spans
+          |> update_span(&%{&1 | status: status, events: [event]})
+          |> OtelTrace.handle_batch(source)
+          |> find_type("event")
+
+        refute Map.has_key?(le_event, "severity_text")
+
+        mapped = Mapper.map(le_event, compiled)
+        assert mapped["severity_text"] == "INFO"
+        assert mapped["severity_number"] == 9
       end
     end
 

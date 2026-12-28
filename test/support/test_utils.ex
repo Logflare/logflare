@@ -7,6 +7,7 @@ defmodule Logflare.TestUtils do
 
   alias GoogleApi.BigQuery.V2.Model.TableFieldSchema
   alias GoogleApi.BigQuery.V2.Model.TableSchema
+  alias GoogleApi.CloudResourceManager.V1.Api.Projects
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
@@ -26,6 +27,8 @@ defmodule Logflare.TestUtils do
   Options:
   - :seed_user - boolean - enable to seed default plan and user
   - :supabase_mode - enable to seed supabase data
+  - :backend_type - the selected single-tenant backend
+  - :clickhouse_backend_adapter_opts - ClickHouse connection options
   """
   defmacro setup_single_tenant(opts \\ []) do
     opts =
@@ -34,7 +37,12 @@ defmodule Logflare.TestUtils do
         supabase_mode: false,
         bigquery_project_id: random_string(),
         backend_type: :bigquery,
-        pg_schema: nil
+        pg_schema: nil,
+        clickhouse_backend_adapter_opts: [
+          url: "http://localhost:8123",
+          database: "logflare_test",
+          port: 8123
+        ]
       })
 
     quote do
@@ -42,7 +50,17 @@ defmodule Logflare.TestUtils do
 
       setup do
         initial_single_tenant = Application.get_env(:logflare, :single_tenant)
+
+        initial_single_tenant_backend =
+          Application.get_env(:logflare, :single_tenant_backend)
+
         Application.put_env(:logflare, :single_tenant, true)
+
+        Application.put_env(
+          :logflare,
+          :single_tenant_backend,
+          unquote(opts.backend_type)
+        )
 
         if unquote(opts.seed_user) do
           {:ok, _} = SingleTenant.create_default_plan()
@@ -67,6 +85,13 @@ defmodule Logflare.TestUtils do
 
         on_exit(fn ->
           Application.put_env(:logflare, :single_tenant, initial_single_tenant)
+
+          Application.put_env(
+            :logflare,
+            :single_tenant_backend,
+            initial_single_tenant_backend
+          )
+
           Application.put_env(:logflare, :public_access_token, initial_public_access_token)
           Application.put_env(:logflare, :private_access_token, initial_private_access_token)
         end)
@@ -110,6 +135,21 @@ defmodule Logflare.TestUtils do
 
         on_exit(fn -> Application.put_env(:logflare, Logflare.Google, initial_google_config) end)
 
+        :ok
+      end
+    end
+  end
+
+  defp setup_single_tenant_backend(%{
+         backend_type: :clickhouse,
+         clickhouse_backend_adapter_opts: opts
+       }) do
+    quote do
+      setup do
+        previous = Application.get_env(:logflare, :clickhouse_backend_adapter)
+        Application.put_env(:logflare, :clickhouse_backend_adapter, unquote(opts))
+
+        on_exit(fn -> Application.put_env(:logflare, :clickhouse_backend_adapter, previous) end)
         :ok
       end
     end
@@ -467,6 +507,26 @@ defmodule Logflare.TestUtils do
   def random_pos_integer(limit \\ 1000), do: :rand.uniform(limit)
 
   @doc """
+  Asserts that a pipeline configures the expected static Broadway telemetry tags.
+
+  The Broadway start is mocked in the calling test process, so no topology is started.
+  """
+  @spec assert_broadway_telemetry_tags(map(), (-> term())) :: :ok
+  def assert_broadway_telemetry_tags(expected_tags, start_pipeline) do
+    Mimic.set_mimic_private()
+    test_pid = self()
+
+    Mimic.expect(Broadway, :start_link, fn _module, opts ->
+      context = Keyword.fetch!(opts, :context)
+      assert Map.fetch!(context, :telemetry_tags) == expected_tags
+      {:ok, test_pid}
+    end)
+
+    assert {:ok, ^test_pid} = start_pipeline.()
+    :ok
+  end
+
+  @doc """
   Sends a message and waits until the receiver handles it.
 
   Messages from this process are delivered in order, so the synchronous state request acts as a
@@ -682,5 +742,24 @@ defmodule Logflare.TestUtils do
   @spec reset_associations(Ecto.Schema.t()) :: Ecto.Schema.t()
   def reset_associations(%schema{} = struct) do
     Ecto.reset_fields(struct, schema.__schema__(:associations))
+  end
+
+  @spec stub_set_iam_policy() :: module()
+  def stub_set_iam_policy do
+    Mimic.stub(Projects, :cloudresourcemanager_projects_set_iam_policy, &ok_set_iam_policy/3)
+  end
+
+  @spec expect_set_iam_policy(pos_integer()) :: module()
+  def expect_set_iam_policy(times \\ 1) do
+    Mimic.expect(
+      Projects,
+      :cloudresourcemanager_projects_set_iam_policy,
+      times,
+      &ok_set_iam_policy/3
+    )
+  end
+
+  defp ok_set_iam_policy(_conn, _project_number, body: _body) do
+    {:ok, %Tesla.Env{status: 200, body: ""}}
   end
 end

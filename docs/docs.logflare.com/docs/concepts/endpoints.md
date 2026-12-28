@@ -31,6 +31,27 @@ OpenAPI documentation for querying Logflare Endpoints can be found [here](https:
 
 Queries will be passed to the underlying backend to perform the querying.
 
+An endpoint's query language must be one its backend can run: BigQuery SQL on BigQuery, ClickHouse SQL on ClickHouse, and PostgreSQL SQL on PostgreSQL. Self-hosted Supabase deployments that store logs in PostgreSQL also accept BigQuery SQL there. Creating or updating an endpoint with a `language` its `backend_id` cannot run returns a validation error. When `language` is omitted, it is set from the selected backend.
+
+### SQL parsing limits
+
+SQL parsed by Logflare, including sandbox queries and internally converted ClickHouse SQL,
+uses the following limits before the query reaches the database:
+
+| Budget | Limit |
+| --- | --- |
+| SQL text | 1 MiB (1,048,576 bytes) |
+| Significant SQL tokens | 20,000; whitespace and comments do not count |
+| Serialized internal AST JSON | 16 MiB (16,777,216 bytes), bounded while writing |
+| Internal AST JSON nesting | serde_json's 128-level recursion budget: at most 127 nested objects/arrays, including the outer statement array |
+
+A token, AST size, or nesting violation returns a `Query is too complex to parse`
+error identifying the exceeded budget. An oversized SQL string returns `Query is too
+large to parse`. AST nesting is not the same as SQL parenthesis nesting or the number
+of UNIONs. Reduce the query's expression nesting or split an oversized query into
+smaller queries when a limit is exceeded. These are parser resource limits, not
+limits on the rows returned by a query.
+
 ### Parameters
 
 Queries can contain parameters, which are declared with the `@` prefix. Matching query parameters are then interpolated into the query. Query parameters are decoded and interpolated as the decoded data type.
@@ -61,6 +82,20 @@ You can create sandboxed queries by using a CTE within the query. It allows the 
 
 :::note
 Sandboxed queries are supported for BigQuery and ClickHouse backends. PostgreSQL backends do not currently support this feature.
+
+ClickHouse consumer overrides must use ClickHouse SQL (or LQL) and can only read unqualified CTEs in scope, including in joins and subqueries. `IN` predicates and their function forms, such as `in()` and `notIn()`, accept literal values, declared value parameters, a single unqualified CTE in scope, or a subquery over exposed CTEs. `ARRAY JOIN` accepts column references and allowlisted expression functions such as `mapKeys()`, not table functions.
+
+Consumer SQL cannot call table functions and can call only allowlisted expression functions, such as `count`, `groupArrayIf`, `lagInFrame`, `startsWith`, `JSONExtractRaw`, and `toUInt16OrZero`. Both `INTERVAL 1 DAY` and interval constructors such as `toIntervalDay(1)` and `toInterval(1, 'day')` are supported. Consumer queries can also use `CURRENT_TIMESTAMP` with or without parentheses, or `timestamp(value)` with a date or date-time value. Put any other required operations in the saved endpoint SQL and expose their results through a CTE.
+
+For `arrayReduce`, pass a supported aggregate name as a string literal, such as `arrayReduce('sum', values)`. For `quantile` and `quantileExact`, you can pass one decimal percentile from 0 to 1, such as `arrayReduce('quantile(0.9)', values)`. Computed names and other embedded aggregate parameters or expressions are not supported in consumer SQL.
+
+For `JSONExtract` and `JSONExtractKeysAndValues`, pass the return type as the last argument, as a string literal, such as `JSONExtract(event_message, 'duration', 'Nullable(Int64)')` or `JSONExtractKeysAndValues(event_message, 'String')`. Supported types include scalars such as `String`, `Int64`, and `Float64`, and bounded `Array`, scalar `Nullable`, unnamed `Tuple`, and `Map(String, …)` types. Computed types and parameter placeholders in the return-type position are not supported.
+
+When upgrading from 1.56.0, check both the endpoint's CTEs and consumer overrides. Logflare applies these quoting rules to the merged ClickHouse query:
+
+- Quote identifiers (including aliases) with backticks or double quotes, not single quotes. An identifier cannot contain a backslash, a NUL byte, or its quote delimiter.
+- Use ordinary single-quoted string literals without backslashes, NUL bytes, or consecutive apostrophes in the value. This also applies to enum and set labels and to strings generated from LQL filters. For example, use `[0-9]+` instead of `\d+` in a regular expression.
+- Use ordinary timezone names such as `UTC` or `America/New_York` in `DateTime64`. Custom type modifiers are not supported.
 :::
 
 For example, this sandboxed query creates a temporary result called `errors`, which limits the results to containing the `"ERROR"` string as well as being before the year `2020` .
@@ -151,9 +186,20 @@ The result of the query will be returned on the `result` key of the response pay
 
 ## Cache
 
+Endpoint execution also caches user settings and backend lookups independently of
+query results. Disabling result caching does not disable these metadata caches.
+Metadata cache misses read the primary database, and application changes invalidate
+local metadata after their transaction commits. Other nodes and external database
+changes converge through WAL invalidation; this is not a guarantee of immediate
+cluster-wide visibility. Transactions bypass shared metadata snapshots. Backend
+query-class policy saves also multicast metadata evictions to peer nodes; this
+remains best effort and does not provide an immediate cluster-wide barrier.
+
 All endpoint queries by default are set to cache results for 3,600 seconds. The first API request that hits Logflare will create and set the results of the cache for the configured cache duration. Caching is recommended to keep querying costs down while ensuring the fastest possible return of results to the end user.
 
-To disable the cache, set the cached duration to `0`. However, it is not recommended to do so unless you absolutely need up-to-date results. To prevent stale data while keeping the cache warm, use the cache proactive requerying feature.
+To disable the cache, set the cache duration to `0`. The management API also accepts an explicit `null` for `cache_duration_seconds` to disable caching. To prevent stale data while keeping the cache warm, use proactive requerying.
+
+If an existing endpoint has a `null` cache duration or refresh interval, leaving that field blank in the dashboard preserves the setting. Blank fields on a new endpoint still use the defaults.
 
 Caching is performed on a query parameter basis. As such, if there are three API requests sent to an endpoint, `?path=123`, `?path=223`, and `?other=value`, this will result in 3 different caches being created.
 
@@ -161,11 +207,19 @@ When querying a specific endpoint version with `LF-ENDPOINT-VERSION`, the versio
 
 ClickHouse scheduling classes do not partition successful result caches. Operators can apply [query-class policy](../self-hosting/clickhouse-query-policy.md) on cache misses and refreshes without changing query results. Current operator-enforced endpoint limits also apply to historical versions.
 
+Queries that do not reference another endpoint or alert skip loading those full query catalogs. Queries with table references use a compact name index cached for up to two minutes; its initial fill can still require a database read. Matching named queries retain the existing expansion behavior, including precedence over same-named sources.
+
+If Logflare cannot recover from a result cache being replaced during a query,
+the endpoint query API returns HTTP `503 Service Unavailable` with
+`"code": "CACHE_REPLACED"` and `Retry-After: 5`. Wait five seconds before retrying.
+This applies to all cached endpoint queries, not just ClickHouse quarantine
+requests, and replaces the previous generic HTTP 200 error for this condition.
+
 ### Proactive Requerying
 
 Logflare endpoints can be proactively requeried to ensure that the cache does not become stale throughout the cache lifetime.
 
-When configured, the cache will be automatically updated at the set interval, performing only one query to update the cached data.
+When configured with a positive interval in seconds, the cache will be automatically updated at that interval, performing only one query to update the cached data. Set Proactive Re-querying to `0` to disable cache warming. The management API also accepts an explicit `null` for `proactive_requerying_seconds`. With a non-positive or `null` interval, no background queries are scheduled; cached results are reused until the cache expires, and the next request runs the query again.
 
 ## Query Tagging with Labels
 
@@ -184,6 +238,8 @@ static_key=static_value,param_key=@param_name,header_only_key
 1. **Query parameters** - `@param_name` references take values from URL parameters
 2. **Request headers** - `LF-ENDPOINT-LABELS: key=value,key2=value2`
 3. **Static values** - Fixed values in the configuration
+
+For each `key=value` pair, the first `=` separates the key from the value. Additional `=` characters are part of the value. Commas still separate pairs.
 
 ### Example
 
@@ -251,6 +307,10 @@ select my_field, counts from `my-endpoint`
 The underlying base endpoint reference will get expanded at runtime to a subquery. Any endpoint parameters referenced using `@` will be extended to the parent endpoint as well.
 
 In this case, the `@value` parameter will be required by the final endpoint as well.
+
+## Managed by Infrastructure as Code
+
+An infrastructure as code (IaC) tool can manage an endpoint. The web UI then locks the endpoint. See [Managed Resources](./managed-resources.md).
 
 ## Security
 

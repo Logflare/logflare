@@ -31,18 +31,25 @@ defmodule Logflare.Google.BigQuery.GenUtils do
     @table_ttl / :timer.hours(24)
   end
 
-  @spec get_project_id(source_id :: atom()) :: String.t()
+  @spec get_project_id(source :: atom() | Source.t()) :: String.t()
   def get_project_id(source_id) when is_atom_value(source_id) do
-    %Source{user_id: user_id} = Sources.Cache.get_by(token: source_id)
+    %Source{} = source = Sources.Cache.get_by(token: source_id)
+    get_project_id(source)
+  end
+
+  def get_project_id(%Source{user_id: user_id}) do
     %User{bigquery_project_id: project_id} = Users.Cache.get(user_id)
 
     project_id || GCPConfig.default_project_id()
   end
 
-  @spec get_bq_user_info(source_id :: atom()) :: map()
+  @spec get_bq_user_info(source :: atom() | Source.t()) :: map()
   def get_bq_user_info(source_id) when is_atom_value(source_id) do
-    %Source{user_id: user_id, bigquery_table_ttl: ttl} = Sources.Cache.get_by(token: source_id)
+    %Source{} = source = Sources.Cache.get_by(token: source_id)
+    get_bq_user_info(source)
+  end
 
+  def get_bq_user_info(%Source{user_id: user_id, bigquery_table_ttl: ttl}) do
     %User{
       id: user_id,
       sources: _sources,
@@ -311,16 +318,20 @@ defmodule Logflare.Google.BigQuery.GenUtils do
     Tesla.client(
       [],
       {Tesla.Adapter.Finch,
-       name: Logflare.FinchIngest, pool_timeout: 2_500, receive_timeout: 5_000}
+       name: Logflare.FinchIngest,
+       pool_timeout: 2_500,
+       receive_timeout: 5_000,
+       request_timeout: 5_000}
     ).adapter
   end
 
-  # receive_timeout must exceed the longest BigQuery jobs.query `timeoutMs` long-poll (60s
+  # receive_timeout and request_timeout must exceed the longest BigQuery jobs.query `timeoutMs` long-poll (60s
   # for searches with a custom reservation), otherwise the transport cuts off the response.
   defp build_tesla_adapter_call({:query, _}) do
     Tesla.client(
       [],
-      {Tesla.Adapter.Finch, name: Logflare.FinchQuery, receive_timeout: 75_000}
+      {Tesla.Adapter.Finch,
+       name: Logflare.FinchQuery, receive_timeout: 75_000, request_timeout: 75_000}
     ).adapter
   end
 

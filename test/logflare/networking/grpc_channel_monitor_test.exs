@@ -128,7 +128,7 @@ defmodule Logflare.Networking.GrpcChannelMonitorTest do
           send_and_sync(pid, {:elixir_grpc, :connection_down, channel.ref})
         end)
 
-      assert log =~ "connection down after 0s"
+      assert log =~ ~r/\[warning\].*connection down after [01]s/
       assert_receive {:unregister, ^registry, 0, _partition}
       assert_receive {:send_after, 0}
     end

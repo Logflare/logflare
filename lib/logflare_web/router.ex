@@ -76,18 +76,20 @@ defmodule LogflareWeb.Router do
     plug(LogflareWeb.Plugs.SetHeaders)
   end
 
+  # BERT is only accepted on :ingest_api, behind VerifyApiAccess. No route on
+  # this pipeline takes it, so unauthenticated requests never reach the decoder.
   pipeline :api do
     plug(Plug.RequestId)
     plug(LogflareWeb.Plugs.MaybeContentTypeToJson)
 
     plug(Plug.Parsers,
-      parsers: [JsonParser, BertParser, SyslogParser, NdjsonParser],
+      parsers: [JsonParser, SyslogParser, NdjsonParser],
       json_decoder: Jason,
       body_reader: {PlugCaisson, :read_body, []},
       length: 12_000_000
     )
 
-    plug(:accepts, ["json", "bert"])
+    plug(:accepts, ["json"])
     plug(LogflareWeb.Plugs.SetHeaders)
     plug(OpenApiSpex.Plug.PutApiSpec, module: LogflareWeb.ApiSpec)
   end
@@ -319,6 +321,7 @@ defmodule LogflareWeb.Router do
 
     delete("/:id", SourceController, :delete)
     delete("/:id/force-delete", SourceController, :del_source_and_redirect)
+    post("/:id/unlock", SourceController, :unlock)
   end
 
   scope "/sources", LogflareWeb do
@@ -402,8 +405,11 @@ defmodule LogflareWeb.Router do
 
     get("/dashboard", AdminController, :dashboard)
     get("/accounts", AdminController, :accounts)
-    live("/cluster", Admin.ClusterLive, :index)
-    live("/partner", Admin.PartnerLive, :index)
+
+    live_session :admin, on_mount: @common_on_mount_hooks do
+      live("/cluster", Admin.ClusterLive, :index)
+      live("/partner", Admin.PartnerLive, :index)
+    end
 
     get("/plans", AdminPlanController, :index)
     get("/plans/new", AdminPlanController, :new)
@@ -447,7 +453,6 @@ defmodule LogflareWeb.Router do
 
   scope "/webhooks", LogflareWeb do
     pipe_through(:api)
-    post("/cloudflare/v1", CloudflareControllerV1, :event)
     # post "/vercel", VercelController, :event
     # Stripe webhooks are handled by Stripe.WebhookPlug in the endpoint
   end
@@ -511,6 +516,7 @@ defmodule LogflareWeb.Router do
         only: [:index, :show, :create, :update, :delete]
       )
 
+      post("/test", Api.BackendController, :test_unsaved_connection)
       post("/:token/test", Api.BackendController, :test_connection)
     end
 

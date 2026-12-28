@@ -116,10 +116,7 @@ defmodule LogflareWeb.Api.RuleController do
             |> Enum.map(fn {field, errs} -> "#{field} #{Enum.join(errs, ", ")}" end)
 
           {:error, :not_found} ->
-            "Unauthorized"
-
-          nil ->
-            "Unauthorized"
+            ["Unauthorized"]
         end),
       results: results
     })

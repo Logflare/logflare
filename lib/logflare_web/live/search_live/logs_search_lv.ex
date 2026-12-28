@@ -25,9 +25,9 @@ defmodule LogflareWeb.Source.SearchLV do
   alias Logflare.SourceSchemas
   alias Logflare.Sources
   alias Logflare.TeamUsers
+  alias Logflare.Teams.TeamContext
   alias Logflare.User
   alias Logflare.Users
-  alias LogflareWeb.Helpers.BqSchema, as: BqSchemaHelpers
   alias LogflareWeb.QueryErrorHelpers
   alias LogflareWeb.Router.Helpers, as: Routes
   alias LogflareWeb.SearchLive.AiAssist
@@ -55,7 +55,7 @@ defmodule LogflareWeb.Source.SearchLV do
     effective_user = team_user || user
 
     source =
-      if user && user.admin do
+      if TeamContext.acting_admin?(socket.assigns) do
         Sources.get_source_for_lv_param(source_id)
       else
         Sources.get_by_user_access(effective_user, source_id)
@@ -311,6 +311,7 @@ defmodule LogflareWeb.Source.SearchLV do
           "Components.LogEventsChart",
           %{
             data: if(@search_op_log_aggregates, do: @search_op_log_aggregates.rows, else: []),
+            series: if(@search_op_log_aggregates, do: @search_op_log_aggregates.series, else: []),
             loading: @chart_loading,
             display_timezone: @search_timezone || "Etc/UTC",
             chart_period: get_chart_period(@lql_rules, "minute"),
@@ -545,7 +546,7 @@ defmodule LogflareWeb.Source.SearchLV do
       timestamp_rules = adjust_timestamp_rules(timestamp_rules, socket.assigns.search_timezone)
 
       rules = Rules.update_timestamp_rules(rules, timestamp_rules)
-      new_rules = Rules.jump_timestamp(rules, String.to_atom(direction))
+      new_rules = Rules.jump_timestamp(rules, jump_direction(direction))
       qs = Lql.encode!(new_rules)
 
       socket =
@@ -608,9 +609,16 @@ defmodule LogflareWeb.Source.SearchLV do
 
   def handle_event(
         "chart_controls_update",
-        %{"chart_aggregate" => new_chart_agg, "chart_period" => new_chart_period},
+        %{"chart_period" => new_chart_period} = params,
         socket
       ) do
+    new_chart_agg =
+      params
+      |> Map.get(
+        "chart_aggregate",
+        to_string(Rules.get_chart_aggregate(socket.assigns.lql_rules, :count))
+      )
+
     socket =
       maybe_update_chart_controls(
         socket,
@@ -758,11 +766,12 @@ defmodule LogflareWeb.Source.SearchLV do
     if new_chart_agg != prev_chart_rule.aggregate or
          new_chart_period != prev_chart_rule.period do
       lql_rules =
-        Lql.Rules.update_chart_rule(
-          socket.assigns.lql_rules,
+        socket.assigns.lql_rules
+        |> Lql.Rules.update_chart_rule(
           Lql.Rules.default_chart_rule(),
-          %{aggregate: new_chart_agg, period: new_chart_period}
+          %{aggregate: new_chart_agg}
         )
+        |> Lql.Rules.put_chart_period(new_chart_period)
 
       qs = Lql.encode!(lql_rules)
 
@@ -1119,7 +1128,7 @@ defmodule LogflareWeb.Source.SearchLV do
         Map.update!(
           la,
           "timestamp",
-          &BqSchemaHelpers.format_timestamp(&1, socket.assigns.search_timezone)
+          &Utils.format_timestamp(&1, socket.assigns.search_timezone)
         )
       end)
 
@@ -1368,6 +1377,10 @@ defmodule LogflareWeb.Source.SearchLV do
 
     push_patch(socket, to: path, replace: false)
   end
+
+  @spec jump_direction(String.t()) :: :backwards | :forwards
+  defp jump_direction("backwards"), do: :backwards
+  defp jump_direction("forwards"), do: :forwards
 
   defp adjust_timestamp_rules(timestamp_rules, search_timezone) do
     case DateTime.now(search_timezone) do

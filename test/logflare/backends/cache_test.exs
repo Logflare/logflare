@@ -6,6 +6,7 @@ defmodule Logflare.Backends.CacheTest do
   alias Logflare.Backends.CacheWarmer
   alias Logflare.Cluster.Utils, as: ClusterUtils
   alias Logflare.ContextCache.CacheBusterWorker
+  alias Logflare.Rules
   use Logflare.DataCase
 
   setup do
@@ -19,6 +20,30 @@ defmodule Logflare.Backends.CacheTest do
       )
 
     {:ok, backend: backend, source: source, user: user}
+  end
+
+  test "backend inserts still invalidate legacy negative row lookups", %{user: user} do
+    id = 1_000_000_000
+    assert nil == Backends.Cache.get_backend(id)
+    created = insert(%{build(:backend, user: user) | id: id})
+
+    assert {:ok, 1} = Logflare.ContextCache.bust_keys([{Backends, :not_found}])
+    assert Backends.Cache.get_backend(id).id == created.id
+  end
+
+  test "backend updates and deletes invalidate owner lists", %{user: user} do
+    backend = insert(:backend, user: user)
+    assert [cached] = Backends.Cache.list_backends(user_id: user.id)
+    assert cached.id == backend.id
+
+    updated = Repo.update!(Ecto.Changeset.change(backend, name: "Updated"))
+    assert {:ok, 1} = Logflare.ContextCache.bust_keys([{Backends, backend.id}])
+    assert [cached] = Backends.Cache.list_backends(user_id: user.id)
+    assert cached.name == updated.name
+
+    Repo.delete!(updated)
+    assert {:ok, 1} = Logflare.ContextCache.bust_keys([{Backends, backend.id}])
+    assert [] = Backends.Cache.list_backends(user_id: user.id)
   end
 
   test "clear_list_backends_cache/1 refreshes cached source backends", %{
@@ -187,6 +212,7 @@ defmodule Logflare.Backends.CacheTest do
     user: user
   } do
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
 
     backend =
       insert(:backend,
@@ -219,6 +245,7 @@ defmodule Logflare.Backends.CacheTest do
   } do
     test_pid = self()
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
 
     stub(Backends, :refresh_default_ingest_backends_cache, fn user_id ->
       send(test_pid, {:refreshed, user_id})
@@ -245,6 +272,7 @@ defmodule Logflare.Backends.CacheTest do
   test "a backend WAL bust refreshes the owner lookup cached before the backend became a default",
        %{user: user} do
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
 
     backend =
       insert(:backend,
@@ -275,6 +303,7 @@ defmodule Logflare.Backends.CacheTest do
     failing_id = user.id
     other_id = other_user.id
     stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
 
     stub(Backends, :refresh_default_ingest_backends_cache, fn
       ^failing_id -> exit(:timeout)

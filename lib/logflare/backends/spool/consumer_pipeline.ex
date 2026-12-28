@@ -62,7 +62,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
           batch_timeout: 200,
           concurrency: concurrency
         ]
-      ]
+      ],
+      context: %{telemetry_tags: %{pipeline: :spool_consumer}}
     )
   end
 
@@ -80,8 +81,12 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
 
   @impl Broadway.Acknowledger
   def ack(_ack_ref, successful, failed) do
-    all = successful ++ failed
-    decrement_in_flight(all)
+    Enum.each(failed, fn message ->
+      if ref = in_flight_ref_of(message), do: QueueProducer.require_probe(ref)
+      SpoolAck.abandon(handle_of(message))
+    end)
+
+    decrement_in_flight(successful ++ failed)
     release_segment_bumps(successful)
 
     if failed != [] do
@@ -126,45 +131,42 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
   defp handle_of(%{acknowledger: {_, _, %{} = ack_data}}), do: Map.get(ack_data, :handle)
   defp handle_of(_), do: nil
 
-  # A segment that fails to parse fails just this one message.
+  # Segments stay encoded until handle_batch/4. A binary crosses the
+  # processor -> batcher -> batch processor hops by reference, while decoded
+  # records would be copied onto every heap on the way.
   @impl Broadway
-  def handle_message(
-        _processor,
-        %Message{data: %{segment: segment}} = message,
-        _context
-      ) do
+  def handle_message(_processor, message, _context), do: message
+
+  @spec parse_message(Message.t()) :: Message.t()
+  defp parse_message(%Message{data: %{segment: segment}} = message) do
     {duration, result} = :timer.tc(fn -> parse_segment(segment) end)
 
     case result do
-      {:ok, records} ->
+      {:ok, records, count} ->
         :telemetry.execute(
           [:logflare, :backends, :spool, :consumer, :parse],
-          %{duration: duration, segment_count: 1, event_count: length(records)},
+          %{duration: duration, segment_count: 1, event_count: count},
           %{}
         )
 
-        Enum.each(records, &maybe_register_source/1)
         %{message | data: records}
 
       {:error, reason} ->
-        Logger.error("spool_consumer: failed to parse segment, discarding: #{inspect(reason)}")
+        Logger.error("spool_consumer: failed to parse segment: #{inspect(reason)}")
         Message.failed(message, reason)
     end
   end
 
+  @spec parse_segment(binary()) :: {:ok, list(), non_neg_integer()} | {:error, term()}
   defp parse_segment(content) do
-    {:ok, :erlang.binary_to_term(content)}
+    records = :erlang.binary_to_term(content)
+    # Valid ETF can still be a non-list or an improper list. Keep length/1
+    # inside this boundary so it cannot fail unrelated segments in the batch.
+    {:ok, records, length(records)}
   rescue
     e -> {:error, e}
   catch
     kind, reason -> {:error, {kind, reason}}
-  end
-
-  defp maybe_register_source(record) do
-    case record_source_id(record) do
-      nil -> :ok
-      source_id -> MemoryMonitor.register_source(source_id)
-    end
   end
 
   @impl Broadway
@@ -175,27 +177,41 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
     :telemetry.execute(
       [:logflare, :backends, :pipeline, :handle_batch],
       %{batch_size: batch_size, batch_trigger: batch_trigger},
-      %{backend_type: :spool_consumer, batch_trigger: batch_trigger}
+      %{pipeline: :spool_consumer, batch_trigger: batch_trigger}
     )
+
+    messages = Enum.map(messages, &parse_message/1)
 
     failed_keys =
       messages
+      |> Enum.filter(&(&1.status == :ok))
       |> Enum.group_by(&handle_of/1)
-      |> Enum.flat_map(fn {handle, handle_messages} ->
-        dispatch_handle_group(handle, handle_messages)
-      end)
+      |> Enum.map(&prepare_handle_group/1)
+      |> Enum.flat_map(&dispatch_handle_group/1)
       |> MapSet.new()
 
     fail_dispatched(messages, failed_keys)
   end
 
-  defp dispatch_handle_group(handle, messages) do
-    messages
-    |> Enum.flat_map(fn message -> Enum.map(message.data, &{message, &1}) end)
-    |> Enum.group_by(fn {_message, record} -> record_source_id(record) end, fn {_message, record} ->
-      record
+  @spec prepare_handle_group({term(), [Message.t()]}) :: {term(), map()}
+  defp prepare_handle_group({handle, messages}) do
+    groups =
+      messages
+      |> Enum.flat_map(& &1.data)
+      |> Enum.group_by(&record_source_id/1)
+
+    # Register the entire batch before a slow dispatch can hide another source's backlog.
+    Enum.each(groups, fn
+      {nil, _} -> :ok
+      {source_id, _} -> MemoryMonitor.register_source(source_id)
     end)
-    |> Enum.flat_map(fn
+
+    {handle, groups}
+  end
+
+  @spec dispatch_handle_group({term(), map()}) :: [{term(), term()}]
+  defp dispatch_handle_group({handle, groups}) do
+    Enum.flat_map(groups, fn
       {nil, records} ->
         emit_skipped_telemetry(:missing_source_id, length(records))
         Logger.debug("spool_consumer: #{length(records)} events missing source_id, skipping")
@@ -214,6 +230,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
     end
   end
 
+  defp fail_message(%Message{status: {:failed, _reason}} = message, _failed_keys), do: message
+
   defp fail_message(message, failed_keys) do
     handle = handle_of(message)
 
@@ -225,52 +243,38 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline do
   end
 
   defp dispatch_group(source_id, lines, handle) do
-    case Sources.Cache.get_by(id: source_id) do
-      nil ->
+    with %Sources.Source{} = source <- Sources.Cache.get_by_id_or_primary(source_id),
+         {:ok, _count} <- Backends.dispatch_from_spool(lines, source, handle) do
+      []
+    else
+      missing when missing in [nil, {:error, :source_not_found}] ->
         emit_skipped_telemetry(:unknown_source_id, length(lines))
-
-        Logger.debug(
-          "spool_consumer: unknown source_id=#{source_id}, skipping #{length(lines)} events"
-        )
-
         []
 
-      source ->
-        dispatch_source(source_id, source, lines, handle)
+      {:error, reason} ->
+        fail_dispatch(source_id, lines, reason)
     end
   rescue
     exception ->
-      emit_skipped_telemetry(:dispatch_error, length(lines))
-
       Logger.error(
-        "spool_consumer: dispatch failed for source_id=#{source_id}, " <>
-          "failing #{length(lines)} events: " <>
+        "spool_consumer: dispatch failed for source_id=#{source_id}: " <>
           Exception.format(:error, exception, __STACKTRACE__)
       )
 
+      emit_skipped_telemetry(:dispatch_error, length(lines))
       [source_id]
   end
 
-  defp dispatch_source(source_id, source, lines, handle) do
-    case Backends.dispatch_from_spool(lines, source, handle) do
-      {:ok, _count} ->
-        []
+  defp fail_dispatch(source_id, lines, reason) do
+    count = length(lines)
+    emit_skipped_telemetry(reason, count)
 
-      {:error, :source_not_found} ->
-        emit_skipped_telemetry(:unknown_source_id, length(lines))
-        []
+    Logger.warning(
+      "spool_consumer: dispatch failed for source_id=#{source_id}, " <>
+        "failing #{count} events for redelivery: #{inspect(reason)}"
+    )
 
-      {:error, :source_unavailable} ->
-        count = length(lines)
-        emit_skipped_telemetry(:source_unavailable, count)
-
-        Logger.warning(
-          "spool_consumer: SourceSup did not start for source_id=#{source_id}, " <>
-            "failing #{count} events for redelivery"
-        )
-
-        [source_id]
-    end
+    [source_id]
   end
 
   defp emit_skipped_telemetry(reason, count) do

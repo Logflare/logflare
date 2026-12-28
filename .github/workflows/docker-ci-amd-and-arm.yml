@@ -85,10 +85,67 @@ jobs:
           docker buildx imagetools create -t ${{ env.tag_sha }}  \
           ${{ env.tag_amd64 }} ${{ env.tag_arm64 }}
 
-  trigger_cloudbuild:
-    uses: ./.github/workflows/trigger-cloudbuild.yml
+  deploy_dev:
+    name: Deploy to dev
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     needs:
       - settings
-      - build
       - merge_publish
-    secrets: inherit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Skip when a newer commit is on main
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tip=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)
+          if [[ "$tip" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Skipped::$GITHUB_SHA is not the tip of main ($tip), the run for the tip deploys it"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Not `uses: supabase/gh-org-manager/actions/mint-token`: that repo is internal, and a public
+      # repo like this one cannot resolve an action from it ("Unable to resolve action ... not found").
+      # This does what the action does: trade the job's OIDC token for a GitHub token at the
+      # Credential Server. The server only mints it if the claims (repo, ref, workflow file, event)
+      # match policy/apps/logflare-dev-deploy-dispatch.toml in supabase/gh-org-manager.
+      - name: Mint token to start the release workflow
+        id: token
+        if: steps.tip.outputs.current == 'true'
+        env:
+          SERVER_URL: https://6bcmt2ap3kmkyzs4wipclhtawm0wkpro.lambda-url.eu-central-1.on.aws/token
+          AUDIENCE: oidc-gh.supabase.internal
+        run: |
+          set -euo pipefail
+          oidc=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r .value)
+          echo "::add-mask::$oidc"
+          if ! resp=$(curl -sS --fail-with-body -X POST \
+            -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
+            --data '{"app":"logflare-dev-deploy-dispatch","repositories":["k8s-observability"]}' \
+            "$SERVER_URL"); then
+            # failure bodies are {"error": "<reason>"} and never contain a token
+            echo "::error::token mint failed: $(jq -r '.error // .' <<<"$resp" 2>/dev/null || printf '%s' "$resp")"
+            exit 1
+          fi
+          token=$(jq -er .token <<<"$resp")
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+
+      - name: Start the dev release in k8s-observability
+        if: steps.tip.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          VERSION: dev-${{ needs.settings.outputs.short_sha }}
+        run: |
+          gh workflow run logflare-release.yml \
+            --repo supabase/k8s-observability \
+            --ref main \
+            -f environment=dev \
+            -f cluster=all \
+            -f version="$VERSION"

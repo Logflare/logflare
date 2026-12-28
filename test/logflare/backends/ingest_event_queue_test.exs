@@ -202,6 +202,11 @@ defmodule Logflare.Backends.IngestEventQueueTest do
 
       le = build(:log_event, source: source)
       assert {:error, :not_initialized} = IngestEventQueue.add_to_table(producer_key, [le])
+
+      for no_get_tid <- [true, false] do
+        assert {:error, :not_initialized} =
+                 IngestEventQueue.add_to_table(queues_key, [le], no_get_tid: no_get_tid)
+      end
     end
 
     test "add_to_table/3 does not recurse when the startup queue table is stale", %{
@@ -703,7 +708,7 @@ defmodule Logflare.Backends.IngestEventQueueTest do
 
       assert :ok = IngestEventQueue.add_to_table(key, [le])
       assert {:ok, [pointer], _tid} = IngestEventQueue.pop_pending_pointers(key, 1)
-      assert pointer.id == le.id
+      assert pointer.id == {source.id, le.id}
       assert IngestEventQueue.total_pending(key) == 0
     end
 
@@ -1285,6 +1290,18 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       [source: source, backend: backend]
     end
 
+    test "reports a missing startup queue for system and attached backends", %{
+      source: source,
+      backend: backend
+    } do
+      events = [build(:log_event, source: source)]
+
+      for key <- [{source.id, nil}, {source.id, backend.id}], no_get_tid <- [true, false] do
+        assert {:error, :not_initialized} =
+                 IngestEventQueue.add_to_table(key, events, no_get_tid: no_get_tid)
+      end
+    end
+
     test "distributes events to active queues, skipping startup queue", %{
       source: source,
       backend: backend
@@ -1561,6 +1578,24 @@ defmodule Logflare.Backends.IngestEventQueueTest do
       :ok = IngestEventQueue.add_to_table({:consolidated, backend.id}, events)
 
       assert IngestEventQueue.get_table_size(startup_key) == 5
+    end
+
+    test "an expired startup event does not block a retry on an active producer", %{
+      source: source,
+      backend: backend
+    } do
+      key = {:consolidated, backend.id}
+      active = {:consolidated, backend.id, self()}
+      event = build(:log_event, source: source)
+      IngestEventQueue.upsert_tid({:consolidated, backend.id, nil})
+      :ok = IngestEventQueue.add_to_table(key, [event])
+      generation = IngestEventQueue.current_generation_tid(key)
+      :ok = IngestEventQueue.new_generations([key])
+      :ok = IngestEventQueue.drop_generation(key, generation)
+
+      IngestEventQueue.upsert_tid(active)
+      :ok = IngestEventQueue.add_to_table(key, [event])
+      assert {:ok, [^event]} = IngestEventQueue.pop_pending(active, 1)
     end
 
     test "skips consolidated queues at max capacity when `check_queue_size` is true", %{
@@ -1849,7 +1884,7 @@ defmodule Logflare.Backends.IngestEventQueueTest do
     end
   end
 
-  test "BufferCacheWorker caches buffer lengths every n seconds" do
+  test "BufferCacheWorker caches source and consolidated buffer lengths every n seconds" do
     user = insert(:user)
     source = insert(:source, user: user)
     backend = insert(:backend, user: user)
@@ -1857,19 +1892,27 @@ defmodule Logflare.Backends.IngestEventQueueTest do
 
     table = {source.id, backend.id, pid}
     other_table = {source.id, nil, pid}
+    consolidated_table = {:consolidated, backend.id, pid}
 
     IngestEventQueue.upsert_tid(table)
     IngestEventQueue.upsert_tid(other_table)
+    IngestEventQueue.upsert_tid(consolidated_table)
     start_supervised!({BufferCacheWorker, interval: 100})
 
     le = build(:log_event, source: source)
     IngestEventQueue.add_to_table(table, [le])
     IngestEventQueue.add_to_table(other_table, [le])
+    IngestEventQueue.add_to_table(consolidated_table, [le])
+    node = Node.self()
 
     # Verify worker cached the values automatically (without manual cache calls)
     TestUtils.retry_assert(fn ->
       assert PubSubRates.Cache.get_cluster_buffers(source.id, backend.id) == 1
       assert PubSubRates.Cache.get_cluster_buffers(source.id, nil) == 1
+      assert PubSubRates.Cache.get_cluster_buffers(:consolidated, backend.id) == 1
+
+      assert {:ok, %{^node => %{len: 1}}} =
+               Cachex.get(PubSubRates.Cache, {:consolidated, backend.id, "buffers"})
     end)
   end
 
@@ -2171,7 +2214,7 @@ defmodule Logflare.Backends.IngestEventQueueTest do
               [%LogEventPointer{id: claimed_id, tid: claimed_tid, gen_event_id: gen_event_id}],
               _tid} = IngestEventQueue.pop_pending_pointers(consolidated_key, 1)
 
-      assert claimed_id == le.id
+      assert claimed_id == {le.source_id, le.id}
       assert claimed_tid == gen_tid
       assert IngestEventQueue.lookup_event(claimed_tid, gen_event_id) == nil
 

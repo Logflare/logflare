@@ -23,7 +23,7 @@ defmodule Logflare.ContextCache.CatalogCache do
     )
   end
 
-  @spec fetch(atom(), term(), (-> list() | error())) :: list() | error()
+  @spec fetch(atom(), term(), (-> result | error())) :: result | error() when result: term()
   def fetch(cache, key, loader) do
     generation = generation(cache, key)
     entry_key = {:catalog, key, generation}
@@ -49,7 +49,9 @@ defmodule Logflare.ContextCache.CatalogCache do
     |> Enum.map(&advance_generation(cache, &1))
   end
 
-  defp generation(cache, key) do
+  @doc false
+  @spec generation(atom(), term()) :: reference()
+  def generation(cache, key) do
     metadata_key = {cache, key}
 
     case Cachex.get!(__MODULE__, metadata_key) do

@@ -13,9 +13,12 @@ defmodule Logflare.ContextCache.Supervisor do
   alias Logflare.ContextCache.CatalogCache
   alias Logflare.ContextCache.Tombstones
   alias Logflare.Endpoints
+  alias Logflare.EnrichmentRules
   alias Logflare.GenSingleton
   alias Logflare.KeyValues
   alias Logflare.Partners
+  alias Logflare.QueryContext
+  alias Logflare.RecordUsages
   alias Logflare.Repo
   alias Logflare.Repo.ConnectionOptions
   alias Logflare.Rules
@@ -57,6 +60,7 @@ defmodule Logflare.ContextCache.Supervisor do
       end
 
     caches ++
+      [RecordUsages.Cache, RecordUsages.Writer] ++
       List.wrap(maybe_transaction_broadcaster) ++
       List.wrap(maybe_cainophile) ++
       List.wrap(maybe_busters)
@@ -75,6 +79,7 @@ defmodule Logflare.ContextCache.Supervisor do
       {Partners.Cache, :partners},
       {Users.Cache, :users},
       {Backends.Cache, :backends},
+      {QueryContext.Cache, :query_context},
       {Alerting.Cache, :alerting},
       {Sources.Cache, :sources},
       {CatalogCache, :catalog_generations},
@@ -84,6 +89,7 @@ defmodule Logflare.ContextCache.Supervisor do
       {Auth.Cache, :auth},
       {Endpoints.Cache, :endpoints},
       {Rules.Cache, :rules},
+      {EnrichmentRules.Cache, :enrichment_rules},
       {KeyValues.Cache, :key_values},
       {SavedSearches.Cache, :saved_searches},
       {Tombstones.Cache, :context_cache_tombstones},
