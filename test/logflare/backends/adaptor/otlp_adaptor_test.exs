@@ -4,7 +4,6 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.HttpBased
-  alias Logflare.Backends.AdaptorSupervisor
   alias Logflare.LogEvent
   alias Logflare.Backends.SourceSup
   alias Logflare.SystemMetrics.AllLogsLogged
@@ -24,7 +23,7 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
   }
   @valid_config_input Map.new(@valid_config, fn {k, v} -> {Atom.to_string(k), v} end)
 
-  defp backend_data(_ctx) do
+  defp insert_otlp_backend(config) do
     user = insert(:user)
     source = insert(:source, user: user)
 
@@ -32,10 +31,16 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
       insert(:backend,
         type: :otlp,
         sources: [source],
-        config: @valid_config
+        config: config
       )
 
-    [backend: backend, source: source]
+    %{backend: backend, source: source}
+  end
+
+  defp start_otlp_source(config \\ @valid_config) do
+    %{source: source} = insert_otlp_backend(config)
+    start_supervised!({SourceSup, source})
+    source
   end
 
   setup do
@@ -104,7 +109,9 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
   end
 
   describe "test_connection/1" do
-    setup :backend_data
+    setup do
+      insert_otlp_backend(@valid_config)
+    end
 
     test "succceeds on 200 response", ctx do
       response_bodies =
@@ -172,11 +179,8 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
   end
 
   describe "logs ingestion" do
-    setup :backend_data
-
-    setup %{source: source} do
-      start_supervised!({SourceSup, source})
-      :ok
+    setup do
+      [source: start_otlp_source()]
     end
 
     test "sends logs via REST API", %{source: source} do
@@ -297,20 +301,8 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
 
   describe "content-type header handling" do
     setup do
-      user = insert(:user)
-      source = insert(:source, user: user)
-
-      backend =
-        insert(:backend,
-          type: :otlp,
-          sources: [source],
-          config: %{@valid_config | headers: %{"Content-Type" => "application/x-protobuf"}}
-        )
-
-      start_supervised!({AdaptorSupervisor, {source, backend}})
-      :timer.sleep(250)
-
-      [source: source]
+      config = %{@valid_config | headers: %{"Content-Type" => "application/x-protobuf"}}
+      [source: start_otlp_source(config)]
     end
 
     test "does not duplicate content-type header when one is already configured", %{
@@ -338,19 +330,8 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
 
   describe "reserved headers" do
     setup do
-      user = insert(:user)
-      source = insert(:source, user: user)
-
-      backend =
-        insert(:backend,
-          type: :otlp,
-          sources: [source],
-          config: %{@valid_config | headers: %{"Content-Type" => "application/json"}}
-        )
-
-      start_supervised!({AdaptorSupervisor, {source, backend}})
-      :timer.sleep(250)
-      [source: source]
+      config = %{@valid_config | headers: %{"Content-Type" => "application/json"}}
+      [source: start_otlp_source(config)]
     end
 
     test "drops a user-supplied content-type so the formatter's is the only one", %{
@@ -423,12 +404,8 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
   end
 
   describe "encoding of real-world log samples (resource, scope, and severity)" do
-    setup :backend_data
-
-    setup %{source: source, backend: backend} do
-      start_supervised!({AdaptorSupervisor, {source, backend}})
-      :timer.sleep(250)
-      :ok
+    setup do
+      [source: start_otlp_source()]
     end
 
     test "resource attributes describe the customer's source, not Logflare's own infra", %{
@@ -462,10 +439,9 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
     test "resource service.name reflects source.service_name when set" do
       user = insert(:user)
       source = insert(:source, user: user, service_name: "my-distinctive-service")
-      backend = insert(:backend, type: :otlp, sources: [source], config: @valid_config)
+      insert(:backend, type: :otlp, sources: [source], config: @valid_config)
 
-      start_supervised!({AdaptorSupervisor, {source, backend}}, id: :service_name_test_adaptor)
-      :timer.sleep(250)
+      start_supervised!({SourceSup, source})
 
       log_event = load_fixture_log_event("storage", source)
       body = capture_request_body(source, log_event)
@@ -480,16 +456,14 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
       user = insert(:user)
       source = insert(:source, user: user)
 
-      backend =
-        insert(:backend,
-          type: :otlp,
-          sources: [source],
-          config: @valid_config,
-          metadata: %{"project_ref" => "my-distinctive-project-ref", "type" => "log-drain"}
-        )
+      insert(:backend,
+        type: :otlp,
+        sources: [source],
+        config: @valid_config,
+        metadata: %{"project_ref" => "my-distinctive-project-ref", "type" => "log-drain"}
+      )
 
-      start_supervised!({AdaptorSupervisor, {source, backend}}, id: :namespace_test_adaptor)
-      :timer.sleep(250)
+      start_supervised!({SourceSup, source})
 
       log_event = load_fixture_log_event("storage", source)
       body = capture_request_body(source, log_event)
@@ -596,12 +570,7 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
 
   describe "flatten_to_attributes config option" do
     test "defaults to false and matches the legacy shape (everything in body, unflattened)" do
-      user = insert(:user)
-      source = insert(:source, user: user)
-      backend = insert(:backend, type: :otlp, sources: [source], config: @valid_config)
-
-      start_supervised!({AdaptorSupervisor, {source, backend}}, id: :legacy_shape_test_adaptor)
-      :timer.sleep(250)
+      source = start_otlp_source()
 
       log_event = load_fixture_log_event("storage", source)
       body = capture_request_body(source, log_event)
@@ -618,21 +587,7 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
     end
 
     test "when enabled, body is the plain event_message string and everything else is flattened into attributes" do
-      user = insert(:user)
-      source = insert(:source, user: user)
-
-      backend =
-        insert(:backend,
-          type: :otlp,
-          sources: [source],
-          config: Map.put(@valid_config, :flatten_to_attributes, true)
-        )
-
-      start_supervised!({AdaptorSupervisor, {source, backend}},
-        id: :structured_shape_test_adaptor
-      )
-
-      :timer.sleep(250)
+      source = start_otlp_source(Map.put(@valid_config, :flatten_to_attributes, true))
 
       log_event = load_fixture_log_event("storage", source)
       body = capture_request_body(source, log_event)
@@ -655,21 +610,7 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
     end
 
     test "when enabled, nested metadata fields become their own typed scalar attributes, not a stringified blob" do
-      user = insert(:user)
-      source = insert(:source, user: user)
-
-      backend =
-        insert(:backend,
-          type: :otlp,
-          sources: [source],
-          config: Map.put(@valid_config, :flatten_to_attributes, true)
-        )
-
-      start_supervised!({AdaptorSupervisor, {source, backend}},
-        id: :structured_flatten_test_adaptor
-      )
-
-      :timer.sleep(250)
+      source = start_otlp_source(Map.put(@valid_config, :flatten_to_attributes, true))
 
       log_event = load_fixture_log_event("edge_log", source)
       body = capture_request_body(source, log_event)
@@ -690,21 +631,7 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptorTest do
     end
 
     test "when enabled, merges an explicit attributes field with the source's other fields rather than one overwriting the other" do
-      user = insert(:user)
-      source = insert(:source, user: user)
-
-      backend =
-        insert(:backend,
-          type: :otlp,
-          sources: [source],
-          config: Map.put(@valid_config, :flatten_to_attributes, true)
-        )
-
-      start_supervised!({AdaptorSupervisor, {source, backend}},
-        id: :structured_merge_test_adaptor
-      )
-
-      :timer.sleep(250)
+      source = start_otlp_source(Map.put(@valid_config, :flatten_to_attributes, true))
 
       log_event =
         build(:log_event,

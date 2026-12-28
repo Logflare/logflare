@@ -33,6 +33,11 @@ defmodule Logflare.Teams.TeamContext do
 
   defstruct [:user, :team, :team_user]
 
+  @spec acting_admin?(map()) :: boolean()
+  def acting_admin?(%{team_user: %TeamUser{}}), do: false
+  def acting_admin?(%{user: %User{admin: true}}), do: true
+  def acting_admin?(_assigns), do: false
+
   @spec resolve(team_id_param(), String.t()) :: resolve_result()
   def resolve(team_id_param, email) when is_binary(email) do
     with {:ok, role} <- parse_team_id(team_id_param),

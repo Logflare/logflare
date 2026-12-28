@@ -14,6 +14,8 @@ defmodule LogflareWeb.SourceControllerTest do
   alias Logflare.TestUtils
   alias Phoenix.HTML
 
+  require Phoenix.ChannelTest
+
   setup do
     start_supervised!(AllLogsLogged)
     :ok
@@ -75,7 +77,7 @@ defmodule LogflareWeb.SourceControllerTest do
       {:ok, user: user, admin_team: admin_team, team_user1: team_user1, team_user2: team_user2}
     end
 
-    defp nav_and_assert_admin_link(conn, team_name, team_id) do
+    defp nav_and_assert_admin_link(conn, team_name, team_id, expected? \\ true) do
       conn
       |> visit(~p"/")
       |> then(fn session ->
@@ -92,7 +94,8 @@ defmodule LogflareWeb.SourceControllerTest do
           html
           |> Floki.find("a[href*='?t=#{team_id}']")
 
-        assert Enum.find(links, fn elem -> Floki.text(elem) =~ "Admin" end)
+        assert links != []
+        assert Enum.any?(links, fn elem -> Floki.text(elem) =~ "Admin" end) == expected?
       end)
     end
 
@@ -104,7 +107,7 @@ defmodule LogflareWeb.SourceControllerTest do
     } do
       conn
       |> login_user(user, team_user)
-      |> nav_and_assert_admin_link(admin_team.name, admin_team.id)
+      |> nav_and_assert_admin_link(admin_team.name, admin_team.id, false)
     end
 
     test "viewing as invited team_user - with home team", %{
@@ -115,7 +118,62 @@ defmodule LogflareWeb.SourceControllerTest do
     } do
       conn
       |> login_user(user, team_user)
-      |> nav_and_assert_admin_link(admin_team.name, admin_team.id)
+      |> nav_and_assert_admin_link(admin_team.name, admin_team.id, false)
+    end
+
+    test "invited team_user cannot open another user's source", %{
+      conn: conn,
+      user: user,
+      team_user1: team_user,
+      admin_team: admin_team
+    } do
+      foreign = insert(:source, user: insert(:user))
+
+      conn
+      |> login_user(user, team_user)
+      |> get(~p"/sources/#{foreign.id}/edit?t=#{admin_team.id}")
+      |> html_response(404)
+    end
+
+    test "invited team_user's socket token cannot join another user's source channel", %{
+      conn: conn,
+      user: user,
+      team_user1: team_user,
+      admin_team: admin_team
+    } do
+      foreign = insert(:source, user: insert(:user))
+      conn = login_user(conn, user, team_user)
+
+      assert {:error, %{reason: "Not authorized!"}} =
+               join_with_page_socket_token(conn, admin_team, foreign)
+    end
+
+    test "admin user's socket token can join another user's source channel", %{
+      conn: conn,
+      user: user,
+      admin_team: admin_team
+    } do
+      foreign = insert(:source, user: insert(:user))
+
+      assert {:ok, _reply, _socket} =
+               join_with_page_socket_token(login_user(conn, user), admin_team, foreign)
+    end
+
+    defp join_with_page_socket_token(conn, team, source) do
+      html = conn |> get(~p"/dashboard?t=#{team.id}") |> html_response(200)
+      [_, token] = Regex.run(~r/window\.userToken = "([^"]+)"/, html)
+
+      {:ok, socket} =
+        Phoenix.ChannelTest.connect(LogflareWeb.UserSocket, %{
+          "token" => token,
+          "public_token" => "undefined"
+        })
+
+      Phoenix.ChannelTest.subscribe_and_join(
+        socket,
+        LogflareWeb.SourceChannel,
+        "source:#{source.token}"
+      )
     end
 
     test "viewing as admin user", %{

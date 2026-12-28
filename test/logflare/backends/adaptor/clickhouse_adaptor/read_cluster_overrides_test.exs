@@ -5,6 +5,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverrides
+  alias Logflare.ClickHouseRequests
   alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
 
@@ -276,7 +277,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
                  default_read_cluster: "general",
                  read_only_urls: %{
                    "general" => "http://localhost:8123",
-                   "quarantine" => "http://localhost:8123"
+                   "quarantine" => "http://127.0.0.1:8123"
                  }
                }
              })
@@ -311,22 +312,19 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
     assert_received {:queried, ^target}
     refute_received {:queried, _other_pool}
 
-    stub(Ch, :query, fn
-      ^target, _sql, _params, _opts ->
-        send(test_pid, :target_failed)
-        {:error, %DBConnection.ConnectionError{message: "unreachable"}}
-
-      pool, sql, params, opts ->
-        send(test_pid, {:queried, pool})
-        Mimic.call_original(Ch, :query, [pool, with_setting_columns(sql), params, opts])
-    end)
+    ClickHouseRequests.stub_closed_queries("127.0.0.1", "getSetting('priority')")
 
     assert {:ok, %{rows: [%{"priority" => 20}]}} =
              Endpoints.run_query(endpoint, %{}, read_cluster: "general")
 
     default = ConnectionManager.get_pool_pid(backend, "general")
-    assert_received :target_failed
+    assert_received {:closed_before_query, "127.0.0.1"}
+    assert_received {:closed_before_query, "127.0.0.1"}
+    refute_received {:closed_before_query, _host}
+    assert_received {:queried, ^target}
+    assert_received {:queried, ^target}
     assert_received {:queried, ^default}
+    refute_received {:queried, _other_pool}
   end
 
   defp read_settings_in_clickhouse do

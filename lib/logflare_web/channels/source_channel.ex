@@ -4,6 +4,7 @@ defmodule LogflareWeb.SourceChannel do
 
   import Logflare.Utils.Guards, only: [is_non_empty_binary: 1]
 
+  alias Logflare.Admin
   alias Logflare.Sources.Cache, as: SourcesCache
   alias Logflare.Sources.Source
 
@@ -29,11 +30,9 @@ defmodule LogflareWeb.SourceChannel do
           _ -> false
         end
 
-      socket.assigns[:user] && socket.assigns[:user].admin ->
-        true
-
       socket.assigns[:user] ->
-        Enum.any?(socket.assigns[:user].sources, &(to_string(&1.token) == source_token))
+        Enum.any?(socket.assigns[:user].sources, &(to_string(&1.token) == source_token)) or
+          (socket.assigns[:admin?] == true and Admin.admin?(socket.assigns[:user].email))
 
       true ->
         false

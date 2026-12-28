@@ -14,6 +14,18 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   sooner than the normal cadence when demand or a landed prefetch is
   waiting.
 
+  Before the first receive and after a failed batch, the prefetch task checks
+  metadata connectivity. Failed probes reuse the empty-queue backoff. Already
+  loaded segments can still drain while new receives are paused.
+
+  Receives also wait for `ConsolidatedSupWorker.ready?/0`. Before then, events for a
+  consolidated backend have no queue, so their batch would fail and the message would
+  only come back after its visibility timeout.
+
+  They wait for `KeyValues.CacheWarmer.ready?/0` too. Before then, key-value lookups can
+  return `nil` for keys that exist, so events would be written without enrichment. That
+  wait ends at the warmer's `:ready_timeout` even if the cache is not ready.
+
   ## Empty-queue backoff
 
   `poll_backoff_ms` doubles (capped at `@max_backoff`) after an empty
@@ -59,8 +71,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   A spool file is one or more length+CRC32-framed chunks, compressed once
   as a whole. `decode_content/2` decompresses and splits it into segments;
   parsing each segment's content happens later, in
-  `ConsumerPipeline.handle_message/3`, so it runs with Broadway's
-  processor concurrency. A file whose version tag is newer than this
+  `ConsumerPipeline.handle_batch/4`, so it runs with Broadway's
+  batch processor concurrency. A file whose version tag is newer than this
   build recognizes is left for a node that understands it
   (`{:unsupported_version, _}`) rather than treated as corrupt.
   """
@@ -71,10 +83,16 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
 
   require Logger
 
+  alias Logflare.Backends
   alias Logflare.Backends.Spool.Encoder
   alias Logflare.Backends.Spool.MemoryMonitor
   alias Logflare.Backends.Spool.SpoolAck
   alias Logflare.Readiness
+  alias Logflare.Repo
+  alias Logflare.Utils.Tasks
+
+  @probe_timeout 1_000
+  @probe_slot 2
 
   @throttle_interval 100
   @min_backoff 100
@@ -86,6 +104,14 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   @doc "Returns this producer's in-flight ref — must be called from within the producer's own process."
   @spec get_in_flight_ref() :: :atomics.atomics_ref() | nil
   def get_in_flight_ref, do: Process.get(@in_flight_key)
+
+  @doc """
+  Requires a fresh metadata check before the producer's next receive.
+  Slot one tracks bytes. Slot two counts failures since the last successful
+  probe, so a failure during a probe invalidates its result.
+  """
+  @spec require_probe(:atomics.atomics_ref()) :: :ok
+  def require_probe(ref), do: :atomics.add(ref, @probe_slot, 1)
 
   @spec start_link(keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(opts) do
@@ -107,7 +133,8 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
     bucket = Keyword.fetch!(opts, :bucket)
     storage_mod = Keyword.fetch!(opts, :storage_mod)
     queue_mod = Keyword.fetch!(opts, :queue_mod)
-    in_flight_ref = :atomics.new(1, signed: true)
+    in_flight_ref = :atomics.new(2, signed: true)
+    require_probe(in_flight_ref)
 
     state = %{
       queue_url: queue_url,
@@ -227,7 +254,10 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
 
     :telemetry.execute(
       [:logflare, :backends, :spool, :consumer, :poll],
-      %{duration: duration},
+      %{
+        duration: duration,
+        probe_required: min(:atomics.get(state.in_flight_ref, @probe_slot), 1)
+      },
       %{idle: idle?}
     )
 
@@ -371,22 +401,11 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
       state
     else
       parent = self()
-      queue_url = state.queue_url
-      bucket = state.bucket
-      queue_mod = state.queue_mod
-      storage_mod = state.storage_mod
+      fetch = {state.queue_url, state.bucket, state.queue_mod, state.storage_mod}
+      ref = state.in_flight_ref
       started_while_buffered? = buffered?(state)
 
-      Task.start(fn ->
-        run_prefetch(
-          parent,
-          queue_url,
-          bucket,
-          queue_mod,
-          storage_mod,
-          started_while_buffered?
-        )
-      end)
+      Task.start(fn -> run_prefetch(parent, fetch, ref, started_while_buffered?) end)
 
       %{state | prefetch: :running}
     end
@@ -396,11 +415,12 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
 
   # A crash here must still deliver a {:prefetch_result, _} message, or
   # state.prefetch is stuck at :running forever.
-  defp run_prefetch(parent, queue_url, bucket, queue_mod, storage_mod, started_while_buffered?) do
+  defp run_prefetch(parent, fetch, ref, started_while_buffered?) do
+    {queue_url, _bucket, queue_mod, _storage_mod} = fetch
     parent_ref = Process.monitor(parent)
 
     {duration, result} =
-      :timer.tc(fn -> safe_fetch_next(queue_url, bucket, queue_mod, storage_mod) end)
+      :timer.tc(fn -> safe_fetch_next(fetch, ref, parent) end)
 
     :telemetry.execute(
       [:logflare, :backends, :spool, :consumer, :prefetch],
@@ -514,12 +534,30 @@ defmodule Logflare.Backends.Spool.ConsumerPipeline.QueueProducer do
   # the caller — always the unmonitored Task started by maybe_start_prefetch/1,
   # never the GenStage process itself. handle is nil when the crash happened
   # before a queue message was successfully retrieved.
-  defp safe_fetch_next(queue_url, bucket, queue_mod, storage_mod) do
-    do_fetch_next(queue_url, bucket, queue_mod, storage_mod)
+  defp safe_fetch_next({queue_url, bucket, queue_mod, storage_mod}, ref, parent) do
+    if Backends.spool_consumer_started?() and admitted?(ref) and Process.alive?(parent) and
+         not Readiness.draining?() do
+      do_fetch_next(queue_url, bucket, queue_mod, storage_mod)
+    else
+      :empty
+    end
   rescue
     e -> {:error, nil, e}
   catch
     kind, reason -> {:error, nil, {kind, reason}}
+  end
+
+  defp admitted?(ref) do
+    case :atomics.get(ref, @probe_slot) do
+      0 ->
+        true
+
+      failures ->
+        probe = fn -> Repo.metadata_pools_available?(@probe_timeout) end
+
+        Tasks.run_within(probe, @probe_timeout) == {:ok, true} and
+          :atomics.compare_exchange(ref, @probe_slot, failures, 0) == :ok
+    end
   end
 
   defp do_fetch_next(queue_url, bucket, queue_mod, storage_mod) do
