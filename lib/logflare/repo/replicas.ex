@@ -153,10 +153,8 @@ defmodule Logflare.Repo.Replicas do
       not is_non_empty_binary(uri.host) ->
         {:error, "hostname is required"}
 
-      # Unescaped reserved characters in the credentials would connect to the wrong host.
-      (is_nil(uri.userinfo) and String.contains?(entry, "@")) or
-          String.downcase(URI.to_string(uri)) != String.downcase(entry) ->
-        {:error, "reserved characters in the username or password must be percent-encoded"}
+      not ConnectionOptions.valid_authority?(uri) ->
+        {:error, ConnectionOptions.unescaped_url_reason()}
 
       true ->
         parse_uri_with_host(entry, uri)
@@ -183,8 +181,9 @@ defmodule Logflare.Repo.Replicas do
         |> Keyword.delete(:scheme)
         |> maybe_put_socket_options()
 
-      with {:ok, config} <- ConnectionOptions.normalize_url_options(config) do
-        {:ok, {build_key(config), config}}
+      case ConnectionOptions.normalize_url_options(config) do
+        {:ok, config} -> {:ok, {build_key(config), config}}
+        {:error, reason} -> {:error, ConnectionOptions.redact_url_error(reason, url)}
       end
     rescue
       e in Ecto.InvalidURLError -> {:error, ConnectionOptions.redact_url_error(e.message, url)}

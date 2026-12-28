@@ -25,6 +25,7 @@ defmodule Logflare.Repo.ConnectionOptions do
   ]
   @sensitive_url_query_params ~w(password url)
   @replication_url_auth_options [:password, :configure, :logflare_auth, :ssl]
+  @unescaped_url_reason "reserved characters in the username, password or query values must be percent-encoded"
 
   @type role :: :primary | :replica
 
@@ -260,12 +261,12 @@ defmodule Logflare.Repo.ConnectionOptions do
 
       {:error, reason} ->
         raise ArgumentError,
-              "invalid database URL #{inspect(redact_url(url))}: #{reason}"
+              "invalid DB_URL #{inspect(redact_url(url))}: #{redact_url_error(reason, url)}"
     end
   rescue
     error in Ecto.InvalidURLError ->
       redacted_url = redact_url(url)
-      message = redact_url_error(error.message, url)
+      message = "invalid DB_URL: #{redact_url_error(error.message, url)}"
 
       reraise %{error | message: message, url: redacted_url}, __STACKTRACE__
   end
@@ -342,24 +343,55 @@ defmodule Logflare.Repo.ConnectionOptions do
   @doc false
   @spec redact_url(String.t()) :: String.t()
   def redact_url(url) do
-    uri = url |> strip_userinfo() |> URI.parse()
-    URI.to_string(%{uri | query: redact_query(uri.query)})
+    uri = URI.parse(url)
+
+    if identifiable_userinfo?(uri),
+      do: uri |> redact_uri() |> URI.to_string(),
+      else: "REDACTED"
   end
 
   @doc false
   @spec redact_url_error(String.t(), String.t()) :: String.t()
   def redact_url_error(message, url) do
-    redacted_url = redact_url(url)
+    uri = URI.parse(url)
 
-    message
-    |> String.replace(url, redacted_url)
-    |> String.replace(inspect(URI.parse(url)), inspect(URI.parse(redacted_url)))
+    if identifiable_userinfo?(uri) do
+      redacted_url = redact_url(url)
+
+      # Ecto can report the normalized URL, which differs from `url` for an uppercase scheme
+      # or a zero-padded port.
+      message
+      |> String.replace([url, URI.to_string(uri)], redacted_url)
+      |> String.replace(inspect(uri), inspect(URI.parse(redacted_url)))
+    else
+      @unescaped_url_reason
+    end
   end
 
-  # `URI.parse/1` misplaces credentials containing unescaped `/`, `?` or `#`. Matching before
-  # the query first keeps the host when only a query value contains `@`.
-  defp strip_userinfo(url),
-    do: Regex.replace(~r{^([a-z][a-z0-9+.-]*://)(?:[^?#]*|.*)@}is, url, "\\1REDACTED@")
+  @doc false
+  @spec unescaped_url_reason() :: String.t()
+  def unescaped_url_reason, do: @unescaped_url_reason
+
+  @doc false
+  @spec valid_authority?(URI.t()) :: boolean()
+  def valid_authority?(%URI{authority: nil}), do: true
+
+  # `URI.parse/1` drops a non-numeric port, so `u:pa/ss@host` would silently become host `u`.
+  def valid_authority?(%URI{authority: authority}),
+    do: authority =~ ~r/\A(?:.*@)?(?:\[[a-z0-9:.]*\]|[^:]*)(?::\d*)?\z/is
+
+  # An `@` after the authority may be data or the end of a password containing an unescaped
+  # `/`, `?` or `#`. Nothing in such a URL is safe to print.
+  defp identifiable_userinfo?(uri) do
+    valid_authority?(uri) and
+      not Enum.any?([uri.path, uri.query, uri.fragment], &(&1 && String.contains?(&1, "@")))
+  end
+
+  defp redact_uri(%URI{userinfo: nil} = uri), do: %{uri | query: redact_query(uri.query)}
+
+  # `URI.to_string/1` prints `authority` when the host is missing.
+  defp redact_uri(uri),
+    do: %{uri | userinfo: "REDACTED", authority: "REDACTED@", query: redact_query(uri.query)}
 
   defp redact_query(nil), do: nil
 

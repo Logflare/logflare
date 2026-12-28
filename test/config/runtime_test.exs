@@ -9,6 +9,7 @@ defmodule Logflare.RuntimeConfigTest do
     "POSTGRES_BACKEND_URL",
     "CLICKHOUSE_BACKEND_URL",
     "CLICKHOUSE_BACKEND_POOL_SIZE",
+    "LOGFLARE_READ_REPLICAS",
     "LOGFLARE_CLICKHOUSE_TABLE_SUFFIX"
   ]
   @clickhouse_backend_url "http://localhost:8123/logflare"
@@ -134,6 +135,19 @@ defmodule Logflare.RuntimeConfigTest do
 
       assert runtime_backend_type() == :bigquery
     end
+  end
+
+  test "names the position of an invalid read replica without printing its credentials" do
+    System.put_env(
+      "LOGFLARE_READ_REPLICAS",
+      "replica-1, replica-1, postgres://u:sup@x/ersecret@replica-2/db"
+    )
+
+    error = assert_raise ArgumentError, fn -> runtime_config() end
+
+    assert Exception.message(error) =~ "invalid LOGFLARE_READ_REPLICAS entry 3 "
+    refute Exception.message(error) =~ "sup"
+    refute Exception.message(error) =~ "ersecret"
   end
 
   defp runtime_backend_type do
