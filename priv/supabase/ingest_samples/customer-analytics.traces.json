@@ -1,0 +1,24 @@
+{
+  "event_message": "INSERT orders",
+  "project": "default",
+  "metadata": {
+    "type": "span"
+  },
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "span_id": "b7ad6b7169203331",
+  "parent_span_id": "00f067aa0ba902b7",
+  "kind": "client",
+  "start_time": 1700000000000000000,
+  "end_time": 1700000000120000000,
+  "attributes": {
+    "db_operation": "insert"
+  },
+  "resource": {
+    "service": {
+      "name": "checkout-api"
+    }
+  },
+  "scope": {
+    "name": "checkout"
+  }
+}

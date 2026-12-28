@@ -64,6 +64,8 @@ defmodule Logflare.SingleTenant do
     "customer-analytics.metrics"
   ]
 
+  @schema_sample_source_names @source_names ++ @customer_analytics_source_names
+
   @type backend_type :: :bigquery | :clickhouse | :postgres
 
   defp endpoint_params do
@@ -349,6 +351,9 @@ defmodule Logflare.SingleTenant do
     count = Endpoints.count_endpoints_by_user(user)
 
     if count == 0 do
+      # logs.all reads these sources, and creating an endpoint resolves every source it reads.
+      {:ok, _} = create_customer_analytics_sources()
+
       endpoints =
         for params <- endpoint_params() do
           {:ok, endpoint} = Endpoints.create_query(user, params, user)
@@ -417,7 +422,7 @@ defmodule Logflare.SingleTenant do
       {seeded, skipped} =
         get_default_user()
         |> Sources.list_sources_by_user()
-        |> Enum.split_with(&(&1.name in @source_names))
+        |> Enum.split_with(&(&1.name in @schema_sample_source_names))
 
       log_skipped_sources(skipped)
 

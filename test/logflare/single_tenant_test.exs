@@ -307,6 +307,27 @@ defmodule Logflare.SingleTenantTest do
       refute_received {:schema_updated, "custom.logs"}
     end
 
+    test "update_supabase_source_schemas/0 seeds the customer-analytics sources" do
+      test_pid = self()
+
+      stub(Schema, :update, fn _pid, log_event, source ->
+        send(test_pid, {:schema_updated, source.name, Map.keys(log_event.body)})
+        :ok
+      end)
+
+      {:ok, _} = SingleTenant.create_customer_analytics_sources()
+
+      SingleTenant.update_supabase_source_schemas()
+
+      assert_received {:schema_updated, "customer-analytics.logs", log_fields}
+      assert_received {:schema_updated, "customer-analytics.traces", trace_fields}
+      assert_received {:schema_updated, "customer-analytics.metrics", metric_fields}
+
+      assert ~w(trace_id span_id severity_text attributes resource) -- log_fields == []
+      assert ~w(trace_id span_id parent_span_id kind start_time end_time) -- trace_fields == []
+      assert ~w(metric_type value attributes resource) -- metric_fields == []
+    end
+
     test "update_supabase_source_schemas/0 logs skipped sources" do
       SingleTenant.create_supabase_sources()
 
@@ -514,6 +535,20 @@ defmodule Logflare.SingleTenantTest do
       # must have sources created first
       assert {:ok, [_ | _]} = SingleTenant.create_supabase_endpoints()
       assert {:error, :already_created} = SingleTenant.create_supabase_endpoints()
+    end
+
+    test "logs.all reads the customer-analytics sources" do
+      SingleTenant.create_supabase_sources()
+      SingleTenant.create_customer_analytics_sources()
+      assert {:ok, endpoints} = SingleTenant.create_supabase_endpoints()
+
+      logs_all = Enum.find(endpoints, &(&1.name == "logs.all"))
+
+      assert %{
+               "customer-analytics.logs" => _,
+               "customer-analytics.traces" => _,
+               "customer-analytics.metrics" => _
+             } = logs_all.source_mapping
     end
 
     test "startup tasks inserts log sources/endpoints" do

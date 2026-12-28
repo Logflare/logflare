@@ -1,0 +1,23 @@
+{
+  "event_message": "payment retry for order 1043",
+  "project": "default",
+  "metadata": {
+    "type": "otel_log"
+  },
+  "body": "payment retry for order 1043",
+  "severity_text": "WARN",
+  "severity_number": 13,
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "span_id": "00f067aa0ba902b7",
+  "attributes": {
+    "order_id": "1043"
+  },
+  "resource": {
+    "service": {
+      "name": "checkout-api"
+    }
+  },
+  "scope": {
+    "name": "checkout"
+  }
+}
