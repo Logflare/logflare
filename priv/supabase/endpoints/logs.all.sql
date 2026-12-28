@@ -3,7 +3,9 @@ select
   t.timestamp,
   t.id, 
   t.event_message, 
-  t.metadata 
+  t.metadata,
+  t.trace_id,
+  t.span_id
 from `cloudflare.logs.prod` as t
   cross join unnest(metadata) as m
 where

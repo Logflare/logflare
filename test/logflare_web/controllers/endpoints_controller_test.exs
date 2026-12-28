@@ -1370,6 +1370,45 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       assert conn.halted == false
     end
+
+    test "edge_logs exposes the caller's trace_id and span_id", %{conn: conn, user: user} do
+      trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+      span_id = "00f067aa0ba902b7"
+
+      source =
+        Sources.get_by(name: "cloudflare.logs.prod", user_id: user.id)
+        |> Sources.preload_defaults()
+
+      Backends.ingest_logs(
+        [
+          %{
+            "event_message" => "POST /rest/v1/orders",
+            "project" => "default",
+            "trace_id" => trace_id,
+            "span_id" => span_id
+          }
+        ],
+        source
+      )
+
+      params = %{
+        iso_timestamp_start:
+          DateTime.utc_now() |> DateTime.add(-3, :day) |> DateTime.to_iso8601(),
+        project: "default",
+        sql: "select trace_id, span_id from edge_logs"
+      }
+
+      TestUtils.retry_assert(fn ->
+        conn =
+          conn
+          |> recycle()
+          |> put_req_header("x-api-key", user.api_key)
+          |> get(~p"/endpoints/query/logs.all?#{params}")
+
+        assert [%{"trace_id" => ^trace_id, "span_id" => ^span_id}] =
+                 json_response(conn, 200)["result"]
+      end)
+    end
   end
 
   describe "PII redaction" do
