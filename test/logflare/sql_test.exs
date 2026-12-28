@@ -2512,6 +2512,25 @@ defmodule Logflare.SqlTest do
                PostgresAdaptor.execute_query(backend, transformed, [])
     end
 
+    test "FLOAT64 casts are translated and run", %{backend: backend, user: user} do
+      bq_query = """
+      with metrics as (
+        select cast(m.num as float64) as value
+        from `c.d.e` t
+        cross join unnest(t.metadata) as m
+      )
+      select sum(value) as total from metrics
+      """
+
+      {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, bq_query)
+      refute translated =~ ~r/float64/i
+
+      assert {:ok, transformed} = Sql.transform(:pg_sql, translated, user)
+
+      assert {:ok, %QueryResult{rows: [%{"total" => 123.0}]}} =
+               PostgresAdaptor.execute_query(backend, transformed, [])
+    end
+
     test "countif into count-filter" do
       bq_query = "select countif(test = '1') from my_table"
       pg_query = ~s|select count(*) filter (where (body ->> 'test') = '1') from my_table|
