@@ -12,6 +12,7 @@ defmodule Logflare.KeyValues.KeyFilterTest do
     assert KeyFilter.add(1, "a") == :ok
     refute KeyFilter.maybe_exists?(1, "a")
     assert KeyFilter.info() == nil
+    refute KeyFilter.built?()
   end
 
   test "rebuild swaps in a filter of the added keys" do
@@ -22,6 +23,7 @@ defmodule Logflare.KeyValues.KeyFilterTest do
     refute KeyFilter.maybe_exists?(1, "b")
     assert %{size: 2, capacity: capacity} = KeyFilter.info()
     assert capacity >= 1_000_000
+    assert KeyFilter.built?()
   end
 
   test "keys added while a rebuild runs land in both filters" do

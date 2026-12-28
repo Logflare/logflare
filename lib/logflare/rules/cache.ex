@@ -25,6 +25,9 @@ defmodule Logflare.Rules.Cache do
 
   def get_rule(id), do: apply_repo_fun(__ENV__.function, [id])
 
+  @spec get_rules([Rules.Rule.id()]) :: [Rules.Rule.t() | nil | {:error, :database_unavailable}]
+  def get_rules([]), do: []
+
   def get_rules(ids) do
     Cachex.execute!(__MODULE__, fn cache ->
       Enum.map(ids, &fetch_rule(cache, &1))
@@ -44,6 +47,9 @@ defmodule Logflare.Rules.Cache do
 
       {:source_id, source_id} ->
         [{:list_by_source_id, [source_id]}, {:rules_tree_by_source_id, [source_id]}]
+
+      {:tree_source_id, source_id} ->
+        [{:rules_tree_by_source_id, [source_id]}]
 
       {:backend_id, backend_id} ->
         [{:list_by_backend_id, [backend_id]}]

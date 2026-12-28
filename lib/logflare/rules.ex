@@ -11,6 +11,7 @@ defmodule Logflare.Rules do
   alias Logflare.Backends.Backend
   alias Logflare.Backends.SourceSup
   alias Logflare.Cluster
+  alias Logflare.ContextCache
 
   @doc """
   Lists rules for a given Source or Backend
@@ -48,8 +49,17 @@ defmodule Logflare.Rules do
     where(query, [r], r.backend_id == ^backend_id)
   end
 
+  @spec rules_tree_by_source_id(pos_integer) :: RulesTree.t()
   def rules_tree_by_source_id(id) do
-    rules = list_by_source_id(id)
+    rules =
+      Repo.all(
+        from r in Rule,
+          left_join: b in Backend,
+          on: r.backend_id == b.id,
+          where: r.source_id == ^id,
+          where: is_nil(r.backend_id) or b.enabled
+      )
+
     RulesTree.build(rules)
   end
 
@@ -157,6 +167,20 @@ defmodule Logflare.Rules do
         SourceSup.start_rule_child(rule)
       end
     end
+
+    :ok
+  end
+
+  @spec bust_trees_for_backend(pos_integer) :: :ok
+  def bust_trees_for_backend(backend_id) do
+    source_ids =
+      Repo.all(
+        from r in Rule, where: r.backend_id == ^backend_id, select: r.source_id, distinct: true
+      )
+
+    source_ids
+    |> Enum.map(&{__MODULE__, tree_source_id: &1})
+    |> ContextCache.bust_keys()
 
     :ok
   end

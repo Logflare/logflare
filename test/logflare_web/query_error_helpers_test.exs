@@ -58,6 +58,7 @@ defmodule LogflareWeb.QueryErrorHelpersTest do
           "No CTEs found in query",
           "Table 'x' not found in available CTEs: a, b",
           "can't find source otel_logs_abc123def",
+          "Sandboxed SQL supports at most one chart rule: internal details",
           "Backend not found",
           "Unsupported backend type",
           "CTE src could not be loaded",

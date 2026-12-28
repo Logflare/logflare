@@ -42,10 +42,22 @@ defmodule Logflare.Partners do
   Creates a new user and associates it with given partner
   """
   def create_user(%Partner{} = partner, params) do
-    params = Map.merge(params, %{"provider" => "email", "partner_id" => partner.id})
+    params =
+      params
+      |> Map.reject(fn {key, _value} -> bigquery_setting?(key) end)
+      |> drop_query_datasets()
+      |> Map.merge(%{"provider" => "email", "partner_id" => partner.id})
 
     Users.insert_user(params)
   end
+
+  # Partner accounts start on the default BigQuery project and dataset.
+  defp bigquery_setting?(key), do: key |> to_string() |> String.starts_with?("bigquery_")
+
+  defp drop_query_datasets(%{"metadata" => %{} = metadata} = params),
+    do: %{params | "metadata" => Map.delete(metadata, User.query_datasets_key())}
+
+  defp drop_query_datasets(params), do: params
 
   @spec delete_partner_by_token(binary()) :: {:ok, Partner.t()} | {:error, any()}
   @doc """

@@ -21,6 +21,8 @@ System sources behave like regular sources. Query, search, and monitor them with
 
 Logflare creates the three system sources and starts collecting data every 60 seconds. Disabling stops data collection immediately.
 
+When a Logflare upgrade adds a new system source, it is created on startup for every account that already has system monitoring enabled.
+
 ## System Sources
 
 To prevent infinite looping behaviour, system sources **do not** collect metrics or logs about themselves. Ingestion metrics about system sources will not be stored within a user's `system.metrics`, and logs relating to system sources will not be stored in a user's `system.logs`. These metrics and logs will be present within the server metrics and logs when self-hosting.

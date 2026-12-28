@@ -6,6 +6,7 @@ defmodule Logflare.Sources.Source do
   import Logflare.Utils.Guards, only: [is_non_empty_binary: 1]
 
   alias Logflare.Billing
+  alias Logflare.Ecto.OpenEnum
   alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.ManagedBy
   alias Logflare.Users
@@ -123,7 +124,7 @@ defmodule Logflare.Sources.Source do
   end
 
   @system_source_types [:metrics, :logs]
-  @system_source_type_values [:metrics, :logs, :traces]
+  @system_source_type_values [:metrics, :logs, :traces, :alerts]
   @reserved_drop_field_heads ~w(id event_message timestamp)
 
   typed_schema "sources" do
@@ -144,6 +145,7 @@ defmodule Logflare.Sources.Source do
     field :bq_table_partition_type, Ecto.Enum, values: [:pseudo, :timestamp], default: :timestamp
     field :bq_storage_write_api, :boolean, default: false
     field :custom_event_message_keys, :string
+    field :custom_event_message_keys_parsed, {:array, :any}, virtual: true
     field :log_events_updated_at, :naive_datetime
     field :notifications_every, :integer, default: :timer.hours(4)
     field :lock_schema, :boolean, default: false
@@ -163,7 +165,7 @@ defmodule Logflare.Sources.Source do
     field :transform_drop_fields_parsed, {:array, {:array, :string}}, virtual: true
     field :bigquery_clustering_fields, :string
     field :system_source, :boolean, default: false
-    field :system_source_type, Ecto.Enum, values: @system_source_type_values
+    field :system_source_type, OpenEnum, values: @system_source_type_values
     field :labels, :string
     field :managed_by, :string
     field :managed_by_url, :string
@@ -494,6 +496,35 @@ defmodule Logflare.Sources.Source do
     source_token
     |> Atom.to_string()
     |> String.replace("-", "_")
+  end
+
+  @type custom_event_message_key ::
+          :id | :message | {:query, {:ok, Warpath.Expression.t()} | {:error, term()}}
+
+  @spec parse_custom_event_message_keys(%__MODULE__{}) :: %__MODULE__{}
+  def parse_custom_event_message_keys(%__MODULE__{custom_event_message_keys: keys} = source)
+      when is_binary(keys) do
+    parsed =
+      keys
+      |> String.split(",", trim: true)
+      |> Enum.map(&parse_custom_event_message_key/1)
+
+    %{source | custom_event_message_keys_parsed: parsed}
+  end
+
+  def parse_custom_event_message_keys(%__MODULE__{} = source) do
+    %{source | custom_event_message_keys_parsed: nil}
+  end
+
+  @spec parse_custom_event_message_key(String.t()) :: custom_event_message_key()
+  defp parse_custom_event_message_key(key) do
+    case String.trim(key) do
+      "id" -> :id
+      "message" -> :message
+      "event_message" -> :message
+      "m." <> rest -> {:query, Warpath.Expression.compile("$.metadata.#{rest}")}
+      path -> {:query, Warpath.Expression.compile("$.#{path}")}
+    end
   end
 
   @spec parse_key_values_config(%__MODULE__{}) :: %__MODULE__{}
