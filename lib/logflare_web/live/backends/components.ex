@@ -1,9 +1,12 @@
 defmodule LogflareWeb.Backends.Components do
   use Phoenix.Component
 
+  import LogflareWeb.CoreComponents, only: [button: 1]
   import PhoenixHTMLHelpers.Form
   import Phoenix.HTML.Form
+
   alias Logflare.Backends.Adaptor.HttpBased.Headers
+  alias Logflare.Backends.Backend
 
   # TODO: Extract common components (e.g. inputs) from backend_form
 
@@ -35,6 +38,33 @@ defmodule LogflareWeb.Backends.Components do
       {text_input(@form, "header#{i}_value", value: Headers.mask_value(value), class: "form-control")}
       {hidden_input(@form, "header#{i}_stored_key", value: key)}
     </div>
+    """
+  end
+
+  @doc "Shows the delivery status and asks for confirmation before disabling a backend."
+  attr :backend, Backend, required: true
+  attr :id_suffix, :string, default: ""
+
+  @spec backend_toggle(map()) :: Phoenix.LiveView.Rendered.t()
+  def backend_toggle(assigns) do
+    ~H"""
+    <span id={"backend-status#{@id_suffix}"} class={"badge badge-pill #{if @backend.enabled, do: "badge-success", else: "badge-secondary"}"}>
+      {if @backend.enabled, do: "Enabled", else: "Disabled"}
+    </span>
+    <.button
+      id={"toggle-backend#{@id_suffix}"}
+      phx-click="toggle_backend"
+      phx-value-backend_id={@backend.id}
+      phx-value-enabled={to_string(!@backend.enabled)}
+      variant={if @backend.enabled, do: "warning", else: "success"}
+      class="btn-sm tw-mr-0 tw-px-2 tw-py-0.5 tw-text-xs tw-leading-normal"
+      data-confirm={
+        if @backend.enabled,
+          do: "Disable this destination? New events will stop being routed after the change propagates. Queued or in-flight events may still be delivered."
+      }
+    >
+      {if @backend.enabled, do: "Disable", else: "Enable"}
+    </.button>
     """
   end
 
