@@ -1,6 +1,8 @@
 {
   "event_message": "GET | 200 | 37.5.20.481 | 7ac6d98c6d4558de | https://default.supabase.co/rest/v1/some_table/ | Mozilla/5.0 (Macintosh; Intel Mac OS X 1_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/437.36",
   "project": "default",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "span_id": "00f067aa0ba902b7",
   "metadata": {
     "logflare_worker": {
       "worker_id": "0749QS"
