@@ -7,9 +7,12 @@ defmodule Logflare.Sql.Parser do
 
   import Logflare.Utils.Guards
 
+  alias Logflare.Sql.ClickHouseSandbox
+
   @valid_dialects ~w(bigquery clickhouse postgres)
 
   @max_query_bytes 1_048_576
+  @unsupported_syntax_error "Unsupported query syntax in sandboxed SQL"
 
   defmodule Native do
     @moduledoc false
@@ -77,4 +80,76 @@ defmodule Logflare.Sql.Parser do
     |> Jason.encode!()
     |> Native.to_string()
   end
+
+  @doc false
+  @spec to_string(map() | [map()], keyword()) :: {:ok, String.t()} | {:error, String.t()}
+  def to_string(ast, opts) do
+    if Keyword.get(opts, :sandboxed_clickhouse_sql, false) do
+      with :ok <- ClickHouseSandbox.validate(ast), do: to_string_verified(ast, "clickhouse")
+    else
+      __MODULE__.to_string(ast)
+    end
+  end
+
+  @doc """
+  Serializes an AST and checks that parsing the result in `dialect` gives back the same AST.
+
+  Returns an error when the serialized SQL would be read as a different query, so callers
+  never send SQL whose meaning differs from what was validated.
+  """
+  @spec to_string_verified(map() | [map()], String.t()) ::
+          {:ok, String.t()} | {:error, String.t()}
+  def to_string_verified(ast, dialect) when is_map(ast), do: to_string_verified([ast], dialect)
+
+  def to_string_verified(asts, dialect) when is_list(asts) and dialect in @valid_dialects do
+    with {:ok, sql} <- __MODULE__.to_string(asts),
+         :ok <- verify_round_trip(asts, dialect, sql),
+         do: {:ok, sql}
+  end
+
+  @spec verify_round_trip([map()], String.t(), String.t()) :: :ok | {:error, String.t()}
+  defp verify_round_trip(asts, dialect, sql) do
+    case parse(dialect, sql) do
+      {:ok, reparsed} ->
+        same_ast(normalize(asts, dialect), normalize(List.wrap(reparsed), dialect))
+
+      {:error, "Query is too " <> _limit = reason} ->
+        {:error, reason}
+
+      {:error, "sql parser error: Query is too " <> _limit = reason} ->
+        {:error, reason}
+
+      {:error, _reason} ->
+        {:error, @unsupported_syntax_error}
+    end
+  end
+
+  @spec same_ast(term(), term()) :: :ok | {:error, String.t()}
+  defp same_ast(ast, ast), do: :ok
+  defp same_ast(_ast, _reparsed), do: {:error, @unsupported_syntax_error}
+
+  @spec normalize(term(), String.t()) :: term()
+  defp normalize(%{"Table" => %{"name" => name} = table} = node, "bigquery")
+       when map_size(node) == 1 and is_list(name) do
+    normalized = normalize(table, "bigquery")
+    %{"Table" => %{normalized | "name" => Enum.flat_map(name, &bigquery_name_parts/1)}}
+  end
+
+  defp normalize(%{} = node, dialect) do
+    for {key, value} <- node, key != "span", not String.ends_with?(key, "_token"), into: %{} do
+      {key, normalize(value, dialect)}
+    end
+  end
+
+  defp normalize(nodes, dialect) when is_list(nodes), do: Enum.map(nodes, &normalize(&1, dialect))
+  defp normalize(value, _dialect), do: value
+
+  @spec bigquery_name_parts(map()) :: [term()]
+  defp bigquery_name_parts(%{"Identifier" => %{"quote_style" => "`", "value" => value}}),
+    do: value |> String.split(".") |> Enum.map(&{:quoted, &1})
+
+  defp bigquery_name_parts(%{"Identifier" => %{"quote_style" => nil, "value" => value}}),
+    do: [{:plain, value}]
+
+  defp bigquery_name_parts(part), do: [normalize(part, "bigquery")]
 end

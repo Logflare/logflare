@@ -28,9 +28,9 @@ defmodule LogflareWeb.EndpointsPolicyLiveTest do
       |> login_user(context.owner)
       |> live_with_redirect(~p"/endpoints/#{context.endpoint.id}/edit")
 
-    expect(Endpoints, :update_query, fn actor, endpoint, params, origin ->
+    expect(Endpoints, :update_query, fn actor, endpoint, params, origin, opts ->
       {:ok, updated} =
-        Mimic.call_original(Endpoints, :update_query, [actor, endpoint, params, origin])
+        Mimic.call_original(Endpoints, :update_query, [actor, endpoint, params, origin, opts])
 
       {:error, {:saved, updated, :cache_invalidation_failed}}
     end)
@@ -60,9 +60,15 @@ defmodule LogflareWeb.EndpointsPolicyLiveTest do
       |> login_user(context.owner)
       |> live(~p"/endpoints/#{context.endpoint.id}/versions?t=#{context.team}")
 
-    expect(Endpoints, :restore_query_version, fn actor, endpoint, version, origin ->
+    expect(Endpoints, :restore_query_version, fn actor, endpoint, version, origin, opts ->
       {:ok, updated, _version} =
-        Mimic.call_original(Endpoints, :restore_query_version, [actor, endpoint, version, origin])
+        Mimic.call_original(Endpoints, :restore_query_version, [
+          actor,
+          endpoint,
+          version,
+          origin,
+          opts
+        ])
 
       {:error, {:saved, updated, :cache_invalidation_failed}}
     end)

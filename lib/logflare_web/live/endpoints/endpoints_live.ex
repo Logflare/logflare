@@ -14,11 +14,14 @@ defmodule LogflareWeb.EndpointsLive do
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
+  alias Logflare.ManagedBy
+  alias Logflare.Repo
   alias Logflare.SingleTenant
   alias Logflare.Sql
   alias Logflare.User
   alias LogflareWeb.Endpoints.Components
   alias LogflareWeb.Endpoints.RunQuery
+  alias LogflareWeb.ManagedByHelpers
   alias LogflareWeb.QueryErrorHelpers
   alias Logflare.Utils
 
@@ -155,7 +158,13 @@ defmodule LogflareWeb.EndpointsLive do
     Logger.debug("Saving endpoint", params: params)
     origin = socket.assigns.team_user || user
 
-    with :ok <- authorize_backend_id(origin, params),
+    params =
+      params
+      |> ManagedByHelpers.drop_params()
+      |> preserve_unset_cache_settings(show_endpoint)
+
+    with :ok <- ManagedBy.check_unmanaged(show_endpoint),
+         :ok <- authorize_backend_id(origin, params),
          {:ok, endpoint} <- upsert_query(show_endpoint, user, origin, params) do
       verb = if show_endpoint, do: "updated", else: "created"
 
@@ -166,6 +175,9 @@ defmodule LogflareWeb.EndpointsLive do
        |> assign(:show_endpoint, endpoint)
        |> assign(:test_result, nil)}
     else
+      {:error, {:managed, lock}} ->
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
+
       {:error, {:saved, endpoint, :cache_invalidation_failed}} ->
         {:noreply,
          socket
@@ -243,20 +255,53 @@ defmodule LogflareWeb.EndpointsLive do
       ) do
     user = assigns[:team_user] || assigns[:user]
 
-    case Endpoints.get_endpoint_query_by_user_access(user, id) do
+    with %EndpointQuery{} = endpoint <- Endpoints.get_endpoint_query_by_user_access(user, id),
+         :ok <- ManagedBy.check_unmanaged(endpoint),
+         {:ok, _deleted} <- Endpoints.delete_query(endpoint, user, guard_managed: true) do
+      {:noreply,
+       socket
+       |> refresh_endpoints()
+       |> assign(:show_endpoint, nil)
+       |> put_flash(:info, "#{endpoint.name} has been deleted")
+       |> push_patch(to: "/endpoints")}
+    else
       nil ->
         {:noreply, put_flash(socket, :error, "You do not have access to that endpoint.")}
 
-      endpoint ->
-        {:ok, _} = Endpoints.delete_query(endpoint, user)
+      {:error, {:managed, lock}} ->
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
 
-        {:noreply,
-         socket
-         |> refresh_endpoints()
-         |> assign(:show_endpoint, nil)
-         |> put_flash(:info, "#{endpoint.name} has been deleted")
-         |> push_patch(to: "/endpoints")}
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "Could not delete the endpoint.")}
     end
+  end
+
+  def handle_event(
+        "unlock",
+        _params,
+        %{assigns: %{show_endpoint: %EndpointQuery{id: id}, can_edit_endpoint?: true}} = socket
+      ) do
+    user = socket.assigns.team_user || socket.assigns.user
+
+    with %EndpointQuery{} = stored <- Endpoints.get_endpoint_query_by_user_access(user, id),
+         {:ok, _unlocked} <- ManagedBy.unlock(stored) do
+      socket =
+        Repo.with_primary(fn ->
+          apply_action(socket, socket.assigns.live_action, %{"id" => id})
+        end)
+
+      {:noreply, put_flash(socket, :info, "Endpoint unlocked. You can edit it here now.")}
+    else
+      nil ->
+        {:noreply, put_flash(socket, :error, "You do not have access to that endpoint.")}
+
+      {:error, %Ecto.Changeset{}} ->
+        {:noreply, put_flash(socket, :error, "Could not unlock the endpoint.")}
+    end
+  end
+
+  def handle_event("unlock", _params, socket) do
+    {:noreply, put_flash(socket, :error, "You do not have access to that endpoint.")}
   end
 
   def handle_event(
@@ -299,7 +344,11 @@ defmodule LogflareWeb.EndpointsLive do
   end
 
   def handle_event("validate", %{"endpoint" => endpoint_params}, socket) do
-    endpoint_params = drop_unused_policy_inputs(endpoint_params)
+    endpoint_params =
+      endpoint_params
+      |> drop_unused_policy_inputs()
+      |> preserve_unset_cache_settings(socket.assigns.show_endpoint)
+
     origin = socket.assigns[:team_user] || socket.assigns.user
 
     with :ok <- authorize_backend_id(origin, endpoint_params) do
@@ -404,6 +453,8 @@ defmodule LogflareWeb.EndpointsLive do
            params: query_params,
            parsed_labels: parsed_labels,
            endpoint_id: socket.assigns.endpoint_changeset.data.id,
+           endpoint_name: Ecto.Changeset.get_field(socket.assigns.endpoint_changeset, :name),
+           allow_clickhouse_sql_settings: true,
            max_limit: Ecto.Changeset.get_field(socket.assigns.endpoint_changeset, :max_limit),
            use_query_cache: false,
            filesystem_cache_policy:
@@ -462,6 +513,11 @@ defmodule LogflareWeb.EndpointsLive do
       sandbox_params: sandbox_params,
       user_id: endpoint.user_id
     )
+
+    endpoint = %{
+      endpoint
+      | parsed_labels: Endpoints.parse_labels(endpoint.labels, "", sandbox_params)
+    }
 
     case Endpoints.run_query(endpoint, sandbox_params, reservation: reservation) do
       {:ok, result} ->
@@ -574,7 +630,7 @@ defmodule LogflareWeb.EndpointsLive do
       nil ->
         EndpointQuery.map_backend_to_language(
           assigns.default_backend,
-          SingleTenant.supabase_mode?()
+          SingleTenant.bigquery_sql_on_postgres?()
         )
 
       backend_id ->
@@ -602,6 +658,10 @@ defmodule LogflareWeb.EndpointsLive do
     )
     |> assign(:enforced_settings_error, nil)
   end
+
+  @spec enforced_settings_panel?(boolean(), EndpointQuery.t()) :: boolean()
+  defp enforced_settings_panel?(admin?, endpoint),
+    do: admin? and (endpoint.language == :ch_sql or endpoint.enforced_clickhouse_settings != %{})
 
   @spec enforced_settings_form(map()) :: Phoenix.HTML.Form.t()
   defp enforced_settings_form(settings) do
@@ -672,10 +732,29 @@ defmodule LogflareWeb.EndpointsLive do
 
   defp drop_unused_policy_inputs(params), do: params
 
+  @spec preserve_unset_cache_settings(map(), EndpointQuery.t() | nil) :: map()
+  defp preserve_unset_cache_settings(params, nil), do: params
+
+  defp preserve_unset_cache_settings(params, %EndpointQuery{} = endpoint) do
+    settings = [
+      {"cache_duration_seconds", endpoint.cache_duration_seconds},
+      {"proactive_requerying_seconds", endpoint.proactive_requerying_seconds}
+    ]
+
+    Enum.reduce(settings, params, fn
+      {key, nil}, acc ->
+        value = Map.get(acc, key)
+        if is_binary(value) and String.trim(value) == "", do: Map.delete(acc, key), else: acc
+
+      {_key, _value}, acc ->
+        acc
+    end)
+  end
+
   defp upsert_query(show_endpoint, user, origin, params) do
     case show_endpoint do
       nil -> Endpoints.create_query(user, params, origin)
-      %_{} -> Endpoints.update_query(origin, show_endpoint, params, origin)
+      %_{} -> Endpoints.update_query(origin, show_endpoint, params, origin, guard_managed: true)
     end
   end
 

@@ -5,6 +5,9 @@ defmodule Logflare.Endpoints.CacheTest do
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
+  alias Logflare.Lql
+  alias Logflare.Sql.AstUtils
+  alias Logflare.Sql.Parser
 
   describe "cache behavior" do
     setup do
@@ -338,6 +341,174 @@ defmodule Logflare.Endpoints.CacheTest do
       end
     end
 
+    test "different parameters never share a result cache name, even when their phash2 values match",
+         %{user: user} do
+      endpoint = insert(:endpoint, user: user, query: "select @project as project")
+      first = %{"project" => "project-8986"}
+      second = %{"project" => "project-10511"}
+
+      assert :erlang.phash2(first) == :erlang.phash2(second)
+
+      assert {:via, :syn, {_scope, first_key}} = Endpoints.ResultsCache.name(endpoint, first)
+      assert {:via, :syn, {_scope, second_key}} = Endpoints.ResultsCache.name(endpoint, second)
+      assert first_key != second_key
+
+      for override <- [%{"sql" => "select project from src"}, %{"lql" => "s:project"}] do
+        assert {:via, :syn, {_scope, first_override_key}} =
+                 Endpoints.ResultsCache.name(endpoint, Map.merge(first, override))
+
+        assert {:via, :syn, {_scope, second_override_key}} =
+                 Endpoints.ResultsCache.name(endpoint, Map.merge(second, override))
+
+        assert first_override_key != second_override_key
+      end
+    end
+
+    test "a caller never receives cached rows computed for different parameters", %{user: user} do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          query: "select @project as project",
+          cache_duration_seconds: 60,
+          proactive_requerying_seconds: 60
+        )
+
+      {first, second} = colliding_params(endpoint)
+
+      GoogleApi.BigQuery.V2.Api.Jobs
+      |> expect(:bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{"project" => first["project"]}])}
+      end)
+      |> expect(:bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{"project" => second["project"]}])}
+      end)
+
+      first_project = first["project"]
+      second_project = second["project"]
+
+      assert {:ok, %{rows: [%{"project" => ^first_project}]}} =
+               Endpoints.run_cached_query(endpoint, first)
+
+      assert {:ok, %{rows: [%{"project" => ^second_project}]}} =
+               Endpoints.run_cached_query(endpoint, second)
+    end
+
+    test "identical parameters share a result cache name", %{user: user} do
+      endpoint = insert(:endpoint, user: user, query: "select @project as project")
+      params = %{"project" => "project-8986", "iso_timestamp_start" => "2026-12-01T00:00:00Z"}
+
+      rebuilt = params |> Map.to_list() |> Enum.reverse() |> Map.new()
+
+      assert Endpoints.ResultsCache.name(endpoint, params) ==
+               Endpoints.ResultsCache.name(endpoint, rebuilt)
+    end
+
+    @tag :clickhouse_cache
+    test "sandboxed ClickHouse overrides do not reuse result caches from earlier validation policies",
+         %{
+           user: user,
+           clickhouse_backend: backend
+         } do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          sandboxable: true,
+          query: "WITH data AS (SELECT 'current' AS testing) SELECT testing FROM data",
+          cache_duration_seconds: 60,
+          proactive_requerying_seconds: 60
+        )
+
+      params = %{"sql" => ~S(SELECT testing AS "output label" FROM data)}
+      {id, version} = Endpoints.ResultsCache.endpoint_cache_key(endpoint)
+      {:via, :syn, {scope, _key}} = Endpoints.ResultsCache.name(endpoint, params)
+      hash = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
+
+      for old_key <- [
+            :erlang.phash2(params),
+            {:clickhouse_sandbox_v1, hash},
+            {:clickhouse_sandbox_v2, hash},
+            {:clickhouse_sandbox_v3, hash},
+            {:clickhouse_sandbox_v4, hash}
+          ] do
+        assert :ok = :syn.register(scope, {id, version, old_key}, self())
+      end
+
+      expect(ClickHouseAdaptor, :execute_query, 1, fn backend, query, opts ->
+        Mimic.call_original(ClickHouseAdaptor, :execute_query, [backend, query, opts])
+      end)
+
+      assert {:ok, %{rows: [%{"output label" => "current"}]}} =
+               Endpoints.run_cached_query(endpoint, params)
+
+      assert {:ok, %{rows: [%{"output label" => "current"}]}} =
+               Endpoints.run_cached_query(endpoint, params)
+
+      rejected = %{"sql" => ~S(SELECT testing AS "output\label" FROM data)}
+
+      assert {:error, "Quoted identifiers in sandboxed ClickHouse SQL" <> _} =
+               Endpoints.run_cached_query(endpoint, rejected)
+    end
+
+    @tag :clickhouse_cache
+    test "sandboxed ClickHouse SQL and LQL apply the same literal policy", %{
+      user: user,
+      clickhouse_backend: backend
+    } do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          backend: backend,
+          language: :ch_sql,
+          sandboxable: true,
+          max_limit: 5,
+          enforced_clickhouse_settings: %{"max_threads" => 1},
+          query: """
+          WITH data AS (
+            SELECT 'O''Reilly settings 123' AS event_message
+            UNION ALL SELECT 'other settings 456' AS event_message
+          ) SELECT event_message FROM data
+          """
+        )
+
+      expect(ClickHouseAdaptor, :execute_query, 2, fn backend, query, opts ->
+        assert opts[:sandboxed_clickhouse_sql]
+        Mimic.call_original(ClickHouseAdaptor, :execute_query, [backend, query, opts])
+      end)
+
+      for params <- [
+            %{
+              "sql" =>
+                "SELECT event_message FROM data WHERE match(event_message, '^O''Reilly settings [0-9]+$')"
+            },
+            %{"lql" => ~S|~"^O'Reilly settings [0-9]+$" s:event_message|}
+          ] do
+        assert {:ok, %{rows: [%{"event_message" => "O'Reilly settings 123"}]}} =
+                 Endpoints.run_query(endpoint, params)
+      end
+
+      lql = ~S(event_message:"workspace\\folder" s:event_message)
+      assert {:ok, sql} = Lql.to_sandboxed_sql(lql, "data", :clickhouse)
+      assert {:ok, ast} = Parser.parse("clickhouse", sql)
+
+      literals =
+        AstUtils.collect_from_ast(ast, fn
+          {"SingleQuotedString", value} -> {:collect, value}
+          _node -> :skip
+        end)
+
+      assert ~S(workspace\folder) in literals
+
+      for params <- [
+            %{"sql" => ~S(SELECT 'workspace\\folder' AS event_message FROM data)},
+            %{"lql" => lql}
+          ] do
+        assert {:error, "String literals in sandboxed ClickHouse SQL" <> _} =
+                 Endpoints.run_query(endpoint, params)
+      end
+    end
+
     test "cache dies on timeout error from query", %{endpoint: endpoint} do
       GoogleApi.BigQuery.V2.Api.Jobs
       |> expect(:bigquery_jobs_query, 1, fn _conn, _proj_id, _opts ->
@@ -571,5 +742,22 @@ defmodule Logflare.Endpoints.CacheTest do
     )
 
     endpoint
+  end
+
+  @spec colliding_params(Endpoints.EndpointQuery.t()) :: {map(), map()}
+  defp colliding_params(endpoint) do
+    {id, version} = Endpoints.ResultsCache.endpoint_cache_key(endpoint)
+
+    1..500_000
+    |> Stream.map(&%{"project" => "project-#{&1}"})
+    |> Enum.reduce_while(%{}, fn params, seen ->
+      [scope | _isolated] = Endpoints.ResultsCache.version_cache_scopes({id, version, params})
+      key = {:erlang.phash2(params), scope}
+
+      case seen do
+        %{^key => earlier} -> {:halt, {earlier, params}}
+        _seen -> {:cont, Map.put(seen, key, params)}
+      end
+    end)
   end
 end

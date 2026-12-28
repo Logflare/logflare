@@ -7,6 +7,7 @@ defmodule Logflare.Alerting.AlertQuery do
   alias Crontab.CronExpression.Parser, as: CronParser
   alias Crontab.Scheduler
   alias Logflare.Endpoints.EndpointQuery
+  alias Logflare.ManagedBy
 
   @derive {Jason.Encoder,
            only: [
@@ -20,7 +21,9 @@ defmodule Logflare.Alerting.AlertQuery do
              :webhook_notification_url,
              :slack_hook_url,
              :enabled,
-             :backends
+             :backends,
+             :managed_by,
+             :managed_by_url
            ]}
   typed_schema "alert_queries" do
     field :name, :string
@@ -33,6 +36,8 @@ defmodule Logflare.Alerting.AlertQuery do
     field :slack_hook_url, :string
     field :webhook_notification_url, :string
     field :enabled, :boolean, default: true
+    field :managed_by, :string
+    field :managed_by_url, :string
 
     belongs_to :user, Logflare.User
 
@@ -56,6 +61,7 @@ defmodule Logflare.Alerting.AlertQuery do
       :webhook_notification_url,
       :enabled
     ])
+    |> ManagedBy.cast_and_validate(attrs)
     |> validate_required([:name, :query, :cron, :language])
     |> validate_change(:cron, fn :cron, cron ->
       with {:ok, expr} <- CronParser.parse(cron),

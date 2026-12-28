@@ -34,18 +34,23 @@ defmodule LogflareWeb.Auth.VercelAuth do
       |> Map.delete("user_id")
       |> Map.put("vercel_user_id", resp.body["user_id"])
 
-    redirect_to =
-      if params["next"],
-        do: params["next"],
-        else: Routes.vercel_log_drains_url(LogflareWeb.Endpoint, :edit)
-
     params = %{
-      "next" => redirect_to,
+      "next" => trusted_next(params["next"]),
       "auth_params" => auth_params
     }
 
     login(conn, params)
   end
+
+  # `next` is only ever a Vercel dashboard url; anything else is an open redirect
+  defp trusted_next(next) when is_binary(next) do
+    case URI.parse(next) do
+      %URI{scheme: "https", host: "vercel.com"} -> next
+      _ -> trusted_next(nil)
+    end
+  end
+
+  defp trusted_next(_next), do: Routes.vercel_log_drains_url(LogflareWeb.Endpoint, :edit)
 
   defp login(conn, params) do
     conn

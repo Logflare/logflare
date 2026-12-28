@@ -1,0 +1,73 @@
+<section id={@id} class="tw-mt-8" aria-labelledby={"#{@id}-heading"}>
+  <h2 id={"#{@id}-heading"}>Read routing rules</h2>
+  <p>
+    Rules are evaluated from top to bottom. The first rule whose conditions all match replaces the incoming routing label.
+    A query class without a dedicated read cluster uses the default cluster. Saved changes propagate eventually.
+  </p>
+
+  <.form for={to_form(%{}, as: :routing)} id="read-routing-rules-form" phx-target={@myself} phx-change="edit" phx-submit="save">
+    <datalist id={"#{@id}-targets"}>
+      <option :for={target <- @targets} value={target}></option>
+    </datalist>
+
+    <p :if={@rows == []}>No routing rules.</p>
+    <fieldset :for={{{id, row}, index} <- Enum.with_index(@rows, 1)} id={"routing-rule-#{id}"} class="tw-mb-4 tw-rounded tw-border tw-p-3">
+      <legend class="tw-text-base">Rule {index}</legend>
+
+      <div class="tw-grid tw-gap-3 md:tw-grid-cols-2">
+        <div :for={{key, label} <- [{"endpoint_id", "Endpoint ID"}, {"endpoint_name", "Endpoint name"}, {"label", "Incoming routing label"}, {"read_cluster", "Target read cluster or query class"}, {"note", "Note"}]}>
+          <% locked? = ReadRoutingDraft.locked_field?(key, row[key]) %>
+          <label for={"#{id}-#{key}"}>{label}</label>
+          <input
+            class="form-control"
+            id={"#{id}-#{key}"}
+            name={"rules[#{id}][#{key}]"}
+            value={if locked?, do: Jason.encode!(row[key]), else: row[key]}
+            readonly={locked?}
+            aria-describedby={if locked?, do: "#{id}-#{key}-help"}
+            list={if key == "read_cluster", do: "#{@id}-targets"}
+            inputmode={if key == "endpoint_id", do: "numeric"}
+          />
+          <small :if={locked?} id={"#{id}-#{key}-help"}>This value contains line breaks and will be saved unchanged.</small>
+        </div>
+        <div>
+          <label for={"#{id}-labels"}>Endpoint label conditions</label>
+          <textarea class="form-control" id={"#{id}-labels"} name={"rules[#{id}][labels]"} rows="2" aria-describedby={"#{id}-labels-help"} readonly={is_map(row["labels"])}>{ReadRoutingDraft.label_text(row["labels"])}</textarea>
+          <small id={"#{id}-labels-help"}>
+            <%= if is_map(row["labels"]) do %>
+              These conditions cannot be edited as key=value lines. They will be saved unchanged.
+            <% else %>
+              One exact key=value condition per line. Use labels allowed by the endpoint, or use <code>endpoint_version=1</code> to match an explicitly selected version without adding an endpoint label.
+            <% end %>
+          </small>
+        </div>
+      </div>
+
+      <div :if={warning = @warnings.by_rule[id]} id={"routing-rule-#{id}-warning"} class="text-warning" role="status">
+        <p :if={warning.missing != []}>
+          {endpoint_version_name(warning.version)} does not allow these labels: {Enum.join(warning.missing, ", ")}.
+        </p>
+        <p :for={{key, fixed, expected} <- warning.conflicts}>
+          {endpoint_version_name(warning.version)} fixes {key} to "{fixed}", but this rule requires "{expected}".
+        </p>
+      </div>
+
+      <div class="tw-mt-3 tw-flex tw-flex-wrap tw-gap-2">
+        <button type="button" class="btn btn-outline-secondary btn-sm" aria-label={"Move rule #{index} up"} disabled={index == 1} phx-click="move" phx-target={@myself} phx-value-id={id} phx-value-direction="up">Move up</button>
+        <button type="button" class="btn btn-outline-secondary btn-sm" aria-label={"Move rule #{index} down"} disabled={index == length(@rows)} phx-click="move" phx-target={@myself} phx-value-id={id} phx-value-direction="down">Move down</button>
+        <button type="button" class="btn btn-outline-danger btn-sm" aria-label={"Remove rule #{index}"} phx-click="remove" phx-target={@myself} phx-value-id={id}>Remove</button>
+      </div>
+    </fieldset>
+
+    <button type="button" class="btn btn-outline-secondary" phx-click="add" phx-target={@myself}>Add rule</button>
+    <button type="submit" class="btn btn-primary" disabled={@rows == [] and @saved_rules == []}>
+      {if @rows == [], do: "Clear saved routing rules", else: "Save routing rules"}
+    </button>
+    <button type="submit" class="btn btn-outline-secondary" name="routing_action" value="check" disabled={@rows == []}>Check rules</button>
+    <p :if={@error} id="read-routing-rules-error" class="text-danger" role="alert">{@error}</p>
+    <p :if={@message} role="status">{@message}</p>
+    <p :if={@warnings.unavailable?} id="read-routing-label-warnings-unavailable" class="text-warning" role="status">
+      Endpoint label warnings are unavailable. Retry Check rules to see them.
+    </p>
+  </.form>
+</section>

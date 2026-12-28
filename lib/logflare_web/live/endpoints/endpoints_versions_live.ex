@@ -8,12 +8,14 @@ defmodule LogflareWeb.EndpointsVersionsLive do
 
   alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
+  alias Logflare.ManagedBy
   alias Logflare.Repo
   alias LogflareWeb.Endpoints.Components
   alias LogflareWeb.Endpoints.SnapshotModalComponent
 
   alias PaperTrail.Version
   alias Phoenix.LiveView.AsyncResult
+  alias LogflareWeb.ManagedByHelpers
 
   @page_size 25
 
@@ -27,6 +29,9 @@ defmodule LogflareWeb.EndpointsVersionsLive do
         </.subheader_path_link>/versions
       </:path>
     </.subheader>
+    <section :if={ManagedBy.managed?(@endpoint)} class="mx-auto container pt-3">
+      <.managed_notice resource={@endpoint} />
+    </section>
     <.versions versions={@streams.versions} current_version_id={@current_version_id} load_more?={not is_nil(@next_cursor_id)} loading?={@load_more_versions.loading} animate?={@animate?}>
       <:col :let={version} class="lg:tw-col-span-1" label="Version">
         <div class="tw-flex tw-w-full tw-flex-col tw-items-start tw-gap-2 lg:tw-items-end">
@@ -49,7 +54,7 @@ defmodule LogflareWeb.EndpointsVersionsLive do
         <span class="tw-text-sm tw-font-medium tw-text-zinc-300 lg:tw-whitespace-nowrap">{version.origin || "unknown"}</span>
       </:col>
       <:col :let={version} class="lg:tw-col-span-2" label="Updated">
-        <.version_updated version={version} current_version_id={@current_version_id} />
+        <.version_updated version={version} current_version_id={@current_version_id} restorable?={!ManagedBy.managed?(@endpoint)} />
       </:col>
     </.versions>
 
@@ -132,6 +137,7 @@ defmodule LogflareWeb.EndpointsVersionsLive do
 
   attr :version, Version, required: true
   attr :current_version_id, :integer, default: nil
+  attr :restorable?, :boolean, default: true
 
   def version_updated(assigns) do
     ~H"""
@@ -143,7 +149,7 @@ defmodule LogflareWeb.EndpointsVersionsLive do
         <span :if={relative_time_ago(@version.inserted_at)} class="tw-text-xs tw-text-zinc-500 ">
           {relative_time_ago(@version.inserted_at)}
         </span>
-        <div :if={@version.id != @current_version_id} class="tw-pointer-events-auto tw-ml-auto tw-shrink-0 -tw-mr-6">
+        <div :if={@restorable? and @version.id != @current_version_id} class="tw-pointer-events-auto tw-ml-auto tw-shrink-0 -tw-mr-6">
           <.version_actions version={@version} />
         </div>
       </div>
@@ -259,15 +265,20 @@ defmodule LogflareWeb.EndpointsVersionsLive do
     endpoint = socket.assigns.endpoint
     user = socket.assigns.team_user || socket.assigns.user
 
-    case Integer.parse(version_number) do
-      {version_number, ""} ->
-        socket =
-          socket
-          |> start_async(:version_restored, fn ->
-            Endpoints.restore_query_version(user, endpoint, version_number, user)
-          end)
+    with :ok <- ManagedBy.check_unmanaged(endpoint),
+         {version_number, ""} <- Integer.parse(version_number) do
+      socket =
+        socket
+        |> start_async(:version_restored, fn ->
+          Endpoints.restore_query_version(user, endpoint, version_number, user,
+            guard_managed: true
+          )
+        end)
 
-        {:noreply, socket}
+      {:noreply, socket}
+    else
+      {:error, {:managed, lock}} ->
+        {:noreply, ManagedByHelpers.put_managed_flash(socket, lock)}
 
       _ ->
         handle_async(:version_restored, {:error, :invalid_version_number}, socket)
@@ -300,6 +311,13 @@ defmodule LogflareWeb.EndpointsVersionsLive do
      |> assign(:endpoint, endpoint)
      |> assign_versions(endpoint, replica?: false)
      |> put_flash(:error, "Version restored, but cached results could not be invalidated.")}
+  end
+
+  def handle_async(:version_restored, {:ok, {:error, {:managed, lock}}}, socket) do
+    {:noreply,
+     socket
+     |> assign(:endpoint, Map.merge(socket.assigns.endpoint, lock))
+     |> ManagedByHelpers.put_managed_flash(lock)}
   end
 
   def handle_async(:version_restored, _, socket) do

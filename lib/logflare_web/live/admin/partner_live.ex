@@ -7,6 +7,8 @@ defmodule LogflareWeb.Admin.PartnerLive do
   alias Logflare.Auth
   require Logger
 
+  on_mount {LogflareWeb.AuthLive, :admin}
+
   def mount(_params, _session, socket) do
     partners = Partners.list_partners()
 

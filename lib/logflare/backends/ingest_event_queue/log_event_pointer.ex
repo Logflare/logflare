@@ -3,9 +3,8 @@ defmodule Logflare.Backends.IngestEventQueue.LogEventPointer do
   A lightweight pointer to a claimed event, returned by
   `Logflare.Backends.IngestEventQueue.pop_pending_pointers/2`.
 
-  `id` is the event's own id — kept as the pointer table's key so a duplicate insert of
-  the same id into the same queue is naturally rejected rather than silently claiming a
-  second pointer for it (see `Logflare.Backends.IngestEventQueue.insert_pointer_batch/3`).
+  `id` is the pointer table key. Consolidated queues use `{source_id, event_id}` so
+  two sources can share the same event without colliding. Other queues use `event_id`.
   `gen_event_id` is the *actual* key the event body lives under in the generation table
   (`tid`) — a fresh, unique reference generated per insert rather than reusing `id`, so
   independent producers that happen to receive duplicate copies of the same event id

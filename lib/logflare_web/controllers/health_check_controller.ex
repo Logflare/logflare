@@ -12,14 +12,15 @@ defmodule LogflareWeb.HealthCheckController do
 
   @doc """
   Readiness: runs every check until the node has passed once, then only the
-  node-local ones, and fails once graceful shutdown begins.
+  node-local ones, and fails once graceful shutdown begins. A consumer-only spool
+  node also fails until its spool consumer may receive.
 
   Ingest resolves everything it needs from the context caches, so a node that has
   already passed stays in rotation through a database outage rather than being
   pulled out while it is still serving.
   """
   def ready(conn, _params) do
-    if Readiness.ready?() do
+    if Readiness.ready?() and Backends.spool_readiness_ok?() do
       respond(conn, startup_mode())
     else
       response = JSON.encode!(%{status: :not_ready})

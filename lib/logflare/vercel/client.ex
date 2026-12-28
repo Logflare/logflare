@@ -57,8 +57,12 @@ defmodule Logflare.Vercel.Client do
   end
 
   def delete_log_drain(client, drain_id) when is_binary(drain_id) do
-    client
-    |> Tesla.delete("/v1/integrations/log-drains/" <> drain_id)
+    # drain_id comes from the client, so it must stay a single path segment
+    if drain_id =~ ~r/\A[A-Za-z0-9_-]+\z/ do
+      Tesla.delete(client, "/v1/integrations/log-drains/" <> drain_id)
+    else
+      {:error, :invalid_drain_id}
+    end
   end
 
   def delete_configuration(client, config_id) when is_binary(config_id) do

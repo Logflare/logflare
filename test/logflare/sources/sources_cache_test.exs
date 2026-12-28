@@ -10,8 +10,8 @@ defmodule Logflare.SourcesCacheTest do
     s02 = insert(:source, user_id: u1.id)
     r1 = build(:rule, sink: s01.token)
     r2 = build(:rule, sink: s02.token)
-    source = insert(:source, token: TestUtils.gen_uuid(), rules: [r1, r2], user_id: u1.id)
-    _s2 = insert(:source, token: TestUtils.gen_uuid(), user_id: u1.id)
+    source = insert(:source, token: TestUtils.gen_uuid_atom(), rules: [r1, r2], user_id: u1.id)
+    _s2 = insert(:source, token: TestUtils.gen_uuid_atom(), user_id: u1.id)
     {:ok, source: source}
   end
 
@@ -33,7 +33,7 @@ defmodule Logflare.SourcesCacheTest do
       source =
         insert(:source,
           user_id: user.id,
-          token: TestUtils.gen_uuid(),
+          token: TestUtils.gen_uuid_atom(),
           transform_copy_fields: "service:m.routing.service",
           transform_drop_fields: "service\nm.routing.region",
           transform_key_values: "project:enriched"
@@ -49,6 +49,20 @@ defmodule Logflare.SourcesCacheTest do
                ],
                transform_key_values_parsed: [_ | _]
              } = get_by_for_ingest(token: source.token)
+    end
+
+    test "get_by_for_ingest/1 populates parsed custom event message keys" do
+      user = insert(:user)
+
+      source =
+        insert(:source,
+          user_id: user.id,
+          token: TestUtils.gen_uuid(),
+          custom_event_message_keys: "id, m.a"
+        )
+
+      assert %{custom_event_message_keys_parsed: [:id, {:query, {:ok, %Warpath.Expression{}}}]} =
+               get_by_for_ingest(token: source.token)
     end
   end
 

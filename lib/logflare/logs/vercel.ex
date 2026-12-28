@@ -47,11 +47,13 @@ defmodule Logflare.Logs.Vercel do
         }
 
       _else ->
-        message = custom_message(event)
+        # Vercel can send proxy.userAgent as a list containing nil, which string
+        # interpolation cannot render, so the message is built from the normalized event.
+        event = user_agent_to_string(event)
 
         %{
-          "message" => "#{source} | " <> message,
-          "metadata" => user_agent_to_string(event),
+          "message" => "#{source} | " <> custom_message(event),
+          "metadata" => event,
           "timestamp" => event["timestamp"]
         }
     end
@@ -62,6 +64,7 @@ defmodule Logflare.Logs.Vercel do
       ua =
         event["proxy"]["userAgent"]
         |> List.wrap()
+        |> Enum.reject(&is_nil/1)
         |> Enum.join(",")
 
       put_in(event["proxy"]["userAgent"], ua)

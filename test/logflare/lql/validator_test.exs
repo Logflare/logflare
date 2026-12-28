@@ -82,7 +82,7 @@ defmodule Logflare.Lql.ValidatorTest do
                "The interval length between min and max timestamp is larger than 250 periods"
     end
 
-    test "returns error when multiple chart rules exist" do
+    test "accepts multiple numeric chart rules and validates every rule" do
       lql_rules = %{
         lql_ts_filters: [],
         chart_period: :minute,
@@ -104,7 +104,15 @@ defmodule Logflare.Lql.ValidatorTest do
       }
 
       result = Validator.validate(lql_rules, tailing?: false)
-      assert result == "Only one chart rule can be used in a LQL query"
+      assert is_nil(result)
+
+      [first, second] = lql_rules.chart_rules
+
+      assert Validator.validate(%{
+               lql_rules
+               | chart_rules: [first, %{second | value_type: :string}]
+             }) ==
+               "Chart aggregate 'sum' requires a numeric field, but path 'metadata.count' has type ':string'."
     end
 
     test "returns error when exactly one chart rule uses non-numeric field type" do
@@ -124,8 +132,8 @@ defmodule Logflare.Lql.ValidatorTest do
 
       result = Validator.validate(lql_rules, tailing?: false)
 
-      assert result =~
-               "Can't aggregate on a non-numeric field type 'string' for path metadata.user_name"
+      assert result ==
+               "Chart aggregate 'avg' requires a numeric field, but path 'metadata.user_name' has type ':string'."
     end
 
     test "passes when exactly one chart rule uses numeric field type" do
@@ -329,7 +337,7 @@ defmodule Logflare.Lql.ValidatorTest do
       assert is_nil(result)
     end
 
-    test "validates exactly one chart rule condition for non-numeric type" do
+    test "allows counting non-numeric fields" do
       start_time = ~N[2023-01-01 00:00:00]
       end_time = ~N[2023-01-01 02:00:00]
 
@@ -355,8 +363,7 @@ defmodule Logflare.Lql.ValidatorTest do
 
       result = Validator.validate(lql_rules, tailing?: false)
 
-      assert result =~
-               "Can't aggregate on a non-numeric field type 'boolean' for path metadata.status"
+      assert is_nil(result)
     end
 
     test "passes with valid select rules" do

@@ -7,6 +7,7 @@ defmodule LogflareWeb.Search.QueryDebugComponent do
   alias LogflareWeb.Utils
   alias LogflareWeb.QueryComponents
   alias Logflare.Teams
+  alias Logflare.Teams.TeamContext
 
   def update(assigns, socket) do
     {:ok, assign(socket, assigns)}
@@ -28,9 +29,10 @@ defmodule LogflareWeb.Search.QueryDebugComponent do
           nil
       end)
       |> assign_new(:search_op, fn
-        %{id: :modal_debug_error_link} -> assigns.search_op_error
-        %{id: :modal_debug_log_events_link} -> assigns.search_op_log_events
-        %{id: :modal_debug_log_aggregates_link} -> assigns.search_op_log_aggregates
+        %{id: "modal_debug_error_link"} -> assigns.search_op_error
+        %{id: "modal_debug_log_events_link"} -> assigns.search_op_log_events
+        %{id: "modal_debug_log_aggregates_link"} -> assigns.search_op_log_aggregates
+        _ -> nil
       end)
       |> assign_new(:sql_query, fn
         %{search_op: search_op} when not is_nil(search_op) ->
@@ -78,7 +80,7 @@ defmodule LogflareWeb.Search.QueryDebugComponent do
           </div>
         </div>
         <div>
-          <%= if @user.admin do %>
+          <%= if TeamContext.acting_admin?(assigns) do %>
             <ul class="list-group">
               <h5 class="header-margin">BigQuery</h5>
               <p>Viewable by Logflare admin only.</p>
