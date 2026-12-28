@@ -516,6 +516,20 @@ defmodule Logflare.SingleTenantTest do
       assert {:error, :already_created} = SingleTenant.create_supabase_endpoints()
     end
 
+    test "logs.all reads the customer-analytics sources" do
+      SingleTenant.create_supabase_sources()
+      SingleTenant.create_customer_analytics_sources()
+      assert {:ok, endpoints} = SingleTenant.create_supabase_endpoints()
+
+      logs_all = Enum.find(endpoints, &(&1.name == "logs.all"))
+
+      assert %{
+               "customer-analytics.logs" => _,
+               "customer-analytics.traces" => _,
+               "customer-analytics.metrics" => _
+             } = logs_all.source_mapping
+    end
+
     test "startup tasks inserts log sources/endpoints" do
       expect(Schema, :update, 9, fn _source_token, _log_event, _source -> :ok end)
 

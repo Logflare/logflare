@@ -140,6 +140,44 @@ where
   AND CASE WHEN COALESCE(@iso_timestamp_end, '') = '' THEN TRUE ELSE cast(t.timestamp as timestamp) <= cast(@iso_timestamp_end as timestamp) END
   AND t.project = @project
 order by cast(t.timestamp as timestamp) desc
+),
+
+-- Customer observability sources. Only columns every backend has before the
+-- first event, so a fresh BigQuery source still compiles.
+customer_logs as (
+select
+  t.timestamp,
+  t.id,
+  t.event_message
+from `customer-analytics.logs` as t
+where
+  CASE WHEN COALESCE(@iso_timestamp_start, '') = '' THEN  TRUE ELSE  cast(t.timestamp as timestamp) > cast(@iso_timestamp_start as timestamp) END
+  AND CASE WHEN COALESCE(@iso_timestamp_end, '') = '' THEN TRUE ELSE cast(t.timestamp as timestamp) <= cast(@iso_timestamp_end as timestamp) END
+order by cast(t.timestamp as timestamp) desc
+),
+
+customer_traces as (
+select
+  t.timestamp,
+  t.id,
+  t.event_message
+from `customer-analytics.traces` as t
+where
+  CASE WHEN COALESCE(@iso_timestamp_start, '') = '' THEN  TRUE ELSE  cast(t.timestamp as timestamp) > cast(@iso_timestamp_start as timestamp) END
+  AND CASE WHEN COALESCE(@iso_timestamp_end, '') = '' THEN TRUE ELSE cast(t.timestamp as timestamp) <= cast(@iso_timestamp_end as timestamp) END
+order by cast(t.timestamp as timestamp) desc
+),
+
+customer_metrics as (
+select
+  t.timestamp,
+  t.id,
+  t.event_message
+from `customer-analytics.metrics` as t
+where
+  CASE WHEN COALESCE(@iso_timestamp_start, '') = '' THEN  TRUE ELSE  cast(t.timestamp as timestamp) > cast(@iso_timestamp_start as timestamp) END
+  AND CASE WHEN COALESCE(@iso_timestamp_end, '') = '' THEN TRUE ELSE cast(t.timestamp as timestamp) <= cast(@iso_timestamp_end as timestamp) END
+order by cast(t.timestamp as timestamp) desc
 )
 
 SELECT id, timestamp, event_message, metadata
