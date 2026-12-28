@@ -287,6 +287,62 @@ defmodule Logflare.Google.CloudResourceManagerTest do
       assert_receive {:set_policy, "extra-b"}
     end
 
+    test "keeps conditional bindings, members and the etag of the customer's policy" do
+      user =
+        insert(:user,
+          bigquery_project_id: "primary-project",
+          bigquery_enable_managed_service_accounts: true,
+          bigquery_additional_projects: "extra-a"
+        )
+
+      conditional = %Binding{
+        role: "roles/bigquery.admin",
+        members: ["user:temp@x.com"],
+        condition: %Model.Expr{expression: "request.time < timestamp('2030-01-01T00:00:00Z')"}
+      }
+
+      policy = %Policy{
+        etag: "etag-0",
+        bindings: [
+          conditional,
+          %Binding{role: "roles/bigquery.admin", members: ["user:admin@x.com"]},
+          %Binding{role: "roles/owner", members: ["user:owner@x.com"]}
+        ]
+      }
+
+      pid = self()
+
+      stub(Projects, :cloudresourcemanager_projects_get_iam_policy, fn _, project, [body: body] ->
+        send(pid, {:get_policy, project, body})
+        {:ok, policy}
+      end)
+
+      stub(Projects, :cloudresourcemanager_projects_set_iam_policy, fn _, project, [body: body] ->
+        send(pid, {:set_policy, project, body.policy})
+        {:ok, body.policy}
+      end)
+
+      CloudResourceManager.append_managed_sa_to_all_iam_projects(user)
+
+      for project <- ["primary-project", "extra-a"] do
+        assert_received {:get_policy, ^project, %{options: %{requestedPolicyVersion: 3}}}
+        assert_received {:set_policy, ^project, %Policy{etag: "etag-0", version: 3} = written}
+
+        assert conditional in written.bindings
+        assert "user:owner@x.com" in members_for(written.bindings, "roles/owner")
+
+        assert %Binding{members: admins} =
+                 Enum.find(
+                   written.bindings,
+                   &(&1.role == "roles/bigquery.admin" and is_nil(&1.condition))
+                 )
+
+        assert "user:admin@x.com" in admins
+
+        assert "serviceAccount:logflare-managed-0@some-project.iam.gserviceaccount.com" in admins
+      end
+    end
+
     test "with nil additional_projects only processes primary" do
       user =
         insert(:user,

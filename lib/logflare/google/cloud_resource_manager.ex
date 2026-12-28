@@ -26,14 +26,10 @@ defmodule Logflare.Google.CloudResourceManager do
   def get_iam_policy do
     conn = GenUtils.get_conn()
 
-    body = %Model.GetIamPolicyRequest{
-      options: %Model.GetPolicyOptions{requestedPolicyVersion: 3}
-    }
-
     Api.Projects.cloudresourcemanager_projects_get_iam_policy(
       conn,
       env_project_number(),
-      body: body
+      body: get_policy_request()
     )
   end
 
@@ -45,7 +41,7 @@ defmodule Logflare.Google.CloudResourceManager do
     Api.Projects.cloudresourcemanager_projects_get_iam_policy(
       conn,
       user.bigquery_project_id,
-      body: %Model.GetIamPolicyRequest{}
+      body: get_policy_request()
     )
   end
 
@@ -117,8 +113,13 @@ defmodule Logflare.Google.CloudResourceManager do
     Api.Projects.cloudresourcemanager_projects_get_iam_policy(
       conn,
       project_id,
-      body: %Model.GetIamPolicyRequest{}
+      body: get_policy_request()
     )
+  end
+
+  # Below version 3, GCP omits conditions from the response, so writing the policy back drops them.
+  defp get_policy_request do
+    %Model.GetIamPolicyRequest{options: %Model.GetPolicyOptions{requestedPolicyVersion: 3}}
   end
 
   # returns false if missing any of the managed service accounts
@@ -133,10 +134,8 @@ defmodule Logflare.Google.CloudResourceManager do
     end)
   end
 
-  def append_managed_service_accounts(project_id, %Model.Policy{bindings: bindings})
+  def append_managed_service_accounts(project_id, %Model.Policy{} = policy)
       when project_id != nil do
-    conn = GenUtils.get_conn()
-
     members =
       for %{email: name} <- BigQueryAdaptor.list_managed_service_accounts() do
         "serviceAccount:" <> name
@@ -144,10 +143,7 @@ defmodule Logflare.Google.CloudResourceManager do
 
     new_binding = %Model.Binding{members: members, role: "roles/bigquery.admin"}
 
-    policy = %Model.Policy{bindings: [new_binding | bindings]}
-    body = %Model.SetIamPolicyRequest{policy: policy}
-
-    case Api.Projects.cloudresourcemanager_projects_set_iam_policy(conn, project_id, body: body) do
+    case write_policy(project_id, merge_bindings(policy, [new_binding])) do
       {:ok, response} ->
         Logger.info(
           "Appended managed service accounts to IAM policy for #{project_id} successful"
@@ -267,11 +263,7 @@ defmodule Logflare.Google.CloudResourceManager do
   end
 
   defp fetch_policy do
-    body = %Model.GetIamPolicyRequest{
-      options: %Model.GetPolicyOptions{requestedPolicyVersion: 3}
-    }
-
-    case call_projects_api(:cloudresourcemanager_projects_get_iam_policy, body) do
+    case call_projects_api(:cloudresourcemanager_projects_get_iam_policy, get_policy_request()) do
       {:ok, nil} -> {:error, :empty_policy_response}
       {:ok, response} -> {:ok, to_policy(response)}
       {:error, _} = err -> err
