@@ -1400,27 +1400,44 @@ defmodule Logflare.SourcesTest do
       {:ok, user: user}
     end
 
-    test "updates source.log_events_updated_at", %{
-      user: user
-    } do
-      timestamp =
-        NaiveDateTime.utc_now() |> NaiveDateTime.add(-2, :hour) |> NaiveDateTime.truncate(:second)
-
-      source = insert(:source, user_id: user.id, log_events_updated_at: timestamp)
+    test "updates source.log_events_updated_at across a month boundary", %{user: user} do
+      timestamp = ~N[2026-12-01 01:29:00]
+      last_update = NaiveDateTime.add(timestamp, -2, :hour)
+      source = insert(:source, user_id: user.id, log_events_updated_at: last_update)
       Sources.Cache.get_by_id(source.id)
       start_supervised!({SourceSup, source})
-      timestamp = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
-      assert {:ok, 1} = Sources.recent_events_touch(timestamp)
-      updated = Sources.get_by(id: source.id)
-      assert updated.log_events_updated_at == timestamp
 
-      # does not update again if recently updated
+      assert {:ok, 1} = Sources.recent_events_touch(timestamp)
+      assert Sources.get_by(id: source.id).log_events_updated_at == timestamp
+
       Sources.Cache.get_by_id(source.id)
-      timestamp = NaiveDateTime.add(timestamp, 1, :second)
+      assert {:ok, 0} = Sources.recent_events_touch(NaiveDateTime.add(timestamp, 1, :second))
+      assert Sources.get_by(id: source.id).log_events_updated_at == timestamp
+    end
+
+    test "skips missing and fresh cache timestamps even when the database rows are stale", %{
+      user: user
+    } do
+      timestamp = ~N[2026-12-01 00:29:00]
+      last_update = NaiveDateTime.add(timestamp, -2, :hour)
+
+      source_ids =
+        for cached_timestamp <- [nil, timestamp] do
+          source = insert(:source, user_id: user.id, log_events_updated_at: last_update)
+          cached = Sources.Cache.get_by_id(source.id)
+          :ok = Sources.Cache.update_by_id(%{cached | log_events_updated_at: cached_timestamp})
+
+          assert %Source{log_events_updated_at: ^cached_timestamp} =
+                   Sources.Cache.get_by_id(source.id)
+
+          source.id
+        end
+
       assert {:ok, 0} = Sources.recent_events_touch(timestamp)
 
-      updated = Sources.get_by(id: source.id)
-      assert updated.log_events_updated_at != timestamp
+      Enum.each(source_ids, fn id ->
+        assert Sources.get_by(id: id).log_events_updated_at == last_update
+      end)
     end
   end
 
