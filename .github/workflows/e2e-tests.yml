@@ -121,7 +121,7 @@ jobs:
       - run: npx --prefix assets playwright install --with-deps
 
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo
@@ -132,7 +132,7 @@ jobs:
             cargo-v2-${{ runner.os }}-${{ needs.versions.outputs.rust }}-elixir-e2e-
 
       - name: Restore Mix cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             deps
