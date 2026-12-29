@@ -940,8 +940,8 @@ defmodule Logflare.Sources do
     Sources.Cache
     |> Cachex.stream!(query)
     |> Stream.flat_map(fn
-      {:cached, %Source{id: id, log_events_updated_at: log_events_updated_at}} ->
-        if log_events_updated_at < threshold do
+      {:cached, %Source{id: id, log_events_updated_at: last_update}} ->
+        if is_nil(last_update) or NaiveDateTime.compare(last_update, threshold) == :lt do
           [id]
         else
           []

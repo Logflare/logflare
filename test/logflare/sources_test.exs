@@ -1400,27 +1400,19 @@ defmodule Logflare.SourcesTest do
       {:ok, user: user}
     end
 
-    test "updates source.log_events_updated_at", %{
-      user: user
-    } do
-      timestamp =
-        NaiveDateTime.utc_now() |> NaiveDateTime.add(-2, :hour) |> NaiveDateTime.truncate(:second)
-
-      source = insert(:source, user_id: user.id, log_events_updated_at: timestamp)
+    test "updates source.log_events_updated_at across a month boundary", %{user: user} do
+      timestamp = ~N[2026-12-01 01:29:00]
+      last_update = NaiveDateTime.add(timestamp, -2, :hour)
+      source = insert(:source, user_id: user.id, log_events_updated_at: last_update)
       Sources.Cache.get_by_id(source.id)
       start_supervised!({SourceSup, source})
-      timestamp = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
+
       assert {:ok, 1} = Sources.recent_events_touch(timestamp)
-      updated = Sources.get_by(id: source.id)
-      assert updated.log_events_updated_at == timestamp
+      assert Sources.get_by(id: source.id).log_events_updated_at == timestamp
 
-      # does not update again if recently updated
       Sources.Cache.get_by_id(source.id)
-      timestamp = NaiveDateTime.add(timestamp, 1, :second)
-      assert {:ok, 0} = Sources.recent_events_touch(timestamp)
-
-      updated = Sources.get_by(id: source.id)
-      assert updated.log_events_updated_at != timestamp
+      assert {:ok, 0} = Sources.recent_events_touch(NaiveDateTime.add(timestamp, 1, :second))
+      assert Sources.get_by(id: source.id).log_events_updated_at == timestamp
     end
   end
 
