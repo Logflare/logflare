@@ -1414,6 +1414,31 @@ defmodule Logflare.SourcesTest do
       assert {:ok, 0} = Sources.recent_events_touch(NaiveDateTime.add(timestamp, 1, :second))
       assert Sources.get_by(id: source.id).log_events_updated_at == timestamp
     end
+
+    test "skips missing and fresh cache timestamps even when the database rows are stale", %{
+      user: user
+    } do
+      timestamp = ~N[2026-12-01 00:29:00]
+      last_update = NaiveDateTime.add(timestamp, -2, :hour)
+
+      source_ids =
+        for cached_timestamp <- [nil, timestamp] do
+          source = insert(:source, user_id: user.id, log_events_updated_at: last_update)
+          cached = Sources.Cache.get_by_id(source.id)
+          :ok = Sources.Cache.update_by_id(%{cached | log_events_updated_at: cached_timestamp})
+
+          assert %Source{log_events_updated_at: ^cached_timestamp} =
+                   Sources.Cache.get_by_id(source.id)
+
+          source.id
+        end
+
+      assert {:ok, 0} = Sources.recent_events_touch(timestamp)
+
+      Enum.each(source_ids, fn id ->
+        assert Sources.get_by(id: id).log_events_updated_at == last_update
+      end)
+    end
   end
 
   describe "get_by_name_and_user_access/2" do
