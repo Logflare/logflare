@@ -79,6 +79,7 @@ defmodule Logflare.Rules do
   def create_rule(attrs \\ %{}) do
     %Rule{}
     |> Rule.changeset(attrs)
+    |> validate_sink_owner()
     |> Repo.insert()
     |> case do
       {:ok, %Rule{backend_id: backend_id} = rule} = result when backend_id != nil ->
@@ -99,8 +100,39 @@ defmodule Logflare.Rules do
   def update_rule(%Rule{} = rule, attrs) do
     rule
     |> Rule.changeset(attrs)
+    |> validate_sink_owner()
     |> Repo.update()
   end
+
+  # A sink receives the events of the rule's source, so both need the same owner. Changing
+  # either side is checked, which also covers a sink saved before its source. An unknown sink
+  # is left to the foreign key, and both cases report the same error.
+  @spec validate_sink_owner(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  defp validate_sink_owner(changeset) do
+    sink = Ecto.Changeset.get_field(changeset, :sink)
+    changed? = Enum.any?([:sink, :source_id], &Map.has_key?(changeset.changes, &1))
+
+    if changed? and not is_nil(sink) and
+         foreign_sink?(sink, Ecto.Changeset.get_field(changeset, :source_id)) do
+      Ecto.Changeset.add_error(changeset, :sink, "does not exist")
+    else
+      changeset
+    end
+  end
+
+  @spec foreign_sink?(sink :: atom(), source_id :: pos_integer() | nil) :: boolean()
+  defp foreign_sink?(sink, source_id) do
+    case Repo.one(from(s in Source, where: s.token == ^sink, select: s.user_id)) do
+      nil -> false
+      sink_owner_id -> sink_owner_id != source_owner_id(source_id)
+    end
+  end
+
+  @spec source_owner_id(source_id :: pos_integer() | nil) :: pos_integer() | nil
+  defp source_owner_id(nil), do: nil
+
+  defp source_owner_id(source_id),
+    do: Repo.one(from(s in Source, where: s.id == ^source_id, select: s.user_id))
 
   @doc "Retrieves a given Rule by id. Returns nil if not present."
   @spec get_rule(non_neg_integer()) :: Rule.t() | nil
