@@ -24,6 +24,12 @@ defmodule Logflare.Backends.Spool.SpoolAckTest do
 
   defp unique_handle, do: "handle-#{System.unique_integer([:positive])}"
 
+  defp register_and_ack(handle) do
+    SpoolAck.register(handle, QueueMod, "queue-url")
+    SpoolAck.bump(handle, 1)
+    SpoolAck.ack(handle, 1)
+  end
+
   describe "deleting the spool object" do
     setup do
       original = Application.get_env(:logflare, :spool, [])
@@ -317,6 +323,82 @@ defmodule Logflare.Backends.Spool.SpoolAckTest do
       SpoolAck.register(unique_handle(), QueueMod, "queue-url")
 
       assert SpoolAck.pending_count() == 2
+    end
+  end
+
+  describe "concurrent queue acks" do
+    setup do
+      original = Application.get_env(:logflare, :spool, [])
+      on_exit(fn -> Application.put_env(:logflare, :spool, original) end)
+      :ok
+    end
+
+    test "a slow queue ack does not delay acking other handles" do
+      [slow, fast] = [unique_handle(), unique_handle()]
+      test_pid = self()
+
+      stub(QueueMod, :ack, fn
+        _url, ^slow ->
+          Process.sleep(300)
+          send(test_pid, {:acked, slow})
+          :ok
+
+        _url, h ->
+          send(test_pid, {:acked, h})
+          :ok
+      end)
+
+      register_and_ack(slow)
+      register_and_ack(fast)
+
+      assert_receive {:acked, ^fast}, 150
+      refute_received {:acked, ^slow}
+
+      assert_receive {:acked, ^slow}, 1_000
+    end
+
+    test "flush/1 waits for acks still queued behind the concurrency limit" do
+      put_spool_config(ack_concurrency: 1)
+      handles = for _ <- 1..3, do: unique_handle()
+      test_pid = self()
+
+      stub(QueueMod, :ack, fn _url, h ->
+        Process.sleep(50)
+        send(test_pid, {:acked, h})
+        :ok
+      end)
+
+      Enum.each(handles, &register_and_ack/1)
+
+      assert SpoolAck.flush(5_000) == :ok
+
+      for h <- handles, do: assert_received({:acked, ^h})
+    end
+
+    test "a hanging ack is killed at its timeout, freeing its slot for the rest" do
+      put_spool_config(ack_concurrency: 1, ack_timeout_ms: 100)
+      TestUtils.attach_forwarder([:logflare, :backends, :spool, :queue, :ack])
+      [blocked, other] = [unique_handle(), unique_handle()]
+      test_pid = self()
+
+      stub(QueueMod, :ack, fn
+        _url, ^blocked ->
+          Process.sleep(:infinity)
+
+        _url, h ->
+          send(test_pid, {:acked, h})
+          :ok
+      end)
+
+      register_and_ack(blocked)
+      register_and_ack(other)
+
+      assert_receive {:telemetry_event, [:logflare, :backends, :spool, :queue, :ack], _,
+                      %{result: :timeout}},
+                     1_000
+
+      assert_receive {:acked, ^other}, 1_000
+      assert SpoolAck.flush(1_000) == :ok
     end
   end
 
