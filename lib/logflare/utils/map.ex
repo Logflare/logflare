@@ -12,7 +12,10 @@ defmodule Logflare.Utils.Map do
   """
   @spec get(map :: map(), key :: atom()) :: term() | nil
   def get(map, key) when is_atom(key) do
-    Map.get(map, key) || Map.get(map, Atom.to_string(key))
+    case Map.get(map, key) do
+      nil -> Map.get(map, Atom.to_string(key))
+      value -> value
+    end
   end
 
   @doc """
