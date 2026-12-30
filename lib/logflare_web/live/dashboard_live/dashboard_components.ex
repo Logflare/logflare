@@ -8,6 +8,7 @@ defmodule LogflareWeb.DashboardLive.DashboardComponents do
 
   attr :user, Logflare.User, required: true
   attr :team, Logflare.Teams.Team, required: true
+  attr :team_user, :any, required: true, doc: "the signed-in team member, or nil for the owner"
 
   def subhead(assigns) do
     assigns =
@@ -21,7 +22,7 @@ defmodule LogflareWeb.DashboardLive.DashboardComponents do
         <h5>~/logs</h5>
         <div class="log-settings">
           <ul>
-            <li>
+            <li :if={is_nil(@team_user)}>
               <i class="fa fa-info-circle" aria-hidden="true"></i>
               <span>
                 ingest API key
