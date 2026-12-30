@@ -8,7 +8,6 @@ defmodule Logflare.RulesTest do
   alias Logflare.Backends.SourceSup
   alias Logflare.Sources.SourceRouter
   alias Logflare.SystemMetrics.AllLogsLogged
-  alias GoogleApi.BigQuery.V2.Model.{TableSchema, TableFieldSchema}
 
   test "list_rules" do
     user = insert(:user)
@@ -138,21 +137,20 @@ defmodule Logflare.RulesTest do
   end
 
   describe "create_rule/2" do
-    test "creates a rule with valid LQL string and source" do
+    setup do
       user = insert(:user)
       source = insert(:source, user: user)
 
       insert(:source_schema,
         source: source,
-        bigquery_schema: %TableSchema{
-          fields: [
-            %TableFieldSchema{name: "message", type: "STRING"},
-            %TableFieldSchema{name: "timestamp", type: "TIMESTAMP"},
-            %TableFieldSchema{name: "level", type: "STRING"}
-          ]
-        }
+        bigquery_schema:
+          TestUtils.build_bq_schema(%{"level" => "info", "metadata" => %{"code" => 500}})
       )
 
+      {:ok, user: user, source: source}
+    end
+
+    test "creates a rule with valid LQL string and source", %{source: source} do
       params = %{
         "lql_string" => "level:error"
       }
@@ -165,15 +163,30 @@ defmodule Logflare.RulesTest do
       assert [_ | _rest] = rule.lql_filters
     end
 
-    test "ignores a source_id in the params" do
-      user = insert(:user)
-      source = insert(:source, user: user)
-      other = insert(:source, user: user)
+    test "preserves source field types through reloads and unchanged updates", %{source: source} do
+      lql_string = ~S|m.code:"00500"|
+      assert {:ok, rule} = Rules.create_rule(%{"lql_string" => lql_string}, source)
+      rule = Rules.get_rule(rule.id)
+      assert [%{value: 500}] = rule.lql_filters
 
-      insert(:source_schema,
-        source: source,
-        bigquery_schema: TestUtils.build_bq_schema(%{"level" => "string"})
-      )
+      numeric_event = build(:log_event, source: source, metadata: %{"code" => 500})
+      string_event = build(:log_event, source: source, metadata: %{"code" => "00500"})
+
+      assert SourceRouter.Sequential.route_with_lql_rules?(numeric_event, rule)
+      refute SourceRouter.Sequential.route_with_lql_rules?(string_event, rule)
+
+      tree = SourceRouter.RulesTree.build([rule])
+      assert SourceRouter.RulesTree.matching_rule_ids(numeric_event, tree) == [rule.id]
+      assert SourceRouter.RulesTree.matching_rule_ids(string_event, tree) == []
+
+      for attrs <- [%{lql_filters: []}, %{lql_string: lql_string}] do
+        assert {:ok, updated} = Rules.update_rule(rule, attrs)
+        assert Rules.get_rule(updated.id).lql_filters === rule.lql_filters
+      end
+    end
+
+    test "ignores a source_id in the params", %{user: user, source: source} do
+      other = insert(:source, user: user)
 
       params = %{"lql_string" => "level:error", "source_id" => other.id}
 
@@ -181,21 +194,8 @@ defmodule Logflare.RulesTest do
       assert rule.source_id == source.id
     end
 
-    test "creates a rule with backend_id when provided" do
-      user = insert(:user)
-      source = insert(:source, user: user)
+    test "creates a rule with backend_id when provided", %{user: user, source: source} do
       backend = insert(:backend, user: user)
-
-      insert(:source_schema,
-        source: source,
-        bigquery_schema: %TableSchema{
-          fields: [
-            %TableFieldSchema{name: "message", type: "STRING"},
-            %TableFieldSchema{name: "timestamp", type: "TIMESTAMP"},
-            %TableFieldSchema{name: "level", type: "STRING"}
-          ]
-        }
-      )
 
       params = %{
         "lql_string" => "level:info",
@@ -208,21 +208,7 @@ defmodule Logflare.RulesTest do
       assert rule.backend_id == backend.id
     end
 
-    test "returns error when LQL string is invalid due to field not found" do
-      user = insert(:user)
-      source = insert(:source, user: user)
-
-      insert(:source_schema,
-        source: source,
-        bigquery_schema: %TableSchema{
-          fields: [
-            %TableFieldSchema{name: "message", type: "STRING"},
-            %TableFieldSchema{name: "timestamp", type: "TIMESTAMP"},
-            %TableFieldSchema{name: "level", type: "STRING"}
-          ]
-        }
-      )
-
+    test "returns error when LQL string is invalid due to field not found", %{source: source} do
       params = %{
         "lql_string" => "nonexistent_field:error"
       }
@@ -231,18 +217,7 @@ defmodule Logflare.RulesTest do
                Rules.create_rule(params, source)
     end
 
-    test "returns error when lql_string is empty" do
-      user = insert(:user)
-      source = insert(:source, user: user)
-
-      insert(:source_schema,
-        source: source,
-        bigquery_schema:
-          TestUtils.build_bq_schema(%{
-            "test" => %{"nested" => 123, "listical" => ["testing", "123"]}
-          })
-      )
-
+    test "returns error when lql_string is empty", %{source: source} do
       params = %{
         "lql_string" => ""
       }

@@ -32,9 +32,10 @@ defmodule Logflare.Rules.Rule do
   end
 
   @doc false
+  @spec changeset(t(), map()) :: Ecto.Changeset.t()
   def changeset(rule, attrs \\ %{}) do
     rule
-    |> cast(attrs, [:sink, :lql_string, :lql_filters, :backend_id, :source_id])
+    |> cast(attrs, [:sink, :lql_string, :backend_id, :source_id])
     |> validate_required([:lql_string])
     |> maybe_parse_lql()
     |> validate_length(:lql_filters, min: 1)
@@ -43,12 +44,11 @@ defmodule Logflare.Rules.Rule do
     |> foreign_key_constraint(:backend_id)
   end
 
-  defp maybe_parse_lql(changeset) do
-    {:ok, rules} =
-      changeset
-      |> get_field(:lql_string)
-      |> Parser.parse()
-
+  @spec maybe_parse_lql(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  defp maybe_parse_lql(%{changes: %{lql_string: query}} = changeset) do
+    {:ok, rules} = Parser.parse(query)
     put_change(changeset, :lql_filters, rules)
   end
+
+  defp maybe_parse_lql(changeset), do: changeset
 end
