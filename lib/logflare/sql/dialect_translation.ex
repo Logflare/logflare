@@ -10,6 +10,9 @@ defmodule Logflare.Sql.DialectTranslation do
   alias Logflare.Sql.Parser
   alias Logflare.Sql.AstUtils
 
+  # Includes `@name` query parameters.
+  @plain_name ~r/\A@{0,2}[a-z_\x80-\xff][\w$\x80-\xff]*\z/i
+
   @bq_string_literals ~w(
     DoubleQuotedString
     TripleSingleQuotedString
@@ -27,7 +30,8 @@ defmodule Logflare.Sql.DialectTranslation do
           {:ok, String.t()} | {:error, String.t()}
   def translate_bq_to_pg(query, schema_prefix \\ nil) when is_non_empty_binary(query) do
     with {:ok, stmts} <- Parser.parse("bigquery", query),
-         ast = Enum.map(stmts, &convert_bq_statement/1),
+         :ok <- check_byte_strings(stmts),
+         ast = convert_statements(stmts),
          {:ok, query_string} <- Parser.to_dialect_string(ast, "postgres") do
       params = AstUtils.extract_parameters(ast)
 
@@ -55,6 +59,46 @@ defmodule Logflare.Sql.DialectTranslation do
     end
   end
 
+  @doc """
+  Converts parsed BigQuery statements to the statements that `translate_bq_to_pg/2` prints.
+
+  Joins with `UNNEST` are left out, together with any table they read.
+  """
+  @spec convert_statements([map()]) :: [map()]
+  def convert_statements(statements), do: Enum.map(statements, &convert_bq_statement/1)
+
+  # Postgres has no matching literal: `B'...'` is a bit string there.
+  @spec check_byte_strings([map()]) :: :ok | {:error, String.t()}
+  defp check_byte_strings(stmts) do
+    case AstUtils.collect_from_ast(stmts, &collect_byte_string/1) do
+      [] -> :ok
+      _found -> {:error, "Byte strings are not supported"}
+    end
+  end
+
+  defp collect_byte_string({key, value}) when is_binary(key) and is_binary(value),
+    do: if(String.contains?(key, "ByteString"), do: {:collect, key}, else: :skip)
+
+  defp collect_byte_string(_node), do: :skip
+
+  # Names copied out of quoted identifiers lose their quotes, for example when a selected field
+  # becomes its own alias. Backticks aren't quotes in Postgres.
+  @spec quote_names(term()) :: term()
+  defp quote_names(ast) do
+    AstUtils.transform_recursive(ast, nil, fn
+      %{"quote_style" => "`", "value" => _name} = identifier, _data ->
+        %{identifier | "quote_style" => "\""}
+
+      %{"quote_style" => nil, "value" => name} = identifier, _data when is_binary(name) ->
+        if name == "" or name =~ @plain_name,
+          do: identifier,
+          else: %{identifier | "quote_style" => "\""}
+
+      node, _data ->
+        {:recurse, node}
+    end)
+  end
+
   @spec convert_bq_statement(map()) :: map()
   defp convert_bq_statement(ast) do
     ast
@@ -63,6 +107,7 @@ defmodule Logflare.Sql.DialectTranslation do
     |> bq_to_pg_convert_functions()
     |> bq_to_pg_field_references()
     |> pg_traverse_final_pass()
+    |> quote_names()
   end
 
   @spec bq_to_pg_convert_parameters(string :: String.t(), params :: [String.t()]) :: String.t()
@@ -520,9 +565,9 @@ defmodule Logflare.Sql.DialectTranslation do
     {k, ""}
   end
 
-  # drop cross join unnest
+  # Fields of an unnested array are read with a JSON path instead of a join.
   defp pg_traverse_final_pass({"joins" = k, joins}) do
-    {k, Enum.reject(joins, &dropped_join?/1)}
+    {k, joins |> Enum.reject(&unnest_join?/1) |> pg_traverse_final_pass()}
   end
 
   defp pg_traverse_final_pass({k, v}) when is_list(v) or is_map(v) do
@@ -539,9 +584,8 @@ defmodule Logflare.Sql.DialectTranslation do
 
   defp pg_traverse_final_pass(kv), do: kv
 
-  defp dropped_join?(%{"join_operator" => %{"CrossJoin" => _constraint}}), do: true
-  defp dropped_join?(%{"relation" => %{"UNNEST" => _unnest}}), do: true
-  defp dropped_join?(_join), do: false
+  defp unnest_join?(%{"relation" => %{"UNNEST" => _unnest}}), do: true
+  defp unnest_join?(_join), do: false
 
   defp string_literal_arg?(%{
          "Unnamed" => %{"Expr" => %{"Value" => %{"value" => %{"SingleQuotedString" => _}}}}
