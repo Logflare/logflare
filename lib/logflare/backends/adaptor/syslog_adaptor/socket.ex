@@ -1,6 +1,8 @@
 defmodule Logflare.Backends.Adaptor.SyslogAdaptor.Socket do
   @moduledoc false
 
+  alias Logflare.Utils.SSRF
+
   require Logger
 
   @type socket :: :gen_tcp.socket() | :ssl.sslsocket()
@@ -16,17 +18,27 @@ defmodule Logflare.Backends.Adaptor.SyslogAdaptor.Socket do
                           send_timeout_close: true
 
   @spec connect(map, timeout) :: {:ok, socket} | {:error, reason}
-        when reason: :closed | :timeout | :inet.posix() | :ssl.reason()
+        when reason: :closed | :timeout | :inet.posix() | :ssl.reason() | String.t()
   def connect(config, timeout) do
     host = config |> Map.fetch!(:host) |> String.to_charlist()
     port = Map.fetch!(config, :port)
 
-    if Map.get(config, :tls) do
-      opts = ssl_opts(@default_transport_opts, config, host)
-      :ssl.connect(host, port, opts, timeout)
-    else
-      :gen_tcp.connect(host, port, @default_transport_opts, timeout)
+    with {:ok, address} <- resolve(config.host, host) do
+      if Map.get(config, :tls) do
+        opts = ssl_opts(@default_transport_opts, config, host)
+        :ssl.connect(address, port, opts, timeout)
+      else
+        :gen_tcp.connect(address, port, @default_transport_opts, timeout)
+      end
     end
+  end
+
+  @spec resolve(String.t(), charlist()) ::
+          {:ok, :inet.ip_address() | charlist()} | {:error, String.t()}
+  defp resolve(name, host) do
+    if SSRF.public_addresses_only?(),
+      do: SSRF.resolve_destination(name),
+      else: {:ok, host}
   end
 
   def send(socket, data) when is_port(socket), do: :gen_tcp.send(socket, data)

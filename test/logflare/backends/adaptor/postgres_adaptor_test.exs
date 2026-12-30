@@ -425,6 +425,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
       assert cast_and_validate_config(url: "postgres://localhost:5432").valid?
 
       refute cast_and_validate_config(url: "://localhost:5432").valid?
+      refute cast_and_validate_config(url: "https://localhost/db?a=postgres://b").valid?
       refute cast_and_validate_config(url: "//localhost:5432").valid?
       refute cast_and_validate_config(url: "/localhost:5432").valid?
       refute cast_and_validate_config(url: "postgres//localhost:5432").valid?

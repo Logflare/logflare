@@ -11,6 +11,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.SharedRepo do
   alias Logflare.Backends.Adaptor.PostgresAdaptor.Supervisor
   alias Logflare.Backends.Backend
   alias Logflare.Sources.Source
+  alias Logflare.Utils.SSRF
 
   require Logger
 
@@ -50,6 +51,8 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor.SharedRepo do
       else
         opts
       end
+
+    opts = opts ++ SSRF.db_connection_opts({:ssl, true})
 
     with {:error, {:already_started, pid}} <- Supervisor.start_child({__MODULE__, opts}) do
       {:ok, pid}

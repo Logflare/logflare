@@ -4,6 +4,7 @@ defmodule Logflare.Sources.Source.WebhookNotificationServer.DiscordClient do
 
   import Logflare.Utils.Guards
 
+  alias Logflare.Backends.Adaptor.HttpBased.SSRFProtection
   alias LogflareWeb.Router.Helpers, as: Routes
   alias LogflareWeb.Endpoint
 
@@ -22,7 +23,7 @@ defmodule Logflare.Sources.Source.WebhookNotificationServer.DiscordClient do
         #     {:error, _} -> true
         #   end},
         {Tesla.Middleware.Query, [wait: "true"]}
-      ] ++ @middleware
+      ] ++ @middleware ++ SSRFProtection.middleware()
 
     adapter = {Tesla.Adapter.Mint, timeout: 60_000, mode: :passive}
 

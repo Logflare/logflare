@@ -586,6 +586,13 @@ defmodule Logflare.Telemetry do
         description:
           "Times a backend's ClickHouse insert circuit breaker opened, tagged `:threshold` when the failure count in the window was reached or `:forced` when opened immediately by a TOO_MANY_PARTS response"
       ),
+      counter("logflare.backends.address.refused.count",
+        event_name: [:logflare, :backends, :address, :refused],
+        measurement: :count,
+        tags: [],
+        description:
+          "Backend requests and connection attempts refused because the host has a private or reserved address"
+      ),
       sum("logflare.logs.ingest_logs.drop_future",
         event_name: [:logflare, :logs, :ingest_logs, :drop_future],
         measurement: :count,
