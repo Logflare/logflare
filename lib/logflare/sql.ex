@@ -26,6 +26,7 @@ defmodule Logflare.Sql do
   alias Logflare.Sql.DialectTransformer
   alias Logflare.Sql.DialectTranslation
   alias Logflare.Sql.Parser
+  alias Logflare.Sql.PostgresTables
   alias Logflare.User
   alias Logflare.Users
 
@@ -40,8 +41,8 @@ defmodule Logflare.Sql do
 
   @dml_statement_keys ~w(Delete Insert Update Truncate Merge Drop ShowVariable Copy SetVariable Grant Revoke CreateTable CreateFunction AlterTable AlterSystem Execute Do CreateView Call)
 
-  # Postgres validation blocks all `pg_*`, `lo_*`, and `dblink*` functions by
-  # prefix, plus the non-prefixed functions below. The small allowlist exempts
+  # Postgres validation blocks the functions with these prefixes, plus the
+  # non-prefixed functions below. The small allowlist exempts
   # benign helpers users embed in analytics SELECTs.
   @pg_safe_prefixed_functions ~w(
     pg_typeof
@@ -55,36 +56,146 @@ defmodule Logflare.Sql do
     current_role
   )
 
+  @pg_restricted_prefixes ~w(
+    autoprewarm_
+    binary_upgrade_
+    brin_
+    bt_index_
+    bt_metap
+    bt_multi_page_
+    bt_page_
+    citus_
+    crosstab
+    dblink
+    dbms_
+    file_fdw_
+    gin_leafpage_
+    gin_metapage_
+    gin_page_
+    gist_page_
+    hash_bitmap_
+    hash_metapage_
+    hash_page_
+    heap_force_
+    heap_page_
+    hypopg
+    lo_
+    pg_
+    pgr_
+    pgrowlocks
+    pgstat
+    plpgsql_
+    postgres_fdw_
+    run_command_on_
+    ssl_
+    txid_
+    utl_
+  )
+
+  # Includes the schemas of common extensions, because every part of a function
+  # name is checked.
   @pg_other_restricted_functions ~w(
+    ag_catalog
+    amvalidate
+    bag_eq
+    bag_has
+    bag_hasnt
+    bag_ne
+    connectby
+    cron
     current_catalog
     current_database
+    current_query
     current_role
-    current_setting
     current_schema
     current_schemas
+    current_setting
     current_user
+    currtid2
+    currval
     cursor_to_xml
+    cursor_to_xmlschema
+    cypher
     database_to_xml
     database_to_xml_and_xmlschema
     database_to_xmlschema
+    do_tap
+    duckdb
+    fsm_page_contents
+    get_raw_page
+    getpgusername
+    gin_clean_pending_list
+    graphql
+    heap_tuple_infomask_flags
+    http
+    http_delete
+    http_get
+    http_head
+    http_list_curlopt
+    http_patch
+    http_post
+    http_put
+    http_reset_curlopt
+    http_set_curlopt
+    index_advisor
     inet_client_addr
     inet_client_port
     inet_server_addr
     inet_server_port
+    is_empty
+    isnt_empty
+    lastval
+    lives_ok
     loread
     lowrite
+    net
+    nextval
+    page_checksum
+    page_header
+    partman
+    performs_ok
+    performs_within
+    pgmq
+    pgroonga_command
+    pgsodium
+    pgtle
     query_to_xml
     query_to_xml_and_xmlschema
     query_to_xmlschema
+    realtime
+    repack
+    results_eq
+    results_ne
+    row_eq
+    runtests
     schema_to_xml
     schema_to_xml_and_xmlschema
     schema_to_xmlschema
     session_user
     set_config
+    set_eq
+    set_has
+    set_hasnt
+    set_limit
+    set_ne
+    setseed
+    setval
     table_to_xml
     table_to_xml_and_xmlschema
     table_to_xmlschema
+    throws_ilike
+    throws_imatching
+    throws_like
+    throws_matching
+    throws_ok
+    ts_rewrite
+    ts_stat
+    tuple_data_split
+    vault
+    verify_heapam
     version
+    xpath_table
+    xslt_process
   )
 
   @ch_restricted_functions [
@@ -375,10 +486,11 @@ defmodule Logflare.Sql do
            logflare_project_id: nil,
            sandboxed_query_ast: nil
          },
-         :ok <- validate_query(statements, data) do
-      statements
-      |> do_transform(data)
-      |> Parser.to_string_verified("postgres")
+         :ok <- validate_query(statements, data),
+         transformed = do_transform(statements, data),
+         tables = MapSet.new(sources, &postgres_table_name/1),
+         :ok <- PostgresTables.validate(transformed, &(match?([_], &1) and hd(&1) in tables)) do
+      Parser.to_string_verified(transformed, "postgres")
     end
   end
 
@@ -436,6 +548,9 @@ defmodule Logflare.Sql do
   def translate(:bq_sql, :pg_sql, query, schema_prefix \\ nil) when is_non_empty_binary(query) do
     DialectTranslation.translate_bq_to_pg(query, schema_prefix)
   end
+
+  defp postgres_table_name(%{token: token}),
+    do: "log_events_" <> String.replace(to_string(token), "-", "_")
 
   @doc """
   Returns a name-token mapping of all sources detected in the query.
@@ -949,15 +1064,10 @@ defmodule Logflare.Sql do
 
   @spec function_restricted?(String.t(), String.t()) :: boolean()
   defp function_restricted?(name, "postgres") do
-    cond do
-      name in @pg_safe_prefixed_functions -> false
-      String.starts_with?(name, "pg_") -> true
-      String.starts_with?(name, "lo_") -> true
-      String.starts_with?(name, "dblink") -> true
-      name in @pg_other_restricted_functions -> true
-      String.starts_with?(name, "has_") -> true
-      true -> false
-    end
+    name not in @pg_safe_prefixed_functions and
+      (name in @pg_other_restricted_functions or
+         String.starts_with?(name, @pg_restricted_prefixes) or
+         (String.starts_with?(name, "has_") and String.ends_with?(name, "_privilege")))
   end
 
   defp function_restricted?(name, "bigquery"), do: name in @bq_restricted_functions
