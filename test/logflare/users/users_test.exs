@@ -303,6 +303,30 @@ defmodule Logflare.UsersTest do
   end
 
   describe "update_user_allowed/2" do
+    test "returns an account to the default BigQuery project" do
+      user =
+        insert(:user,
+          bigquery_project_id: "my-own-project",
+          bigquery_dataset_id: "custom_dataset",
+          bigquery_dataset_location: "EU"
+        )
+
+      assert {:ok, _user} =
+               Users.update_user_allowed(user, %{
+                 bigquery_dataset_location: nil,
+                 bigquery_project_id: nil,
+                 bigquery_dataset_id: nil,
+                 bigquery_processed_bytes_limit: 10_000_000_000
+               })
+
+      assert %{
+               bigquery_dataset_location: nil,
+               bigquery_project_id: nil,
+               bigquery_dataset_id: nil,
+               bigquery_processed_bytes_limit: 10_000_000_000
+             } = Repo.reload!(user)
+    end
+
     test "changes user information", %{user: u1} do
       user = Users.get_by(api_key: u1.api_key)
       email = TestUtils.random_string()

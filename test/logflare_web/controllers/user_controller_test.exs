@@ -3,6 +3,7 @@ defmodule LogflareWeb.UserControllerTest do
 
   import ExUnit.CaptureLog
 
+  alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Users
 
   setup do
@@ -56,15 +57,75 @@ defmodule LogflareWeb.UserControllerTest do
       assert redirected_to(conn, 302) =~ ~p"/account/edit"
     end
 
+    test "of sign-in and plan fields keeps the stored values", %{conn: conn, users: [u1 | _]} do
+      stored = Users.get_by(id: u1.id)
+      name = TestUtils.random_string()
+
+      conn =
+        conn
+        |> login_user(u1)
+        |> put(~p"/account/edit", %{
+          "user" => %{
+            "name" => name,
+            "email" => TestUtils.gen_email(),
+            "provider" => TestUtils.random_string(),
+            "provider_uid" => TestUtils.random_string(),
+            "partner_upgraded" => "true",
+            "valid_google_account" => "true"
+          }
+        })
+
+      assert redirected_to(conn, 302) =~ ~p"/account/edit"
+
+      keys = [:email, :provider, :provider_uid, :partner_upgraded, :valid_google_account]
+      updated = Users.get_by(id: u1.id)
+      assert updated.name == name
+      assert Map.take(updated, keys) == Map.take(stored, keys)
+    end
+
+    test "of any BigQuery setting asks a free plan user to upgrade", %{conn: conn} do
+      user = insert(:user, billing_enabled: true)
+      insert(:team, user: user)
+      stored = Users.get_by(id: user.id)
+      reject(&BigQueryAdaptor.update_iam_policy/1)
+
+      for {key, value} <- %{
+            "bigquery_additional_projects" => "project-one, project-two",
+            "bigquery_dataset_id" => "my_dataset",
+            "bigquery_dataset_location" => "EU",
+            "bigquery_enable_managed_service_accounts" => "true",
+            "bigquery_processed_bytes_limit" => "1",
+            "bigquery_project_id" => "my-project",
+            "bigquery_reservation_alerts" => "projects/1/reservations/1",
+            "bigquery_reservation_search" => "projects/1/reservations/1"
+          } do
+        conn =
+          conn
+          |> login_user(user)
+          |> put(~p"/account/edit", %{"user" => %{key => value, "name" => "changed"}})
+
+        assert redirected_to(conn, 302) =~ ~p"/account/edit"
+
+        assert conn.assigns.flash
+               |> Phoenix.Flash.get(:error)
+               |> Phoenix.HTML.html_escape()
+               |> Phoenix.HTML.safe_to_string() =~ "upgrade to a paid plan"
+
+        assert Users.get_by(id: user.id) == stored
+      end
+
+      conn =
+        conn |> login_user(user) |> put(~p"/account/edit", %{"user" => %{"name" => "changed"}})
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Account updated!"
+      assert Users.get_by(id: user.id).name == "changed"
+    end
+
     test "of allowed fields succeeds", %{
       conn: conn,
       users: [u1 | _]
     } do
-      new_email = TestUtils.gen_email()
-
       new = %{
-        email: new_email,
-        provider: TestUtils.random_string(),
         email_preferred: TestUtils.gen_email(),
         name: TestUtils.random_string(),
         image: "https://#{TestUtils.random_string()}.com",
@@ -80,12 +141,11 @@ defmodule LogflareWeb.UserControllerTest do
         |> login_user(u1)
         |> put(~p"/account/edit", %{"user" => new})
 
-      comparable_keys = Map.keys(new) -- [:email, :email_preferred]
+      comparable_keys = Map.keys(new) -- [:email_preferred]
 
       s1_new = Users.get_by(id: u1.id)
 
       refute conn.assigns[:changeset]
-      assert s1_new.email == String.downcase(new.email)
       assert s1_new.email_preferred == String.downcase(new.email_preferred)
 
       assert s1_new |> Map.from_struct() |> Map.take(comparable_keys) ==
@@ -96,10 +156,8 @@ defmodule LogflareWeb.UserControllerTest do
       conn =
         conn
         |> recycle()
-        |> Plug.Test.init_test_session(%{current_email: String.downcase(new_email)})
+        |> Plug.Test.init_test_session(%{current_email: u1.email})
         |> get(~p"/account/edit")
-
-      assert conn.assigns.user.email == String.downcase(new_email)
 
       assert conn.assigns.user.system_monitoring
     end

@@ -68,6 +68,47 @@ defmodule Logflare.PartnerTest do
       assert user.partner_id == partner.id
     end
 
+    test "sets only the profile and plan fields from the params" do
+      partner = insert(:partner)
+
+      profile = %{
+        "name" => "Name",
+        "company" => "Company",
+        "phone" => "123",
+        "image" => "https://example.com/image.png",
+        "email_preferred" => String.downcase(TestUtils.gen_email()),
+        "email_me_product" => true,
+        "partner_upgraded" => true
+      }
+
+      other = %{
+        "api_key" => "a-key",
+        "old_api_key" => "an-old-key",
+        "token" => Ecto.UUID.generate(),
+        "provider_uid" => "a-uid",
+        "api_quota" => 1337,
+        "billing_enabled" => false,
+        "endpoints_beta" => true,
+        "valid_google_account" => true
+      }
+
+      assert {:ok, user} =
+               %{"email" => TestUtils.gen_email()}
+               |> Map.merge(profile)
+               |> Map.merge(other)
+               |> then(&Partners.create_user(partner, &1))
+
+      user = Repo.reload!(user)
+
+      for {key, value} <- profile do
+        assert Map.fetch!(user, String.to_existing_atom(key)) == value
+      end
+
+      for {key, value} <- other do
+        refute Map.fetch!(user, String.to_existing_atom(key)) == value
+      end
+    end
+
     test "creates a user without metadata" do
       partner = insert(:partner)
 
