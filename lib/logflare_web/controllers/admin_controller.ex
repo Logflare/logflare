@@ -49,7 +49,23 @@ defmodule LogflareWeb.AdminController do
   end
 
   def become_account(conn, %{"id" => id}) do
-    user = Users.get(id)
+    case Users.get(id) do
+      nil -> redirect_to_accounts(conn, :error, "Account not found.")
+      user -> become(conn, user)
+    end
+  end
+
+  defp become(conn, user) do
+    admin = session_admin(conn)
+
+    Logger.info("Admin impersonating user",
+      audit: %{
+        admin_user_id: admin.id,
+        admin_email: admin.email,
+        target_user_id: user.id,
+        target_user_email: user.email
+      }
+    )
 
     auth_params = %{
       token: user.token,
@@ -70,6 +86,14 @@ defmodule LogflareWeb.AdminController do
       |> delete_resp_cookie("_logflare_team_user_id")
 
     AuthController.check_invite_token_and_signin(conn, auth_params)
+  end
+
+  defp session_admin(conn), do: Users.get_by(email: get_session(conn, :current_email))
+
+  defp redirect_to_accounts(conn, kind, message) do
+    conn
+    |> put_flash(kind, message)
+    |> redirect(to: Routes.admin_path(conn, :accounts))
   end
 
   def delete_account(conn, %{"id" => user_id}) do

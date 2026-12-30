@@ -52,10 +52,13 @@ defmodule LogflareWeb.AuthLive do
   end
 
   def on_mount(:admin, _params, session, socket) do
-    if Admin.admin?(session["current_email"]) do
-      {:cont, socket}
-    else
-      {:halt, Phoenix.LiveView.redirect(socket, to: ~p"/dashboard")}
+    email = session["current_email"]
+
+    with {:cont, socket} <- recheck_admin(email, socket) do
+      {:cont,
+       attach_hook(socket, :recheck_admin, :handle_event, fn _event, _params, socket ->
+         recheck_admin(email, socket)
+       end)}
     end
   end
 
@@ -150,5 +153,13 @@ defmodule LogflareWeb.AuthLive do
   defp uri_to_local_path(uri) do
     %URI{path: path, query: query} = URI.parse(uri)
     %URI{path: path, query: query} |> to_string()
+  end
+
+  defp recheck_admin(email, socket) do
+    if Admin.admin?(email) do
+      {:cont, socket}
+    else
+      {:halt, Phoenix.LiveView.redirect(socket, to: ~p"/dashboard")}
+    end
   end
 end
