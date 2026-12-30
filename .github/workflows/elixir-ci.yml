@@ -119,7 +119,7 @@ jobs:
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
 
   quality:
-    name: Checks (${{ matrix.commands.name }}, ${{ matrix.commands.run }})
+    name: Checks
     runs-on: ubuntu-latest
     needs: versions
     if: needs.versions.outputs.quality == 'true'
