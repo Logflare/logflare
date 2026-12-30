@@ -88,7 +88,8 @@ defmodule LogflareWeb.EndpointsController do
     override = get_req_header(conn, "lf-endpoint-redact-pii") |> List.first()
 
     redact_pii =
-      if override, do: String.downcase(override) == "true", else: endpoint_query.redact_pii
+      endpoint_query.redact_pii ||
+        (is_binary(override) and String.downcase(override) == "true")
 
     reservation =
       if endpoint_query.enable_dynamic_reservation do

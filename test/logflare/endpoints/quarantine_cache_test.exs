@@ -274,16 +274,26 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     legacy_part = :erlang.phash2({id, version, params}, System.schedulers_online())
     legacy_scope = String.to_existing_atom("endpoints_#{legacy_part}")
     digest = :crypto.hash(:sha256, :erlang.term_to_binary(params, [:deterministic]))
+    isolated_opts_digest = :crypto.hash(:sha256, :erlang.term_to_binary(%{}, [:deterministic]))
+
+    legacy_opts_digest =
+      :crypto.hash(
+        :sha256,
+        :erlang.term_to_binary(%{redact_pii: endpoint.redact_pii}, [:deterministic])
+      )
 
     assert ResultsCache.name(endpoint, params, quarantine) ==
              {:via, :syn,
-              {:endpoint_isolated_results, {id, version, {:params_v1, digest}, quarantine}}}
+              {:endpoint_isolated_results,
+               {id, version, {:params_v1, digest}, quarantine,
+                {:execution_v1, isolated_opts_digest}}}}
 
     routed = {:routed, {1, "quarantine", false}}
 
     assert ResultsCache.name(endpoint, params, routed) ==
              {:via, :syn,
-              {:endpoint_isolated_results, {id, version, {:params_v1, digest}, routed}}}
+              {:endpoint_isolated_results,
+               {id, version, {:params_v1, digest}, routed, {:execution_v1, isolated_opts_digest}}}}
 
     assert ResultsCache.name(endpoint, params, quarantine) ==
              ResultsCache.name(endpoint, Map.new(Enum.reverse(Map.to_list(params))), quarantine)
@@ -291,7 +301,10 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     refute ResultsCache.name(endpoint, params, quarantine) ==
              ResultsCache.name(endpoint, %{params | "region" => "west"}, quarantine)
 
-    legacy = {:via, :syn, {legacy_scope, {id, version, {:params_v1, digest}}}}
+    legacy =
+      {:via, :syn,
+       {legacy_scope, {id, version, {:params_v1, digest}, {:execution_v1, legacy_opts_digest}}}}
+
     assert ResultsCache.name(endpoint, params) == legacy
   end
 
@@ -302,7 +315,8 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     for override <- [%{"sql" => "select 1 as a"}, %{"lql" => "s:a"}],
         route <- [{:quarantine, 1, false}, {:routed, {1, "quarantine", false}}] do
       assert {:via, :syn,
-              {:endpoint_isolated_results, {^id, ^version, {:sandbox_v5, _digest}, ^route}}} =
+              {:endpoint_isolated_results,
+               {^id, ^version, {:sandbox_v5, _digest}, ^route, {:execution_v1, _opts_digest}}}} =
                ResultsCache.name(endpoint, override, route)
     end
   end

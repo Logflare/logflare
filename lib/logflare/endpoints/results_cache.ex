@@ -125,7 +125,7 @@ defmodule Logflare.Endpoints.ResultsCache do
 
   @impl true
   def init({query, params, opts, route}) do
-    cache_name = {:via, :syn, {scope, key}} = name(query, params, route)
+    cache_name = {:via, :syn, {scope, key}} = name(query, params, route, opts)
 
     case :syn.register(scope, key, self()) do
       :ok -> init_cache(query, params, opts, route, cache_name)
@@ -380,20 +380,55 @@ defmodule Logflare.Endpoints.ResultsCache do
 
   defp cache_scope(_isolated_route, _partition_key), do: @isolated_scope
 
-  @spec name(EndpointQuery.t(), map(), route()) :: {:via, :syn, {atom(), tuple()}}
-  def name(%EndpointQuery{} = query, params, route \\ :legacy) do
+  @doc "Equivalent default and explicitly disabled options share a registry name."
+  @spec name(EndpointQuery.t(), map(), route(), keyword()) :: {:via, :syn, {atom(), tuple()}}
+  def name(%EndpointQuery{} = query, params, route \\ :legacy, opts \\ []) do
     {query_id, version_key} = endpoint_cache_key(query)
     scope = cache_scope(route, {query_id, version_key, params})
-    key = result_key({query_id, version_key}, params, route)
+
+    opts_key = {:execution_v1, execution_opts_digest(query, route, opts)}
+    key = result_key({query_id, version_key}, params, route, opts_key)
     {:via, :syn, {scope, key}}
   end
 
-  @spec result_key({integer(), tuple()}, map(), route()) :: tuple()
-  defp result_key({query_id, version_key}, params, :legacy),
-    do: {query_id, version_key, cache_params_key(params, params["sql"], params["lql"])}
+  @spec execution_opts_digest(EndpointQuery.t(), route(), keyword()) :: binary()
+  defp execution_opts_digest(query, route, opts) do
+    # Ordinary query classes intentionally share successful results; isolated
+    # routes already carry the effective read cluster.
+    opts = Keyword.delete(opts, :read_cluster)
 
-  defp result_key({query_id, version_key}, params, route),
-    do: {query_id, version_key, cache_params_key(params, params["sql"], params["lql"]), route}
+    opts =
+      case route do
+        :legacy ->
+          Keyword.put_new(opts, :redact_pii, query.redact_pii)
+
+        {:quarantine, _backend_id, _redact_pii} ->
+          Keyword.delete(opts, :redact_pii)
+
+        {:routed, {_backend_id, _label, redact_pii}} ->
+          # A routed entry already carries the effective cluster and redaction.
+          if Keyword.get(opts, :redact_pii, redact_pii) == redact_pii,
+            do: Keyword.delete(opts, :redact_pii),
+            else: opts
+      end
+
+    # Keyword lookups use the first value for duplicate keys. Normalize insertion
+    # order and the controller's optional nil headers without changing that meaning.
+    opts
+    |> Enum.reverse()
+    |> Map.new()
+    |> Map.reject(fn {key, value} -> key == :reservation and is_nil(value) end)
+    |> params_digest()
+  end
+
+  @spec result_key({integer(), tuple()}, map(), route(), tuple()) :: tuple()
+  defp result_key({query_id, version_key}, params, :legacy, opts_key),
+    do: {query_id, version_key, cache_params_key(params, params["sql"], params["lql"]), opts_key}
+
+  defp result_key({query_id, version_key}, params, route, opts_key),
+    do:
+      {query_id, version_key, cache_params_key(params, params["sql"], params["lql"]), route,
+       opts_key}
 
   @spec params_digest(map()) :: binary()
   defp params_digest(params),

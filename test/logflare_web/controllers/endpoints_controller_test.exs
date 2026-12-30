@@ -1411,6 +1411,51 @@ defmodule LogflareWeb.EndpointsControllerTest do
       refute conn.halted
     end
 
+    test "a caller cannot disable endpoint redaction", %{conn: init_conn, user: user} do
+      endpoint = insert(:endpoint, user: user, enable_auth: false, redact_pii: true)
+
+      GoogleApi.BigQuery.V2.Api.Jobs
+      |> expect(:bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{"ip_address" => "192.168.1.1"}])}
+      end)
+
+      conn =
+        init_conn
+        |> put_req_header("lf-endpoint-redact-pii", "false")
+        |> get(~p"/endpoints/query/#{endpoint.token}")
+
+      assert [%{"ip_address" => "REDACTED"}] = json_response(conn, 200)["result"]
+    end
+
+    test "cached queries keep caller redaction choices separate", %{
+      conn: init_conn,
+      user: user
+    } do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          enable_auth: false,
+          redact_pii: false,
+          cache_duration_seconds: 60,
+          proactive_requerying_seconds: 0
+        )
+
+      GoogleApi.BigQuery.V2.Api.Jobs
+      |> expect(:bigquery_jobs_query, 2, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{"ip_address" => "192.168.1.1"}])}
+      end)
+
+      plain = get(init_conn, ~p"/endpoints/query/#{endpoint.token}")
+
+      redacted =
+        init_conn
+        |> put_req_header("lf-endpoint-redact-pii", "true")
+        |> get(~p"/endpoints/query/#{endpoint.token}")
+
+      assert [%{"ip_address" => "192.168.1.1"}] = json_response(plain, 200)["result"]
+      assert [%{"ip_address" => "REDACTED"}] = json_response(redacted, 200)["result"]
+    end
+
     test "redacts IP addresses when header is set", %{conn: init_conn, user: user} do
       endpoint = insert(:endpoint, user: user, enable_auth: false, redact_pii: false)
 

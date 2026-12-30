@@ -717,6 +717,40 @@ defmodule Logflare.Endpoints.CacheTest do
     end
   end
 
+  describe "ResultsCache execution options" do
+    test "legacy cache keys isolate options that change execution" do
+      endpoint = insert(:endpoint, redact_pii: false)
+      params = %{"region" => "east"}
+
+      plain = Endpoints.ResultsCache.name(endpoint, params)
+
+      assert plain ==
+               Endpoints.ResultsCache.name(endpoint, params, :legacy,
+                 redact_pii: false,
+                 reservation: nil,
+                 read_cluster: nil
+               )
+
+      for opts <- [[redact_pii: true], [reservation: "reserved"]] do
+        refute plain == Endpoints.ResultsCache.name(endpoint, params, :legacy, opts)
+      end
+
+      assert plain ==
+               Endpoints.ResultsCache.name(endpoint, params, :legacy, read_cluster: "free")
+
+      assert Endpoints.ResultsCache.name(endpoint, params, :legacy,
+               redact_pii: true,
+               read_cluster: "free"
+             ) ==
+               Endpoints.ResultsCache.name(endpoint, params, :legacy,
+                 read_cluster: "free",
+                 redact_pii: true
+               )
+
+      refute plain == Endpoints.ResultsCache.name(%{endpoint | redact_pii: true}, params)
+    end
+  end
+
   defp insert_versioned_endpoint(user, backend, attrs \\ [], snapshot_overrides \\ %{}) do
     endpoint =
       insert(
