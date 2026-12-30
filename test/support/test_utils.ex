@@ -8,6 +8,7 @@ defmodule Logflare.TestUtils do
   alias GoogleApi.BigQuery.V2.Model.TableFieldSchema
   alias GoogleApi.BigQuery.V2.Model.TableSchema
   alias GoogleApi.CloudResourceManager.V1.Api.Projects
+  alias GoogleApi.CloudResourceManager.V1.Model.Policy
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
@@ -746,17 +747,26 @@ defmodule Logflare.TestUtils do
 
   @spec stub_set_iam_policy() :: module()
   def stub_set_iam_policy do
+    stub_get_iam_policy()
     Mimic.stub(Projects, :cloudresourcemanager_projects_set_iam_policy, &ok_set_iam_policy/3)
   end
 
   @spec expect_set_iam_policy(pos_integer()) :: module()
   def expect_set_iam_policy(times \\ 1) do
+    stub_get_iam_policy()
+
     Mimic.expect(
       Projects,
       :cloudresourcemanager_projects_set_iam_policy,
       times,
       &ok_set_iam_policy/3
     )
+  end
+
+  defp stub_get_iam_policy do
+    Mimic.stub(Projects, :cloudresourcemanager_projects_get_iam_policy, fn _, _, _ ->
+      {:ok, %Policy{bindings: []}}
+    end)
   end
 
   defp ok_set_iam_policy(_conn, _project_number, body: _body) do
