@@ -88,7 +88,7 @@ defmodule LogflareGrpc.Interceptors.VerifyApiResourceAccess do
   defp fetch_source(user, source_token) do
     if Sources.valid_source_token_param?(source_token) do
       case Sources.Cache.get_by_for_ingest(user_id: user.id, token: source_token) do
-        %Source{} = source ->
+        %Source{system_source: system_source} = source when system_source != true ->
           source = Sources.refresh_source_metrics_for_ingest(source)
           {:ok, source}
 

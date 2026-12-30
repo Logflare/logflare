@@ -1064,10 +1064,29 @@ defmodule Logflare.Backends do
   Hands off client-submitted events under the shutdown write lease.
   Spooling follows the node and source settings. In `:both` mode, a spool
   failure falls back to direct delivery; in `:producer` mode it is returned.
+
+  System sources only take events from `ingest_system_logs/2`. Here they give
+  `{:error, :source_not_found}`.
   """
   @spec ingest_client_logs([log_param()], Source.t()) ::
           {:ok, non_neg_integer()} | {:error, term()}
-  def ingest_client_logs(event_params, source) do
+  def ingest_client_logs(_event_params, %Source{system_source: true}),
+    do: {:error, :source_not_found}
+
+  def ingest_client_logs(event_params, source), do: ingest_with_write(event_params, source)
+
+  @doc """
+  Hands off events that Logflare generates for a system source, in the same way as
+  `ingest_client_logs/2`.
+  """
+  @spec ingest_system_logs([log_param()], Source.t()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def ingest_system_logs(event_params, %Source{} = source),
+    do: ingest_with_write(event_params, source)
+
+  @spec ingest_with_write([log_param()], Source.t()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  defp ingest_with_write(event_params, source) do
     ingest(event_params, source, fn events ->
       IngressGate.with_write(fn -> dispatch_client_logs(source, events) end)
     end)
