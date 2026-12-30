@@ -1068,7 +1068,7 @@ defmodule Logflare.EndpointsTest do
       insert(:endpoint,
         user: user,
         name: "saved",
-        query: ~S|select 'a\\b' as a|,
+        query: ~S|select cast(b as DateTime64(3, 'x\\')) as a|,
         language: :ch_sql
       )
 
@@ -1092,7 +1092,7 @@ defmodule Logflare.EndpointsTest do
       endpoint =
         insert(:endpoint,
           user: user,
-          query: ~S|select a from old_name where a = 'a\\b'|,
+          query: ~S|select cast(b as DateTime64(3, 'x\\')) as a from old_name|,
           language: :ch_sql,
           source_mapping: %{"old_name" => Atom.to_string(source.token)}
         )

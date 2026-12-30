@@ -1,7 +1,10 @@
 defmodule Logflare.Sql.ParserTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
+  alias Logflare.Sql.AstUtils
   alias Logflare.Sql.Parser
+
   doctest Parser
 
   describe "parse/2" do
@@ -268,7 +271,7 @@ defmodule Logflare.Sql.ParserTest do
 
         assert {:ok, "SELECT a AS n FROM other -- FROM t"} = Parser.to_string(ast)
 
-        assert {:error, "Unsupported query syntax in sandboxed SQL"} =
+        assert {:error, "Unsupported query syntax"} =
                  Parser.to_string_verified(ast, @dialect)
       end
 
@@ -279,12 +282,51 @@ defmodule Logflare.Sql.ParserTest do
     end
   end
 
+  describe "to_dialect_string/2" do
+    property "BigQuery strings survive being printed and parsed again" do
+      check all value <- string([?', ?", ?\\, ?\n, ?\r, ?\t, ?a, ?d, ?n, ?\s, ?-, 0x1F600]),
+                kind <-
+                  member_of(~w(SingleQuotedString DoubleQuotedString
+                               TripleSingleQuotedString TripleDoubleQuotedString)) do
+        {:ok, ast} = Parser.parse("bigquery", "SELECT 'placeholder' AS s, 'after' AS t")
+        ast = replace_string(ast, "placeholder", kind, value)
+
+        assert {:ok, sql} = Parser.to_dialect_string(ast, "bigquery")
+        assert {:ok, reparsed} = Parser.parse("bigquery", sql)
+        assert strings(reparsed) == [{kind, value}, {"SingleQuotedString", "after"}]
+      end
+    end
+
+    property "ClickHouse strings survive being printed and parsed again" do
+      check all value <- string([?', ?", ?\\, ?\n, ?\r, ?\t, 0, ?a, ?d, ?n, ?\s, ?-, 0x1F600]) do
+        {:ok, ast} = Parser.parse("clickhouse", "SELECT 'placeholder' AS s, 'after' AS t")
+        ast = replace_string(ast, "placeholder", "SingleQuotedString", value)
+
+        assert {:ok, sql} = Parser.to_dialect_string(ast, "clickhouse")
+        assert {:ok, reparsed} = Parser.parse("clickhouse", sql)
+
+        assert strings(reparsed) ==
+                 [{"SingleQuotedString", value}, {"SingleQuotedString", "after"}]
+      end
+    end
+
+    property "Postgres strings survive being printed and parsed again" do
+      check all value <- string([?', ?", ?\\, ?\n, ?\t, ?a, ?n, ?\s, ?-, 0x1F600]) do
+        {:ok, ast} = Parser.parse("postgres", "SELECT 'placeholder' AS s, 'after' AS t")
+        ast = replace_string(ast, "placeholder", "SingleQuotedString", value)
+
+        assert {:ok, sql} = Parser.to_dialect_string(ast, "postgres")
+        assert sql == "SELECT '#{String.replace(value, "'", "''")}' AS s, 'after' AS t"
+      end
+    end
+  end
+
   describe "to_string/2 with sandboxed ClickHouse SQL" do
     test "refuses an AST that prints as a different query" do
       {:ok, ast} = Parser.parse("clickhouse", "SELECT a AS n FROM t")
       ast = rename_identifier(ast, "n", "n FROM other --")
 
-      assert {:error, "Unsupported query syntax in sandboxed SQL"} =
+      assert {:error, "Unsupported query syntax"} =
                Parser.to_string(ast, sandboxed_clickhouse_sql: true)
     end
 
@@ -321,6 +363,26 @@ defmodule Logflare.Sql.ParserTest do
     |> Map.get("Table")
     |> Map.get("name")
     |> Enum.map(&Map.fetch!(&1, "Identifier"))
+  end
+
+  defp replace_string(%{"SingleQuotedString" => from}, from, kind, to), do: %{kind => to}
+
+  defp replace_string(%{} = node, from, kind, to),
+    do: Map.new(node, fn {key, value} -> {key, replace_string(value, from, kind, to)} end)
+
+  defp replace_string(nodes, from, kind, to) when is_list(nodes),
+    do: Enum.map(nodes, &replace_string(&1, from, kind, to))
+
+  defp replace_string(value, _from, _kind, _to), do: value
+
+  defp strings(ast) do
+    AstUtils.collect_from_ast(ast, fn
+      {kind, value} when is_binary(value) ->
+        if String.ends_with?(kind, "QuotedString"), do: {:collect, {kind, value}}, else: :skip
+
+      _node ->
+        :skip
+    end)
   end
 
   defp rename_identifier(%{"value" => from, "quote_style" => nil} = identifier, from, to),

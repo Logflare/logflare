@@ -3,6 +3,8 @@ defmodule Logflare.Sql.ClickHouseSandbox do
   Restricts quoted AST nodes to a subset that can be safely serialized for sandboxed ClickHouse SQL.
   """
 
+  alias Logflare.Sql.AstUtils
+
   @unsupported_literals ~w(
     DollarQuotedString DoubleQuotedString TripleSingleQuotedString TripleDoubleQuotedString
     EscapedStringLiteral UnicodeStringLiteral SingleQuotedByteStringLiteral
@@ -12,6 +14,39 @@ defmodule Logflare.Sql.ClickHouseSandbox do
     QuoteDelimitedStringLiteral NationalQuoteDelimitedStringLiteral HexStringLiteral
   )
 
+  @doc """
+  Rejects quoted identifiers that ClickHouse would read differently than the parser. ClickHouse
+  decodes backslash escapes in them, while the parser keeps the backslash as an ordinary character.
+  """
+  @spec validate_identifiers(term()) :: :ok | {:error, String.t()}
+  def validate_identifiers(ast) do
+    case AstUtils.collect_from_ast(ast, &identifier_error/1) do
+      [] -> :ok
+      [error | _rest] -> {:error, error}
+    end
+  end
+
+  @spec identifier_error(term()) :: {:collect, String.t()} | :skip
+  defp identifier_error(%{"quote_style" => quote, "value" => value})
+       when quote in ["`", "\""] and is_binary(value),
+       do: identifier_value_error(value)
+
+  defp identifier_error({"Dot", %{"key" => key, "quoted" => true}}) when is_binary(key),
+    do: identifier_value_error(key)
+
+  defp identifier_error(_node), do: :skip
+
+  @spec identifier_value_error(String.t()) :: {:collect, String.t()} | :skip
+  defp identifier_value_error(value) do
+    if String.contains?(value, ["\\", <<0>>]),
+      do:
+        {:collect, "Quoted identifiers in ClickHouse SQL cannot contain backslashes or NUL bytes"},
+      else: :skip
+  end
+
+  @doc """
+  Checks that the AST only uses quoting the sandboxed subset supports.
+  """
   @spec validate(term()) :: :ok | {:error, String.t()}
   def validate(%{"quote_style" => quote, "value" => value})
       when quote in ["`", "\""] and is_binary(value) do

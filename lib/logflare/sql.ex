@@ -22,6 +22,7 @@ defmodule Logflare.Sql do
   alias Logflare.Sql.BigQueryConsumer
   alias Logflare.Sql.BigQuerySandbox
   alias Logflare.Sql.ClickHouseConsumer
+  alias Logflare.Sql.ClickHouseSandbox
   alias Logflare.Sql.DialectTransformer
   alias Logflare.Sql.DialectTranslation
   alias Logflare.Sql.Parser
@@ -247,7 +248,7 @@ defmodule Logflare.Sql do
           [dialect: dialect, error_string: reason] ++ metadata
         )
 
-        Parser.to_string(statements)
+        Parser.to_dialect_string(statements, dialect)
     end
   end
 
@@ -352,7 +353,7 @@ defmodule Logflare.Sql do
 
       statements
       |> do_transform(%{data | sandboxed_query_ast: consumer_ast})
-      |> Parser.to_string(sandboxed_clickhouse_sql: is_list(consumer_ast))
+      |> serialize_clickhouse(consumer_ast)
     end
   end
 
@@ -377,7 +378,7 @@ defmodule Logflare.Sql do
          :ok <- validate_query(statements, data) do
       statements
       |> do_transform(data)
-      |> Parser.to_string()
+      |> Parser.to_string_verified("postgres")
     end
   end
 
@@ -411,7 +412,7 @@ defmodule Logflare.Sql do
 
       statements
       |> do_transform(data)
-      |> serialize_bigquery(sandboxed_query_ast)
+      |> serialize_bigquery()
     end
   end
 
@@ -704,10 +705,17 @@ defmodule Logflare.Sql do
 
   defp replace_subquery_reference(node, _subqueries), do: {:recurse, node}
 
-  @spec serialize_bigquery([map()], [map()] | nil) :: {:ok, String.t()} | {:error, String.t()}
-  defp serialize_bigquery(statements, nil), do: Parser.to_string(statements)
+  @spec serialize_clickhouse([map()], [map()] | nil) :: {:ok, String.t()} | {:error, String.t()}
+  defp serialize_clickhouse(statements, nil) do
+    with :ok <- ClickHouseSandbox.validate_identifiers(statements),
+         do: Parser.to_string_verified(statements, "clickhouse")
+  end
 
-  defp serialize_bigquery(statements, _consumer) do
+  defp serialize_clickhouse(statements, _consumer),
+    do: Parser.to_string(statements, sandboxed_clickhouse_sql: true)
+
+  @spec serialize_bigquery([map()]) :: {:ok, String.t()} | {:error, String.t()}
+  defp serialize_bigquery(statements) do
     with :ok <- BigQuerySandbox.validate(statements),
          do: Parser.to_string_verified(statements, "bigquery")
   end
