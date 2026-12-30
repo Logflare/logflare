@@ -1,3 +1,4 @@
+import { JSDOM } from "jsdom";
 import { describe, expect, it, vi } from "vitest";
 
 vi.stubGlobal("window", {});
@@ -46,6 +47,39 @@ describe("logTemplate log level extraction", () => {
     );
     expect(html).toContain('<mark class="log-level-error">error</mark>');
     expect(html).not.toContain("log-level-info");
+  });
+
+  it("renders the characters of any level as text", async () => {
+    const level = `a "b" <i>'c'</i> & d`;
+
+    for (const fields of [{ level }, { metadata: { level } }]) {
+      const html = await logTemplate(
+        baseEvent({ timestamp: 1, event_message: "msg", ...fields }),
+      );
+      const page = new JSDOM(html).window.document;
+      const mark = page.querySelector('[class^="log-level-"]');
+
+      expect(mark.textContent).toBe(level);
+      expect(mark.className).toBe(`log-level-${level}`);
+      expect(page.querySelector("i")).toBeNull();
+    }
+  });
+
+  it("renders the characters of other event fields as text", async () => {
+    const value = `a "b" <i>'c'</i> & d`;
+    const html = await logTemplate({
+      via_rule_id: 1,
+      source_uuid: value,
+      body: { timestamp: value, event_message: value, metadata: { key: value } },
+    });
+    const page = new JSDOM(html).window.document;
+
+    expect(page.querySelector("li > mark").dataset.timestamp).toBe(value);
+    expect(page.querySelector("[data-toggle=tooltip]").title).toBe(
+      `Routed from ${value}`,
+    );
+    expect(page.querySelector("code").textContent).toContain("<i>'c'</i>");
+    expect(page.querySelectorAll("i:not(.fa)")).toHaveLength(0);
   });
 
   it("renders no log-level mark when level is absent", async () => {
