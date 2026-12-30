@@ -125,6 +125,25 @@ defmodule LogflareWeb.AdminControllerTest do
       assert html =~ user.email
     end
 
+    test "accounts page hides revoke for the session admin under another team context", %{
+      conn: conn,
+      admin: admin
+    } do
+      other_admin = insert(:user, admin: true)
+      team = insert(:team, user: insert(:user, admin: false))
+      insert(:team_user, email: admin.email, team: team, valid_google_account: true)
+
+      html =
+        conn
+        |> login_user(admin)
+        |> Plug.Test.init_test_session(%{last_switched_team_id: team.id})
+        |> get(~p"/admin/accounts")
+        |> html_response(200)
+
+      assert html =~ ~p"/admin/accounts/#{other_admin.id}/revoke_admin"
+      refute html =~ ~p"/admin/accounts/#{admin.id}/revoke_admin"
+    end
+
     test "lists accounts matching an email search for admin", %{
       conn: conn,
       admin: admin,
@@ -243,6 +262,48 @@ defmodule LogflareWeb.AdminControllerTest do
       refute html =~ admin_team.name
     end
 
+    test "grant_admin identifies granter by session email, not team context user", %{
+      conn: conn,
+      admin: admin
+    } do
+      non_admin_owner = insert(:user, admin: false)
+      team = insert(:team, user: non_admin_owner)
+      insert(:team_user, email: admin.email, team: team, valid_google_account: true)
+
+      target = insert(:user, admin: false)
+
+      conn =
+        conn
+        |> login_user(admin)
+        |> Plug.Test.init_test_session(%{last_switched_team_id: team.id})
+        |> post(~p"/admin/accounts/#{target.id}/grant_admin")
+
+      assert redirected_to(conn) == ~p"/admin/accounts"
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Admin access granted!"
+      assert Logflare.Users.get(target.id).admin == true
+    end
+
+    test "revoke_admin identifies granter by session email, not team context user", %{
+      conn: conn,
+      admin: admin
+    } do
+      non_admin_owner = insert(:user, admin: false)
+      team = insert(:team, user: non_admin_owner)
+      insert(:team_user, email: admin.email, team: team, valid_google_account: true)
+
+      target = insert(:user, admin: true)
+
+      conn =
+        conn
+        |> login_user(admin)
+        |> Plug.Test.init_test_session(%{last_switched_team_id: team.id})
+        |> post(~p"/admin/accounts/#{target.id}/revoke_admin")
+
+      assert redirected_to(conn) == ~p"/admin/accounts"
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Admin access revoked."
+      refute Logflare.Users.get(target.id).admin
+    end
+
     test "become_account redirects with error flash for a non-existent user ID", %{
       conn: conn,
       admin: admin
@@ -254,6 +315,40 @@ defmodule LogflareWeb.AdminControllerTest do
 
       assert redirected_to(conn) == ~p"/admin/accounts"
       assert Phoenix.Flash.get(conn.assigns.flash, :error) == "Account not found."
+    end
+
+    test "admin cannot revoke their own admin access", %{conn: conn, admin: admin} do
+      conn =
+        conn
+        |> login_user(admin)
+        |> post(~p"/admin/accounts/#{admin.id}/revoke_admin")
+
+      assert redirected_to(conn) == ~p"/admin/accounts"
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) ==
+               "Cannot revoke your own admin access."
+
+      assert Logflare.Users.get(admin.id).admin
+    end
+
+    for action <- ~w(grant_admin revoke_admin) do
+      test "#{action} redirects with error flash for a non-existent target user ID", %{
+        conn: conn,
+        admin: admin
+      } do
+        conn = conn |> login_user(admin) |> post("/admin/accounts/0/#{unquote(action)}")
+
+        assert redirected_to(conn) == ~p"/admin/accounts"
+        assert Phoenix.Flash.get(conn.assigns.flash, :error) == "Account not found."
+      end
+
+      test "non-admin cannot #{action} (403)", %{conn: conn, user: user} do
+        target = insert(:user, admin: true)
+        conn = conn |> login_user(user) |> post("/admin/accounts/#{target.id}/#{unquote(action)}")
+
+        assert conn.status == 403
+        assert Logflare.Users.get(target.id).admin
+      end
     end
 
     test "admin can delete an account", %{conn: conn, admin: admin} do
