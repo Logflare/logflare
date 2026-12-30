@@ -7,7 +7,7 @@ sidebar_position: 1
 
 Logflare natively supports the storage of log events to BigQuery. Ingested logs are **streamed** into BigQuery, and each source is mapped to a BigQuery table.
 
-When configuring an explicit BigQuery backend, provide both the Google Cloud project ID and the dataset ID. This does not change the defaults for Logflare-managed BigQuery.
+When configuring an explicit BigQuery backend, provide both the Google Cloud project ID and the dataset ID. The dataset must exist and carry the label `logflare_account=<your account ID>`, which Logflare adds to datasets that it creates. In Logflare's own Google Cloud project, only your account's own dataset can be used. Self-hosted single-tenant installs don't need the label. This does not change the defaults for Logflare-managed BigQuery.
 
 ## Behavior and Configuration
 
