@@ -35,6 +35,7 @@ defmodule Logflare.Endpoints do
   alias Logflare.TeamUsers
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
+  alias Logflare.Users
   alias Logflare.Utils
   alias Logflare.Utils.LoggerMetadata
   alias PaperTrail.Version
@@ -556,8 +557,14 @@ defmodule Logflare.Endpoints do
        when backend_id in [nil, ""],
        do: {:ok, authorized_query}
 
+  # The endpoint later runs as its own account, so that account needs access too.
   defp authorize_backend(user_or_team_user, query, backend_id, authorized_query) do
-    if Backends.get_backend_by_user_access(user_or_team_user, backend_id) do
+    account = Users.get(authorized_query.user_id)
+
+    if Enum.all?(
+         [user_or_team_user, account],
+         &Backends.get_backend_by_user_access(&1, backend_id)
+       ) do
       {:ok, authorized_query}
     else
       {:error, invalid_query_changeset(query, "Backend not found")}
@@ -991,6 +998,10 @@ defmodule Logflare.Endpoints do
   @doc """
   Runs an ad hoc query string. The endpoint editor can opt into endpoint-only SQL settings.
 
+  A `:backend_id` is looked up among the backends that `:actor` can access, and gives
+  `{:error, "Backend not found"}` otherwise. `:actor` defaults to `user`; pass the team user when a
+  team member runs the query.
+
   ### Example
     iex> run_query_string(%User{...}, {:bq_sql, "select current_time() where @value > 4"}, params: %{"value" => "123"})
     {:ok, %{rows:  [...]} }
@@ -1015,7 +1026,12 @@ defmodule Logflare.Endpoints do
       backend_id: Keyword.get(opts, :backend_id)
     }
 
-    run_query(query, params, Keyword.put_new(opts, :allow_clickhouse_sql_settings, false))
+    opts =
+      opts
+      |> Keyword.put_new(:allow_clickhouse_sql_settings, false)
+      |> Keyword.put(:actor, opts[:actor] || user)
+
+    run_query(query, params, opts)
   end
 
   @doc """
@@ -1516,8 +1532,10 @@ defmodule Logflare.Endpoints do
        when sql_language in @valid_sql_languages and is_binary(transformed_query) and
               is_list(declared_params) and is_map(input_params) and is_list(opts) do
     {cache_execution_route, opts} = Keyword.pop(opts, :cache_execution_route)
+    {actor, opts} = Keyword.pop(opts, :actor)
 
     with {:ok, %{backend: backend} = route} <- query_route(endpoint_query, opts),
+         :ok <- check_backend_access(endpoint_query, backend, actor),
          :ok <- allow_cache_execution(cache_execution_route, route, endpoint_query, opts),
          :ok <- check_backend_language(endpoint_query, backend),
          adaptor <- Backends.Adaptor.get_adaptor(backend),
@@ -1668,6 +1686,27 @@ defmodule Logflare.Endpoints do
   defp get_backend_for_query(%EndpointQuery{user_id: user_id, language: language}) do
     backend_type = unassigned_backend_type(language, EndpointQuery.default_language())
     find_backend_by_type_or_default(user_id, backend_type)
+  end
+
+  # Saved endpoints run without an actor, so the endpoint's own account needs access to the backend.
+  @spec check_backend_access(EndpointQuery.t(), Backend.t(), User.t() | TeamUser.t() | nil) ::
+          :ok | {:error, String.t() | :database_unavailable}
+  defp check_backend_access(%EndpointQuery{backend_id: nil}, _backend, _actor), do: :ok
+
+  defp check_backend_access(%EndpointQuery{user_id: id}, %Backend{user_id: id}, _actor), do: :ok
+
+  defp check_backend_access(%EndpointQuery{user_id: user_id} = query, backend, nil) do
+    case QueryContext.get_user(user_id) do
+      %User{} = user -> check_backend_access(query, backend, user)
+      nil -> {:error, "Backend not found"}
+      {:error, :database_unavailable} = error -> error
+    end
+  end
+
+  defp check_backend_access(_query, %Backend{id: id}, actor) do
+    if Backends.get_backend_by_user_access(actor, id),
+      do: :ok,
+      else: {:error, "Backend not found"}
   end
 
   @spec unassigned_backend_type(
