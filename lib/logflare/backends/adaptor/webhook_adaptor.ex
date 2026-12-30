@@ -190,14 +190,6 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
   @spec formats() :: [String.t()]
   def formats, do: @formats
 
-  @doc """
-  Sentinel rendered in place of a stored header value, so a decrypted secret never
-  reaches the browser. `unredact_headers/2` restores the stored value when the
-  sentinel is submitted back under an unchanged key.
-  """
-  @spec redacted_value() :: String.t()
-  def redacted_value, do: @redacted_value
-
   @impl Logflare.Backends.Adaptor
   @spec transform_config(Backend.t()) :: map()
   def transform_config(%Backend{config: %{format: "ndjson"} = config} = backend) do
@@ -239,6 +231,9 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
     |> NdjsonFormatter.encode(metadata)
     |> IO.iodata_to_binary()
   end
+
+  @impl Logflare.Backends.Adaptor
+  def destination_fields, do: [:url]
 
   @impl Logflare.Backends.Adaptor
   def redact_config(config) do

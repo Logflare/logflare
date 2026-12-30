@@ -197,6 +197,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   end
 
   @impl Logflare.Backends.Adaptor
+  def destination_fields, do: [:url, :port, :read_only_urls, :async_insert_cluster_url]
+
+  @impl Logflare.Backends.Adaptor
   def redact_config(config) do
     config
     |> Map.put(:password, "REDACTED")

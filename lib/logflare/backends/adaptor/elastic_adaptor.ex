@@ -155,6 +155,9 @@ defmodule Logflare.Backends.Adaptor.ElasticAdaptor do
   end
 
   @impl Adaptor
+  def destination_fields, do: [:url, :endpoint]
+
+  @impl Adaptor
   def redact_config(config) do
     config
     |> Map.replace_lazy(:password, fn _ -> "REDACTED" end)

@@ -232,6 +232,9 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
   end
 
   @impl Logflare.Backends.Adaptor
+  def destination_fields, do: [:url, :hostname, :port]
+
+  @impl Logflare.Backends.Adaptor
   def redact_config(config) do
     config
     |> redact_url()

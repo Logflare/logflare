@@ -1204,13 +1204,13 @@ defmodule LogflareWeb.BackendsLiveTest do
       view
       |> form("form", %{
         backend: %{
-          config: %{url: "https://example.org"}
+          config: %{gzip: "false"}
         }
       })
       |> render_submit()
 
       updated = Backends.get_backend_by_user_access(user, backend.id)
-      assert updated.config.url == "https://example.org"
+      assert updated.config.gzip == false
       assert updated.config.headers == %{"authorization" => "Bearer secret-token"}
     end
 
@@ -1241,11 +1241,11 @@ defmodule LogflareWeb.BackendsLiveTest do
              |> render() =~ "x-two"
 
       view
-      |> form("form", %{backend: %{config: %{url: "https://example.org"}}})
+      |> form("form", %{backend: %{config: %{gzip: "false"}}})
       |> render_submit()
 
       updated = Backends.get_backend_by_user_access(user, backend.id)
-      assert updated.config.url == "https://example.org"
+      assert updated.config.gzip == false
       assert updated.config.headers == headers
     end
 
@@ -1390,6 +1390,126 @@ defmodule LogflareWeb.BackendsLiveTest do
 
       updated = Backends.get_backend_by_user_access(user, backend.id)
       assert updated.config.headers == %{"x-api-key" => "Bearer secret-token"}
+    end
+
+    test "webhook edit asks for a header value again when needed", %{conn: conn, user: user} do
+      config = %{url: "https://example.com", headers: %{"authorization" => "Bearer secret-token"}}
+      backend = insert(:backend, user: user, type: :webhook, config: config)
+
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+
+      for {changes, message} <- [
+            {%{url: "https://example.org"}, "config.headers: must be entered again"},
+            {%{url: "https://example.org", header1_key: "x-api-key"},
+             "config.headers: must be entered again"},
+            {%{header1_key: "x-other"}, "Enter the value of the header x-other again"}
+          ] do
+        assert view |> form("form", %{backend: %{config: changes}}) |> render_submit() =~ message
+        assert Backends.get_backend(backend.id).config.headers == config.headers
+      end
+    end
+
+    test "the edit page shows placeholders for stored values", %{conn: conn, user: user} do
+      stored = "stored-secret"
+
+      for {type, config} <- [
+            {:axiom, %{domain: "api.axiom.co", api_token: stored, dataset_name: "d"}},
+            {:clickhouse,
+             %{
+               url: "https://example.com",
+               username: "u",
+               password: stored,
+               query_user: "q",
+               query_password: stored,
+               database: "d",
+               port: 8123
+             }},
+            {:datadog, %{api_key: stored, region: "US1"}},
+            {:elastic, %{url: "https://example.com", username: "u", password: stored}},
+            {:google_secops,
+             %{
+               region: "us",
+               project_number: "1",
+               instance_id: Ecto.UUID.generate(),
+               feed_id: Ecto.UUID.generate(),
+               api_key: stored,
+               secret: stored
+             }},
+            {:incidentio, %{api_token: stored, alert_source_config_id: "a"}},
+            {:last9, %{region: "US-WEST-1", username: "u", password: stored}},
+            {:loki,
+             %{
+               url: "https://example.com",
+               username: "u",
+               password: stored,
+               headers: %{"authorization" => stored}
+             }},
+            {:otlp, %{endpoint: "https://example.com", headers: %{"authorization" => stored}}},
+            {:postgres, %{url: "postgresql://u:#{stored}@example.com/d", schema: "s"}},
+            {:postgres,
+             %{
+               hostname: "example.com",
+               username: "u",
+               password: stored,
+               database: "d",
+               port: 5432
+             }},
+            {:s3,
+             %{
+               s3_bucket: "b",
+               storage_region: "us-east-1",
+               access_key_id: "a",
+               secret_access_key: stored
+             }},
+            {:sentry, %{dsn: "https://abc:#{stored}@o1.ingest.sentry.io/1"}},
+            {:signoz, %{endpoint: "https://example.com", ingestion_key: stored}},
+            {:splunk, %{url: "https://example.com", token: stored}},
+            {:syslog, %{host: "example.com", port: 1, cipher_key: stored, client_key: stored}},
+            {:webhook, %{url: "https://example.com", headers: %{"authorization" => stored}}}
+          ] do
+        backend = insert(:backend, user: user, type: type, config: config)
+        {:ok, view, html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+
+        refute html =~ stored
+        refute render(view) =~ stored
+      end
+    end
+
+    test "saving the form unchanged keeps stored secrets", %{conn: conn, user: user} do
+      for {type, config} <- [
+            {:elastic, %{url: "https://example.com", username: "u", password: "stored"}},
+            {:postgres, %{url: "postgresql://u:stored@example.com/d", schema: "s"}},
+            {:datadog, %{api_key: "stored", region: "US1"}},
+            {:sentry, %{dsn: "https://abc:stored@o1.ingest.sentry.io/1"}},
+            {:axiom, %{domain: "api.eu.axiom.co", api_token: "stored", dataset_name: "d"}},
+            {:elastic,
+             %{
+               transport: "otlp",
+               endpoint: "https://example.com/v1/logs",
+               headers: %{"authorization" => "stored"}
+             }},
+            {:loki, %{url: "https://example.com", headers: %{"authorization" => "stored"}}},
+            {:otlp,
+             %{endpoint: "https://example.com/logs", headers: %{"authorization" => "stored"}}},
+            {:s3,
+             %{
+               s3_bucket: "b",
+               storage_region: "us-east-1",
+               batch_timeout: 9_000,
+               access_key_id: "a",
+               secret_access_key: "stored"
+             }}
+          ] do
+        backend = insert(:backend, user: user, type: type, config: config)
+        {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/#{backend.id}/edit")
+
+        assert view |> form("form", %{backend: %{name: "renamed"}}) |> render_submit() =~
+                 "Successfully updated backend"
+
+        updated = Backends.get_backend(backend.id)
+        assert updated.name == "renamed"
+        assert Map.take(updated.config, Map.keys(config)) == config
+      end
     end
 
     test "webhook edit writes a header value the user actually changed", %{

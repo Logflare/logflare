@@ -189,6 +189,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
     assert {:ok, backend} =
              Backends.update_backend(context.backend, %{
                config: %{
+                 password: context.backend.config.password,
                  read_only_urls: %{
                    "api_paid" => "http://127.0.0.1:8123",
                    "dashboard_logs_paid" => "http://localhost:8123"
