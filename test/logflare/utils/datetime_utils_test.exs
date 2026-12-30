@@ -48,4 +48,18 @@ defmodule Logflare.DateTimeUtilsTest do
       end
     end
   end
+
+  describe "humanize_timezone_offset/1" do
+    test "formats negative offsets with a minutes component" do
+      assert DateTimeUtils.humanize_timezone_offset(-12_600) == "-03:30"
+      assert DateTimeUtils.humanize_timezone_offset(-34_200) == "-09:30"
+      assert DateTimeUtils.humanize_timezone_offset(-1_800) == "-00:30"
+    end
+
+    test "formats offsets of ten hours or more" do
+      assert DateTimeUtils.humanize_timezone_offset(-36_000) == "-10:00"
+      assert DateTimeUtils.humanize_timezone_offset(50_400) == "+14:00"
+      assert DateTimeUtils.humanize_timezone_offset(45_900) == "+12:45"
+    end
+  end
 end
