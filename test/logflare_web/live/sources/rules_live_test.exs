@@ -48,6 +48,21 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
     assert Rules.get_rule(rule.id)
   end
 
+  test "offers the account's regular sources as sinks", %{conn: conn} do
+    user = insert(:user)
+    source = insert(:source, user: user)
+    sink = insert(:source, user: user)
+    system_source = insert(:source, user: user, system_source: true)
+
+    {:ok, view, _html} =
+      conn
+      |> login_user(user)
+      |> live(~p"/sources/#{source}/rules")
+
+    assert has_element?(view, "select option[value='#{sink.token}']")
+    refute has_element?(view, "select option[value='#{system_source.token}']")
+  end
+
   describe "team member access" do
     setup %{conn: conn} do
       team = insert(:team)
