@@ -12,12 +12,12 @@
           <%= if member.provider_uid == @team_user.provider_uid do %>
             <small>you</small>
           <% else %>
-            <%= link to: Routes.team_user_path(@conn, :delete, member.id), class: "dashboard-links", method: :delete do %>
+            <%= link to: Routes.team_user_path(@conn, :delete, member.id), class: "dashboard-links", method: :delete, data: [confirm: "Remove this team member? The access tokens listed as created by them will be revoked. Tokens without a creator stay valid."] do %>
               <i class="fa fa-trash"></i>
             <% end %>
           <% end %>
         <% else %>
-          <%= link to: Routes.team_user_path(@conn, :delete, member.id), class: "dashboard-links", method: :delete do %>
+          <%= link to: Routes.team_user_path(@conn, :delete, member.id), class: "dashboard-links", method: :delete, data: [confirm: "Remove this team member? The access tokens listed as created by them will be revoked. Tokens without a creator stay valid."] do %>
             <i class="fa fa-trash"></i>
           <% end %>
         <% end %>

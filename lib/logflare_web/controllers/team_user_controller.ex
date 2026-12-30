@@ -42,7 +42,10 @@ defmodule LogflareWeb.TeamUserController do
           BigQueryAdaptor.patch_dataset_access(user)
 
           conn
-          |> put_flash(:info, "Member profile deleted!")
+          |> put_flash(
+            :info,
+            "Member profile deleted! The access tokens listed as created by them were revoked."
+          )
           |> redirect(to: Routes.user_path(conn, :edit))
 
         {:error, _changeset} ->

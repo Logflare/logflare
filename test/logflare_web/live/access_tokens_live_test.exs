@@ -729,6 +729,7 @@ defmodule LogflareWeb.AccessTokensLiveTest do
            "my token",
            "ingest (#{source.name}) ingest (deleted) query (all)",
            "08 Oct 2026, 04:12:34 AM",
+           "",
            "09 Oct 2026, 04:24:56 AM",
            "Copy Revoke"
          ]}
@@ -739,6 +740,7 @@ defmodule LogflareWeb.AccessTokensLiveTest do
              "No description",
              "ingest (all)",
              "06 Oct 2026, 11:02:03 PM",
+             "",
              "Unknown",
              "Copy Revoke"
            ]}
@@ -749,6 +751,7 @@ defmodule LogflareWeb.AccessTokensLiveTest do
              "Legacy Account API key",
              "ingest (all) query (all)",
              "Unknown",
+             "",
              "10 Oct 2026, 04:24:56 AM",
              ""
            ]}
@@ -777,6 +780,33 @@ defmodule LogflareWeb.AccessTokensLiveTest do
       |> Floki.attribute("id")
 
     assert List.last(row_ids) == "access-token-legacy"
+  end
+
+  test "shows the team member who created a token", %{user: user} do
+    team = insert(:team, user: user)
+    team_user = insert(:team_user, team: team, name: "Casey Member")
+    {:ok, _owner_token} = Logflare.Auth.create_access_token(user, %{scopes: "ingest"})
+
+    {:ok, view, _html} =
+      build_conn()
+      |> login_user(user, team_user)
+      |> live(~p"/access-tokens/new?t=#{team.id}")
+
+    view
+    |> element("form#access_token")
+    |> render_submit(%{access_token: %{description: "by a member", private: "true"}})
+
+    tokens = Logflare.Auth.list_valid_access_tokens(user)
+
+    assert %{id: id, created_by_team_user_id: creator_id} =
+             Enum.find(tokens, &(&1.description == "by a member"))
+
+    assert creator_id == team_user.id
+    assert has_element?(view, "#access-token-#{id}", "Casey Member")
+
+    for %{id: other_id} <- tokens, other_id != id do
+      refute has_element?(view, "#access-token-#{other_id}", "Casey Member")
+    end
   end
 
   test "revoking a token removes it from the table", %{conn: conn, user: user} do

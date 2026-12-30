@@ -92,6 +92,25 @@ defmodule LogflareWeb.OauthProviderTemplatesTest do
     assert Repo.get_by!(OauthAccessGrant, token: query["code"]).resource_owner_id == user.id
   end
 
+  test "only the account owner can use the pages", %{user: user} do
+    team_user = insert(:team_user, team: insert(:team, user: user))
+    application = create_application()
+    conn = login_user(build_conn(), user, team_user)
+
+    for path <- [
+          "/oauth/applications",
+          "/oauth/applications/new",
+          "/oauth/authorized_applications"
+        ] do
+      assert conn |> get(path) |> redirected_to() == "/dashboard"
+    end
+
+    params = authorization_params(application)
+    assert conn |> get("/oauth/authorize", params) |> redirected_to() == "/dashboard"
+    assert conn |> post("/oauth/authorize", params) |> redirected_to() == "/dashboard"
+    assert Repo.all(OauthAccessGrant) == []
+  end
+
   test "submitting the deny form returns access denied and preserves state", %{conn: conn} do
     application = create_application()
     conn = get(conn, "/oauth/authorize", authorization_params(application))
