@@ -320,7 +320,7 @@ Endpoints are unsecure by default. However, you can generate [access tokens](/co
 
 Logflare endpoints support automatic redaction of personally identifiable information (PII) from query results to help protect sensitive data. When enabled, the PII redaction feature will automatically replace IP addresses in query result values with "REDACTED".
 
-PII redaction can be enabled when checking the "Redact PII from query results" checkbox when configuring the endpoint. Override per request with `LF-ENDPOINT-REDACT-PII: true|false`; if omitted, the endpoint setting is used.
+PII redaction can be enabled when checking the "Redact PII from query results" checkbox when configuring the endpoint. To redact a single request on an endpoint without this setting, send `LF-ENDPOINT-REDACT-PII: true`. The header can only add redaction: any other value leaves the endpoint setting in effect. When a request selects an older version with `LF-ENDPOINT-VERSION`, results are redacted if either the current setting or that version's setting is enabled.
 
 Currently, PII redaction targets:
 

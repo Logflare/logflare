@@ -291,8 +291,12 @@ defmodule Logflare.Endpoints.QuarantineCacheTest do
     refute ResultsCache.name(endpoint, params, quarantine) ==
              ResultsCache.name(endpoint, %{params | "region" => "west"}, quarantine)
 
-    legacy = {:via, :syn, {legacy_scope, {id, version, {:params_v1, digest}}}}
-    assert ResultsCache.name(endpoint, params) == legacy
+    for redact_pii <- [false, true] do
+      legacy =
+        {:via, :syn, {legacy_scope, {id, version, {:params_v1, digest}, {:legacy, redact_pii}}}}
+
+      assert ResultsCache.name(%{endpoint | redact_pii: redact_pii}, params) == legacy
+    end
   end
 
   test "routed and quarantine entries for query overrides carry the sandbox policy version" do

@@ -39,7 +39,7 @@ defmodule Logflare.Endpoints.Resolver do
   @spec resolve(EndpointQuery.t(), map(), keyword()) :: pid() | {:error, :cache_replaced}
   def resolve(%EndpointQuery{} = query, params, opts) do
     {route, opts} = Keyword.pop(opts, :result_cache_route)
-    resolve(query, params, opts, route || :legacy)
+    resolve(query, params, opts, route || ResultsCache.default_route(query, opts))
   end
 
   @spec resolve(EndpointQuery.t(), map(), keyword(), ResultsCache.route()) ::

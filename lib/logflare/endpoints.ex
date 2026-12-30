@@ -1117,7 +1117,7 @@ defmodule Logflare.Endpoints do
        ),
        do: {:quarantine, id, Keyword.get(opts, :redact_pii, query.redact_pii)}
 
-  defp result_cache_route(_route, _query, _opts), do: :legacy
+  defp result_cache_route(_route, query, opts), do: ResultsCache.default_route(query, opts)
 
   @spec cache_replaced_error() :: {:error, cache_error()}
   defp cache_replaced_error do
