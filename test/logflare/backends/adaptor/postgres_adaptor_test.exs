@@ -443,6 +443,30 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptorTest do
     end
   end
 
+  describe "transform_query/3 from BigQuery SQL" do
+    setup do
+      stub(Logflare.SingleTenant, :bigquery_sql_on_postgres?, fn -> true end)
+      :ok
+    end
+
+    test "translates queries on log event tables" do
+      query =
+        "select a from `proj.ds.9a075489_3eeb_4452_ab70_d661f1b99c64` where a = @value"
+
+      assert {:ok, sql} =
+               PostgresAdaptor.transform_query(query, :bq_sql, %{schema_prefix: "my_schema"})
+
+      assert sql =~ ~s|FROM "my_schema"."log_events_9a075489_3eeb_4452_ab70_d661f1b99c64"|
+    end
+
+    test "returns an error for other tables" do
+      for query <- ["select a from other_table", "select a from `public`.other_table"] do
+        assert {:error, "can't find source " <> _} =
+                 PostgresAdaptor.transform_query(query, :bq_sql, %{schema_prefix: nil})
+      end
+    end
+  end
+
   describe "DML query blocking via Sql.transform (:pg_sql)" do
     setup do
       cfg = Application.get_env(:logflare, Logflare.Repo)

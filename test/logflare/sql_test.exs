@@ -728,6 +728,25 @@ defmodule Logflare.SqlTest do
       end
     end
 
+    test "TABLE expressions in a result column are refused like a wildcard" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for language <- [:pg_sql, :bq_sql, :ch_sql],
+          query <- [
+            "select exists(table my_table) as x",
+            "select a from (select exists(table my_table) as a) q"
+          ] do
+        assert {:error, "restricted wildcard" <> _} = Sql.transform(language, query, user)
+      end
+
+      assert {:error, "restricted wildcard" <> _} =
+               Sql.transform(:pg_sql, "select array(table my_table) as x", user)
+
+      assert {:ok, _sql} =
+               Sql.transform(:pg_sql, "select exists(select a from my_table) as x", user)
+    end
+
     test "Postgres queries only return rows" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")
@@ -951,6 +970,23 @@ defmodule Logflare.SqlTest do
                Sql.transform(:pg_sql, "select 1 < /* note */ 2 as b", user)
     end
 
+    test "keywords that Postgres reads as functions aren't table names" do
+      user = insert(:user)
+
+      for name <- ["current_user", "CURRENT_CATALOG", "user", "localtime"] do
+        cte = ~s|with "#{String.downcase(name)}" as (select 1 as a)|
+
+        assert {:error, "can't find source #{name}"} ==
+                 Sql.transform(:pg_sql, "#{cte} select a from #{name} b (a)", user)
+
+        assert {:ok, _sql} =
+                 Sql.transform(:pg_sql, ~s|#{cte} select a from "#{String.downcase(name)}"|, user)
+      end
+
+      assert {:ok, _sql} =
+               Sql.transform(:pg_sql, "with users as (select 1 as a) select a from users", user)
+    end
+
     test "dollar quote tags follow the Postgres rules" do
       user = insert(:user)
 
@@ -1016,6 +1052,152 @@ defmodule Logflare.SqlTest do
         assert {:ok, ~S|SELECT 'x\''y' AS b, 1 AS c|} =
                  Sql.translate(:bq_sql, :pg_sql, "select #{literal} as b, 1 as c")
       end
+    end
+
+    test "translated names keep their quotes when they need them" do
+      for {query, expected} <- [
+            {"select 1 as `x y`", ~s|SELECT 1 AS "x y"|},
+            {~S|select 1 as `x"y`|, ~S|SELECT 1 AS "x""y"|},
+            {"select `x y` from `a.b`", ~s|SELECT (body -> 'x y') AS "x y" FROM "a.b"|},
+            {"with q as (select 1 as `x y`) select q.`x y` from q",
+             ~s|WITH q AS (SELECT 1 AS "x y") SELECT q."x y" AS "x y" FROM q|},
+            {"select a from `a.b`", ~s|SELECT (body -> 'a') AS a FROM "a.b"|},
+            {"select 1 as plain_name", "SELECT 1 AS plain_name"}
+          ] do
+        assert {:ok, ^expected} = Sql.translate(:bq_sql, :pg_sql, query)
+      end
+    end
+
+    test "byte strings aren't translated" do
+      for literal <- ["b'01'", ~s|b"01"|] do
+        assert {:error, "Byte strings are not supported"} =
+                 Sql.translate(:bq_sql, :pg_sql, "select #{literal} as b")
+      end
+
+      assert {:ok, _sql} = Sql.translate(:bq_sql, :pg_sql, "select 'b' as b")
+    end
+  end
+
+  describe "verify_translated/3" do
+    setup do
+      token = "9a075489_3eeb_4452_ab70_d661f1b99c64"
+      %{original: "select a from `proj.ds.#{token}`", table: "log_events_#{token}"}
+    end
+
+    test "accepts the tables of the original query and CTEs", %{original: original, table: table} do
+      for {query, prefix} <- [
+            {~s|SELECT a FROM "#{table}"|, nil},
+            {~s|SELECT a FROM "my_schema"."#{table}"|, "my_schema"},
+            {~s|WITH x AS (SELECT a FROM "#{table}") SELECT a FROM x|, nil}
+          ] do
+        assert {:ok, ^query} = Sql.verify_translated(query, original, prefix)
+      end
+    end
+
+    test "refuses other tables and statements", %{original: original, table: table} do
+      for {query, prefix} <- [
+            {"SELECT a FROM other_table", nil},
+            {"SELECT a FROM public.other_table", nil},
+            {~s|SELECT a FROM "log_events_1b075489_3eeb_4452_ab70_d661f1b99c64"|, nil},
+            {~s|SELECT a FROM "#{table}"|, "my_schema"},
+            {~s|SELECT a FROM "other_schema"."#{table}"|, "my_schema"},
+            {~s|SELECT a FROM "my_schema"."#{table}"|, nil},
+            {~s|SELECT EXISTS (TABLE "#{table}") AS a|, nil},
+            {~s|SELECT a INTO b FROM "#{table}"|, nil},
+            {~s|DELETE FROM "#{table}"|, nil},
+            {~s|SELECT a FROM "#{table}"; SELECT 1|, nil},
+            {"SELECT pg_read_file('a')", nil}
+          ] do
+        assert {:error, _reason} = Sql.verify_translated(query, original, prefix)
+      end
+    end
+
+    test "a sandboxed query can't use the name of a log event table" do
+      user = insert(:user)
+      source = insert(:source, user: user, name: "my_table")
+      table = "log_events_#{source.token |> to_string() |> String.replace("-", "_")}"
+      upper = String.upcase(table)
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            "with `#{upper}` as (select 1 as a) select a from #{upper}",
+            "with `#{upper}` as (select 1 as a) select a from `#{upper}`",
+            "with x as (with `#{table}` as (select 1 as a) select a from `#{table}`) select a from `#{table}`"
+          ] do
+        with {:ok, original} <- Sql.transform(:bq_sql, {cte_query, consumer_query}, user) do
+          assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+          assert {:error, _reason} = Sql.verify_translated(translated, original, nil)
+        end
+      end
+
+      consumer_query = "with x as (select a from src) select a from x"
+      assert {:ok, original} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+      assert {:ok, sql} = Sql.verify_translated(translated, original, nil)
+      assert sql =~ ~s|FROM "#{table}"|
+    end
+
+    test "table names are read the same way in both dialects" do
+      user = insert(:user)
+      source = insert(:source, user: user, name: "my_table")
+      table = "log_events_#{source.token |> to_string() |> String.replace("-", "_")}"
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for name <- [table, "`#{table}`"] do
+        consumer_query =
+          "select (with `only` as (select 1 as a) select a from only #{name}) as b"
+
+        assert {:ok, original} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+        assert {:error, _reason} = Sql.verify_translated(translated, original, nil)
+        assert {:error, _reason} = Sql.verify_translated(translated, original, "my_schema")
+      end
+
+      for consumer_query <- [
+            "select a from src union all select a from src",
+            "with `only` as (select a from src) select a from `only` b",
+            "with x as (select 1 as a) select a from x #{table}"
+          ] do
+        assert {:ok, original} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+        assert {:ok, _sql} = Sql.verify_translated(translated, original, nil)
+      end
+    end
+
+    test "table names are read the same way when the query has joins" do
+      user = insert(:user)
+      source = insert(:source, user: user, name: "my_table")
+      table = "log_events_#{source.token |> to_string() |> String.replace("-", "_")}"
+
+      for {join, table_count} <- [
+            {"cross join my_table z", 2},
+            {"cross join (select count(*) as c from my_table) z", 2},
+            {"cross join unnest(array(select id from my_table)) z", 1},
+            {"inner join unnest(array(select id from my_table)) z on true", 1},
+            {"cross join unnest(t.metadata) z", 1}
+          ] do
+        cte_query = "with src as (select t.id from my_table t #{join}) select id from src"
+        only = "select (with `only` as (select 1 as a) select a from only #{table}) as b from src"
+
+        assert {:ok, original} = Sql.transform(:bq_sql, {cte_query, only}, user)
+        assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+        assert {:error, _reason} = Sql.verify_translated(translated, original, nil)
+
+        assert {:ok, original} = Sql.transform(:bq_sql, {cte_query, "select id from src"}, user)
+        assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+        assert {:ok, sql} = Sql.verify_translated(translated, original, nil)
+        assert length(String.split(sql, table)) == table_count + 1
+      end
+    end
+
+    test "a CTE and its reference are matched with the Postgres case rules", %{table: table} do
+      name = String.upcase(table)
+      original = "with `#{name}` as (select 1 as a) select a from #{name}"
+
+      assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+
+      assert {:error, "can't find source " <> _} =
+               Sql.verify_translated(translated, original, nil)
     end
   end
 

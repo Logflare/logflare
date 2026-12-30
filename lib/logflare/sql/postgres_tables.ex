@@ -8,6 +8,22 @@ defmodule Logflare.Sql.PostgresTables do
 
   alias Logflare.Sql.AstUtils
 
+  # Without quotes, Postgres calls these as functions in `FROM`, even next to a CTE with that name.
+  @function_keywords ~w(
+    current_catalog
+    current_date
+    current_role
+    current_schema
+    current_time
+    current_timestamp
+    current_user
+    localtime
+    localtimestamp
+    session_user
+    system_user
+    user
+  )
+
   @doc """
   Returns an error unless every table in the query is a CTE in scope or `allowed?` accepts it.
 
@@ -33,10 +49,13 @@ defmodule Logflare.Sql.PostgresTables do
     names = Enum.map(parts, &folded(&1["Identifier"]))
 
     # A name with arguments is a function call, whatever the CTEs are called.
-    if is_nil(table["args"]) and (cte?(names, scope) or allowed?.(names)),
-      do: check(Map.delete(table, "name"), scope, allowed?),
-      else: {:error, "can't find source #{qualified_name(parts)}"}
+    if is_nil(table["args"]) and not function_keyword?(parts) and
+         (cte?(names, scope) or allowed?.(names)),
+       do: check(Map.delete(table, "name"), scope, allowed?),
+       else: {:error, "can't find source #{qualified_name(parts)}"}
   end
+
+  defp check({"Table", _table}, _scope, _allowed?), do: {:error, "Unsupported table expression"}
 
   # `SELECT ... INTO` creates a table.
   defp check({"into", into}, _scope, _allowed?) when not is_nil(into),
@@ -73,6 +92,11 @@ defmodule Logflare.Sql.PostgresTables do
 
   defp cte?([name], scope), do: name in scope
   defp cte?(_names, _scope), do: false
+
+  defp function_keyword?([%{"Identifier" => %{"quote_style" => nil} = name}]),
+    do: folded(name) in @function_keywords
+
+  defp function_keyword?(_parts), do: false
 
   defp qualified_name(parts), do: parts |> AstUtils.object_name_values() |> Enum.join(".")
 

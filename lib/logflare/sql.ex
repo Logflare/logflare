@@ -549,6 +549,80 @@ defmodule Logflare.Sql do
     DialectTranslation.translate_bq_to_pg(query, schema_prefix)
   end
 
+  @doc """
+  Applies the rules for Postgres queries to SQL returned by `translate/4`.
+
+  Tables other than CTEs must be the log event tables of the `original` BigQuery query, in
+  `schema_prefix` when it is set. Returns the SQL to run.
+  """
+  @spec verify_translated(
+          query :: String.t(),
+          original :: String.t(),
+          schema_prefix :: String.t() | nil
+        ) :: {:ok, String.t()} | {:error, String.t()}
+  def verify_translated(query, original, schema_prefix)
+      when is_non_empty_binary(query) and is_non_empty_binary(original) do
+    with {:ok, original_statements} <- Parser.parse("bigquery", original),
+         :ok <- original_statements |> table_names() |> check_log_events_names(),
+         names = original_statements |> DialectTranslation.convert_statements() |> table_names(),
+         tables = log_events_tables(names, schema_prefix),
+         {:ok, statements} <- Parser.parse("postgres", query),
+         :ok <- validate_query_shape(statements, %{dialect: "postgres"}),
+         :ok <- PostgresTables.validate(statements, &(&1 in tables)),
+         :ok <- check_same_log_events_tables(statements, tables),
+         do: Parser.to_string_verified(statements, "postgres")
+  end
+
+  @spec table_names([map()]) :: [String.t()]
+  defp table_names(statements) do
+    AstUtils.collect_from_ast(statements, fn
+      {"Table", %{"name" => [_ | _] = parts}} ->
+        {:collect, parts |> AstUtils.object_name_values() |> Enum.join(".")}
+
+      _node ->
+        :skip
+    end)
+  end
+
+  # These names are reserved for the translation.
+  @spec check_log_events_names([String.t()]) :: :ok | {:error, String.t()}
+  defp check_log_events_names(names) do
+    case Enum.find(names, &log_events_name?/1) do
+      nil -> :ok
+      name -> {:error, "can't find source #{name}"}
+    end
+  end
+
+  # The printed SQL must name the same tables as the translation. `tables` are those the
+  # translation prints, not all those the original names.
+  @spec check_same_log_events_tables([map()], [[String.t()]]) :: :ok | {:error, String.t()}
+  defp check_same_log_events_tables(statements, tables) do
+    expected = Enum.map(tables, &(&1 |> Enum.join(".") |> String.downcase()))
+
+    found =
+      statements
+      |> table_names()
+      |> Enum.filter(&log_events_name?/1)
+      |> Enum.map(&String.downcase/1)
+
+    if Enum.sort(found) == Enum.sort(expected),
+      do: :ok,
+      else: {:error, "Unsupported query syntax"}
+  end
+
+  defp log_events_name?(name), do: name =~ ~r/(\A|\.)log_events_\w{36}\z/i
+
+  @spec log_events_tables([String.t()], String.t() | nil) :: [[String.t()]]
+  defp log_events_tables(names, schema_prefix) do
+    Enum.flat_map(names, fn name ->
+      case Regex.run(~r/\A[\w-]*\.[\w-]+\.(\w{36})\z/, name) do
+        [_name, token] when is_nil(schema_prefix) -> [["log_events_" <> token]]
+        [_name, token] -> [[schema_prefix, "log_events_" <> token]]
+        nil -> []
+      end
+    end)
+  end
+
   defp postgres_table_name(%{token: token}),
     do: "log_events_" <> String.replace(to_string(token), "-", "_")
 
@@ -1071,6 +1145,7 @@ defmodule Logflare.Sql do
   end
 
   defp function_restricted?(name, "bigquery"), do: name in @bq_restricted_functions
+
   defp function_restricted?(name, "clickhouse"), do: name in @ch_restricted_functions
   defp function_restricted?(_name, _dialect), do: false
 
@@ -1168,7 +1243,7 @@ defmodule Logflare.Sql do
     end)
     |> case do
       true -> {:error, "restricted wildcard (*) in a result column"}
-      false -> :ok
+      false -> check_table_expressions(proj)
     end
   end
 
@@ -1186,6 +1261,19 @@ defmodule Logflare.Sql do
   end
 
   defp has_wildcard_in_select(_kv, acc), do: acc
+
+  # `TABLE x` reads every column of `x`.
+  defp check_table_expressions(ast) do
+    ast
+    |> AstUtils.collect_from_ast(fn
+      {"Table", %{"table_name" => name}} -> {:collect, name}
+      _node -> :skip
+    end)
+    |> case do
+      [] -> :ok
+      _found -> {:error, "restricted wildcard (*) in a result column"}
+    end
+  end
 
   defp do_transform(statements, data) when is_list(statements) do
     data = Map.merge(data, %{cte_names: [], source_qualifiers: data.source_names})
