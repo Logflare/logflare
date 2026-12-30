@@ -167,6 +167,29 @@ defmodule Logflare.Backends.DynamicPipelineTest do
     end
   end
 
+  describe ":pipeline_args option" do
+    test "function", %{name: name, pipeline_args: pipeline_args} do
+      start_supervised!(
+        {DynamicPipeline,
+         name: name, pipeline: Pipeline, pipeline_args: fn -> pipeline_args end, min_pipelines: 1}
+      )
+
+      assert %{pipeline_args: ^pipeline_args} = DynamicPipeline.get_state(name)
+      assert [id] = DynamicPipeline.list_pipelines(name)
+      assert started_backend(name, id) == Keyword.fetch!(pipeline_args, :backend)
+    end
+
+    test "function returning nil", %{name: name} do
+      assert {:ok, :undefined} =
+               start_supervised(
+                 {DynamicPipeline,
+                  name: name, pipeline: Pipeline, pipeline_args: fn -> nil end, min_pipelines: 1}
+               )
+
+      assert DynamicPipeline.whereis(name) == nil
+    end
+  end
+
   describe "replace_pipelines/2" do
     setup %{name: name, pipeline_args: pipeline_args} do
       stub(IngestEventQueue, :pop_pending_pointers, fn _key, _n -> {:ok, [], nil} end)

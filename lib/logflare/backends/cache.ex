@@ -20,6 +20,13 @@ defmodule Logflare.Backends.Cache do
 
   def get_backend(arg), do: apply_repo_fun(__ENV__.function, [arg])
 
+  @doc """
+  Replaces the cached `get_backend/1` entry, a cached `nil` included; does nothing without one.
+  """
+  @spec update_backend(Backends.Backend.t()) :: :ok
+  def update_backend(%Backends.Backend{id: id} = backend),
+    do: Logflare.ContextCache.update(Backends, :get_backend, [id], backend)
+
   defp apply_repo_fun(arg1, arg2) do
     Logflare.ContextCache.apply_fun(Backends, arg1, arg2)
   end
