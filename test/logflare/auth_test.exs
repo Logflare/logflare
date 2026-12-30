@@ -196,6 +196,20 @@ defmodule Logflare.AuthTest do
     assert :ok = Auth.check_scopes(key, ~w(ingest:source:3))
   end
 
+  test "check_scopes/2 partner scope", %{user: user, partner: partner} do
+    partner_key = access_token_fixture(partner)
+    assert :ok = Auth.check_scopes(partner_key, ~w(partner))
+
+    for scopes <- [[], ~w(ingest), ~w(query), ~w(private)] do
+      assert {:error, :unauthorized} = Auth.check_scopes(partner_key, scopes)
+    end
+
+    for scopes <- ["", "public", "private", "ingest query"] do
+      {:ok, key} = Auth.create_access_token(user, %{scopes: scopes})
+      assert {:error, :unauthorized} = Auth.check_scopes(key, ~w(partner))
+    end
+  end
+
   test "check_scopes/2 default empty scopes", %{user: user} do
     # empty scopes means ingest into any source, the legacy behaviour
     {:ok, key} = Auth.create_access_token(user, %{scopes: ""})

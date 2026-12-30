@@ -291,7 +291,8 @@ defmodule Logflare.Auth do
   @doc """
   Checks that an access token contains any scopes that are provided in a given required scopes list.
 
-  Private scope will allways return `:ok`
+  Private scope will allways return `:ok`, except for the partner scope, which only partner tokens
+  have. A partner token has no other scope.
   iex> check_scopes(access_token, ["private"])
 
   iex> check_scopes(%OauthAccessToken{scopes: "ingest:source:1"}, ["ingest:source:1"])
@@ -310,6 +311,10 @@ defmodule Logflare.Auth do
     token_scopes = String.split(access_token.scopes || "")
 
     cond do
+      # Partner tokens belong to a partner, so only they match the partner scope.
+      "partner" in token_scopes != "partner" in required_scopes ->
+        {:error, :unauthorized}
+
       "private" in token_scopes ->
         :ok
 

@@ -25,7 +25,6 @@ defmodule Logflare.User do
            only: [
              :email,
              :provider,
-             :api_key,
              :email_preferred,
              :name,
              :image,

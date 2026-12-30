@@ -742,7 +742,6 @@ defmodule LogflareWeb.OpenApiSchemas do
     @properties %{
       email: %Schema{type: :string},
       provider: %Schema{type: :string},
-      api_key: %Schema{type: :string},
       email_preferred: %Schema{type: :string},
       name: %Schema{type: :string},
       image: %Schema{type: :string, nullable: true},
@@ -763,7 +762,7 @@ defmodule LogflareWeb.OpenApiSchemas do
     }
     use LogflareWeb.OpenApi,
       properties: @properties,
-      required: [:email, :provider, :token, :api_key]
+      required: [:email, :provider, :token]
   end
 
   defmodule TeamParams do
