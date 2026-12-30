@@ -978,7 +978,9 @@ defmodule Logflare.Endpoints do
       end
 
     metadata =
-      Map.merge(endpoint_query.parsed_labels || %{}, %{
+      (endpoint_query.parsed_labels || %{})
+      |> Map.delete("system_source")
+      |> Map.merge(%{
         "endpoint_id" => endpoint_query.id,
         "endpoint_uuid" => Utils.stringify(endpoint_query.token),
         "user_id" => endpoint_query.user_id,
