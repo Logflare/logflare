@@ -102,6 +102,7 @@ defmodule LogflareWeb.Router do
     plug(Plug.RequestId)
     plug(LogflareWeb.Plugs.MaybeContentTypeToJson)
     plug(LogflareWeb.Plugs.VerifyApiAccess, require_token: true)
+    plug(LogflareWeb.Plugs.FetchEnrichFields)
 
     plug(Plug.Parsers,
       parsers: [JsonParser, BertParser, SyslogParser, NdjsonParser],
@@ -124,6 +125,7 @@ defmodule LogflareWeb.Router do
   pipeline :ingest_otlp_api do
     plug(Plug.RequestId)
     plug(LogflareWeb.Plugs.VerifyApiAccess, require_token: true)
+    plug(LogflareWeb.Plugs.FetchEnrichFields)
 
     plug(Plug.Parsers,
       parsers: [ProtobufParser],
