@@ -531,6 +531,37 @@ defmodule LogflareWeb.EndpointsControllerTest do
       refute response["error"]
     end
 
+    test "GET query with lql keeps filter values", %{conn: init_conn, user: user} do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          enable_auth: false,
+          query:
+            "WITH my_data AS (SELECT 'test' AS value, 'warn' AS level, 500 AS status) SELECT value FROM my_data",
+          sandboxable: true
+        )
+
+      GoogleApi.BigQuery.V2.Api.Jobs
+      |> expect(:bigquery_jobs_query, fn _conn, _proj_id, opts ->
+        assert opts[:body].query =~ "level = 'warn'"
+        assert opts[:body].query =~ "status > 300"
+        assert opts[:body].query =~ "FROM_HEX('#{Base.encode16("it's", case: :lower)}')"
+        refute opts[:body].query =~ "?"
+
+        {:ok, TestUtils.gen_bq_response([%{"value" => "test"}])}
+      end)
+
+      response =
+        init_conn
+        |> get(~p"/endpoints/query/#{endpoint.token}", %{
+          "lql" => ~s|s:value level:warn status:>300 value:"it's"|
+        })
+        |> json_response(200)
+
+      assert [%{"value" => "test"}] = response["result"]
+      refute response["error"]
+    end
+
     test "GET query with lql and single CTE with explicit `from:table`", %{
       conn: init_conn,
       user: user

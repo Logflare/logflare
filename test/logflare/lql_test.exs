@@ -3,6 +3,7 @@ defmodule Logflare.LqlTest do
 
   import Ecto.Query
 
+  alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Google.BigQuery.SchemaUtils
   alias Logflare.Lql
   alias Logflare.Lql.Parser, as: LqlParser
@@ -516,6 +517,40 @@ defmodule Logflare.LqlTest do
       assert String.downcase(sql) =~ "from my_cte"
     end
 
+    test "writes filter values into the BigQuery SQL" do
+      for {lql, expected} <- [
+            {"s:a level:warn", "e0.level = 'warn'"},
+            {"s:a level:~warn", "REGEXP_CONTAINS(e0.level, 'warn')"},
+            {"s:a status:500", "e0.status = 500"},
+            {"s:a status:400..599", "e0.status BETWEEN 400 AND 599"},
+            {"s:a ratio:>1.5", "e0.ratio > 1.5"},
+            {"s:a cached:true", "e0.cached = true"},
+            {"s:a t:>2026-01-02T03:04:05Z", "e0.timestamp > '2026-01-02 03:04:05"},
+            {"s:a m.tags:@>api", "'api' IN UNNEST(f1.tags)"},
+            {~s|s:a msg:"what? $1"|, "e0.msg = 'what? $1'"}
+          ] do
+        assert {:ok, sql} = Lql.to_sandboxed_sql(lql, "events", :bigquery)
+        assert sql =~ expected
+      end
+    end
+
+    test "sends filter values that need escaping to BigQuery as hex" do
+      for value <- ["x' OR '1'='1", ~S|x\' OR 1=1 --|, ~S|\d+|, "ends with \\", "a\nb"] do
+        rule = %FilterRule{path: "level", operator: :=, value: value}
+        query = Lql.apply_filter_rules(from("events", select: [:a]), [rule], dialect: :bigquery)
+
+        assert {:ok, {sql, []}} = BigQueryAdaptor.ecto_to_sql(query, inline_params: true)
+
+        assert [_, hex] =
+                 Regex.run(~r/ = SAFE_CONVERT_BYTES_TO_STRING\(FROM_HEX\('(\w+)'\)\)\)$/, sql)
+
+        assert Base.decode16!(hex, case: :lower) == value
+
+        assert {:ok, ast} = SqlParser.parse("bigquery", sql)
+        assert {:ok, _sql} = SqlParser.to_string_verified(ast, "bigquery")
+      end
+    end
+
     test "converts chart count aggregation to BigQuery SQL" do
       lql = "c:count(*) c:group_by(t::minute)"
       {:ok, sql} = Lql.to_sandboxed_sql(lql, "events", :bigquery)
@@ -620,8 +655,7 @@ defmodule Logflare.LqlTest do
       {:ok, sql} = Lql.to_sandboxed_sql(lql, "traces", :bigquery)
 
       assert String.downcase(sql) =~ "approx_quantiles"
-      # Offset value is interpolated
-      assert sql =~ "OFFSET(?)"
+      assert sql =~ "OFFSET(95)"
     end
 
     test "converts chart p99 percentile to BigQuery SQL" do
@@ -629,7 +663,7 @@ defmodule Logflare.LqlTest do
       {:ok, sql} = Lql.to_sandboxed_sql(lql, "traces", :bigquery)
 
       assert String.downcase(sql) =~ "approx_quantiles"
-      assert sql =~ "OFFSET(?)"
+      assert sql =~ "OFFSET(99)"
     end
 
     test "converts chart aggregation with filters to BigQuery SQL" do
