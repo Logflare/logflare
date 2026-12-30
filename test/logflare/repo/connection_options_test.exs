@@ -202,6 +202,52 @@ defmodule Logflare.Repo.ConnectionOptionsTest do
     assert Exception.message(query_auth_error) =~ "password=REDACTED"
   end
 
+  test "resolve_url!/1 redacts credentials and keeps the host in unambiguous URLs" do
+    for url <- [
+          "//url_user:supersecret@database.example.com/logflare?pool_size=abc",
+          "//url_user:supersecret@database.example.com/logflare?auth=kerberos",
+          "//url_user:supersecret@database.example.com",
+          "postgres://url_user:sup@ersecret@database.example.com/logflare?pool_size=abc",
+          "POSTGRES://url_user:supersecret@database.example.com/logflare?pool_size=abc",
+          "postgres://url_user:supersecret@database.example.com:05432/logflare?auth=kerberos"
+        ] do
+      message = resolve_url_error(url)
+      assert message =~ "invalid DB_URL"
+      assert message =~ "//REDACTED@database.example.com"
+      refute message =~ "ersecret"
+    end
+  end
+
+  test "resolve_url!/1 prints no part of a URL whose userinfo end is ambiguous" do
+    for url <- [
+          "postgres://url_user:sup/ersecret@database.example.com/logflare",
+          "postgres://url_user:sup?ersecret@database.example.com/logflare",
+          "postgres://url_user:sup#ersecret@database.example.com/logflare",
+          "postgres://url_user:sup@x/ersecret@database.example.com/logflare",
+          "postgres://url_user:sup@x/db?auth=ersecret@database.example.com/logflare",
+          "//url_user:sup/ersecret@database.example.com/logflare",
+          "url_user:supersecret@database.example.com/logflare"
+        ] do
+      message = resolve_url_error(url)
+      assert message =~ "invalid DB_URL"
+      assert message =~ "must be percent-encoded"
+      refute message =~ "url_user"
+      refute message =~ "sup"
+      refute message =~ "ersecret"
+      refute message =~ "database.example.com"
+    end
+  end
+
+  test "resolve_url!/1 accepts scheme-relative URLs and an @ in the database name" do
+    assert [password: "secret", hostname: "host", database: "db"] =
+             [url: "//u:secret@host/db"]
+             |> ConnectionOptions.resolve_url!()
+             |> then(&for(key <- [:password, :hostname, :database], do: {key, &1[key]}))
+
+    assert ConnectionOptions.resolve_url!(url: "postgres://host/db@archive")[:database] ==
+             "db@archive"
+  end
+
   test "password clients preserve connection options without inheriting Ecto pools" do
     ssl = [
       verify: :verify_peer,
@@ -608,4 +654,12 @@ defmodule Logflare.Repo.ConnectionOptionsTest do
 
   defp restore_application_env(app, key, {:ok, value}), do: Application.put_env(app, key, value)
   defp restore_application_env(app, key, :error), do: Application.delete_env(app, key)
+
+  defp resolve_url_error(url) do
+    ConnectionOptions.resolve_url!(url: url)
+    flunk("expected #{url} to be rejected")
+  rescue
+    error in [ArgumentError, Ecto.InvalidURLError] ->
+      Exception.message(error) <> inspect(error)
+  end
 end

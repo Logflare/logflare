@@ -558,17 +558,93 @@ defmodule Logflare.RepoTest do
       refute key1 == key2
     end
 
-    test "an omitted host inherits the primary's, without baking it into the parsed config" do
-      assert {:ok, {key, config}} = Replicas.parse("postgres:///db")
-      refute Keyword.has_key?(config, :hostname)
-      assert key =~ ~r{^-\d+$}
-    end
-
     test "rejects invalid entries" do
       for entry <- [
-            "postgres://host?pool_size=abc"
+            "postgres://host?pool_size=abc",
+            "postgres:///db",
+            "postgres://u:pass@/db",
+            "postgres://u:pa/ss@host/db",
+            "postgres://u:pa?ss@host/db",
+            "postgres://u:pa#ss@host/db",
+            "postgres://u:pa"
           ] do
         assert {:error, _reason} = Replicas.parse(entry), "expected #{entry} to be rejected"
+      end
+    end
+
+    test "accepts an @ outside the authority and a zero-padded port" do
+      cases = [
+        {"postgres://127.0.0.1/replica@archive", [database: "replica@archive"]},
+        {"postgres://127.0.0.1/db?application_name=a@b", [application_name: "a@b"]},
+        {"postgres://127.0.0.1:05432/db", [port: 5432, database: "db"]}
+      ]
+
+      for {entry, expected} <- cases do
+        assert {:ok, {_key, config}} = Replicas.parse(entry)
+        assert config[:hostname] == "127.0.0.1"
+
+        for {key, value} <- expected, do: assert(config[key] == value)
+
+        refute Keyword.has_key?(config, :username)
+        refute Keyword.has_key?(config, :password)
+      end
+    end
+
+    test "accepts percent-encoded credentials, IPv6 hosts and uppercase schemes" do
+      assert {:ok, {_, config}} = Replicas.parse("POSTGRES://u:p%2Fss@[::1]:5432/db")
+      assert config[:hostname] == "::1"
+      assert config[:password] == "p/ss"
+    end
+
+    test "does not leak credentials from hostless or malformed URIs" do
+      for entry <- [
+            "postgres://u:supersecret@/db",
+            "postgres://u:sup@ersecret@/db",
+            "postgres://u:sup/ersecret@/db",
+            "postgres://u:sup/ersecret@host/db",
+            "postgres://u:sup?ersecret@host/db",
+            "postgres://u:sup#ersecret@host/db",
+            "postgres://u:12/ersecret@host/db",
+            "postgres://u:sup@x/ersecret@host/db",
+            "postgres://u:sup@x?ersecret@host/db&pool_size=abc",
+            "postgres://u:sup@x/ersecret?pool_size=a#b@host/db",
+            "postgres://u:sup@x?auth=ersecret@host/db",
+            "postgres://u:12?pool_size=ersecret@host/db",
+            "postgres://u:ersecret"
+          ] do
+        case Replicas.parse(entry) do
+          {:error, reason} -> refute reason =~ "ersecret"
+          {:ok, _} -> flunk("expected #{entry} to be rejected")
+        end
+
+        error = assert_raise ArgumentError, fn -> Replicas.parse!(entry) end
+        refute Exception.message(error) =~ "ersecret"
+      end
+    end
+
+    test "reports only the label and a fixed reason when the end of the userinfo is ambiguous" do
+      error =
+        assert_raise ArgumentError, fn ->
+          Replicas.parse!(
+            "postgres://u:sup@x?ersecret@host/db&pool_size=abc",
+            "LOGFLARE_READ_REPLICAS entry 2"
+          )
+        end
+
+      assert Exception.message(error) ==
+               ~s(invalid LOGFLARE_READ_REPLICAS entry 2 "REDACTED": reserved characters ) <>
+                 "in the username, password or query values must be percent-encoded"
+    end
+
+    test "redacts credentials when Ecto normalizes the URI in its error" do
+      for entry <- [
+            "POSTGRES://u:supersecret@host/db?pool_size=abc",
+            "postgres://u:supersecret@host:05432/db?pool_size=abc"
+          ] do
+        error = assert_raise ArgumentError, fn -> Replicas.parse!(entry) end
+        assert Exception.message(error) =~ "REDACTED@host"
+        assert Exception.message(error) =~ "cannot parse value `abc` for parameter `pool_size`"
+        refute Exception.message(error) =~ "supersecret"
       end
     end
 

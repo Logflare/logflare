@@ -280,7 +280,7 @@ The configuration follows the [Erlang Security Working Group recommendations](ht
 
 `LOGFLARE_READ_REPLICAS` is a comma-separated list of PostgreSQL read replicas for selected context-cache and key-value-cache reads. If unset or empty, those reads use the primary database.
 
-Each entry is either a **bare host name or IP literal** or a **connection URI** (`postgres://user:pass@host:port/database?ssl=true&pool_size=5`). In both cases, only the parts given override the primary's `DB_*` settings - anything omitted (port, database, credentials, SSL, authentication, ...) is inherited from the primary. Query params: `ssl` (`true`/`false`), `pool_size` (positive integer), `auth` (`password` or `aws_iam`), and `aws_region`.
+Each entry is either a **bare host name or IP literal** or a **connection URI** (`postgres://user:pass@host:port/database?ssl=true&pool_size=5`). A connection URI must include a hostname, and reserved characters in its username or password must be percent-encoded. In both cases, only the parts given override the primary's `DB_*` settings - anything omitted (port, database, credentials, SSL, authentication, ...) is inherited from the primary. Query params: `ssl` (`true`/`false`), `pool_size` (positive integer), `auth` (`password` or `aws_iam`), and `aws_region`.
 
 The `auth` and `aws_region` query parameters are Logflare configuration and are removed before the connection options reach Postgrex. A replica URI containing a password uses password authentication even when the primary uses IAM.
 
