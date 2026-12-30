@@ -2,6 +2,8 @@ defmodule Logflare.SlackHookServerTest do
   @moduledoc false
   use Logflare.DataCase
 
+  import ExUnit.CaptureLog
+
   alias Logflare.Sources.Source.SlackHookServer
   alias Logflare.Backends.Adaptor.SlackAdaptor
   alias Logflare.Backends.IngestEventQueue
@@ -14,13 +16,35 @@ defmodule Logflare.SlackHookServerTest do
     source =
       insert(:source,
         user_id: user.id,
-        slack_hook_url: "http://localhost:4000",
+        slack_hook_url: "https://hooks.example.com/services/test",
         notifications_every: 100
       )
 
     IngestEventQueue.upsert_tid({source.id, nil, nil})
 
     [source: source, user: user]
+  end
+
+  test "test_post/1 logs the response of a failed request", %{source: source} do
+    url = source.slack_hook_url
+    event = build(:log_event, source: source, event_message: "hello world")
+    IngestEventQueue.add_to_table({source.id, nil, nil}, [event])
+
+    expect(SlackAdaptor.Client, :send, fn ^url, _payload ->
+      {:ok, %Tesla.Env{status: 404, body: "channel_not_found", url: url}}
+    end)
+
+    log =
+      capture_log(
+        [metadata: :all, format: {Logflare.TestUtils, :format_log_with_metadata}],
+        fn -> assert {:error, _} = SlackHookServer.test_post(source) end
+      )
+
+    assert log =~ "channel_not_found"
+    assert log =~ "404"
+    refute log =~ url
+    refute log =~ "hello world"
+    assert log =~ "events: 1"
   end
 
   describe "GenServer" do

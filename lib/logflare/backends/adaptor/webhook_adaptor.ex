@@ -32,6 +32,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor
+  alias Logflare.Backends.Adaptor.HttpBased
   alias Logflare.Backends.Adaptor.HttpBased.Headers
   alias Logflare.Backends.Adaptor.HttpBased.NdjsonFormatter
   alias Logflare.Backends.Adaptor.IdlePipeline
@@ -295,27 +296,27 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
       {:ok, %Tesla.Env{status: status}} when status in 200..299 ->
         :ok
 
-      {:ok, %Tesla.Env{status: status, body: resp_body}} when status in 400..499 ->
+      {:ok, %Tesla.Env{status: status}} when status in 400..499 ->
         Logger.warning(
-          "Client error when testing HTTP Webhook backend connection: #{status} #{inspect(resp_body)}",
+          "Client error when testing HTTP Webhook backend connection: #{status}",
           backend_id: backend_id,
           user_id: user_id
         )
 
         {:error, :http_client_error}
 
-      {:ok, %Tesla.Env{status: status, body: resp_body}} when status in 500..599 ->
+      {:ok, %Tesla.Env{status: status}} when status in 500..599 ->
         Logger.warning(
-          "Server error when testing HTTP Webhook backend connection: #{status} #{inspect(resp_body)}",
+          "Server error when testing HTTP Webhook backend connection: #{status}",
           backend_id: backend_id,
           user_id: user_id
         )
 
         {:error, :http_server_error}
 
-      {:ok, %Tesla.Env{status: status, body: resp_body}} ->
+      {:ok, %Tesla.Env{status: status}} ->
         Logger.warning(
-          "Unknown http error #{status} when testing HTTP Webhook backend connection: #{inspect(resp_body)}",
+          "Unknown http error #{status} when testing HTTP Webhook backend connection",
           backend_id: backend_id,
           user_id: user_id
         )
@@ -324,7 +325,7 @@ defmodule Logflare.Backends.Adaptor.WebhookAdaptor do
 
       {:error, reason} ->
         Logger.warning(
-          "Request error when testing HTTP Webhook backend connection: #{inspect(reason)}",
+          "Request error when testing HTTP Webhook backend connection: #{HttpBased.Client.describe_error(reason)}",
           backend_id: backend_id,
           user_id: user_id
         )

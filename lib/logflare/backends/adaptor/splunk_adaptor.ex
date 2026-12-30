@@ -126,16 +126,17 @@ defmodule Logflare.Backends.Adaptor.SplunkAdaptor do
   end
 
   @spec log_failure(Tesla.Env.result(), Backend.t()) :: :ok
-  defp log_failure({:ok, %Tesla.Env{status: status, body: resp_body}}, backend) do
+  defp log_failure({:ok, %Tesla.Env{status: status}}, backend) do
     Logger.warning(
-      "Unexpected response when testing Splunk backend connection: #{status} #{inspect(resp_body)}",
+      "Unexpected response when testing Splunk backend connection: #{status}",
       backend_id: backend.id,
       user_id: backend.user_id
     )
   end
 
   defp log_failure({:error, reason}, backend) do
-    Logger.warning("Request error when testing Splunk backend connection: #{inspect(reason)}",
+    Logger.warning(
+      "Request error when testing Splunk backend connection: #{HttpBased.Client.describe_error(reason)}",
       backend_id: backend.id,
       user_id: backend.user_id
     )

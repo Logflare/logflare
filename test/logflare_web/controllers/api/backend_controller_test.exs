@@ -847,6 +847,21 @@ defmodule LogflareWeb.Api.BackendControllerTest do
       assert response == %{"connected?" => false, "reason" => "some_reason"}
     end
 
+    test "returns the message when the adaptor describes the failure", %{conn: conn, user: user} do
+      backend = insert(:backend, user: user)
+
+      Logflare.Backends
+      |> Mimic.expect(:test_connection, fn _ -> {:error, "Unexpected response: 503"} end)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/#{backend.token}/test")
+        |> json_response(200)
+
+      assert response == %{"connected?" => false, "reason" => "Unexpected response: 503"}
+    end
+
     test "returns a documented error when an S3 connection test fails", %{
       conn: conn,
       user: user

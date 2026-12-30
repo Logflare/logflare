@@ -7,6 +7,7 @@ defmodule Logflare.Application do
   alias Logflare.Alerting.AlertSchedulerWorker
   alias Logflare.Networking
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionLogFilter
   alias Logflare.Backends.Spool.Health, as: SpoolHealth
   alias Logflare.Backends.Spool.ObjectDeleter
   alias Logflare.Backends.Spool.SpoolAck
@@ -38,6 +39,7 @@ defmodule Logflare.Application do
     Inspect.Opts.default_inspect_fun(&Utils.inspect_fun(prev, &1, &2))
 
     set_global_logger_metadata()
+    add_connection_log_filter()
     start_user_log_interceptor()
     :ok = JsonLogHandler.add()
     add_logger_backends()
@@ -193,6 +195,13 @@ defmodule Logflare.Application do
 
   defp set_global_logger_metadata do
     :logger.update_primary_config(%{metadata: global_logger_metadata()})
+  end
+
+  defp add_connection_log_filter do
+    :logger.add_primary_filter(
+      :clickhouse_connection_errors,
+      {&ConnectionLogFilter.filter/2, []}
+    )
   end
 
   defp start_user_log_interceptor do

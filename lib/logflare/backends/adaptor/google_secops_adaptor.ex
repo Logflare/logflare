@@ -86,8 +86,8 @@ defmodule Logflare.Backends.Adaptor.GoogleSecOpsAdaptor do
     # TODO: Verify if empty payload is accepted and returns 200
     case HttpBased.Client.send_events(__MODULE__, [], backend) do
       {:ok, %Tesla.Env{status: 200}} -> :ok
-      {:ok, env} -> {:error, "Unexpected response: #{env.status} #{inspect(env.body)}"}
-      {:error, reason} -> {:error, "Request error: #{inspect(reason)}"}
+      {:ok, env} -> {:error, "Unexpected response: #{env.status}"}
+      {:error, reason} -> {:error, "Request error: #{HttpBased.Client.describe_error(reason)}"}
     end
   end
 

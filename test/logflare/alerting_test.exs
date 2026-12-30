@@ -418,6 +418,28 @@ defmodule Logflare.AlertingTest do
               }} = Alerting.run_alert(alert_query)
     end
 
+    test "run_alert/1 logs the response of a failed Slack message", %{user: user} do
+      url = "https://hooks.example.com/services/test"
+      alert_query = insert(:alert, user: user, slack_hook_url: url, webhook_notification_url: nil)
+
+      expect(GoogleApi.BigQuery.V2.Api.Jobs, :bigquery_jobs_query, 1, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response([%{"testing" => "123"}])}
+      end)
+
+      expect(Logflare.Backends.Adaptor.SlackAdaptor.Client, :send, fn ^url, _body ->
+        {:ok, %Tesla.Env{status: 404, body: "channel_not_found", url: url}}
+      end)
+
+      log =
+        capture_log(
+          [metadata: :all, format: {Logflare.TestUtils, :format_log_with_metadata}],
+          fn -> assert {:ok, %{fired: true}} = Alerting.run_alert(alert_query) end
+        )
+
+      assert log =~ "channel_not_found"
+      refute log =~ url
+    end
+
     test "run_alert_query/1 does not send notifications if no results", %{user: user} do
       alert_query = insert(:alert, user: user)
 
