@@ -89,11 +89,7 @@ defmodule LogflareWeb.StripeWebhookHandler do
 
     with nil <- Billing.get_payment_method_by(stripe_id: stripe_id),
          {:ok, pm} <- Billing.create_payment_method(params) do
-      Phoenix.PubSub.broadcast(
-        Logflare.PubSub,
-        "billing",
-        {:update_payment_methods, "attached", pm}
-      )
+      Billing.broadcast_payment_method("attached", pm)
 
       :ok
     else
@@ -105,11 +101,7 @@ defmodule LogflareWeb.StripeWebhookHandler do
   defp dispatch("payment_method.detached", %{id: stripe_id}, _customer) do
     with %PaymentMethod{} = pm <- Billing.get_payment_method_by(stripe_id: stripe_id),
          {:ok, _} <- Billing.delete_payment_method(pm) do
-      Phoenix.PubSub.broadcast(
-        Logflare.PubSub,
-        "billing",
-        {:update_payment_methods, "detached", %PaymentMethod{stripe_id: stripe_id}}
-      )
+      Billing.broadcast_payment_method("detached", pm)
 
       :ok
     else

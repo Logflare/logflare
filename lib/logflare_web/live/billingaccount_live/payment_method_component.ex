@@ -49,6 +49,9 @@ defmodule LogflareWeb.BillingAccountLive.PaymentMethodComponent do
   end
 
   def handle_event("save", params, socket) do
+    customer = socket.assigns.user.billing_account.stripe_customer
+    params = Map.put(params, "customer_id", customer)
+
     case Billing.create_payment_method_with_stripe(params) do
       {:ok, m} ->
         methods = socket.assigns.payment_methods ++ [m]
