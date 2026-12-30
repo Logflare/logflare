@@ -702,6 +702,39 @@ defmodule Logflare.SqlTest do
       assert {:ok, _sql} =
                Sql.transform(:pg_sql, "with src as (select 1 as x) select x from src", user)
     end
+
+    test "Postgres CTE names follow the scope and case rules" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for query <- [
+            "with other_table as (select a from other_table) select a from other_table",
+            "with x as (select a from other_table), other_table as (select 1 as a) select a from x",
+            "select a from (with other_table as (select 1 as a) select a from other_table) q, other_table",
+            ~s|with "OTHER" as (select 1 as a), x as (select a from OTHER) select a from x|,
+            "with other_table as (select 1 as a) select a from other_table('b')"
+          ] do
+        assert {:error, "can't find source " <> _} = Sql.transform(:pg_sql, query, user)
+      end
+
+      for query <- [
+            "with my_table as (select a from my_table) select a from my_table",
+            "with x as (select a from my_table), y as (select a from x) select a from y",
+            ~s|with "Src" as (select a from my_table) select a from "Src"|,
+            "with recursive n as (select 1 as a union all select a + 1 from n where a < 3) select a from n",
+            "with x as (select a from my_table) select a from (select a from x) q where a in (select a from x)"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:pg_sql, query, user)
+      end
+    end
+
+    test "Postgres queries only return rows" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      assert {:error, "Only SELECT queries allowed"} =
+               Sql.transform(:pg_sql, "select a into b from my_table", user)
+    end
   end
 
   describe "BigQuery quoting" do
@@ -903,6 +936,78 @@ defmodule Logflare.SqlTest do
             {~S|select 1 as "x\""y"|, ~S|SELECT 1 AS "x\""y"|}
           ] do
         assert {:ok, ^expected} = Sql.transform(:pg_sql, query, user)
+      end
+    end
+
+    test "operator names follow the Postgres rules" do
+      user = insert(:user)
+
+      assert {:error, "Unsupported query syntax"} =
+               Sql.transform(:pg_sql, "select 1 </* 'x' as b", user)
+
+      assert {:ok, "SELECT 1 <-> 2 AS b"} = Sql.transform(:pg_sql, "select 1 <-> 2 as b", user)
+
+      assert {:ok, "SELECT 1 < 2 AS b"} =
+               Sql.transform(:pg_sql, "select 1 < /* note */ 2 as b", user)
+    end
+
+    test "dollar quote tags follow the Postgres rules" do
+      user = insert(:user)
+
+      for tag <- ["1a", "1"] do
+        assert {:error, "Unsupported query syntax"} =
+                 Sql.transform(:pg_sql, "select $#{tag}$ x $#{tag}$ as b", user)
+      end
+
+      for tag <- ["", "a1", "_a", "é"] do
+        assert {:ok, _sql} =
+                 Sql.transform(:pg_sql, "select $#{tag}$ x $#{tag}$ as b", user)
+      end
+
+      assert {:ok, "SELECT $1 AS b"} = Sql.transform(:pg_sql, "select $1 as b", user)
+    end
+
+    test "functions that run SQL or change state are restricted" do
+      user = insert(:user)
+
+      for call <- [
+            "ts_stat('a')",
+            "ts_rewrite('a'::tsquery, 'b')",
+            "pg_catalog.ts_stat('a')",
+            "nextval('a')",
+            "setval('a', 1)",
+            "txid_current()",
+            "crosstab('a')",
+            "xpath_table('a', 'b', 'c', 'd', 'e')",
+            "cursor_to_xmlschema('a', true, true, '')",
+            "cron.schedule('a', 'b', 'c')",
+            "has_table_privilege('a', 'b')",
+            "has_largeobject_privilege('a', 'b')",
+            "http_get('a')",
+            "set_limit(0.9)",
+            "lives_ok('a')",
+            "results_eq('a', 'b')",
+            "pgmq.send('a', 'b')",
+            "pgr_dijkstra('a', 1, 2)",
+            "hypopg_create_index('a')",
+            "heap_force_kill('a', 'b')",
+            "autoprewarm_start_worker()",
+            "xslt_process('a', 'b')"
+          ] do
+        assert {:error, "Restricted function " <> _} =
+                 Sql.transform(:pg_sql, "select #{call} as x", user)
+      end
+
+      for call <- [
+            "to_tsvector('a')",
+            "random()",
+            "clock_timestamp()",
+            "xmlcomment('a')",
+            "http_status_class(200)",
+            "has_errors('a')",
+            "heap_size('a')"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:pg_sql, "select #{call} as x", user)
       end
     end
 

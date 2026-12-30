@@ -22,6 +22,16 @@ defmodule Logflare.Sql.Parser do
     "TripleDoubleQuotedString" => "\""
   }
 
+  # Whole words are matched too, so a string prefix or a `$` inside a name isn't read as the start
+  # of a string.
+  @postgres_quoted_or_word ~r/
+    [eE]'[^'\\]*+(?:(?:\\.|'')[^'\\]*+)*+'
+    | '[^']*+(?:''[^']*+)*+'
+    | "[^"]*+(?:""[^"]*+)*+"
+    | (\$(?:[A-Za-z_\x80-\xff][\w\x80-\xff]*+)?\$).*?\1
+    | [A-Za-z_\x80-\xff][\w$\x80-\xff]*+
+  /xs
+
   defmodule Native do
     @moduledoc false
 
@@ -180,9 +190,43 @@ defmodule Logflare.Sql.Parser do
 
   def to_string_verified(asts, dialect) when is_list(asts) and dialect in @valid_dialects do
     with {:ok, sql} <- to_dialect_string(asts, dialect),
+         :ok <- check_dollar_quotes(asts, dialect),
+         :ok <- check_comments(sql, dialect),
          :ok <- verify_round_trip(asts, dialect, sql),
          do: {:ok, sql}
   end
+
+  # Printed Postgres SQL has no comments. Operator names and optimizer hints can't contain their
+  # markers.
+  @spec check_comments(String.t(), String.t()) :: :ok | {:error, String.t()}
+  defp check_comments(sql, "postgres") do
+    unquoted = String.replace(sql, @postgres_quoted_or_word, " ")
+
+    if String.contains?(unquoted, ["--", "/*", "'", "\""]),
+      do: {:error, @unsupported_syntax_error},
+      else: :ok
+  end
+
+  defp check_comments(_sql, _dialect), do: :ok
+
+  # A tag can't start with a digit in Postgres.
+  @spec check_dollar_quotes([map()], String.t()) :: :ok | {:error, String.t()}
+  defp check_dollar_quotes(asts, "postgres") do
+    asts
+    |> AstUtils.collect_from_ast(fn
+      {"DollarQuotedString", %{"tag" => <<char, _rest::binary>>}} when char in ?0..?9 ->
+        {:collect, char}
+
+      _node ->
+        :skip
+    end)
+    |> case do
+      [] -> :ok
+      _found -> {:error, @unsupported_syntax_error}
+    end
+  end
+
+  defp check_dollar_quotes(_asts, _dialect), do: :ok
 
   @spec verify_round_trip([map()], String.t(), String.t()) :: :ok | {:error, String.t()}
   defp verify_round_trip(asts, dialect, sql) do

@@ -282,6 +282,60 @@ defmodule Logflare.Sql.ParserTest do
     end
   end
 
+  describe "to_string_verified/2 with Postgres operators" do
+    test "refuses operator names that Postgres doesn't allow" do
+      for operator <-
+            ~w[-/* </* |/* #/* <>/* >-- %-- <<-- >+-- OPERATOR(pg_catalog.-/*) OPERATOR(>--)] do
+        {:ok, ast} = Parser.parse("postgres", "SELECT a #{operator} 'b' AS n FROM t")
+
+        assert {:error, "Unsupported query syntax"} = Parser.to_string_verified(ast, "postgres")
+      end
+    end
+
+    test "refuses them wherever an operator can appear" do
+      for query <- [
+            "SELECT a FROM t WHERE a </* 'b'",
+            "SELECT a FROM t ORDER BY a </* 'b'",
+            "SELECT a FROM t ORDER BY a USING </*",
+            "SELECT a FROM t ORDER BY a USING OPERATOR(pg_catalog.>--), a",
+            "SELECT array_agg(a ORDER BY a USING >--) FROM t",
+            "SELECT a OPERATOR(</*.+) 'b' FROM t",
+            "SELECT /*+ hint */ a FROM t",
+            "SELECT a FROM (SELECT a >-- 'b' AS a FROM t) AS s",
+            "SELECT a FROM t JOIN u ON t.a </* u.a"
+          ] do
+        assert {:ok, ast} = Parser.parse("postgres", query)
+        assert {:error, "Unsupported query syntax"} = Parser.to_string_verified(ast, "postgres")
+      end
+    end
+
+    test "keeps other operators" do
+      for operator <-
+            ~w(+ - * / <-> @> <@ -> ->> #> #>> @@ && || ~ ~* !~ !~* <<= >>= &< -|-) ++
+              ["OPERATOR(pg_catalog.+)"] do
+        query = "SELECT a #{operator} 'b' AS n FROM t"
+        {:ok, ast} = Parser.parse("postgres", query)
+
+        assert {:ok, ^query} = Parser.to_string_verified(ast, "postgres")
+      end
+    end
+
+    test "keeps comment markers inside strings, names and types" do
+      for query <- [
+            ~S|SELECT 'a -- b /* c */' AS "d -- /*", a::mytype FROM t|,
+            ~S|SELECT 'it''s -- \' AS a, "b""-- " FROM t|,
+            ~S|SELECT E'it\'s -- \\' AS a FROM t|,
+            ~S|SELECT $$it's -- /*$$ AS a, $tag$ $$ -- $tag$ AS b FROM t|,
+            ~S|SELECT a$b, 'c -- d' AS e FROM t|,
+            ~S|SELECT - -1 AS a, 2 - -1 AS b FROM t|
+          ] do
+        {:ok, ast} = Parser.parse("postgres", query)
+
+        assert {:ok, ^query} = Parser.to_string_verified(ast, "postgres")
+      end
+    end
+  end
+
   describe "to_dialect_string/2" do
     property "BigQuery strings survive being printed and parsed again" do
       check all value <- string([?', ?", ?\\, ?\n, ?\r, ?\t, ?a, ?d, ?n, ?\s, ?-, 0x1F600]),
