@@ -235,7 +235,7 @@ defmodule LogflareWeb.AuthControllerTest do
       email_token = Auth.gen_email_token(invitee_email)
 
       expired_invite_token =
-        Auth.gen_email_token(team.id, signed_at: System.os_time(:second) - 90_000)
+        Auth.gen_invite_token(team.id, signed_at: System.os_time(:second) - 90_000)
 
       conn =
         conn
@@ -265,7 +265,7 @@ defmodule LogflareWeb.AuthControllerTest do
       invitee_email = "invitee_#{System.unique_integer([:positive])}@example.com"
 
       email_token = Auth.gen_email_token(invitee_email)
-      invite_token = Auth.gen_email_token(team.id)
+      invite_token = Auth.gen_invite_token(team.id)
 
       conn =
         conn
@@ -281,7 +281,7 @@ defmodule LogflareWeb.AuthControllerTest do
       team = insert(:team, user: owner)
 
       email_token = Auth.gen_email_token(owner.email)
-      invite_token = Auth.gen_email_token(team.id)
+      invite_token = Auth.gen_invite_token(team.id)
 
       conn =
         conn
@@ -300,7 +300,7 @@ defmodule LogflareWeb.AuthControllerTest do
 
       invitee_email = "overflowuser_#{System.unique_integer([:positive])}@example.com"
       email_token = Auth.gen_email_token(invitee_email)
-      invite_token = Auth.gen_email_token(team.id)
+      invite_token = Auth.gen_invite_token(team.id)
 
       conn =
         conn

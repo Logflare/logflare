@@ -196,7 +196,7 @@ defmodule LogflareWeb.UserSocketTest do
 
       invite_owner = insert(:user)
       invite_team = insert(:team, id: victim_user.id, user: invite_owner)
-      signed_invite_token = Auth.gen_email_token(invite_team.id)
+      signed_invite_token = Auth.gen_invite_token(invite_team.id)
 
       assert :error =
                Phoenix.ChannelTest.connect(UserSocket, %{

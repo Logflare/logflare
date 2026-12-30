@@ -21,6 +21,39 @@ defmodule Logflare.AuthTest do
       assert {:ok, "once@logflare.app"} = Auth.consume_email_token(token, 60)
       assert {:error, :used} = Auth.consume_email_token(token, 60)
     end
+
+    test "equivalent encodings of a token have the same hash" do
+      token = Auth.gen_email_token("once@logflare.app")
+      [protected, payload, signature] = String.split(token, ".")
+      bytes = Base.url_decode64!(signature, padding: false)
+      prefix = binary_part(signature, 0, byte_size(signature) - 1)
+
+      spellings =
+        for char <- Enum.concat([?A..?Z, ?a..?z, ?0..?9, ~c"-_"]),
+            spelling = prefix <> <<char>>,
+            {:ok, ^bytes} <- [Base.url_decode64(spelling, padding: false)],
+            suffix <- ["", "="],
+            do: "#{protected}.#{payload}.#{spelling}#{suffix}"
+
+      assert length(spellings) > 1
+      assert {:ok, "once@logflare.app"} = Auth.consume_email_token(token, 60)
+
+      for spelling <- spellings do
+        assert {:error, :used} = Auth.consume_email_token(spelling, 60)
+      end
+    end
+  end
+
+  describe "invite tokens" do
+    test "are separate from sign-in tokens", %{team: team} do
+      invite = Auth.gen_invite_token(team.id)
+
+      assert {:ok, team.id} == Auth.verify_invite_token(invite)
+      assert {:error, :invalid} = Auth.consume_email_token(invite, 60)
+
+      assert {:error, :invalid} =
+               Auth.verify_invite_token(Auth.gen_email_token("once@logflare.app"))
+    end
   end
 
   describe "api access tokens" do

@@ -37,7 +37,7 @@ defmodule LogflareWeb.AuthController do
         signin(conn, auth_params)
 
       invite_token ->
-        case Auth.verify_email_token(invite_token) do
+        case Auth.verify_invite_token(invite_token) do
           {:ok, invited_by_team_id} ->
             invited_signin(conn, auth_params, invited_by_team_id)
 
