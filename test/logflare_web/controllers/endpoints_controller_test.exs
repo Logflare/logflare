@@ -10,6 +10,8 @@ defmodule LogflareWeb.EndpointsControllerTest do
   alias Logflare.Backends.Adaptor.PostgresAdaptor.SharedRepo
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Endpoints
+  alias Logflare.Endpoints.Resolver
+  alias Logflare.Endpoints.ResultsCache
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.SingleTenant
   alias Logflare.Sources
@@ -1444,6 +1446,73 @@ defmodule LogflareWeb.EndpointsControllerTest do
       refute conn.halted
     end
 
+    test "keeps the endpoint setting for other header values", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user, enable_auth: false, redact_pii: true)
+      stub_ip_rows()
+
+      for value <- ["false", "FALSE", "", "no"] do
+        assert query_ips(conn, endpoint, [{"lf-endpoint-redact-pii", value}]) == ["REDACTED"]
+      end
+
+      endpoint = insert(:endpoint, user: user, enable_auth: false, redact_pii: false)
+      assert query_ips(conn, endpoint, [{"lf-endpoint-redact-pii", "false"}]) == ["192.168.1.1"]
+      assert query_ips(conn, endpoint, [{"lf-endpoint-redact-pii", "TRUE"}]) == ["REDACTED"]
+    end
+
+    test "caches redacted and unredacted results separately", %{conn: conn, user: user} do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          enable_auth: false,
+          redact_pii: false,
+          cache_duration_seconds: 60
+        )
+
+      on_exit(fn ->
+        for pid <- Resolver.list_caches(endpoint, :all_versions), do: ResultsCache.invalidate(pid)
+      end)
+
+      header = [{"lf-endpoint-redact-pii", "true"}]
+      stub_ip_rows()
+
+      assert query_ips(conn, endpoint, []) == ["192.168.1.1"]
+      assert query_ips(conn, endpoint, header) == ["REDACTED"]
+      assert query_ips(conn, endpoint, []) == ["192.168.1.1"]
+      assert query_ips(conn, endpoint, header) == ["REDACTED"]
+      assert length(Resolver.list_caches(endpoint)) == 2
+      assert_received :queried
+      assert_received :queried
+      refute_received :queried
+    end
+
+    for {saved, current} <- [{false, true}, {true, false}], cache_duration <- [0, 60] do
+      @saved saved
+      @current current
+      @cache_duration cache_duration
+      test "a version saved with redact_pii #{saved} is redacted when the current setting is #{current}, cache #{cache_duration}",
+           %{conn: conn, user: user} do
+        attrs = %{
+          name: "versioned-redaction",
+          query: "select 'a' as ip",
+          language: :bq_sql,
+          enable_auth: false,
+          cache_duration_seconds: @cache_duration,
+          redact_pii: @saved
+        }
+
+        {:ok, endpoint} = Endpoints.create_query(user, attrs, user)
+        {:ok, endpoint} = Endpoints.update_query(user, endpoint, %{redact_pii: @current}, user)
+
+        on_exit(fn ->
+          for pid <- Resolver.list_caches(endpoint, :all_versions),
+              do: ResultsCache.invalidate(pid)
+        end)
+
+        stub_ip_rows()
+        assert query_ips(conn, endpoint, [{"lf-endpoint-version", "1"}]) == ["REDACTED"]
+      end
+    end
+
     test "does not redact IP addresses when redact_pii is disabled", %{
       conn: init_conn,
       user: user
@@ -1477,6 +1546,24 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       refute response["error"]
       refute conn.halted
+    end
+
+    defp stub_ip_rows do
+      pid = self()
+
+      stub(BigQueryJobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        send(pid, :queried)
+        {:ok, TestUtils.gen_bq_response([%{"ip" => "192.168.1.1"}])}
+      end)
+    end
+
+    defp query_ips(conn, endpoint, headers) do
+      headers
+      |> Enum.reduce(conn, fn {name, value}, conn -> put_req_header(conn, name, value) end)
+      |> get(~p"/endpoints/query/#{endpoint.token}")
+      |> json_response(200)
+      |> Map.fetch!("result")
+      |> Enum.map(& &1["ip"])
     end
   end
 
