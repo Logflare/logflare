@@ -197,10 +197,6 @@ defmodule LogflareWeb.Router do
     plug(LogflareWeb.Plugs.AuthSwitch)
   end
 
-  pipeline :partner_api do
-    plug(LogflareWeb.Plugs.VerifyApiAccess, scopes: ~w(partner))
-  end
-
   # Oauth2 Provider Routes
   scope "/" do
     pipe_through([:api, :oauth_public])
@@ -535,19 +531,6 @@ defmodule LogflareWeb.Router do
     pipe_through([:ingest_source_discovery_auth])
 
     get("/ingest-sources", Api.IngestSourceController, :index)
-  end
-
-  scope "/api/partner", LogflareWeb do
-    pipe_through([:api, :partner_api])
-
-    get("/users", Api.Partner.UserController, :index)
-    post("/users", Api.Partner.UserController, :create)
-    put("/users/:user_token/upgrade", Api.Partner.UserController, :upgrade)
-    put("/users/:user_token/downgrade", Api.Partner.UserController, :downgrade)
-
-    get("/users/:user_token", Api.Partner.UserController, :get_user)
-
-    delete("/users/:user_token", Api.Partner.UserController, :delete_user)
   end
 
   scope "/api" do
