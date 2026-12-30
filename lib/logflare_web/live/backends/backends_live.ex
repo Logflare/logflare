@@ -1,7 +1,8 @@
 defmodule LogflareWeb.BackendsLive do
   @moduledoc false
 
-  use LogflareWeb, :live_view
+  # Save events can contain credentials in URLs and custom headers.
+  use LogflareWeb, {:live_view, log: false}
 
   import LogflareWeb.Backends.Components
   import LogflareWeb.Utils, only: [stringify_changeset_errors: 1, with_team_param: 2]
@@ -43,7 +44,7 @@ defmodule LogflareWeb.BackendsLive do
       |> assign(:user, user)
       |> assign(:backends, [])
       |> assign(:backend, nil)
-      |> assign(:backend_changeset, nil)
+      |> assign(:backend_form_params, nil)
       |> assign(:sources, Sources.list_sources_by_user(user.id))
       |> assign(:connection_status, nil)
       |> assign(:show_rule_form?, false)
@@ -67,6 +68,7 @@ defmodule LogflareWeb.BackendsLive do
   def handle_params(params, _uri, socket) do
     socket =
       socket
+      |> assign(:backend_form_params, nil)
       |> refresh_backends()
       |> refresh_backend(params["id"])
 
@@ -88,9 +90,9 @@ defmodule LogflareWeb.BackendsLive do
         %{"backend" => params},
         %{assigns: %{live_action: :edit}} = socket
       ) do
-    with {:ok, params} <- transform_params(params, existing_headers(socket.assigns.backend)) do
+    with {:ok, attrs} <- transform_params(params, existing_headers(socket.assigns.backend)) do
       socket =
-        case Backends.update_backend(socket.assigns.backend, params) do
+        case Backends.update_backend(socket.assigns.backend, attrs) do
           {:ok, backend} ->
             socket
             |> assign(:show_rule_form?, false)
@@ -101,12 +103,17 @@ defmodule LogflareWeb.BackendsLive do
 
           {:error, changeset} ->
             message = stringify_changeset_errors(changeset)
-            put_flash(socket, :error, "Encountered error when updating backend:\n#{message}")
+
+            backend_save_error(
+              socket,
+              params,
+              "Encountered error when updating backend:\n#{message}"
+            )
         end
 
       {:noreply, socket}
     else
-      {:error, message} -> {:noreply, put_flash(socket, :error, message)}
+      {:error, message} -> {:noreply, backend_save_error(socket, params, message)}
     end
   end
 
@@ -115,9 +122,9 @@ defmodule LogflareWeb.BackendsLive do
         %{"backend" => params},
         %{assigns: %{live_action: :new}} = socket
       ) do
-    with {:ok, params} <- transform_params(params) do
+    with {:ok, attrs} <- transform_params(params) do
       socket =
-        case Logflare.Backends.create_backend(socket.assigns.user, params) do
+        case Logflare.Backends.create_backend(socket.assigns.user, attrs) do
           {:ok, backend} ->
             socket
             |> assign(:show_rule_form?, false)
@@ -128,14 +135,18 @@ defmodule LogflareWeb.BackendsLive do
           {:error, changeset} ->
             message = stringify_changeset_errors(changeset)
 
-            put_flash(socket, :error, "Encountered error when adding backend:\n#{message}")
+            backend_save_error(
+              socket,
+              params,
+              "Encountered error when adding backend:\n#{message}"
+            )
         end
 
       socket = refresh_backends(socket)
 
       {:noreply, socket}
     else
-      {:error, message} -> {:noreply, put_flash(socket, :error, message)}
+      {:error, message} -> {:noreply, backend_save_error(socket, params, message)}
     end
   end
 
@@ -168,6 +179,7 @@ defmodule LogflareWeb.BackendsLive do
   def handle_event("change_form_type", %{"backend" => %{"type" => type}}, socket) do
     socket =
       socket
+      |> assign(:backend_form_params, nil)
       |> assign(:form_type, type)
       |> then(fn s ->
         if type == "elastic" do
@@ -458,6 +470,30 @@ defmodule LogflareWeb.BackendsLive do
   @spec read_cluster_component_id(Backend.t() | nil) :: String.t()
   defp read_cluster_component_id(%Backend{id: id}), do: "read-cluster-urls-#{id}"
   defp read_cluster_component_id(_backend), do: "read-cluster-urls-new"
+
+  defp backend_save_error(socket, params, message) do
+    # Transformed params can contain stored credentials restored from masked form inputs.
+    socket
+    |> assign(:backend_form_params, params)
+    |> put_flash(:error, message)
+  end
+
+  defp backend_form_values(nil, params), do: params || %{}
+
+  defp backend_form_values(backend, params) do
+    values = %{
+      "name" => backend.name,
+      "type" => backend.type,
+      "description" => backend.description,
+      "config" => Logflare.Utils.stringify_keys(backend.config || %{}),
+      "default_ingest?" => backend.default_ingest?
+    }
+
+    Map.merge(values, params || %{}, fn
+      "config", existing, submitted when is_map(submitted) -> Map.merge(existing, submitted)
+      _key, _existing, submitted -> submitted
+    end)
+  end
 
   @spec transform_params(map(), map()) :: {:ok, map()} | {:error, String.t()}
   defp transform_params(params, existing_headers \\ %{}) do

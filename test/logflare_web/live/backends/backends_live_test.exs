@@ -632,6 +632,54 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert render(view) =~ "Successfully created backend"
     end
 
+    test "can correct a rejected webhook URL and retry without re-entering the form", %{
+      conn: conn,
+      user: user
+    } do
+      {:ok, view, _html} = live_with_redirect(conn, ~p"/backends/new")
+      view |> element("select#type") |> render_change(%{backend: %{type: "webhook"}})
+
+      view
+      |> form("form[phx-submit=save_backend]", %{
+        backend: %{
+          name: "Webhook retry",
+          description: "Send events to the webhook",
+          config: %{
+            url: "http://127.0.0.1:8080",
+            header1_key: "authorization",
+            header1_value: "Bearer new-token",
+            format: "ndjson"
+          }
+        }
+      })
+      |> render_submit()
+
+      error = view |> element(".alert-danger[role=alert]") |> render()
+      assert error =~ "URL must not target private or reserved IP addresses"
+      refute error =~ "new-token"
+      assert has_element?(view, "#backend_name[value='Webhook retry']")
+      assert has_element?(view, "#backend_description[value='Send events to the webhook']")
+
+      assert has_element?(
+               view,
+               "input[name='backend[config][url]'][value='http://127.0.0.1:8080']"
+             )
+
+      html =
+        view
+        |> form("form[phx-submit=save_backend]", %{
+          backend: %{config: %{url: "https://example.com"}}
+        })
+        |> render_submit()
+
+      assert html =~ "Successfully created backend"
+      assert [backend] = Backends.list_backends_by_user_id(user.id)
+      assert backend.name == "Webhook retry"
+      assert backend.description == "Send events to the webhook"
+      assert backend.config.format == "ndjson"
+      assert backend.config.headers == %{"authorization" => "Bearer new-token"}
+    end
+
     test "bug: can create a new incidentio backend with metadata", %{conn: conn} do
       {:ok, view, _html} = live_with_redirect(conn, ~p"/backends")
 
@@ -1173,11 +1221,12 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert updated.config.url == url
     end
 
-    test "webhook edit renders stored headers and preserves them on submit", %{
-      conn: conn,
-      source: source,
-      user: user
-    } do
+    test "webhook edit preserves form edits and keeps stored headers masked after a failed save",
+         %{
+           conn: conn,
+           source: source,
+           user: user
+         } do
       backend =
         insert(:backend,
           sources: [source],
@@ -1201,6 +1250,21 @@ defmodule LogflareWeb.BackendsLiveTest do
              |> element("input[name='backend[config][header1_value]']")
              |> render() =~ "REDACTED"
 
+      html =
+        view
+        |> form("form[phx-submit=save_backend]", %{
+          backend: %{
+            description: "Updated description",
+            config: %{url: "http://127.0.0.1:8080", header1_key: "x-api-key"}
+          }
+        })
+        |> render_submit()
+
+      assert html =~ "URL must not target private or reserved IP addresses"
+      refute html =~ "secret-token"
+      assert has_element?(view, "#backend_description[value='Updated description']")
+      assert has_element?(view, "input[name='backend[config][header1_value]'][value='REDACTED']")
+
       view
       |> form("form", %{
         backend: %{
@@ -1210,8 +1274,9 @@ defmodule LogflareWeb.BackendsLiveTest do
       |> render_submit()
 
       updated = Backends.get_backend_by_user_access(user, backend.id)
+      assert updated.description == "Updated description"
       assert updated.config.url == "https://example.org"
-      assert updated.config.headers == %{"authorization" => "Bearer secret-token"}
+      assert updated.config.headers == %{"x-api-key" => "Bearer secret-token"}
     end
 
     test "webhook edit renders a row per stored header and keeps them all", %{
