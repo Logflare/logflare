@@ -60,6 +60,7 @@ defmodule LogflareWeb.Api.Partner.UserControllerTest do
 
       assert response["user"]["metadata"]["my"] == "value"
       assert response["api_key"]
+      refute is_map_key(response["user"], "api_key")
     end
 
     test "get by metadata search", %{conn: conn} do
