@@ -7,12 +7,14 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
   Authentication api key can either be through access tokens or legacy `user.api_key`.
 
   Access token usage is preferred and `user.api_key` is only used as a fallback, on routes that
-  don't need the `private` or `partner` scope.
+  don't need the `private` or `partner` scope. Outside single-tenant mode it doesn't identify a user
+  on endpoint query routes.
   """
   import Plug.Conn
   alias Logflare.Auth
   alias Logflare.OauthAccessTokens.OauthAccessToken
   alias Logflare.RecordUsages
+  alias Logflare.SingleTenant
   alias Logflare.Users
   alias Logflare.User
   alias Logflare.Partners.Partner
@@ -31,6 +33,7 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
 
     opts = Enum.into(opts, %{scopes: [], require_token: false})
     resource_type = Map.get(conn.assigns, :resource_type)
+    single_tenant? = SingleTenant.single_tenant?()
 
     impersonate_user_token = get_req_header(conn, "x-lf-partner-user") |> List.first()
     # generic access
@@ -59,6 +62,10 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
           _ ->
             FallbackController.call(conn, {:error, :unauthorized})
         end)
+
+      # Endpoint queries don't take the account API key, so the request continues without a user.
+      {:ok, nil, %User{}} when resource_type == :endpoint and not single_tenant? ->
+        conn
 
       {:ok, token, %User{} = user} ->
         conn

@@ -1,6 +1,7 @@
 defmodule LogflareWeb.Plugs.VerifyResourceAccessTest do
   @moduledoc false
   use LogflareWeb.ConnCase
+  alias Logflare.SingleTenant
   alias LogflareWeb.Plugs.VerifyResourceAccess
 
   setup do
@@ -152,6 +153,45 @@ defmodule LogflareWeb.Plugs.VerifyResourceAccessTest do
         |> VerifyResourceAccess.call(%{})
 
       assert conn.halted and conn.status == 401
+    end
+
+    test "invalid - account key on an endpoint with auth", %{conn: conn} do
+      conn =
+        conn
+        |> assign(:access_token, nil)
+        |> VerifyResourceAccess.call(%{})
+
+      assert conn.halted and conn.status == 401
+    end
+
+    test "valid - account key on an endpoint without auth", %{conn: conn, user: user} do
+      conn =
+        conn
+        |> assign(:endpoint, insert(:endpoint, user: user, enable_auth: false))
+        |> assign(:access_token, nil)
+        |> VerifyResourceAccess.call(%{})
+
+      refute conn.halted
+    end
+
+    test "valid - account key in single tenant mode", %{conn: conn} do
+      stub(SingleTenant, :single_tenant?, fn -> true end)
+
+      conn =
+        conn
+        |> assign(:access_token, nil)
+        |> VerifyResourceAccess.call(%{})
+
+      refute conn.halted
+    end
+
+    test "valid - partner acting for the endpoint's user", %{conn: conn} do
+      conn =
+        conn
+        |> assign(:partner, insert(:partner))
+        |> VerifyResourceAccess.call(%{})
+
+      refute conn.halted
     end
   end
 

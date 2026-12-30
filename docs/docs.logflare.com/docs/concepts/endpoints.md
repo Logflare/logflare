@@ -316,6 +316,8 @@ An infrastructure as code (IaC) tool can manage an endpoint. The web UI then loc
 
 Endpoints are unsecure by default. However, you can generate [access tokens](/concepts/access-tokens) to secure the API endpoints.
 
+An endpoint with authentication enabled needs an access token with the `query` scope, a `query` scope for that endpoint, or a private access token. The account API key does not identify an account on endpoint queries. Self-hosted installs can still use it.
+
 ## PII Redaction
 
 Logflare endpoints support automatic redaction of personally identifiable information (PII) from query results to help protect sensitive data. When enabled, the PII redaction feature will automatically replace IP addresses in query result values with "REDACTED".

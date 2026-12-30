@@ -7,6 +7,7 @@ defmodule LogflareWeb.AccessTokensLive do
   alias Logflare.Auth
   alias Logflare.Endpoints
   alias Logflare.RecordUsages
+  alias Logflare.SingleTenant
   alias Logflare.Sources
   alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
@@ -302,7 +303,7 @@ defmodule LogflareWeb.AccessTokensLive do
               %{
                 id: :legacy,
                 description: "Legacy Account API key",
-                scopes: "ingest query",
+                scopes: account_key_scopes(),
                 inserted_at: nil,
                 token: user.api_key,
                 usage: usage,
@@ -318,6 +319,10 @@ defmodule LogflareWeb.AccessTokensLive do
     |> assign(access_tokens: tokens)
     |> assign(created_token: nil)
   end
+
+  @spec account_key_scopes() :: String.t()
+  defp account_key_scopes,
+    do: if(SingleTenant.single_tenant?(), do: "ingest query", else: "ingest")
 
   @spec scope_labels(map(), String.t() | nil) :: [String.t()]
   defp scope_labels(assigns, scopes) do
