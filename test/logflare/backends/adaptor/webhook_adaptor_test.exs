@@ -474,6 +474,36 @@ defmodule Logflare.Backends.WebhookAdaptorTest do
       for {key, value} <- headers, String.downcase(key) == name, do: value
     end
 
+    test "leaves request framing to the transport" do
+      configs = [
+        {"http1", "dummy", false},
+        {"http2", [%{message: "hello"}], true}
+      ]
+
+      for {http, body, gzip} <- configs do
+        ref = capture_request_headers()
+
+        assert {:ok, _} =
+                 @subject.Client.send(
+                   url: @public_url,
+                   body: body,
+                   headers: %{
+                     # Include both framing headers to check that the client drops them.
+                     "Content-Length" => "5",
+                     "Transfer-Encoding" => "chunked",
+                     "X-Tenant" => "dummy"
+                   },
+                   http: http,
+                   gzip: gzip
+                 )
+
+        assert_receive {^ref, headers}, 2000
+        assert header_values(headers, "content-length") == []
+        assert header_values(headers, "transfer-encoding") == []
+        assert header_values(headers, "x-tenant") == ["dummy"]
+      end
+    end
+
     test "does not emit a duplicate Content-Type when the user supplies one" do
       ref = capture_request_headers()
 
