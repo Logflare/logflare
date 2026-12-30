@@ -7,12 +7,8 @@ config :logflare, LogflareWeb.Endpoint,
   debug_errors: true,
   code_reloader: false,
   watchers: [
-    npm: [
-      "run",
-      "watch",
-      cd: Path.expand("../assets", __DIR__),
-      env: [{"NODE_ENV", "development"}]
-    ]
+    esbuild: {Esbuild, :install_and_run, [:default, ~w(--watch --tree-shaking=false)]},
+    tailwind: {Tailwind, :install_and_run, [:default, ~w(--watch)]}
   ],
   live_reload: [
     patterns: [

@@ -1,5 +1,21 @@
 # Development
 
+## Frontend assets
+
+Run these commands in order to set up and build development assets (or run `mix setup`, which includes them):
+
+```bash
+mix deps.get
+mix assets.setup
+mix assets.build
+```
+
+`mix assets.setup` installs npm packages and the pinned esbuild and Tailwind CSS 3 CLIs. In `dev` and `docker`, Phoenix runs separate esbuild and Tailwind watchers. For releases, run `MIX_ENV=prod mix assets.deploy` before `mix release` to minify and digest assets once; do not run `mix phx.digest` again.
+
+Tailwind builds plain CSS from `assets/css/app.css` to `/js/app.css` with CSS imports, Autoprefixer, and `tw-` utility precedence. esbuild bundles JavaScript and automatic JSX from `assets/js/` to `/js/app.js` and `/js/source.js`. Edit static source files directly in `priv/static/`; Git and Docker ignore `priv/static/js/`, digested and compressed files, and `cache_manifest.json`.
+
+Keep the import order in `assets/css/app.css`: Monaco styles, Bootstrap from npm, application styles, `tailwind.css`, then the date range picker. Use Bootstrap's `table table-dark` classes for tables inside modals, including tables rendered from Markdown.
+
 ## Dev Env Setup
 
 Pre-requisites:

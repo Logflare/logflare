@@ -30,7 +30,7 @@ COPY config/runtime.exs config/
 RUN mix do local.rebar --force + local.hex --force + deps.get + deps.compile
 
 COPY assets/package.json assets/package-lock.json assets/
-RUN npm --prefix assets ci
+RUN mix assets.setup
 
 # Compile native extensions before copying application source so ordinary Elixir
 # changes can reuse the expensive architecture-specific Rust build.
@@ -58,8 +58,7 @@ COPY . ./
 
 # Build and digest assets before the release so priv/static is bundled into it.
 RUN find native Cargo.toml Cargo.lock -exec touch -h -d @1 {} + && \
-    npm run --prefix assets deploy && \
-    mix phx.digest && \
+    mix assets.deploy && \
     mix release
 
 FROM ${RUNNER_IMAGE}

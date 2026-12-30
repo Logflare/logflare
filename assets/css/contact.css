@@ -1,0 +1,46 @@
+.contactcon {
+  background: url("/images/marketing/contact_us/contactBackground.png") no-repeat bottom center, linear-gradient(rgb(24, 24, 24) 100%, rgb(24, 24, 24) 100%);
+  -webkit-background-size: cover;
+  -moz-background-size: cover;
+  -o-background-size: cover;
+  background-size: cover;
+  padding-bottom: 20px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.contactcon .gidepr h1 {
+  margin-top: 206px;
+  min-height: 96px;
+  color: #FFFFFF;
+  font-size: 44px;
+  font-weight: bold;
+  line-height: 52px;
+  text-align: center;
+}
+.contactcon .gidepr h2 {
+  color: #FFFFFF;
+  font-size: 26px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+}
+.contactcon .gidepr .paragraph {
+  min-height: 72px;
+  max-width: 627px;
+  color: #fff;
+  font-size: 18px;
+  line-height: 26px;
+  text-align: center;
+  margin: 22px auto 56px;
+}
+.contactcon .gidepr .paragraph a {
+  color: #5EEB8F;
+}
+.contactcon .gidepr h3 {
+  color: #FFFFFF;
+  font-size: 26px;
+  font-weight: bold;
+  line-height: 39px;
+  text-align: center;
+  margin-bottom: 36px;
+}

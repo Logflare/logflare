@@ -1,0 +1,239 @@
+@media screen and (max-width: 768px) {
+  .contactcon .gidepr h1 {
+    height: 87px;
+    color: #FFFFFF;
+    font-size: 32px;
+    margin-top: 130px;
+  }
+  .contactcon .gidepr h2 {
+    font-size: 21px;
+  }
+  .terms {
+    background: #161616;
+  }
+  .terms h1 {
+    font-size: 32px;
+  }
+  .terms p {
+    margin-bottom: 25px;
+  }
+  .navbar-expand-lg {
+    min-height: auto;
+  }
+  .hero {
+    padding-top: 100px;
+  }
+  .hero {
+    text-align: left !important;
+  }
+  .hero h3 {
+    text-align: center;
+  }
+  img {
+    display: block;
+    margin-left: 0;
+  }
+  .catch h4,
+  .catch p,
+  .hero .paragraph h4,
+  .hero .paragraph p,
+  .hero h3,
+  .scale h4,
+  .scale p,
+  .steps h2,
+  .steps p {
+    text-align: left;
+    margin-left: 0;
+    margin-right: auto;
+  }
+  .hero {
+    min-height: auto;
+  }
+  .footer .rightside {
+    float: left;
+    margin-top: 20px;
+  }
+  .features .imgs img {
+    display: inline-block;
+  }
+  .footer .rightside h2 img {
+    display: inline-block;
+  }
+  .catch h4,
+  .hero .paragraph h4,
+  .scale h4 {
+    margin-top: 20px;
+    margin-bottom: 20px;
+  }
+  .steps .stepscont {
+    min-height: auto;
+  }
+  .hero h1,
+  .hero h2,
+  .hero p {
+    text-align: left;
+    margin-left: 0;
+  }
+  .catch p,
+  .hero .paragraph p,
+  .scale p {
+    margin-top: 30px;
+  }
+  .hero h2 {
+    margin-bottom: 40px;
+  }
+  .scale .bgoftable {
+    display: none;
+  }
+}
+
+@media screen and (max-width: 768px) {
+  .heropricing .heropr h1 {
+    color: #FFFFFF;
+    font-size: 32px;
+    font-weight: bold;
+    line-height: 39px;
+    margin-top: 152px;
+    min-height: 39px;
+  }
+  .heropricing .heropr .paragraph {
+    max-width: 342px;
+    color: #969696;
+    font-size: 18px;
+    line-height: 26px;
+    text-align: center;
+    margin-top: 30px;
+  }
+  .heropricing .heropr .sign-up {
+    margin-top: 40px;
+  }
+  .heropricing .trialwork h1 {
+    color: #FFFFFF;
+    font-size: 26px;
+    font-weight: bold;
+    line-height: 39px;
+    text-align: center;
+    margin-top: 90px;
+    margin-bottom: 30px;
+  }
+  .heropricing .trialwork p {
+    margin-top: 0;
+    color: #969696;
+    font-size: 18px;
+    line-height: 26px;
+    text-align: center;
+  }
+  .container-fluid, .container-sm, .container-md, .container-lg, .container-xl {
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .footer ul {
+    margin-right: 20px;
+  }
+  .footer {
+    margin-top: 40px;
+  }
+  .hero h3 {
+    line-height: 32px;
+    font-size: 20px;
+  }
+  .hero h1 {
+    line-height: unset;
+    font-size: 27px;
+  }
+  .footer {
+    margin-top: 0;
+    padding-top: 50px;
+  }
+  .hero h2 {
+    margin-bottom: 20px;
+    font-size: 17px;
+    line-height: normal;
+  }
+  .catch p,
+  .hero .paragraph p,
+  .scale p {
+    padding-bottom: 30px;
+  }
+  .steps {
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+  .features {
+    padding-top: 20px;
+    padding-bottom: 20px;
+  }
+  .features ul {
+    padding-left: 30px;
+  }
+  .navbar .container {
+    padding: 0;
+  }
+  .navbar-expand-lg .navbar-brand {
+    margin-left: 15px;
+  }
+  .navbar-expand-lg .navbar-toggle {
+    margin-right: 0;
+    margin-top: 17px;
+  }
+  .navbar-fixed-bottom .navbar-collapse,
+  .navbar-fixed-top .navbar-collapse {
+    max-height: 100%;
+  }
+  .container > .navbar-header {
+    max-width: 100%;
+  }
+  .hero h1 {
+    font-size: 32px;
+  }
+  .hero h2 {
+    margin-top: 25px;
+    margin-bottom: 40px;
+    font-size: 21px;
+  }
+  .hero h3 {
+    line-height: 39px;
+    font-size: 26px;
+  }
+  .hero .paragraph h4 {
+    font-size: 21px;
+    margin-bottom: 50px;
+  }
+  .catch h4 {
+    font-size: 21px;
+    line-height: 26px;
+    margin-bottom: 40px;
+  }
+  .scale h4 {
+    font-size: 21px;
+    line-height: 26px;
+    margin-bottom: 40px;
+    margin-top: 40px;
+  }
+  .scale p {
+    margin-top: 0;
+  }
+  .scale {
+    padding-bottom: 40px;
+  }
+  .steps {
+    padding-top: 40px;
+  }
+  .footer {
+    padding-top: 40px;
+    margin: 0;
+    -webkit-background-size: cover;
+    -moz-background-size: cover;
+    -o-background-size: cover;
+    background-size: cover;
+  }
+  .footer .footerbg {
+    display: none;
+  }
+  .navbar-expand-lg .navbar-nav > li > a {
+    padding: 20px;
+  }
+  .navbar-expand-lg .navbar-nav > li > .signin {
+    margin-top: 1px;
+  }
+}
