@@ -576,6 +576,129 @@ defmodule Logflare.SingleTenantTest do
       # user.api_key field
       assert user.api_key != initial_public_access_token
     end
+
+    test "the account API key follows the public access token" do
+      user = seed_configured_user()
+      first = user.api_key
+      assert first == Application.get_env(:logflare, :public_access_token)
+
+      second = put_token(:public_access_token)
+      SingleTenant.create_access_tokens()
+
+      assert SingleTenant.get_default_user().api_key == second
+      refute Users.get_by(api_key: first)
+    end
+
+    test "the account API key catches up when the token changed on an earlier boot" do
+      user = seed_configured_user()
+      first = user.api_key
+      put_token(:public_access_token)
+      SingleTenant.create_access_tokens()
+
+      {:ok, _user} =
+        Users.update_user_all_fields(SingleTenant.get_default_user(), %{api_key: first})
+
+      SingleTenant.create_access_tokens()
+
+      assert SingleTenant.get_default_user().api_key ==
+               Application.get_env(:logflare, :public_access_token)
+    end
+
+    test "an account API key reset from the account page is kept" do
+      user = seed_configured_user()
+      {:ok, _user} = Users.update_user_all_fields(user, %{api_key: "reset-by-user"})
+
+      put_token(:public_access_token)
+      SingleTenant.create_access_tokens()
+
+      assert SingleTenant.get_default_user().api_key == "reset-by-user"
+    end
+
+    test "returning to an earlier value makes it the only active token" do
+      user = seed_configured_user()
+      first = Application.get_env(:logflare, :public_access_token)
+      second = put_token(:public_access_token)
+      SingleTenant.create_access_tokens()
+
+      Application.put_env(:logflare, :public_access_token, first)
+      SingleTenant.create_access_tokens()
+
+      refute Auth.get_valid_access_token(user, second)
+      assert_access_tokens(user)
+      assert SingleTenant.get_default_user().api_key == first
+    end
+
+    test "swapped values take the scopes they are configured with" do
+      user = seed_configured_user()
+      public = Application.get_env(:logflare, :public_access_token)
+      private = Application.get_env(:logflare, :private_access_token)
+
+      Application.put_env(:logflare, :public_access_token, private)
+      Application.put_env(:logflare, :private_access_token, public)
+      SingleTenant.create_access_tokens()
+
+      assert_access_tokens(user)
+      assert {:error, _reason} = Auth.verify_access_token(private, "private")
+    end
+
+    test "a revoked token stays revoked while its value is unchanged" do
+      user = seed_configured_user()
+      public = Application.get_env(:logflare, :public_access_token)
+      :ok = Auth.revoke_access_token(user, public)
+
+      put_token(:private_access_token)
+      SingleTenant.create_access_tokens()
+
+      refute Auth.get_valid_access_token(user, public)
+      refute Users.get_by(api_key: public)
+    end
+
+    test "the API key does not take the value of a revoked token" do
+      user = seed_configured_user()
+      first = user.api_key
+      second = put_token(:public_access_token)
+      SingleTenant.create_access_tokens()
+      :ok = Auth.revoke_access_token(user, second)
+
+      {:ok, _user} =
+        Users.update_user_all_fields(SingleTenant.get_default_user(), %{api_key: first})
+
+      SingleTenant.create_access_tokens()
+      api_key = SingleTenant.get_default_user().api_key
+      assert is_non_empty_binary(api_key)
+      refute api_key in [first, second]
+
+      SingleTenant.create_access_tokens()
+      assert SingleTenant.get_default_user().api_key == api_key
+    end
+
+    test "other tokens and unset values are left alone" do
+      user = seed_configured_user()
+      public = Application.get_env(:logflare, :public_access_token)
+      {:ok, other} = Auth.create_access_token(user, %{description: "other", scopes: "public"})
+
+      Application.put_env(:logflare, :public_access_token, nil)
+      put_token(:private_access_token)
+      SingleTenant.create_access_tokens()
+
+      assert Auth.get_valid_access_token(user, other.token)
+      assert Auth.get_valid_access_token(user, public)
+      assert SingleTenant.get_default_user().api_key == public
+    end
+  end
+
+  defp seed_configured_user do
+    user = SingleTenant.get_default_user()
+    public = Application.get_env(:logflare, :public_access_token)
+    {:ok, user} = Users.update_user_all_fields(user, %{api_key: public})
+    SingleTenant.create_access_tokens()
+    user
+  end
+
+  defp put_token(key) do
+    value = TestUtils.random_string(12)
+    Application.put_env(:logflare, key, value)
+    value
   end
 
   defp assert_access_tokens(%_{id: user_id} = user) do
