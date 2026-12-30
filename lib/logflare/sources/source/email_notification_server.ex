@@ -75,18 +75,9 @@ defmodule Logflare.Sources.Source.EmailNotificationServer do
   end
 
   defp notify_team_users(source, rate) do
-    if source.notifications.team_user_ids_for_email do
-      send_email_notification(source, rate)
+    for team_user <-
+          TeamUsers.list_notified_by_source(source, source.notifications.team_user_ids_for_email) do
+      team_user |> AccountEmail.source_notification(rate, source) |> Mailer.deliver()
     end
-  end
-
-  defp send_email_notification(source, rate) do
-    Enum.each(source.notifications.team_user_ids_for_email, fn x ->
-      team_user = TeamUsers.Cache.get_team_user(x)
-
-      if team_user do
-        team_user |> AccountEmail.source_notification(rate, source) |> Mailer.deliver()
-      end
-    end)
   end
 end
