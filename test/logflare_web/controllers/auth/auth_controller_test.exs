@@ -1,5 +1,5 @@
 defmodule LogflareWeb.AuthControllerTest do
-  use LogflareWeb.ConnCase, async: true
+  use LogflareWeb.ConnCase, async: false
   use Mimic
 
   alias Logflare.Auth
@@ -148,6 +148,102 @@ defmodule LogflareWeb.AuthControllerTest do
     end
   end
 
+  describe "POST /auth/login/email/verify - allowed signup domains" do
+    setup do
+      previous = Application.fetch_env!(:logflare, :signup_allowed_domains)
+      Application.put_env(:logflare, :signup_allowed_domains, ["supabase.com", "supabase.io"])
+      on_exit(fn -> Application.put_env(:logflare, :signup_allowed_domains, previous) end)
+    end
+
+    test "signs up a new user on an allowed domain", %{conn: conn} do
+      email = "newuser_#{System.unique_integer([:positive])}@supabase.io"
+      token = Auth.gen_email_token(email)
+
+      conn = post(conn, "/auth/login/email/verify", %{token: token})
+
+      assert redirected_to(conn, 302) =~ "/sources/new"
+      assert Logflare.Users.get_by(email: email)
+    end
+
+    test "rejects a new user on another domain", %{conn: conn} do
+      email = "newuser_#{System.unique_integer([:positive])}@example.com"
+      token = Auth.gen_email_token(email)
+
+      conn = post(conn, "/auth/login/email/verify", %{token: token})
+
+      assert redirected_to(conn, 302) == ~p"/auth/login"
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) =~
+               "restricted to approved email domains"
+
+      refute Logflare.Users.get_by(email: email)
+    end
+
+    test "signs in an existing user on another domain", %{conn: conn} do
+      user = insert(:user, provider: "email", email: "existing@example.com")
+      token = Auth.gen_email_token(user.email)
+
+      conn = post(conn, "/auth/login/email/verify", %{token: token})
+
+      assert redirected_to(conn, 302) == ~p"/dashboard"
+    end
+
+    test "adds an invited team member on another domain without an own account", %{conn: conn} do
+      owner = insert(:user, email: "owner@supabase.com")
+      team = insert(:team, user: owner)
+      invitee_email = "invitee_#{System.unique_integer([:positive])}@example.com"
+
+      email_token = Auth.gen_email_token(invitee_email)
+      invite_token = Auth.gen_email_token(team.id)
+
+      conn =
+        conn
+        |> put_session(:invite_token, invite_token)
+        |> post("/auth/login/email/verify", %{token: email_token})
+
+      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert Logflare.TeamUsers.get_team_user_by(email: invitee_email).team_id == team.id
+      refute Logflare.Users.get_by(email: invitee_email)
+    end
+
+    test "signs in an invited member again when the email has capital letters", %{conn: conn} do
+      owner = insert(:user, email: "owner@supabase.com")
+      team = insert(:team, user: owner)
+      stored_email = "jane.doe_#{System.unique_integer([:positive])}@example.com"
+      provider_email = String.capitalize(stored_email)
+
+      invited_conn =
+        conn
+        |> put_session(:invite_token, Auth.gen_email_token(team.id))
+        |> post("/auth/login/email/verify", %{token: Auth.gen_email_token(provider_email)})
+
+      assert redirected_to(invited_conn, 302) == ~p"/dashboard"
+
+      conn =
+        post(conn, "/auth/login/email/verify", %{token: Auth.gen_email_token(provider_email)})
+
+      assert redirected_to(conn, 302) == ~p"/dashboard"
+      assert get_session(conn, :current_email) == stored_email
+      refute Logflare.Users.get_by(email: stored_email)
+    end
+
+    test "does not create an account for a team user on another domain", %{conn: conn} do
+      team_user = insert(:team_user, email: "member@example.com")
+
+      conn =
+        conn
+        |> put_session(:current_email, team_user.email)
+        |> post("/account")
+
+      assert redirected_to(conn, 302) == ~p"/dashboard"
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) =~
+               "restricted to approved email domains"
+
+      refute Logflare.Users.get_by(email: team_user.email)
+    end
+  end
+
   describe "POST /auth/login/email/verify - existing user sign in" do
     test "redirects to dashboard", %{conn: conn} do
       user = insert(:user, provider: "email")
@@ -289,6 +385,19 @@ defmodule LogflareWeb.AuthControllerTest do
         |> post("/auth/login/email/verify", %{token: email_token})
 
       assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "already the owner"
+    end
+
+    test "recognizes the owner when the email has capital letters", %{conn: conn} do
+      owner = insert(:user, provider: "email", email: "owner@example.com")
+      team = insert(:team, user: owner)
+
+      conn =
+        conn
+        |> put_session(:invite_token, Auth.gen_email_token(team.id))
+        |> post("/auth/login/email/verify", %{token: Auth.gen_email_token("Owner@Example.com")})
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "already the owner"
+      refute Logflare.TeamUsers.get_team_user_by(email: owner.email)
     end
 
     test "team member limit reached redirects to login with error", %{conn: conn} do

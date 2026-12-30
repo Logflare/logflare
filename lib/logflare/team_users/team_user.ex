@@ -44,6 +44,7 @@ defmodule Logflare.TeamUsers.TeamUser do
     |> validate_required([:email, :provider, :provider_uid])
     |> downcase_emails()
     |> downcase_email_provider_uid(team_user)
+    |> unique_constraint(:provider_uid, name: :team_users_provider_uid_team_id_index)
   end
 
   @spec profile_changeset(t(), map()) :: Ecto.Changeset.t()

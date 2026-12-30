@@ -1,5 +1,5 @@
 defmodule Logflare.UsersTest do
-  use Logflare.DataCase, async: true
+  use Logflare.DataCase, async: false
   use ExUnitProperties
 
   alias GoogleApi.BigQuery.V2.Api.Datasets
@@ -427,15 +427,47 @@ defmodule Logflare.UsersTest do
 
       assert {:error, %Ecto.Changeset{}} = Users.create_user(team_user)
     end
+
+    test "rejects a team user whose email domain is not allowed for signups" do
+      put_signup_allowed_domains(["supabase.com"])
+      team_user = insert(:team_user, email: "member@example.com")
+
+      assert {:error, :signup_domain_not_allowed} = Users.create_user(team_user)
+      refute Users.get_by(email: "member@example.com")
+    end
+  end
+
+  describe "get_by_email/1" do
+    test "ignores upper and lower case", %{user: %{id: user_id} = user} do
+      assert %User{id: ^user_id} = Users.get_by_email(String.upcase(user.email))
+      assert %User{id: ^user_id} = Users.get_by_email(String.downcase(user.email))
+    end
+
+    test "returns nil for an unknown or missing email" do
+      assert Users.get_by_email("unknown@example.com") == nil
+      assert Users.get_by_email(nil) == nil
+    end
   end
 
   describe "insert_or_update_user/1" do
+    test "finds an existing user when the case of the email differs", %{user: user} do
+      params = %{
+        provider: "github",
+        email: String.upcase(user.email),
+        provider_uid: Ecto.UUID.generate(),
+        token: user.token
+      }
+
+      assert {:ok_found_user, updated} = Users.insert_or_update_user(params)
+      assert updated.id == user.id
+    end
+
     test "if user exists with provider_uid, updates it", %{user: u1} do
       name = TestUtils.random_string()
 
       params = %{
         name: name,
-        provider: "email",
+        provider: u1.provider,
         email: u1.email,
         provider_uid: u1.provider_uid,
         token: u1.token
@@ -474,6 +506,71 @@ defmodule Logflare.UsersTest do
       }
 
       assert {:ok, _user} = Users.insert_or_update_user(params)
+    end
+
+    test "rejects a new user whose email domain is not allowed for signups" do
+      put_signup_allowed_domains(["supabase.com"])
+
+      params = %{
+        name: TestUtils.random_string(),
+        provider: "email",
+        email: "new@example.com",
+        provider_uid: Ecto.UUID.generate(),
+        token: Ecto.UUID.generate()
+      }
+
+      assert {:error, :signup_domain_not_allowed} = Users.insert_or_update_user(params)
+      refute Users.get_by(email: "new@example.com")
+    end
+
+    test "creates a new user whose email domain is allowed for signups" do
+      expect_post_insert_user_side_effects()
+      put_signup_allowed_domains(["supabase.com"])
+
+      params = %{
+        name: TestUtils.random_string(),
+        provider: "email",
+        email: "new@supabase.com",
+        provider_uid: Ecto.UUID.generate(),
+        token: Ecto.UUID.generate()
+      }
+
+      assert {:ok, %{email: "new@supabase.com"}} = Users.insert_or_update_user(params)
+    end
+
+    test "lets an existing user sign in from a domain that is not allowed for signups" do
+      put_signup_allowed_domains(["supabase.com"])
+      user = insert(:user, email: "existing@example.com", provider_uid: Ecto.UUID.generate())
+
+      params = %{
+        name: TestUtils.random_string(),
+        provider: "email",
+        email: user.email,
+        provider_uid: user.provider_uid,
+        token: Ecto.UUID.generate()
+      }
+
+      assert {:ok_found_user, _user} = Users.insert_or_update_user(params)
+    end
+
+    test "rejects an identity from another provider with a colliding provider_uid" do
+      put_signup_allowed_domains(["supabase.com"])
+
+      user =
+        insert(:user, email: "existing@example.com", provider: "google", provider_uid: "1234567")
+
+      params = %{
+        name: TestUtils.random_string(),
+        provider: "github",
+        email: "outsider@example.com",
+        provider_uid: "1234567",
+        token: Ecto.UUID.generate()
+      }
+
+      assert {:error, :signup_domain_not_allowed} = Users.insert_or_update_user(params)
+
+      assert %{email: "existing@example.com", provider: "google"} =
+               Users.get_by(id: user.id)
     end
 
     test "if there are missing params, returns the error changeset" do
@@ -788,5 +885,11 @@ defmodule Logflare.UsersTest do
     expect(BigQueryAdaptor, :patch_dataset_access, fn _user -> {:ok, :patch_attempted} end)
 
     :ok
+  end
+
+  defp put_signup_allowed_domains(domains) do
+    previous = Application.fetch_env!(:logflare, :signup_allowed_domains)
+    Application.put_env(:logflare, :signup_allowed_domains, domains)
+    on_exit(fn -> Application.put_env(:logflare, :signup_allowed_domains, previous) end)
   end
 end

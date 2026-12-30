@@ -6,6 +6,7 @@ defmodule LogflareWeb.AuthController do
   alias Logflare.TeamUsers
   alias Logflare.Teams
   alias Logflare.Users
+  alias Logflare.Users.SignupDomains
   alias Logflare.Vercel
   alias LogflareWeb.ErrorView
 
@@ -61,10 +62,9 @@ defmodule LogflareWeb.AuthController do
 
   def invited_signin(conn, auth_params, invited_by_team_id) do
     team = Teams.get_team!(invited_by_team_id) |> Teams.preload_user()
-    invited_by_user = team.user
-    invitee_exists_as_owner? = invited_by_user.email == auth_params.email
+    invitee = Users.get_by_email(auth_params.email)
 
-    if invitee_exists_as_owner? do
+    if invitee && invitee.id == team.user_id do
       conn
       |> put_flash(:error, "You are already the owner for this account!")
       |> put_session(:invite_token, nil)
@@ -125,20 +125,31 @@ defmodule LogflareWeb.AuthController do
   end
 
   def create_and_sign_in(%{assigns: %{team_user: team_user}} = conn, _params) do
-    {:ok, user} =
-      team_user
-      |> Map.take([:email, :email_preferred, :provider, :image, :name, :provider_uid, :token])
-      |> Users.insert_user()
+    if SignupDomains.allowed?(team_user.email) do
+      {:ok, user} =
+        team_user
+        |> Map.take([:email, :email_preferred, :provider, :image, :name, :provider_uid, :token])
+        |> Users.insert_user()
 
-    auth_params =
-      Map.take(user, [:email, :email_preferred, :provider, :image, :name, :provider_uid, :token])
+      auth_params =
+        Map.take(user, [:email, :email_preferred, :provider, :image, :name, :provider_uid, :token])
 
-    signin(conn, auth_params)
+      signin(conn, auth_params)
+    else
+      reject_signup_domain(conn, ~p"/dashboard")
+    end
+  end
+
+  @spec reject_signup_domain(Plug.Conn.t(), String.t()) :: Plug.Conn.t()
+  defp reject_signup_domain(conn, redirect_to \\ ~p"/auth/login") do
+    conn
+    |> put_flash(:error, SignupDomains.rejection_message())
+    |> redirect(to: redirect_to)
   end
 
   defp signin(conn, auth_params) do
-    team_users = TeamUsers.list_team_users_by_and_preload(email: auth_params.email)
-    user = Users.get_by(email: auth_params.email)
+    team_users = TeamUsers.list_team_users_by_email_and_preload(auth_params.email)
+    user = Users.get_by_email(auth_params.email)
     handle_sign_in(team_users, user, conn, auth_params)
   end
 
@@ -195,6 +206,9 @@ defmodule LogflareWeb.AuthController do
             |> put_flash(:info, "Welcome back!")
             |> redirect(to: ~p"/dashboard")
         end
+
+      {:error, :signup_domain_not_allowed} ->
+        reject_signup_domain(conn)
 
       {:error, reason} ->
         Logger.error("Unhandled sign in error", error_string: inspect(reason))

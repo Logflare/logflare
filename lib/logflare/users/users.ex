@@ -21,6 +21,7 @@ defmodule Logflare.Users do
   alias Logflare.User
   alias Logflare.Users
   alias Logflare.Users.Cache
+  alias Logflare.Users.SignupDomains
   alias Logflare.Users.UserPreferences
 
   @max_limit 100
@@ -110,6 +111,19 @@ defmodule Logflare.Users do
   def get_by(kw) do
     Repo.get_by(User, kw)
     |> maybe_put_bigquery_defaults()
+  end
+
+  @doc "Gets a user by email. Ignores upper and lower case."
+  @spec get_by_email(String.t() | nil) :: User.t() | nil
+  def get_by_email(email) do
+    email
+    |> user_by_email_query()
+    |> Repo.one()
+    |> maybe_put_bigquery_defaults()
+  end
+
+  defp user_by_email_query(email) do
+    from u in User, where: fragment("lower(?)", u.email) == fragment("lower(?)", ^email)
   end
 
   def get_by_and_preload(kw) do
@@ -299,8 +313,17 @@ defmodule Logflare.Users do
   end
 
   @doc "create user from team user"
-  @spec create_user(TeamUser.t()) :: {:ok, User.t()} | {:error, Ecto.Changeset.t()}
-  def create_user(%TeamUser{} = team_user) do
+  @spec create_user(TeamUser.t()) ::
+          {:ok, User.t()} | {:error, Ecto.Changeset.t() | :signup_domain_not_allowed}
+  def create_user(%TeamUser{email: email} = team_user) do
+    if SignupDomains.allowed?(email) do
+      do_create_user(team_user)
+    else
+      {:error, :signup_domain_not_allowed}
+    end
+  end
+
+  defp do_create_user(%TeamUser{} = team_user) do
     auth_params =
       Map.take(team_user, [
         :email,
@@ -343,15 +366,22 @@ defmodule Logflare.Users do
 
   def insert_or_update_user(auth_params) do
     cond do
-      user = Repo.get_by(User, provider_uid: auth_params.provider_uid) ->
+      user =
+          Repo.get_by(User,
+            provider: auth_params.provider,
+            provider_uid: auth_params.provider_uid
+          ) ->
         update_user_by_provider_id(user, auth_params)
 
-      user = Repo.get_by(User, email: auth_params.email) ->
+      user = Repo.one(user_by_email_query(auth_params.email)) ->
         update_user_by_email(user, auth_params)
 
-      true ->
+      SignupDomains.allowed?(auth_params.email) ->
         insert_user(auth_params)
         |> post_insert_user()
+
+      true ->
+        {:error, :signup_domain_not_allowed}
     end
   end
 
