@@ -2495,6 +2495,24 @@ defmodule Logflare.SqlTest do
                PostgresAdaptor.execute_query(backend, transformed, [])
     end
 
+    test "aliased columns of joined CTEs are translated and run", %{backend: backend, user: user} do
+      bq_query = """
+      with a as (select t.test, t.event_message from `c.d.e` t),
+        b as (select t.test from `c.d.e` t)
+      select x.event_message as message, y.test as joined_test
+      from a x
+      join b y on x.test = y.test
+      """
+
+      {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, bq_query)
+      assert translated =~ ~r/y\.test AS joined_test/i
+
+      assert {:ok, transformed} = Sql.transform(:pg_sql, translated, user)
+
+      assert {:ok, %QueryResult{rows: [%{"message" => "something", "joined_test" => "data"}]}} =
+               PostgresAdaptor.execute_query(backend, transformed, [])
+    end
+
     test "IFNULL with a numeric fallback is translated and runs", %{backend: backend, user: user} do
       bq_query = """
       select ifnull(safe_cast(m.num as int64), 0) as num,
