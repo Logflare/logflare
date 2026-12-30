@@ -758,7 +758,6 @@ defmodule LogflareWeb.OpenApiSchemas do
       company: %Schema{type: :string, nullable: true},
       token: %Schema{type: :string},
       metadata: %Schema{type: :object, nullable: true},
-      partner_upgraded: %Schema{type: :boolean, nullable: true},
       system_monitoring: %Schema{type: :boolean}
     }
     use LogflareWeb.OpenApi,

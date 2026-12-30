@@ -16,7 +16,6 @@ defmodule Logflare.ContextCache.Supervisor do
   alias Logflare.EnrichmentRules
   alias Logflare.GenSingleton
   alias Logflare.KeyValues
-  alias Logflare.Partners
   alias Logflare.QueryContext
   alias Logflare.RecordUsages
   alias Logflare.Repo
@@ -76,7 +75,6 @@ defmodule Logflare.ContextCache.Supervisor do
   def list_caches_with_metrics do
     [
       {TeamUsers.Cache, :team_users},
-      {Partners.Cache, :partners},
       {Users.Cache, :users},
       {Backends.Cache, :backends},
       {QueryContext.Cache, :query_context},
