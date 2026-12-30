@@ -17,6 +17,8 @@ defmodule Logflare.Auth do
   @max_age_default 86_400
 
   @email_token_salt "logflare email auth token"
+  @invite_token_salt "logflare team invite token"
+  @unsubscribe_token_salt "logflare unsubscribe token"
   @user_socket_salt "logflare user socket auth"
   @public_source_salt "logflare public source token"
 
@@ -24,40 +26,66 @@ defmodule Logflare.Auth do
   @scopes_ingest_pattern ~r/^ingest:(?:source|collection):\d+$/
   @scopes_query_pattern ~r/^query:endpoint:\d+$/
 
+  @typedoc "`recipient` is a user id, a team user id, or for `:other_email` an email address."
+  @type unsubscribe_claims :: %{
+          type: :user_email | :user_schema | :team_user_email | :team_user_schema | :other_email,
+          source_id: integer(),
+          recipient: integer() | String.t()
+        }
+
   defp env_oauth_config, do: Application.get_env(:logflare, ExOauth2Provider)
   defp env_partner_oauth_config, do: Application.get_env(:logflare, ExOauth2ProviderPartner)
 
-  @doc "Generates an email/invite token, accepting either an email or id"
-  @spec gen_email_token(String.t() | number) :: String.t()
-  @spec gen_email_token(String.t() | number, Keyword.t()) :: String.t()
-  def gen_email_token(email_or_id, opts \\ [])
-      when is_binary(email_or_id) or is_integer(email_or_id) do
-    Token.sign(LogflareWeb.Endpoint, @email_token_salt, email_or_id, opts)
-  end
-
-  @doc "Verifies an email/invite token"
-  @spec verify_email_token(nil | binary, any) ::
-          {:error, :expired | :invalid | :missing} | {:ok, any}
-  def verify_email_token(token, max_age \\ @max_age_default) do
-    Token.verify(LogflareWeb.Endpoint, @email_token_salt, token, max_age: max_age)
-  end
+  @doc "Generates an email sign-in token"
+  @spec gen_email_token(String.t(), Keyword.t()) :: String.t()
+  def gen_email_token(email, opts \\ []) when is_binary(email),
+    do: Token.sign(LogflareWeb.Endpoint, @email_token_salt, email, opts)
 
   @doc "Verifies an email sign-in token once; a replay returns `{:error, :used}`."
-  @spec consume_email_token(binary(), pos_integer()) ::
-          {:ok, any()} | {:error, :expired | :invalid | :missing | :used}
+  @spec consume_email_token(String.t(), pos_integer()) ::
+          {:ok, String.t()} | {:error, :expired | :invalid | :missing | :used}
   def consume_email_token(token, max_age) do
-    used = %{
-      token_hash: :crypto.hash(:sha256, token),
-      inserted_at: NaiveDateTime.utc_now(:second)
-    }
-
-    with {:ok, payload} <- verify_email_token(token, max_age),
+    with {:ok, email} when is_binary(email) <-
+           Token.verify(LogflareWeb.Endpoint, @email_token_salt, token, max_age: max_age),
+         used = %{token_hash: token_hash(token), inserted_at: NaiveDateTime.utc_now(:second)},
          {1, _} <- Repo.insert_all("used_email_tokens", [used], on_conflict: :nothing) do
-      {:ok, payload}
+      {:ok, email}
     else
       {0, _} -> {:error, :used}
+      {:ok, _other} -> {:error, :invalid}
       error -> error
     end
+  end
+
+  # Hashes the decoded token, so equivalent encodings have the same hash.
+  @spec token_hash(String.t()) :: binary()
+  defp token_hash(token) do
+    signature = token |> String.split(".") |> List.last()
+
+    :crypto.hash(:sha256, Base.url_decode64!(signature, padding: false))
+  end
+
+  @doc "Generates a team invite token"
+  @spec gen_invite_token(integer(), Keyword.t()) :: String.t()
+  def gen_invite_token(team_id, opts \\ []) when is_integer(team_id),
+    do: Token.sign(LogflareWeb.Endpoint, @invite_token_salt, team_id, opts)
+
+  @doc "Verifies a team invite token and returns the team id"
+  @spec verify_invite_token(String.t()) ::
+          {:ok, integer()} | {:error, :expired | :invalid | :missing}
+  def verify_invite_token(token),
+    do: Token.verify(LogflareWeb.Endpoint, @invite_token_salt, token, max_age: @max_age_default)
+
+  @doc "Generates a token that turns off one notification of a source for one recipient"
+  @spec gen_unsubscribe_token(unsubscribe_claims(), Keyword.t()) :: String.t()
+  def gen_unsubscribe_token(%{type: _, source_id: _, recipient: _} = claims, opts \\ []),
+    do: Token.sign(LogflareWeb.Endpoint, @unsubscribe_token_salt, claims, opts)
+
+  @doc "Verifies an unsubscribe token"
+  @spec verify_unsubscribe_token(String.t()) ::
+          {:ok, unsubscribe_claims()} | {:error, :expired | :invalid | :missing}
+  def verify_unsubscribe_token(token) do
+    Token.verify(LogflareWeb.Endpoint, @unsubscribe_token_salt, token, max_age: @max_age_default)
   end
 
   @doc "Generates a signed token for the UserSocket user-authenticated connection"
