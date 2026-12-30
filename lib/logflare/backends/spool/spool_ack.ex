@@ -7,9 +7,14 @@ defmodule Logflare.Backends.Spool.SpoolAck do
   `register/4` creates the row at count 0. `bump/2` and `ack/2` are plain
   ETS counter updates, safe to call from any process, any number of times,
   in any order. A `nil` handle is a no-op for both. Once a decrement
-  brings the count to zero or below, the real queue ack (`queue_mod.ack/2`)
-  is performed asynchronously and the row removed. When the row carries a
-  spool object (`{storage_mod, bucket, key}`) and `delete_on_ack` is enabled
+  brings the count to zero or below, the row is removed and the real queue
+  ack (`queue_mod.ack/2`) runs in a supervised task, at most
+  `:ack_concurrency` at a time and each killed after `:ack_timeout_ms`, so one
+  slow queue request cannot hold up the acks behind it. Acks beyond that
+  concurrency wait in an unbounded queue, which `flush/1` drains.
+
+  When the row carries a spool object
+  (`{storage_mod, bucket, key}`) and `delete_on_ack` is enabled
   (default; `SPOOL_DELETE_ON_ACK=false` or
   `config :logflare, :spool, delete_on_ack: false` to disable), that object is
   handed to `ObjectDeleter` after the queue ack succeeds, so a slow or hanging
@@ -31,6 +36,9 @@ defmodule Logflare.Backends.Spool.SpoolAck do
   `@stale_after_ms`. Set `SPOOL_ACK_STALE=true` (or
   `config :logflare, #{inspect(__MODULE__)}, ack_stale: true`) to also ack
   those rows instead of just discarding them — on by default.
+
+  Concurrency and timeout are tuned through `config :logflare, :spool`, or the
+  `SPOOL_ACK_CONCURRENCY` and `SPOOL_ACK_TIMEOUT_MS` env vars.
   """
 
   use GenServer
@@ -48,6 +56,15 @@ defmodule Logflare.Backends.Spool.SpoolAck do
   @stale_after_ms :timer.minutes(10)
   @nack_concurrency 16
   @nack_timeout_ms 5_000
+  @default_ack_concurrency 32
+  @default_ack_timeout_ms 5_000
+
+  @type state :: %{
+          in_flight: %{reference() => {pid(), reference()}},
+          queued: :queue.queue(),
+          queued_size: non_neg_integer(),
+          flush_waiters: [GenServer.from()]
+        }
 
   @type entry :: %{
           count: integer(),
@@ -66,7 +83,7 @@ defmodule Logflare.Backends.Spool.SpoolAck do
   def init(_opts) do
     :ets.new(@table, [:public, :named_table, :set, write_concurrency: true])
     schedule_sweep()
-    {:ok, %{}}
+    {:ok, %{in_flight: %{}, queued: :queue.new(), queued_size: 0, flush_waiters: []}}
   end
 
   @doc """
@@ -196,8 +213,9 @@ defmodule Logflare.Backends.Spool.SpoolAck do
   end
 
   @doc """
-  Returns once every queue ack already handed to this process has been sent,
-  or `:timeout` if that takes longer than `timeout_ms`.
+  Returns once every queue ack already handed to this process has been sent
+  (including those still waiting on the concurrency limit), or `:timeout` if
+  that takes longer than `timeout_ms`.
   """
   @spec flush(timeout()) :: :ok | :timeout
   def flush(timeout_ms) do
@@ -221,27 +239,119 @@ defmodule Logflare.Backends.Spool.SpoolAck do
   end
 
   @impl GenServer
-  def handle_call(:flush, _from, state), do: {:reply, :ok, state}
-
-  @impl GenServer
-  def handle_cast({:perform_ack, queue_mod, queue_url, handle, object}, state) do
-    result = queue_mod.ack(queue_url, handle)
-
-    :telemetry.execute([:logflare, :backends, :spool, :queue, :ack], %{}, %{
-      reason: :events_processed,
-      result: if(result == :ok, do: :ok, else: :error)
-    })
-
-    if result == :ok, do: delete_object(object)
-
-    {:noreply, state}
+  def handle_call(:flush, from, state) do
+    if idle?(state) do
+      {:reply, :ok, state}
+    else
+      {:noreply, %{state | flush_waiters: [from | state.flush_waiters]}}
+    end
   end
 
   @impl GenServer
+  def handle_cast({:perform_ack, _queue_mod, _queue_url, _handle, _object} = request, state) do
+    {:noreply, state |> enqueue_ack(request) |> start_pending_acks()}
+  end
+
+  @impl GenServer
+  def handle_info({ref, _result}, %{in_flight: in_flight} = state)
+      when is_map_key(in_flight, ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish_ack(state, ref)}
+  end
+
+  # A crash, or the kill `:ack_timeout_ms` triggers: the task reported no
+  # outcome of its own. Whether the queue ack landed is unknown, so the object
+  # is left undeleted and the message redelivers.
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{in_flight: in_flight} = state)
+      when is_map_key(in_flight, ref) do
+    emit_ack_telemetry(if reason == :killed, do: :timeout, else: :error)
+    {:noreply, finish_ack(state, ref)}
+  end
+
+  def handle_info({:ack_timeout, ref}, %{in_flight: in_flight} = state)
+      when is_map_key(in_flight, ref) do
+    {pid, _timer} = Map.fetch!(in_flight, ref)
+    Process.exit(pid, :kill)
+    {:noreply, state}
+  end
+
   def handle_info(:sweep, state) do
     sweep_stale(@stale_after_ms)
+    emit_backlog_telemetry(state)
     schedule_sweep()
     {:noreply, state}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  defp enqueue_ack(state, request) do
+    %{state | queued: :queue.in(request, state.queued), queued_size: state.queued_size + 1}
+  end
+
+  defp start_pending_acks(state) do
+    if state.queued_size > 0 and map_size(state.in_flight) < ack_concurrency() do
+      {{:value, request}, queued} = :queue.out(state.queued)
+
+      %{state | queued: queued, queued_size: state.queued_size - 1}
+      |> start_ack(request)
+      |> start_pending_acks()
+    else
+      state
+    end
+  end
+
+  defp start_ack(state, {:perform_ack, queue_mod, queue_url, handle, object}) do
+    task = Tasks.async_nolink(fn -> run_ack(queue_mod, queue_url, handle, object) end)
+    timer = Process.send_after(self(), {:ack_timeout, task.ref}, ack_timeout_ms())
+
+    %{state | in_flight: Map.put(state.in_flight, task.ref, {task.pid, timer})}
+  end
+
+  defp run_ack(queue_mod, queue_url, handle, object) do
+    result = queue_mod.ack(queue_url, handle)
+    emit_ack_telemetry(if result == :ok, do: :ok, else: :error)
+    if result == :ok, do: delete_object(object)
+    :ok
+  end
+
+  defp finish_ack(%{in_flight: in_flight} = state, ref) do
+    {{_pid, timer}, remaining} = Map.pop!(in_flight, ref)
+    Process.cancel_timer(timer)
+
+    %{state | in_flight: remaining}
+    |> start_pending_acks()
+    |> maybe_reply_flush()
+  end
+
+  defp idle?(%{in_flight: in_flight, queued_size: 0}) when map_size(in_flight) == 0, do: true
+  defp idle?(_state), do: false
+
+  defp maybe_reply_flush(%{flush_waiters: []} = state), do: state
+
+  defp maybe_reply_flush(state) do
+    if idle?(state) do
+      Enum.each(state.flush_waiters, &GenServer.reply(&1, :ok))
+      %{state | flush_waiters: []}
+    else
+      state
+    end
+  end
+
+  defp emit_ack_telemetry(result) do
+    :telemetry.execute([:logflare, :backends, :spool, :queue, :ack], %{}, %{
+      reason: :events_processed,
+      result: result
+    })
+  end
+
+  # Acks waiting on the concurrency limit sit in this process' state, not its
+  # mailbox, so a growing backlog does not show up as message_queue_len.
+  defp emit_backlog_telemetry(%{in_flight: in_flight, queued_size: queued_size}) do
+    :telemetry.execute(
+      [:logflare, :backends, :spool, :ack, :backlog],
+      %{in_flight: map_size(in_flight), queued: queued_size},
+      %{}
+    )
   end
 
   defp schedule_sweep, do: Process.send_after(self(), :sweep, @sweep_interval_ms)
@@ -296,6 +406,14 @@ defmodule Logflare.Backends.Spool.SpoolAck do
 
   defp delete_on_ack? do
     Application.get_env(:logflare, :spool, [])[:delete_on_ack] != false
+  end
+
+  defp ack_concurrency do
+    Application.get_env(:logflare, :spool, [])[:ack_concurrency] || @default_ack_concurrency
+  end
+
+  defp ack_timeout_ms do
+    Application.get_env(:logflare, :spool, [])[:ack_timeout_ms] || @default_ack_timeout_ms
   end
 
   defp ack_stale? do

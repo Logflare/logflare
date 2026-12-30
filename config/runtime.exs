@@ -842,11 +842,15 @@ spool_delete_on_ack_override =
 # Logflare.Backends.Spool.ObjectDeleter): how many pending deletes are buffered
 # before new ones are dropped, how many storage requests run at once, and how
 # long each may take. Dropped deletes are left to the bucket lifecycle rule.
+# The ack bounds are the same two knobs for Logflare.Backends.Spool.SpoolAck's
+# queue acks; a killed ack redelivers rather than being dropped.
 spool_delete_tuning_overrides =
   for {env, key} <- [
         {"SPOOL_DELETE_BUFFER_MAX", :delete_buffer_max},
         {"SPOOL_DELETE_CONCURRENCY", :delete_concurrency},
-        {"SPOOL_DELETE_TIMEOUT_MS", :delete_timeout_ms}
+        {"SPOOL_DELETE_TIMEOUT_MS", :delete_timeout_ms},
+        {"SPOOL_ACK_CONCURRENCY", :ack_concurrency},
+        {"SPOOL_ACK_TIMEOUT_MS", :ack_timeout_ms}
       ],
       value = Env.get_integer(env),
       value != nil do
