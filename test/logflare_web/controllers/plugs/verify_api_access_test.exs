@@ -467,6 +467,43 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
     |> assert_unauthorized()
   end
 
+  describe "OPTIONS preflight" do
+    test "passes without a token when a token is required", %{user: user} do
+      conn =
+        build_conn(:options, "/logs")
+        |> VerifyApiAccess.call(require_token: true)
+
+      refute conn.halted
+      refute Map.has_key?(conn.assigns, :user)
+
+      conn =
+        build_conn(:options, "/logs")
+        |> put_req_header("x-api-key", user.api_key)
+        |> VerifyApiAccess.call(require_token: true)
+
+      assert_authorized(conn, user)
+    end
+
+    test "still rejects an invalid token when a token is required" do
+      for header <- ["x-api-key", "authorization"] do
+        value = if header == "authorization", do: "Bearer invalid", else: "invalid"
+
+        build_conn(:options, "/logs")
+        |> put_req_header(header, value)
+        |> VerifyApiAccess.call(require_token: true)
+        |> assert_unauthorized()
+      end
+    end
+
+    test "other methods without a token are still rejected" do
+      for method <- [:post, :get] do
+        build_conn(method, "/logs")
+        |> VerifyApiAccess.call(require_token: true)
+        |> assert_unauthorized()
+      end
+    end
+  end
+
   defp assert_authorized(conn, user) do
     assert conn.halted == false
     assert conn.assigns.user.id == user.id
