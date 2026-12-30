@@ -3,6 +3,8 @@ defmodule Logflare.Backends.Adaptor.SlackAdaptor.Client do
 
   use Tesla
 
+  alias Logflare.Backends.Adaptor.HttpBased.SSRFProtection
+
   plug Tesla.Middleware.Retry,
     delay: 500,
     max_retries: 3,
@@ -16,6 +18,9 @@ defmodule Logflare.Backends.Adaptor.SlackAdaptor.Client do
   plug Tesla.Middleware.JSON
 
   def send(url, %{blocks: _} = body) when is_binary(url) do
-    post(url, body)
+    # Runs before the retries, so a refused address isn't tried again.
+    SSRFProtection.middleware()
+    |> Tesla.client()
+    |> post(url, body)
   end
 end

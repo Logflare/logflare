@@ -214,7 +214,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
   @impl Logflare.Backends.Adaptor
   def validate_config(changeset) do
     changeset
-    |> validate_format(:url, ~r/(?:postgres|postgresql)\:\/\/.+/)
+    |> validate_format(:url, ~r/\A(?:postgres|postgresql)\:\/\/.+/)
     |> then(fn changeset ->
       url = get_field(changeset, :url)
       hostname = get_field(changeset, :hostname)

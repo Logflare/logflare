@@ -2,6 +2,7 @@ import Config
 
 config :logflare,
   env: :dev,
+  allow_private_backend_addresses: true,
   dev_routes: true,
   node_shutdown_code: "d1032129-500c-4ab4-bcc9-853665509b6b"
 

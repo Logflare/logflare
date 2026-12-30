@@ -9,9 +9,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.FinchPoolTimeoutNormalizer
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryTemplates
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.RowBinaryEncoder
+  alias Logflare.Backends.Adaptor.HttpBased.SSRFProtection
   alias Logflare.Backends.Backend
   alias Logflare.LogEvent
   alias Logflare.LogEvent.TypeDetection
+  alias Logflare.Utils.SSRF
 
   @finch_pool Logflare.FinchClickHouseIngest
   @async_finch_pool Logflare.FinchClickHouseAsyncIngest
@@ -168,6 +170,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
        should_retry: &retriable?/1},
       FinchPoolTimeoutNormalizer
     ]
+
+    middleware =
+      if SSRF.public_addresses_only?(),
+        do: middleware ++ [{SSRFProtection, on_unresolved: :continue}],
+        else: middleware
 
     middleware =
       case connection_opts[:username] do

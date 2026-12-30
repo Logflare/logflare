@@ -2,6 +2,8 @@ defmodule Logflare.Sources.Source.WebhookNotificationServer.Client do
   @moduledoc false
   require Logger
 
+  alias Logflare.Backends.Adaptor.HttpBased.SSRFProtection
+
   @middleware [Tesla.Middleware.JSON]
 
   def new do
@@ -16,7 +18,7 @@ defmodule Logflare.Sources.Source.WebhookNotificationServer.Client do
         #     {:ok, _} -> false
         #     {:error, _} -> true
         #   end}
-      ] ++ @middleware
+      ] ++ @middleware ++ SSRFProtection.middleware()
 
     adapter = {Tesla.Adapter.Mint, timeout: 60_000, mode: :passive}
 

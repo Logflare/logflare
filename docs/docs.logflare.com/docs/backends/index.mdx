@@ -22,6 +22,10 @@ A backend can be any one of the following types:
 
 Logflare skips disabled backends when sending alert notifications.
 
+## Network access
+
+On logflare.app, a backend must have a publicly reachable address. Logflare doesn't connect to private or reserved IP addresses. Self-hosted Logflare can use most backends on a private network. Webhook, Splunk, Loki and Elastic backends always need a public address.
+
 ## Updating a backend
 
 Stored secrets, such as passwords, API keys and authorization headers, are shown as `REDACTED` in the dashboard and the API. An update that leaves a secret out, or sends `REDACTED` back, keeps the stored value.

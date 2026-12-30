@@ -43,6 +43,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias Logflare.SingleTenant
   alias Logflare.Sources.Source
   alias Logflare.Sql.DialectTransformer.ClickHouse, as: ClickHouseSqlTransformer
+  alias Logflare.Utils.SSRF
   alias Mint.Types, as: MintTypes
 
   @min_pipelines 1
@@ -1341,7 +1342,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       timeout: timeout
     ]
 
-    case Ch.start_link(ch_opts) do
+    case Ch.start_link(ch_opts ++ SSRF.db_connection_opts({:scheme, "https"})) do
       {:ok, pid} ->
         try do
           run_direct_query(pid, statement, timeout)

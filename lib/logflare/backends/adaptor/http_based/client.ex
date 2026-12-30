@@ -17,6 +17,7 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Client do
   alias Logflare.Backends.Adaptor.HttpBased.SSRFProtection
   alias Logflare.Backends.Backend
   alias Logflare.Sources.Source
+  alias Logflare.Utils.SSRF
 
   @type t() :: Tesla.Client.t()
 
@@ -64,7 +65,7 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Client do
   * `:http2` - Whether to use HTTP/2. Defaults to `true`.
   * `:ssrf` - Whether to resolve the destination host through
     `#{inspect(SSRFProtection)}`, rejecting private or reserved addresses.
-    Defaults to `false`, and should be enabled for user-supplied URLs.
+    Defaults to `#{inspect(SSRF)}.public_addresses_only?/0`.
   """
   @spec new(opts()) :: t()
   def new(opts \\ []) do
@@ -81,7 +82,8 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Client do
         formatter_middleware(opts),
         Keyword.get(opts, :json, true) && Tesla.Middleware.JSON,
         opts[:gzip] && {Tesla.Middleware.CompressRequest, format: "gzip"},
-        opts[:ssrf] && SSRFProtection,
+        Keyword.get_lazy(opts, :ssrf, &SSRF.public_addresses_only?/0) &&
+          {SSRFProtection, on_unresolved: :continue},
         EgressTracer
       ]
       |> Enum.filter(& &1),
