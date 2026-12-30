@@ -2,6 +2,9 @@ GCLOUD_LOCATION ?= us-central1
 GCLOUD_KEYRING ?= logflare-keyring-us-central1
 GCLOUD_KEY ?= logflare-secrets-key
 GCLOUD_PROJECT ?= logflare-staging
+# One key per region, so decryption still works when a region is unavailable
+SOPS_KMS_ARNS ?= arn:aws:kms:ap-southeast-1:436098097459:alias/sops-local-dev,arn:aws:kms:eu-central-1:436098097459:alias/sops-local-dev,arn:aws:kms:us-east-1:436098097459:alias/sops-local-dev
+SOPS_AWS_PROFILE ?= supa-dev
 ERL_COOKIE ?= monster
 
 ENV ?= dev
@@ -207,6 +210,7 @@ stripe:
 #
 #     make decrypt.dev # Decrypt local dev secrets
 #     make encrypt.dev # Encrypt local dev secrets
+#     make encrypt.dev.aws # Encrypt local dev secrets with AWS KMS (needs sops)
 
 .dev.env: cloudbuild/.dev.env.enc
 	@gcloud kms decrypt --ciphertext-file=$< --plaintext-file=$@ \
@@ -226,7 +230,13 @@ encrypt.dev:
 		--project=${GCLOUD_PROJECT}
 	@echo "cloudbuild/.dev.env.enc has been encrypted"
 
-.PHONY: decrypt.dev encrypt.dev
+encrypt.dev.aws:
+	@AWS_PROFILE=${SOPS_AWS_PROFILE} sops encrypt --input-type binary --output-type json \
+		--kms ${SOPS_KMS_ARNS} \
+		--output .dev.env.enc .dev.env
+	@echo ".dev.env.enc has been encrypted"
+
+.PHONY: decrypt.dev encrypt.dev encrypt.dev.aws
 
 # OpenTelemetry Protobufs
 
