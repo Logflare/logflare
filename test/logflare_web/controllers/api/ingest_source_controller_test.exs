@@ -78,7 +78,7 @@ defmodule LogflareWeb.Api.IngestSourceControllerTest do
     } do
       response =
         conn
-        |> add_access_token(
+        |> add_stored_token(
           user,
           "ingest:source:#{source_a.id} ingest:collection:#{source_b.id} ingest:source:#{other_source.id}"
         )
@@ -98,7 +98,7 @@ defmodule LogflareWeb.Api.IngestSourceControllerTest do
     } do
       assert [] =
                conn
-               |> add_access_token(user, "ingest:source:#{other_source.id}")
+               |> add_stored_token(user, "ingest:source:#{other_source.id}")
                |> get("/api/ingest-sources")
                |> json_response(200)
     end
@@ -198,5 +198,11 @@ defmodule LogflareWeb.Api.IngestSourceControllerTest do
       assert get_resp_header(csv_conn, "content-type") == ["text/csv; charset=utf-8"]
       assert get_resp_header(csv_conn, "cache-control") == ["no-store"]
     end
+  end
+
+  # Stored tokens can name sources that the user does not have, such as deleted ones.
+  defp add_stored_token(conn, user, scopes) do
+    token = insert(:access_token, resource_owner: user, scopes: scopes)
+    put_req_header(conn, "authorization", "Bearer #{token.token}")
   end
 end

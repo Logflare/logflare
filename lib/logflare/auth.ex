@@ -4,11 +4,13 @@ defmodule Logflare.Auth do
   import Ecto.Query
 
   alias Ecto.Changeset
+  alias Logflare.Endpoints.EndpointQuery
   alias Logflare.OauthAccessTokens.OauthAccessToken
   alias Logflare.OauthAccessTokens.PartnerOauthAccessToken
   alias Logflare.Partners
   alias Logflare.Partners.Partner
   alias Logflare.Repo
+  alias Logflare.Sources.Source
   alias Logflare.Teams.Team
   alias Logflare.User
   alias Logflare.Users
@@ -23,8 +25,9 @@ defmodule Logflare.Auth do
   @public_source_salt "logflare public source token"
 
   @scopes_main_allowed ~w(public ingest query private)
-  @scopes_ingest_pattern ~r/^ingest:(?:source|collection):\d+$/
-  @scopes_query_pattern ~r/^query:endpoint:\d+$/
+  @scopes_ingest_pattern ~r/^ingest:(?:source|collection):(\d+)$/
+  @scopes_query_pattern ~r/^query:endpoint:(\d+)$/
+  @max_id 9_223_372_036_854_775_807
 
   @typedoc "`recipient` is a user id, a team user id, or for `:other_email` an email address."
   @type unsubscribe_claims :: %{
@@ -228,7 +231,7 @@ defmodule Logflare.Auth do
       |> Changeset.cast(attrs, cast_fields)
       |> Changeset.put_change(:created_by_team_user_id, opts[:created_by_team_user_id])
       |> Changeset.foreign_key_constraint(:created_by_team_user_id)
-      |> validate_scopes()
+      |> validate_scopes(user)
       |> Changeset.unique_constraint(:token)
     end)
   end
@@ -245,7 +248,7 @@ defmodule Logflare.Auth do
     end)
   end
 
-  defp validate_scopes(changeset) do
+  defp validate_scopes(changeset, user) do
     Changeset.validate_change(changeset, :scopes, fn field, scopes ->
       tokens = String.split(scopes)
 
@@ -253,13 +256,31 @@ defmodule Logflare.Auth do
         "partner" in tokens ->
           [{field, "cannot be assigned by users"}]
 
-        Enum.all?(tokens, &valid_scope_token?/1) ->
+        Enum.all?(tokens, &valid_scope_token?/1) and
+          owns_all?(Source, user, scoped_ids(tokens, @scopes_ingest_pattern)) and
+            owns_all?(EndpointQuery, user, scoped_ids(tokens, @scopes_query_pattern)) ->
           []
 
         true ->
           [{field, "contains unrecognized scope"}]
       end
     end)
+  end
+
+  @spec scoped_ids([String.t()], Regex.t()) :: [non_neg_integer()]
+  defp scoped_ids(tokens, pattern) do
+    for token <- tokens, [_, id] <- [Regex.run(pattern, token)], uniq: true do
+      String.to_integer(id)
+    end
+  end
+
+  @spec owns_all?(module(), User.t(), [non_neg_integer()]) :: boolean()
+  defp owns_all?(_schema, _user, []), do: true
+
+  defp owns_all?(schema, %User{id: user_id}, ids) do
+    Enum.all?(ids, &(&1 <= @max_id)) and
+      Repo.aggregate(from(r in schema, where: r.user_id == ^user_id and r.id in ^ids), :count) ==
+        length(ids)
   end
 
   defp valid_scope_token?(token) do

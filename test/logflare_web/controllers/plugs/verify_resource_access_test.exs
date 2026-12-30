@@ -61,8 +61,8 @@ defmodule LogflareWeb.Plugs.VerifyResourceAccessTest do
       assert conn.status == 401
 
       # invalid scope check
-      {:ok, access_token} =
-        Logflare.Auth.create_access_token(user, %{scopes: "ingest:source:#{source.id + 4}"})
+      access_token =
+        insert(:access_token, resource_owner: user, scopes: "ingest:source:#{source.id + 4}")
 
       conn =
         initial_conn
@@ -74,8 +74,8 @@ defmodule LogflareWeb.Plugs.VerifyResourceAccessTest do
     end
 
     test "invalid - specific source", %{conn: initial_conn, source: source, user: user} do
-      {:ok, access_token} =
-        Logflare.Auth.create_access_token(user, %{scopes: "ingest:source:#{source.id + 4}"})
+      access_token =
+        insert(:access_token, resource_owner: user, scopes: "ingest:source:#{source.id + 4}")
 
       conn =
         initial_conn
@@ -132,8 +132,8 @@ defmodule LogflareWeb.Plugs.VerifyResourceAccessTest do
     end
 
     test "invalid - wrong resource scope", %{conn: conn, user: user, endpoint: endpoint} do
-      {:ok, access_token} =
-        Logflare.Auth.create_access_token(user, %{scopes: "query:endpoint:#{endpoint.id + 4}"})
+      access_token =
+        insert(:access_token, resource_owner: user, scopes: "query:endpoint:#{endpoint.id + 4}")
 
       conn =
         conn

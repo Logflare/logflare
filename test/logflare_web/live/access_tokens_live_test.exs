@@ -692,6 +692,29 @@ defmodule LogflareWeb.AccessTokensLiveTest do
     assert html =~ "private"
   end
 
+  test "scope labels name the account's own sources and endpoints", %{conn: conn, user: user} do
+    source = insert(:source, user: user, name: "own source")
+    endpoint = insert(:endpoint, user: user, name: "own endpoint")
+    other_source = insert(:source, user: insert(:user), name: "second source")
+    other_endpoint = insert(:endpoint, user: insert(:user), name: "second endpoint")
+
+    insert(:access_token,
+      resource_owner: user,
+      scopes:
+        "ingest:collection:#{source.id} ingest:source:#{other_source.id} " <>
+          "query:endpoint:#{endpoint.id} query:endpoint:#{other_endpoint.id} " <>
+          "ingest:source:99999999999999999999"
+    )
+
+    {:ok, _view, html} = live(conn, ~p"/access-tokens")
+
+    assert html =~ "ingest (own source)"
+    assert html =~ "query (own endpoint)"
+    assert html =~ "ingest (deleted)"
+    refute html =~ "second source"
+    refute html =~ "second endpoint"
+  end
+
   test "token table renders each token row with its columns", %{conn: conn, user: user} do
     source = insert(:source, user: user)
     deleted_source_id = source.id + 1_000_000
