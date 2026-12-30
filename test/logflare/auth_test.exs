@@ -129,6 +129,30 @@ defmodule Logflare.AuthTest do
       assert_scope_error(Auth.create_access_token(user, %{scopes: "ingest  partner"}))
     end
 
+    test "scoped ids are the user's own sources and endpoints", %{user: user} do
+      source = insert(:source, user: user)
+      endpoint = insert(:endpoint, user: user)
+      other_source = insert(:source, user: insert(:user))
+      other_endpoint = insert(:endpoint, user: insert(:user))
+
+      scopes =
+        "ingest:source:#{source.id} ingest:collection:#{source.id} query:endpoint:#{endpoint.id}"
+
+      assert {:ok, %{scopes: ^scopes}} = Auth.create_access_token(user, %{scopes: scopes})
+
+      for scope <- [
+            "ingest:source:#{other_source.id}",
+            "ingest:collection:#{other_source.id}",
+            "query:endpoint:#{other_endpoint.id}",
+            "ingest:source:#{source.id} ingest:source:#{other_source.id}",
+            "ingest:source:#{other_source.id + 1_000}",
+            "ingest:source:0",
+            "query:endpoint:99999999999999999999"
+          ] do
+        assert_scope_error(Auth.create_access_token(user, %{scopes: scope}))
+      end
+    end
+
     test "partner token always receives partner scope regardless of attrs", %{partner: partner} do
       {:ok, token} = Auth.create_access_token(partner, %{})
       assert token.scopes == "partner"
@@ -196,11 +220,13 @@ defmodule Logflare.AuthTest do
     # scope to a specific resource
     # source and collection are resource aliases. i.e. they refer to the same resource.
     for name <- ["source", "collection"] do
-      {:ok, key} =
-        Auth.create_access_token(user, %{scopes: "ingest:#{name}:3 ingest:#{name}:1"})
+      [first, second] =
+        for %{id: id} <- insert_pair(:source, user: user), do: "ingest:#{name}:#{id}"
 
-      assert {:ok, _, _} = Auth.verify_access_token(key.token, ~w(ingest:#{name}:1))
-      assert {:ok, _, _} = Auth.verify_access_token(key.token, ~w(ingest:#{name}:3))
+      {:ok, key} = Auth.create_access_token(user, %{scopes: "#{first} #{second}"})
+
+      assert {:ok, _, _} = Auth.verify_access_token(key.token, [first])
+      assert {:ok, _, _} = Auth.verify_access_token(key.token, [second])
     end
   end
 
@@ -216,9 +242,12 @@ defmodule Logflare.AuthTest do
     assert {:ok, _, _} = Auth.verify_access_token(key.token)
 
     # scope to a specific resource
-    {:ok, key} = Auth.create_access_token(user, %{scopes: "query:endpoint:3 query:endpoint:1"})
-    assert {:ok, _, _} = Auth.verify_access_token(key.token, ~w(query:endpoint:1))
-    assert {:ok, _, _} = Auth.verify_access_token(key.token, ~w(query:endpoint:3))
+    [first, second] =
+      for %{id: id} <- insert_pair(:endpoint, user: user), do: "query:endpoint:#{id}"
+
+    {:ok, key} = Auth.create_access_token(user, %{scopes: "#{first} #{second}"})
+    assert {:ok, _, _} = Auth.verify_access_token(key.token, [first])
+    assert {:ok, _, _} = Auth.verify_access_token(key.token, [second])
   end
 
   test "check_scopes/2 private scope ", %{user: user} do
@@ -261,7 +290,7 @@ defmodule Logflare.AuthTest do
 
   test "check_scopes/2 matches all required scopes ", %{user: user} do
     # should only allow ingest into source 1
-    {:ok, key} = Auth.create_access_token(user, %{scopes: "ingest:source:1 ingest:source:4"})
+    key = insert(:access_token, resource_owner: user, scopes: "ingest:source:1 ingest:source:4")
     assert {:error, _} = Auth.check_scopes(key, ~w(ingest))
     assert {:error, _} = Auth.check_scopes(key, ~w(ingest:source:3))
     assert {:error, _} = Auth.check_scopes(key, ~w(query))

@@ -189,8 +189,8 @@ defmodule LogflareWeb.AccessTokensLive do
       |> assign(:created_token, nil)
       |> assign(:sources, sources)
       |> assign(:endpoints, endpoints)
-      |> assign(scopes_ingest_sources: %{})
-      |> assign(scopes_query_endpoints: %{})
+      |> assign(scopes_ingest_sources: Map.new(sources, &{to_string(&1.id), &1}))
+      |> assign(scopes_query_endpoints: Map.new(endpoints, &{to_string(&1.id), &1}))
       |> assign(create_token_form: Form.new() |> Form.change())
       |> do_refresh()
 
@@ -294,22 +294,6 @@ defmodule LogflareWeb.AccessTokensLive do
   defp do_refresh(%{assigns: %{user: user}} = socket) do
     tokens = user |> Auth.list_valid_access_tokens() |> Enum.sort_by(& &1.inserted_at, :desc)
 
-    scopes_ingest_sources =
-      for token <- tokens,
-          str_id <- parse_ingest_scope_source_id(token.scopes),
-          source = Sources.get(str_id),
-          into: socket.assigns.scopes_ingest_sources do
-        {str_id, source}
-      end
-
-    scopes_query_endpoints =
-      for token <- tokens,
-          str_id <- parse_query_scope_endpoint_id(token.scopes),
-          endpoint = Endpoints.get_endpoint_query(str_id),
-          into: socket.assigns.scopes_query_endpoints do
-        {str_id, endpoint}
-      end
-
     tokens =
       case RecordUsages.get(User, user.id) do
         %{last_used_at: %DateTime{}} = usage ->
@@ -332,21 +316,7 @@ defmodule LogflareWeb.AccessTokensLive do
 
     socket
     |> assign(access_tokens: tokens)
-    |> assign(scopes_ingest_sources: scopes_ingest_sources)
-    |> assign(scopes_query_endpoints: scopes_query_endpoints)
     |> assign(created_token: nil)
-  end
-
-  # get list of string ids from scopes string
-  defp parse_ingest_scope_source_id(scopes) do
-    Regex.scan(~r/ingest:source:([0-9]+)/, scopes, capture: :all_but_first)
-    |> List.flatten()
-  end
-
-  # get list of string ids from scopes string
-  defp parse_query_scope_endpoint_id(scopes) do
-    Regex.scan(~r/query:endpoint:([0-9]+)/, scopes, capture: :all_but_first)
-    |> List.flatten()
   end
 
   @spec scope_labels(map(), String.t() | nil) :: [String.t()]
@@ -370,6 +340,10 @@ defmodule LogflareWeb.AccessTokensLive do
   end
 
   defp get_ingest_label(_assigns, "ingest"), do: "ingest (all)"
+
+  # `collection` is another name for a source.
+  defp get_ingest_label(assigns, "ingest:collection:" <> str_id),
+    do: get_ingest_label(assigns, "ingest:source:" <> str_id)
 
   defp get_ingest_label(%{scopes_ingest_sources: source_map}, "ingest:source:" <> str_id) do
     if source = Map.get(source_map, str_id) do
