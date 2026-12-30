@@ -66,6 +66,9 @@ defmodule Logflare.Backends.Adaptor.SplunkAdaptor do
   end
 
   @impl Adaptor
+  def destination_fields, do: [:url]
+
+  @impl Adaptor
   def redact_config(config), do: Map.put(config, :token, "REDACTED")
 
   @impl Adaptor

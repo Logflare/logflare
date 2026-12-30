@@ -152,6 +152,7 @@ defmodule E2e.Features.BackendsTest do
         assert {:ok, "reporting-edited"} =
                  input_value(frame_id, default_cluster_selector())
       end)
+      |> enter_password()
       |> click_button("Save changes")
       |> assert_has("*", text: "Successfully updated backend")
 
@@ -269,6 +270,7 @@ defmodule E2e.Features.BackendsTest do
         assert {:ok, "gamma-edited"} =
                  input_value(frame_id, default_cluster_selector())
       end)
+      |> enter_password()
       |> click_button("Save changes")
       |> assert_has("*", text: "Successfully updated backend")
 
@@ -281,6 +283,18 @@ defmodule E2e.Features.BackendsTest do
 
       assert config.default_read_cluster == "gamma-edited"
     end
+  end
+
+  # Saving a new read URL needs the password again.
+  defp enter_password(session) do
+    unwrap(session, fn %{frame_id: frame_id} ->
+      {:ok, _} =
+        Frame.fill(frame_id,
+          selector: "input[name='backend[config][password]']",
+          value: "secret",
+          timeout: 5_000
+        )
+    end)
   end
 
   defp sent_sync_frame_count(frame_id) do

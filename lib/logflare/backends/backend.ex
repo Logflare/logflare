@@ -8,6 +8,7 @@ defmodule Logflare.Backends.Backend do
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Backend
+  alias Logflare.Backends.ConfigSecrets
   alias Logflare.Endpoints.EndpointQuery
   alias Logflare.Rules.Rule
   alias Logflare.Sources.Source
@@ -165,11 +166,15 @@ defmodule Logflare.Backends.Backend do
   defp validate_config(%{valid?: true} = changeset) do
     type = Changeset.get_field(changeset, :type)
     mod = adaptor_mapping()[type]
-    existing_config = changeset.data.config_encrypted || %{}
+    {submitted, existing_config} = config_to_merge(changeset, type)
 
-    with %{} = config <- Changeset.get_change(changeset, :config),
+    with %{} = submitted <- submitted,
+         config = ConfigSecrets.restore(submitted, mod, existing_config),
          %{valid?: true} = merged_cs <-
-           Adaptor.cast_and_validate_config(mod, config, existing_config) do
+           mod
+           |> Adaptor.cast_and_validate_config(config, existing_config)
+           |> ConfigSecrets.validate_destination(mod, submitted, existing_config)
+           |> ConfigSecrets.validate_redacted(mod, config, existing_config) do
       Changeset.put_change(changeset, :config, Ecto.Changeset.apply_changes(merged_cs))
     else
       nil ->
@@ -183,6 +188,15 @@ defmodule Logflare.Backends.Backend do
   end
 
   defp validate_config(changeset), do: changeset
+
+  # The config of one type means nothing to another, so a new type starts without it.
+  @spec config_to_merge(Changeset.t(), atom()) :: {map() | nil, map()}
+  defp config_to_merge(%Changeset{data: %{type: current}} = changeset, type)
+       when current not in [nil, type],
+       do: {changeset.params["config"] || %{}, %{}}
+
+  defp config_to_merge(changeset, _type),
+    do: {get_change(changeset, :config), changeset.data.config_encrypted || %{}}
 
   defp validate_default_ingest(%Changeset{changes: %{default_ingest?: true}} = changeset) do
     type = get_field(changeset, :type)

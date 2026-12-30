@@ -274,6 +274,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ReadClusterOverridesTest d
     assert {:ok, backend} =
              Backends.update_backend(original, %{
                config: %{
+                 password: original.config.password,
                  default_read_cluster: "general",
                  read_only_urls: %{
                    "general" => "http://localhost:8123",

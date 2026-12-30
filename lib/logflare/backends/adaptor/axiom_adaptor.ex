@@ -54,6 +54,9 @@ defmodule Logflare.Backends.Adaptor.AxiomAdaptor do
   end
 
   @impl Adaptor
+  def destination_fields, do: [:domain]
+
+  @impl Adaptor
   def redact_config(config) do
     if Map.get(config, :api_token) do
       Map.put(config, :api_token, "REDACTED")
