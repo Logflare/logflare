@@ -977,7 +977,7 @@ defmodule Logflare.Backends do
   @doc """
   Tests the connection for a given backend.
   """
-  @spec test_connection(Backend.t()) :: :ok | {:error, :not_implemented} | {:error, atom()}
+  @spec test_connection(Backend.t()) :: :ok | {:error, atom() | String.t()}
   def test_connection(%Backend{} = backend) do
     adaptor = Adaptor.get_adaptor(backend)
     adaptor.test_connection(backend)
@@ -990,7 +990,7 @@ defmodule Logflare.Backends do
   is never tested. Otherwise returns the adaptor's `test_connection/1` result.
   """
   @spec test_unsaved_connection(User.t(), map()) ::
-          :ok | {:error, atom()} | {:error, Changeset.t()}
+          :ok | {:error, atom() | String.t()} | {:error, Changeset.t()}
   def test_unsaved_connection(%User{} = user, params) do
     # A backend needs a name to be saved, but the name plays no part in a connection test.
     attrs = Map.take(params, ["type", "config"])

@@ -200,9 +200,9 @@ defmodule LogflareWeb.Auth.OauthController do
         |> put_flash(:info, "Alert connected to Slack!")
         |> redirect(to: ~p"/alerts/#{id}")
 
-      {:error, _changeset} = err ->
+      {:error, changeset} ->
         Logger.error("Error when saving slack hook url for AlertQuery",
-          error_string: inspect(err)
+          error_string: inspect(changeset.errors)
         )
 
         conn

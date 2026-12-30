@@ -352,10 +352,7 @@ defmodule Logflare.Alerting do
     {:ok, res} = SlackAdaptor.send_message(alert_query, results)
 
     if res.status != 200 do
-      Logger.warning(
-        "SlackAdaptor send_message failed with #{res.status} : #{inspect(res.body)}",
-        error_string: inspect(res)
-      )
+      Logger.warning("SlackAdaptor send_message failed with #{res.status} : #{inspect(res.body)}")
     end
 
     OpenTelemetry.Tracer.add_event("alerting.run_alert.slack_notification_sent", %{})

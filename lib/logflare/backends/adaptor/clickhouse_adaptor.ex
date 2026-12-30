@@ -606,9 +606,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
         {:error, :permissions_missing}
 
-      {:error, _} = error_result ->
+      {:error, error} ->
         Logger.warning(
-          "ClickHouse ingest cluster connection/GRANT check failed for #{config.url}. Unexpected error #{inspect(error_result)}",
+          "ClickHouse ingest cluster connection/GRANT check failed for #{config.url}. Unexpected error: #{describe_direct_error(error)}",
           backend_id: backend.id,
           ingest_url: config.url
         )
@@ -616,6 +616,17 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
         {:error, :grant_check_unknown_failure}
     end
   end
+
+  # Only connection errors are described in full. Other errors can hold text from the server.
+  @spec describe_direct_error(QueryError.t()) :: String.t()
+  defp describe_direct_error(%QueryError{kind: kind, raw_error: %Ch.Error{code: code}}),
+    do: "#{kind}, code #{inspect(code)}"
+
+  defp describe_direct_error(%QueryError{kind: kind, raw_error: %module{} = error})
+       when module in [DBConnection.ConnectionError, Mint.TransportError],
+       do: "#{kind}, #{Exception.message(error)}"
+
+  defp describe_direct_error(%QueryError{kind: kind}), do: to_string(kind)
 
   @spec check_read_grants(Backend.t(), map()) ::
           :ok | {:error, :read_permissions_missing} | {:error, term()}
@@ -671,9 +682,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
         {:error, :read_permissions_missing}
 
-      {:error, _} = error_result ->
+      {:error, error} ->
         Logger.warning(
-          "ClickHouse read cluster connection/GRANT check failed for #{target}. Unexpected error #{inspect(error_result)}",
+          "ClickHouse read cluster connection/GRANT check failed for #{target}. Unexpected error: #{describe_direct_error(error)}",
           backend_id: backend.id,
           clickhouse_read_cluster: label,
           clickhouse_read_cluster_url: url,
@@ -775,9 +786,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
         {:error, :async_permissions_missing}
 
-      {:error, _} = error_result ->
+      {:error, error} ->
         Logger.warning(
-          "ClickHouse async insert cluster GRANT check failed. Unexpected error #{inspect(error_result)}",
+          "ClickHouse async insert cluster GRANT check failed. Unexpected error: #{describe_direct_error(error)}",
           backend_id: backend.id
         )
 

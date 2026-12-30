@@ -333,7 +333,7 @@ defmodule Logflare.Backends.Adaptor do
   @doc """
   Optional callback to test the underlying connection for an adaptor. May not be applicable for some adaptors.
   """
-  @callback test_connection(Backend.t()) :: :ok | {:error, :not_implemented} | {:error, atom()}
+  @callback test_connection(Backend.t()) :: :ok | {:error, atom() | String.t()}
 
   @doc """
   Optional callback to transform a stored backend config before usage.
