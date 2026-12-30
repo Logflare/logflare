@@ -964,6 +964,30 @@ defmodule Logflare.Sources.SourceRouterTest do
       assert {:error, :database_unavailable} = SourceRouter.route(ctx.events, ctx.source)
     end
 
+    test "delivers only to regular sources of the source's user", ctx do
+      user = insert(:user)
+      system_sink = insert(:source, user_id: ctx.source.user_id, system_source: true)
+      other_sink = insert(:source, user: user)
+      sink_id = ctx.sink.id
+      pid = self()
+
+      rules =
+        for target <- [other_sink, system_sink, ctx.sink], do: build(:rule, sink: target.token)
+
+      source = insert(:source, user_id: ctx.source.user_id, rules: rules)
+      events = for _ <- 1..2, do: build(:log_event, source: source, message: "testing")
+
+      stub(Backends, :ingest_logs, fn [_event], target ->
+        send(pid, {:delivered, target.id})
+        {:ok, 1}
+      end)
+
+      assert :ok = SourceRouter.route(events, source)
+      assert_received {:delivered, ^sink_id}
+      assert_received {:delivered, ^sink_id}
+      refute_received {:delivered, _}
+    end
+
     test "an attached queue failure does not suppress later copies to a healthy sink", ctx do
       expect(Backends, :ingest_logs, 4, fn [_event], target ->
         if target.id == ctx.sink.id, do: {:error, :partial_delivery}, else: {:ok, 1}

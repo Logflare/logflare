@@ -232,6 +232,71 @@ defmodule LogflareWeb.Api.RuleControllerTest do
                |> json_response(200)
     end
 
+    test "returns 422 for an unknown sink", %{conn: conn, source: source} do
+      sink = insert(:source, user: insert(:user))
+      params = %{source_id: source.id, sink: sink.token, lql_string: "test"}
+
+      assert %{"errors" => %{"sink" => ["does not exist"]}} =
+               conn |> post(~p"/api/rules", params) |> json_response(422)
+
+      rule = insert(:rule, lql_string: "initial", source: source)
+
+      assert %{"errors" => %{"sink" => ["does not exist"]}} =
+               conn
+               |> put(~p"/api/rules/#{rule.token}", %{sink: sink.token})
+               |> json_response(422)
+    end
+
+    test "returns 400 for a batched unknown sink and creates the rest of the batch",
+         %{conn: conn, backend: backend, source: source, user: user} do
+      sink = insert(:source, user: user)
+      other_sink = insert(:source, user: insert(:user))
+
+      assert %{"errors" => ["sink does not exist"], "results" => [%{"token" => token}]} =
+               conn
+               |> Plug.Conn.put_req_header("content-type", "application/json")
+               |> post(
+                 ~p"/api/rules",
+                 Jason.encode!([
+                   %{source_id: source.id, sink: other_sink.token, lql_string: "test"},
+                   %{
+                     source_id: source.id,
+                     backend_id: backend.id,
+                     sink: sink.token,
+                     lql_string: "test"
+                   }
+                 ])
+               )
+               |> json_response(400)
+
+      assert conn |> get(~p"/api/rules/#{token}") |> json_response(200)
+    end
+
+    test "finds rules by the source they are on", %{
+      conn: conn,
+      backend: backend,
+      source: source,
+      user: user
+    } do
+      insert(:source, user: user)
+      other_user = insert(:user)
+      insert(:source, user: other_user)
+      rule = insert(:rule, lql_string: "initial", source: source, backend: backend)
+
+      assert conn |> get(~p"/api/rules/#{rule.token}") |> json_response(200)
+
+      other_conn = add_access_token(conn, other_user, "private")
+
+      assert other_conn |> get(~p"/api/rules/#{rule.token}") |> json_response(404)
+
+      assert other_conn
+             |> put(~p"/api/rules/#{rule.token}", %{lql_string: "adjusted"})
+             |> json_response(404)
+
+      assert other_conn |> delete(~p"/api/rules/#{rule.token}") |> json_response(404)
+      assert Logflare.Rules.get_rule(rule.id).lql_string == "initial"
+    end
+
     test "returns 400 for a batched rule on another user's backend and creates the rest of the batch",
          %{conn: conn, backend: backend, source: source} do
       backend_id = backend.id
