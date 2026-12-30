@@ -13,7 +13,6 @@ defmodule Logflare.RecordUsages do
   timestamp means usage is unknown rather than the resource has never been used.
 
   Legacy API key usage is tracked by user, across key rotations and restorations.
-  Partner access tokens are not tracked.
 
   Each resource type has a unique foreign key in `record_usages` with cascading deletes.
   Adding a resource requires a nullable foreign key, a unique index, extending the

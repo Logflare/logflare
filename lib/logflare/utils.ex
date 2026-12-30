@@ -7,7 +7,6 @@ defmodule Logflare.Utils do
   alias Logflare.ConfigCatCache
   alias Logflare.Backends.Backend
   alias Logflare.OauthAccessTokens.OauthAccessToken
-  alias Logflare.OauthAccessTokens.PartnerOauthAccessToken
   import Logflare.Utils.Guards, only: [is_atom_value: 1, is_non_negative_integer: 1]
 
   @sensitive_header_names ["authorization", "x-api-key", "Authorization", "X-API-Key"]
@@ -450,14 +449,14 @@ defmodule Logflare.Utils do
     - `Tesla.Env` or `Tesla.Client` - HTTP request/response data
     - `Backend` - strips `:config` and `:config_encrypted`
     - `User` - strips `:api_key` and `:old_api_key`
-    - `OauthAccessToken` or `PartnerOauthAccessToken` - strips OAuth tokens
+    - `OauthAccessToken` - strips OAuth tokens
 
   Redaction is skipped in `:test` and `:dev` environments.
   """
   def inspect_fun(prev_fun, value, opts)
       when is_struct(value, Tesla.Env) or is_struct(value, Tesla.Client) or
              is_struct(value, Backend) or is_struct(value, User) or
-             is_struct(value, OauthAccessToken) or is_struct(value, PartnerOauthAccessToken) do
+             is_struct(value, OauthAccessToken) do
     if Application.get_env(:logflare, :env) in [:test, :dev] do
       prev_fun.(value, opts)
     else
@@ -483,10 +482,6 @@ defmodule Logflare.Utils do
   end
 
   defp redact_struct_for_inspect(%OauthAccessToken{} = oauth_access_token) do
-    Map.put(oauth_access_token, :token, nil)
-  end
-
-  defp redact_struct_for_inspect(%PartnerOauthAccessToken{} = oauth_access_token) do
     Map.put(oauth_access_token, :token, nil)
   end
 
