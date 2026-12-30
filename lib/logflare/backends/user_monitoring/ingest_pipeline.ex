@@ -71,7 +71,7 @@ defmodule Logflare.Backends.UserMonitoring.IngestPipeline do
   def ingest_grouped_metrics({user_id, user_events}) do
     with %Sources.Source{} = source <-
            Sources.Cache.get_by(user_id: user_id, system_source_type: :metrics) do
-      Processor.ingest(user_events, Raw, source)
+      Processor.ingest_system(user_events, Raw, source)
     end
   end
 end

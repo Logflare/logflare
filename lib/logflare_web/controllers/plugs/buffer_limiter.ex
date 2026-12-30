@@ -33,12 +33,18 @@ defmodule LogflareWeb.Plugs.BufferLimiter do
   end
 
   def call(%{assigns: %{source: %Source{} = source}} = conn, _opts) do
-    if SystemCache.memory_utilization() >= @memory_limit or
-         Backends.cached_local_pending_buffer_full?(source) do
+    if buffer_full?(source) do
       handle_buffer_full(conn, source)
     else
       conn
     end
+  end
+
+  @doc "Whether the node or the source has no room for another batch."
+  @spec buffer_full?(Source.t()) :: boolean()
+  def buffer_full?(%Source{} = source) do
+    SystemCache.memory_utilization() >= @memory_limit or
+      Backends.cached_local_pending_buffer_full?(source)
   end
 
   defp reduce_declared_source({_token, source}, conn) do

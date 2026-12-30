@@ -156,7 +156,7 @@ defmodule Logflare.Backends.UserMonitoring do
 
     with true <- Backends.source_sup_started?(source),
          {:error, reason} when reason in [:source_unavailable, :source_not_found] <-
-           Processor.ingest(events, Logs.Raw, source) do
+           Processor.ingest_system(events, Logs.Raw, source) do
       drop(source, events, reason)
     else
       false -> drop(source, events, :source_not_started)
