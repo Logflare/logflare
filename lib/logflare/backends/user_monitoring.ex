@@ -11,6 +11,7 @@ defmodule Logflare.Backends.UserMonitoring do
   alias Logflare.Logs
   alias Logflare.Logs.Processor
   alias Logflare.Sources
+  alias Logflare.User
   alias Logflare.Users
 
   @store_name :user_metrics_store
@@ -74,10 +75,13 @@ defmodule Logflare.Backends.UserMonitoring do
 
   def keep_metric_function(%{"system_source" => true}), do: false
 
+  # Telemetry handlers must not raise, so unknown users are skipped.
   def keep_metric_function(metadata) do
-    case Users.get_related_user_id(metadata) do
-      nil -> false
-      user_id -> Users.Cache.get(user_id).system_monitoring
+    with user_id when is_integer(user_id) <- Users.get_related_user_id(metadata),
+         %User{system_monitoring: enabled} <- Users.Cache.get(user_id) do
+      enabled
+    else
+      _unknown_user -> false
     end
   end
 

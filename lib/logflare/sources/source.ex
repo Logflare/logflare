@@ -126,6 +126,8 @@ defmodule Logflare.Sources.Source do
   @system_source_types [:metrics, :logs]
   @system_source_type_values [:metrics, :logs, :traces, :alerts]
   @reserved_drop_field_heads ~w(id event_message timestamp)
+  # Fields that ingest metrics set themselves.
+  @reserved_labels ~w(user_id source_id source_uuid backend_id system_source)
 
   typed_schema "sources" do
     field :name, :string
@@ -457,13 +459,19 @@ defmodule Logflare.Sources.Source do
     end)
   end
 
+  defp reserved_label_errors(name) when name in @reserved_labels,
+    do: [{:labels, "#{name} is a reserved label name"}]
+
+  defp reserved_label_errors(_name), do: []
+
   defp get_normalized_and_errors(labels) do
     labels
     |> String.split(",", trim: true)
     |> Enum.reduce({[], []}, fn pair, {normalized, errors} ->
       case pair |> String.trim() |> String.split("=") do
         [k, v] when k != "" and v != "" ->
-          {["#{String.trim(k)}=#{String.trim(v)}" | normalized], errors}
+          name = String.trim(k)
+          {["#{name}=#{String.trim(v)}" | normalized], reserved_label_errors(name) ++ errors}
 
         [_, ""] ->
           {normalized, [{:labels, "each label must have a non-empty value"} | errors]}

@@ -1352,6 +1352,31 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "reserved label names" do
+    setup do
+      insert(:plan)
+      :ok
+    end
+
+    test "labels can't use the names of ingest metric fields" do
+      source = insert(:source, user: insert(:user))
+
+      for name <- ~w(user_id source_id source_uuid backend_id system_source) do
+        changeset = Source.changeset(source, %{labels: "lvl=m.level, #{name} = m.value"})
+        assert "#{name} is a reserved label name" in errors_on(changeset).labels
+      end
+
+      for labels <- ["my_user_id=m.user_id", "project=m.source_id", "backend=m.backend_id"] do
+        assert Source.changeset(source, %{labels: labels}).valid?
+      end
+    end
+
+    test "sources with an older label can still be updated" do
+      source = insert(:source, user: insert(:user), labels: "user_id=m.user_id")
+      assert Source.changeset(source, %{description: "new"}).valid?
+    end
+  end
+
   describe "label directives" do
     test "get_labels_mapping/1 leaves out __LF_ directive labels" do
       source =
