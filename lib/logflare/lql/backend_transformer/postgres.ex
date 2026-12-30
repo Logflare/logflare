@@ -10,7 +10,6 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
   @behaviour Logflare.Lql.BackendTransformer
 
   import Ecto.Query
-  import Logflare.Utils.Guards
 
   alias Ecto.Query
   alias Logflare.Lql.Rules.ChartRule
@@ -92,11 +91,8 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
             fragment("? BETWEEN ? AND ?", field(l, ^field), ^lvalue, ^rvalue)
           )
 
-        {:jsonb, path_expr} ->
-          dynamic(
-            [l],
-            fragment("(?)::numeric BETWEEN ? AND ?", ^path_expr, ^lvalue, ^rvalue)
-          )
+        {:jsonb, path} ->
+          dynamic(fragment("(?)::numeric BETWEEN ? AND ?", ^jsonb_text(path), ^lvalue, ^rvalue))
       end
     else
       dynamic_where_filter_rule(
@@ -264,11 +260,12 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
         {:top_level, field} ->
           where(query, [l], fragment("? BETWEEN ? AND ?", field(l, ^field), ^lvalue, ^rvalue))
 
-        {:jsonb, path_expr} ->
+        {:jsonb, path} ->
           where(
             query,
-            [l],
-            fragment("(?)::numeric BETWEEN ? AND ?", ^path_expr, ^lvalue, ^rvalue)
+            ^dynamic(
+              fragment("(?)::numeric BETWEEN ? AND ?", ^jsonb_text(path), ^lvalue, ^rvalue)
+            )
           )
       end
     else
@@ -291,8 +288,8 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
         {:top_level, field} ->
           build_operator_clause_top_level(field, operator, value)
 
-        {:jsonb, path_expr} ->
-          build_operator_clause_jsonb(path_expr, operator, value)
+        {:jsonb, path} ->
+          build_operator_clause_jsonb(path, operator, value)
       end
 
     apply_negation_if_needed(clause, field_path, operator, value, modifiers)
@@ -314,7 +311,7 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
       {:top_level, field} ->
         dynamic([l], fragment("? IS NULL", field(l, ^field)) or not (^clause))
 
-      {:jsonb, _path_expr} ->
+      {:jsonb, _path} ->
         dynamic([l], not (^clause))
     end
   end
@@ -351,7 +348,7 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
         dynamic([l], fragment("? LIKE ?", field(l, ^field), ^"%#{value}%"))
 
       :list_includes ->
-        dynamic([l], fragment("? @> ?::jsonb", field(l, ^field), ^Jason.encode!([value])))
+        dynamic([l], fragment("? @> ?::jsonb", field(l, ^field), ^[value]))
 
       :list_includes_regexp ->
         dynamic(
@@ -365,92 +362,69 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
     end
   end
 
-  @spec build_operator_clause_jsonb(String.t(), atom(), any()) :: Query.dynamic_expr()
-  defp build_operator_clause_jsonb(path_expr, operator, value) do
+  @spec build_operator_clause_jsonb([String.t()], atom(), any()) :: Query.dynamic_expr()
+  defp build_operator_clause_jsonb(path, operator, value) do
     case operator do
       :> ->
-        dynamic([l], fragment("(?)::numeric > ?", ^path_expr, ^value))
+        dynamic(fragment("(?)::numeric > ?", ^jsonb_text(path), ^value))
 
       :>= ->
-        dynamic([l], fragment("(?)::numeric >= ?", ^path_expr, ^value))
+        dynamic(fragment("(?)::numeric >= ?", ^jsonb_text(path), ^value))
 
       :< ->
-        dynamic([l], fragment("(?)::numeric < ?", ^path_expr, ^value))
+        dynamic(fragment("(?)::numeric < ?", ^jsonb_text(path), ^value))
 
       :<= ->
-        dynamic([l], fragment("(?)::numeric <= ?", ^path_expr, ^value))
+        dynamic(fragment("(?)::numeric <= ?", ^jsonb_text(path), ^value))
 
+      := when value == :NULL ->
+        dynamic(fragment("? IS NULL", ^jsonb_text(path)))
+
+      # LQL reads `500` and `true` as an integer and a boolean, but `#>>` returns text
       := ->
-        case value do
-          :NULL -> dynamic([l], fragment("? IS NULL", ^path_expr))
-          _ -> dynamic([l], fragment("? = ?", ^path_expr, ^value))
-        end
+        dynamic(fragment("? = ?", ^jsonb_text(path), ^to_string(value)))
 
       :"~" ->
-        dynamic([l], fragment("? ~ ?", ^path_expr, ^value))
+        dynamic(fragment("? ~ ?", ^jsonb_text(path), ^value))
 
       :string_contains ->
-        dynamic([l], fragment("? LIKE ?", ^path_expr, ^"%#{value}%"))
+        dynamic(fragment("? LIKE ?", ^jsonb_text(path), ^"%#{value}%"))
 
       :list_includes ->
-        # For JSONB arrays, use @> operator
-        path_expr_array = String.replace(path_expr, "->>", "->")
-        dynamic([l], fragment("? @> ?::jsonb", ^path_expr_array, ^Jason.encode!([value])))
+        dynamic(fragment("? @> ?::jsonb", ^jsonb_value(path), ^[value]))
 
       :list_includes_regexp ->
-        path_expr_array = String.replace(path_expr, "->>", "->")
-
         dynamic(
-          [l],
           fragment(
             "EXISTS(SELECT 1 FROM jsonb_array_elements_text(?) AS x WHERE x ~ ?)",
-            ^path_expr_array,
+            ^jsonb_value(path),
             ^value
           )
         )
     end
   end
 
-  @spec build_jsonb_path_expression(String.t()) :: {:top_level, String.t()} | {:jsonb, String.t()}
+  # The path is bound as a `text[]` parameter, so its keys are never part of the SQL text.
+  @spec jsonb_text([String.t()]) :: Query.dynamic_expr()
+  defp jsonb_text(path), do: dynamic([l], fragment("(? #>> ?)", field(l, :body), ^path))
+
+  @spec jsonb_value([String.t()]) :: Query.dynamic_expr()
+  defp jsonb_value(path), do: dynamic([l], fragment("(? #> ?)", field(l, :body), ^path))
+
+  @spec build_jsonb_path_expression(String.t()) ::
+          {:top_level, String.t()} | {:jsonb, [String.t()]}
   defp build_jsonb_path_expression(field_path) do
     case String.split(field_path, ".") do
-      [field] when field in @special_top_level ->
-        {:top_level, field}
-
-      ["m" | rest] ->
-        # m.status -> body->'metadata'->>'status'
-        # m.user.email -> body->'metadata'->'user'->>'email'
-        path = ["metadata" | rest]
-        {:jsonb, build_jsonb_accessor(path)}
-
-      [field] ->
-        # Single field not in special list - might be a direct JSONB field
-        {:top_level, field}
-
-      path ->
-        # Nested path without 'm.' prefix
-        {:jsonb, build_jsonb_accessor(path)}
+      ["m" | rest] -> {:jsonb, ["metadata" | rest]}
+      [field] -> {:top_level, field}
+      path -> {:jsonb, path}
     end
-  end
-
-  @spec build_jsonb_accessor([String.t()]) :: String.t()
-  defp build_jsonb_accessor(path) when is_non_empty_list(path) do
-    # For ["metadata", "status"]: body->'metadata'->>'status'
-    # For ["metadata", "user", "email"]: body->'metadata'->'user'->>'email'
-    {last, rest} = List.pop_at(path, -1)
-
-    middle =
-      rest
-      |> Enum.map(fn key -> "->'#{key}'" end)
-      |> Enum.join()
-
-    "body#{middle}->>'#{last}'"
   end
 
   defp get_field_name_for_aggregation(field_path) do
     case build_jsonb_path_expression(field_path) do
       {:top_level, field} -> field
-      {:jsonb, _path_expr} -> String.replace(field_path, ".", "_")
+      {:jsonb, _path} -> String.replace(field_path, ".", "_")
     end
   end
 
@@ -463,17 +437,17 @@ defmodule Logflare.Lql.BackendTransformer.Postgres do
             ^alias => fragment("? AS ?", field(l, ^field), identifier(^alias))
           })
 
-        {{:jsonb, jsonb_path_expr}, alias} when is_binary(alias) ->
+        {{:jsonb, keys}, alias} when is_binary(alias) ->
           select_merge(acc_query, [l], %{
-            ^alias => fragment("? AS ?", ^jsonb_path_expr, identifier(^alias))
+            ^alias => fragment("? #>> ? AS ?", field(l, :body), ^keys, identifier(^alias))
           })
 
         {{:top_level, field}, nil} ->
           select_merge(acc_query, [l], %{^path => field(l, ^field)})
 
-        {{:jsonb, jsonb_path_expr}, nil} ->
+        {{:jsonb, keys}, nil} ->
           select_merge(acc_query, [l], %{
-            ^path => fragment("?", ^jsonb_path_expr)
+            ^path => fragment("? #>> ?", field(l, :body), ^keys)
           })
       end
     end)
