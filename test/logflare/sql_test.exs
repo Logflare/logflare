@@ -121,17 +121,19 @@ defmodule Logflare.SqlTest do
       assert {:ok, _result} = Sql.transform(:bq_sql, input, user)
     end
 
-    test "sandboxed queries reject consumer SQL that serializes to a different query" do
+    test "sandboxed queries keep backslashes and quotes inside consumer strings" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")
       cte_query = "with src as (select a from my_table) select a from src"
 
-      for consumer_query <- [
-            ~S|select a from src where a = 'x\\' and a = ' b from other -- '|,
-            ~S|select '\'' as a, '\' b from other -- ' as b from src|
+      for {consumer_query, expected} <- [
+            {~S|select a from src where a = 'x\\' and a = ' b from other -- '|,
+             ~S|a = 'x\\' AND a = ' b from other -- '|},
+            {~S|select '\'' as a, '\' b from other -- ' as b from src|,
+             ~S|'\'' AS a, '\' b from other -- ' AS b|}
           ] do
-        assert {:error, "Unsupported query syntax in sandboxed SQL"} =
-                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert {:ok, sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert sql =~ expected
       end
     end
 
@@ -156,10 +158,13 @@ defmodule Logflare.SqlTest do
 
       for consumer_query <- [
             ~S|select r'x\' as a, ' b from other -- ' as b from src|,
+            ~S|select b'x\' as a, ' b from other -- ' as b from src|,
+            ~S|select b"x\" as a, " b from other -- " as b from src|,
+            ~S|select b'''x\''' as a, ''' b from other -- ''' as b from src|,
             ~S|select r"x\" as a, " b from other -- " as b from src|,
             ~S|select r'''x\\\''' as a from src|
           ] do
-        assert {:error, "Raw string literals in sandboxed BigQuery SQL" <> _} =
+        assert {:error, "Raw string and byte literals in BigQuery SQL" <> _} =
                  Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
       end
 
@@ -167,7 +172,7 @@ defmodule Logflare.SqlTest do
             ~S|select a from src as `x\` join src as ` b from other -- ` on true|,
             ~S|select a as `x\\y` from src|
           ] do
-        assert {:error, "Quoted identifiers in sandboxed BigQuery SQL" <> _} =
+        assert {:error, "Quoted identifiers in BigQuery SQL" <> _} =
                  Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
       end
     end
@@ -648,6 +653,19 @@ defmodule Logflare.SqlTest do
       assert {:error, _reason} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
     end
 
+    test "BigQuery CTE names can't contain escape sequences" do
+      user = insert(:user)
+
+      for name <- [~S|other_ds\x2eother_table|, ~S|other_ds\056other_table|, ~S|other_ds\u002et|],
+          query <- [
+            "with `#{name}` as (select x from `#{name}`) select x from `#{name}`",
+            "with `#{name}` as (select 1 as x) select x from `#{name}`"
+          ] do
+        assert {:error, "Quoted identifiers in BigQuery SQL" <> _} =
+                 Sql.transform(:bq_sql, query, user)
+      end
+    end
+
     test "CTEs, quoted CTE names and dotted source names keep working" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")
@@ -683,6 +701,216 @@ defmodule Logflare.SqlTest do
 
       assert {:ok, _sql} =
                Sql.transform(:pg_sql, "with src as (select 1 as x) select x from src", user)
+    end
+  end
+
+  describe "BigQuery quoting" do
+    test "raw strings, byte strings and quoted names with unsupported backslashes are rejected" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for literal <- [
+            ~S|r'x\'|,
+            ~S|r"x\"|,
+            ~S|r'''x\'''|,
+            ~S|r"""x\"""|,
+            ~S|b'x\'|,
+            ~S|b"x\"|,
+            ~S|b'''x\'''|,
+            ~S|b"""x\"""|
+          ] do
+        assert {:error, "Raw string and byte literals in BigQuery SQL" <> _} =
+                 Sql.transform(:bq_sql, "select #{literal} as a from my_table", user)
+      end
+
+      for query <- [
+            ~S|select a as `x\` from my_table|,
+            ~S|select t.a from my_table as `x\y`|,
+            "select a as `x``y` from my_table"
+          ] do
+        assert {:error, "Quoted identifiers in BigQuery SQL" <> _} =
+                 Sql.transform(:bq_sql, query, user)
+      end
+    end
+
+    test "literal types that BigQuery doesn't have are rejected" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for literal <- [
+            "x'6162'",
+            "X'6162'",
+            "x'''a'",
+            "0x1F",
+            "n'abc'",
+            "N'abc'",
+            "n'''a'",
+            "$$abc$$",
+            "$t$abc$t$"
+          ] do
+        assert {:error,
+                "X'...', 0x..., N'...' and $$...$$ literals are not supported in BigQuery SQL"} =
+                 Sql.transform(:bq_sql, "select #{literal} as a from my_table", user)
+      end
+
+      assert {:ok, sql} = Sql.transform(:bq_sql, "select x, n, 'x' as b from my_table", user)
+      assert String.starts_with?(sql, "SELECT x, n, 'x' AS b FROM `")
+    end
+
+    test "ordinary raw strings, byte strings and quoted names are kept" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for {query, expected} <- [
+            {~S|select regexp_contains(a, r'\d+\.\w') as b from my_table|, ~S|R'\d+\.\w'|},
+            {~S|select r'x\\' as b from my_table|, ~S|R'x\\'|},
+            {~S|select b'ab\x01' as b from my_table|, ~S|B'ab\x01'|},
+            {"select `a` as `b c` from `my_table`", "`a` AS `b c`"}
+          ] do
+        assert {:ok, sql} = Sql.transform(:bq_sql, query, user)
+        assert sql =~ expected
+      end
+    end
+
+    test "strings are written back with the escapes BigQuery expects" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for {literal, expected} <- [
+            {~S|'it\'s'|, ~S|'it\'s'|},
+            {~S|'it''s'|, ~S|'it\'s'|},
+            {~S|'\'x'|, ~S|'\'x'|},
+            {~S|'a\'\'b'|, ~S|'a\'\'b'|},
+            {~S|'x\\'|, ~S|'x\\'|},
+            {~S|'x\\\'y'|, ~S|'x\\\'y'|},
+            {~S|'\\d+'|, ~S|'\\d+'|},
+            {~S|'a\nb'|, ~S|'a\nb'|},
+            {"'a\nb'", ~S|'a\nb'|},
+            {~S|"say \"hi\""|, ~S|"say \"hi\""|},
+            {~S|"x\\"|, ~S|"x\\"|},
+            {~S|"it's"|, ~S|"it's"|},
+            {~S|'''a\''' b'''|, ~S|'''a\'\'\' b'''|},
+            {~S|'''x\\'''|, ~S|'''x\\'''|},
+            {~S|"""x\\"""|, ~S|"""x\\"""|}
+          ] do
+        assert {:ok, sql} =
+                 Sql.transform(:bq_sql, "select #{literal} as b, a from my_table", user)
+
+        assert String.starts_with?(sql, "SELECT #{expected} AS b, a FROM `")
+      end
+    end
+
+    test "strings inside other clauses are escaped too" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      assert {:ok, sql} =
+               Sql.transform(
+                 :bq_sql,
+                 ~S|with c as (select a from my_table where a like 'x\\') select if(a in ('\'y'), 'z\\', '') as b from c|,
+                 user
+               )
+
+      assert sql =~ ~S|LIKE 'x\\'|
+      assert sql =~ ~S|IN ('\'y'), 'z\\', ''|
+    end
+
+    test "a query that can't be written back unchanged is rejected" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      query = ~S|select cast(a as my_type('x\\')) as b from my_table|
+
+      assert {:error, "Unsupported query syntax" <> _} = Sql.transform(:bq_sql, query, user)
+    end
+
+    test "a source name with a backslash still resolves to its table" do
+      user = insert(:user)
+      source = insert(:source, user: user, name: ~S|my\source|)
+
+      assert {:ok, sql} = Sql.transform(:bq_sql, ~S|select a from `my\source`|, user)
+      assert sql =~ bq_table_name(source)
+    end
+  end
+
+  describe "ClickHouse quoting" do
+    test "strings are written back with their backslashes and quotes" do
+      user = insert(:user)
+
+      for {literal, expected} <- [
+            {~S|'it\'s'|, ~S|'it''s'|},
+            {~S|'it''s'|, ~S|'it''s'|},
+            {~S|'a\'\'b'|, ~S|'a\'\'b'|},
+            {~S|'x\\'|, ~S|'x\\'|},
+            {~S|'x\\\'y'|, ~S|'x\\\'y'|},
+            {~S|'\\bword\\b'|, ~S|'\\bword\\b'|},
+            {~S|'a\0b'|, ~S|'a\0b'|},
+            {"'line one\nline two'", "'line one\nline two'"}
+          ] do
+        assert {:ok, sql} = Sql.transform(:ch_sql, "select #{literal} as b, 1 as c", user)
+        assert sql == "SELECT #{expected} AS b, 1 AS c"
+      end
+    end
+
+    test "quoted names with unsupported backslashes are rejected" do
+      user = insert(:user)
+
+      for query <- [
+            ~S|select 1 as `x\`|,
+            ~S|select 1 as "x\"|,
+            ~S|with `a\nb` as (select 1 as x) select x from `a\nb`|
+          ] do
+        assert {:error, "Quoted identifiers in ClickHouse SQL" <> _} =
+                 Sql.transform(:ch_sql, query, user)
+      end
+    end
+
+    test "a query that can't be written back unchanged is rejected" do
+      user = insert(:user)
+
+      for query <- [
+            ~S|select cast(1 as DateTime64(3, 'x\\')) as a|,
+            ~S|select cast('x' as Enum('x\\' = 1)) as a|
+          ] do
+        assert {:error, "Unsupported query syntax" <> _} = Sql.transform(:ch_sql, query, user)
+      end
+    end
+
+    test "ordinary quoted names, types and dotted source names are kept" do
+      user = insert(:user)
+      insert(:source, user: user, name: "app.logs")
+
+      for {query, expected} <- [
+            {~S|select 1 as `my col`, 2 as "a""b"|, ~S|SELECT 1 AS `my col`, 2 AS "a""b"|},
+            {"select cast(1 as DateTime64(3, 'UTC')) as a",
+             "SELECT CAST(1 AS DateTime64(3, 'UTC')) AS a"},
+            {"select a from `app.logs`", "SELECT a FROM app.logs"},
+            {"select `app.logs`.a as b from `app.logs`", "SELECT app.logs.a AS b FROM app.logs"}
+          ] do
+        assert {:ok, ^expected} = Sql.transform(:ch_sql, query, user)
+      end
+    end
+  end
+
+  describe "Postgres quoting" do
+    test "strings and quoted names are written back with their backslashes and quotes" do
+      user = insert(:user)
+
+      for {query, expected} <- [
+            {~S|select 'it''s' as b, 1 as c|, ~S|SELECT 'it''s' AS b, 1 AS c|},
+            {~S|select 'x\''y' as b, 1 as c|, ~S|SELECT 'x\''y' AS b, 1 AS c|},
+            {~S|select 'x''''y' as b, 1 as c|, ~S|SELECT 'x''''y' AS b, 1 AS c|},
+            {~S|select 'x\' as b, 1 as c|, ~S|SELECT 'x\' AS b, 1 AS c|},
+            {~S|select 1 as "x\""y"|, ~S|SELECT 1 AS "x\""y"|}
+          ] do
+        assert {:ok, ^expected} = Sql.transform(:pg_sql, query, user)
+      end
+    end
+
+    test "translated BigQuery strings keep their backslashes and quotes" do
+      for literal <- [~S|'x\\\'y'|, ~S|r"x\'y"|, ~S|"x\\'y"|] do
+        assert {:ok, ~S|SELECT 'x\''y' AS b, 1 AS c|} =
+                 Sql.translate(:bq_sql, :pg_sql, "select #{literal} as b, 1 as c")
+      end
     end
   end
 
@@ -1584,12 +1812,34 @@ defmodule Logflare.SqlTest do
     assert String.downcase(result) =~ "from (select 'val' as val) as tester"
   end
 
+  test "expand_subqueries/3 keeps backslashes and quotes inside strings" do
+    for {language, literal} <- [
+          ch_sql: ~S|'a\\b'|,
+          ch_sql: ~S|'it''s'|,
+          bq_sql: ~S|'a\\b'|,
+          bq_sql: ~S|'it\'s'|
+        ] do
+      saved =
+        build(:endpoint, name: "saved", query: "select #{literal} as a", language: language)
+
+      expected = "SELECT a FROM (SELECT #{literal} AS a)"
+
+      assert {:ok, ^expected} =
+               Sql.expand_subqueries(language, "select a from saved", [saved])
+    end
+  end
+
   test "expand_subqueries/3 logs and keeps its output when the expanded SQL changes when parsed again" do
-    saved = build(:endpoint, name: "saved", query: ~S|select 'a\\b' as a|, language: :ch_sql)
+    saved =
+      build(:endpoint,
+        name: "saved",
+        query: ~S|select cast(b as DateTime64(3, 'x\\')) as a|,
+        language: :ch_sql
+      )
 
     logs =
       capture_log([level: :warning], fn ->
-        assert {:ok, ~S|SELECT a FROM (SELECT 'a\b' AS a)|} =
+        assert {:ok, ~S|SELECT a FROM (SELECT CAST(b AS DateTime64(3, 'x\')) AS a)|} =
                  Sql.expand_subqueries(:ch_sql, "select a from saved", [saved])
       end)
 
@@ -1622,20 +1872,25 @@ defmodule Logflare.SqlTest do
     assert {:ok, ^input} = Sql.expand_subqueries(:ch_sql, input, [saved])
   end
 
-  test "source_mapping/4 logs and keeps its output when the remapped SQL changes when parsed again" do
+  test "source_mapping/4 keeps backslashes inside strings when a source is renamed" do
     user = insert(:user)
     source = insert(:source, user: user, name: "new_name")
     mapping = %{"old_name" => Atom.to_string(source.token)}
 
     logs =
       capture_log([level: :warning], fn ->
-        assert {:ok, ~S|SELECT a FROM new_name WHERE a = 'a\b'|} =
-                 Sql.source_mapping(~S|select a from old_name where a = 'a\\b'|, user.id, mapping,
-                   dialect: "clickhouse"
-                 )
+        for dialect <- ["clickhouse", "bigquery"] do
+          assert {:ok, ~S|SELECT a FROM new_name WHERE a = 'a\\b'|} =
+                   Sql.source_mapping(
+                     ~S|select a from old_name where a = 'a\\b'|,
+                     user.id,
+                     mapping,
+                     dialect: dialect
+                   )
+        end
       end)
 
-    assert logs =~ "Rewritten saved SQL changes when parsed again"
+    refute logs =~ "Rewritten saved SQL"
   end
 
   test "source_mapping/4 returns the input unchanged when no mapped source was renamed" do

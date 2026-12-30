@@ -28,7 +28,7 @@ defmodule Logflare.Sql.DialectTranslation do
   def translate_bq_to_pg(query, schema_prefix \\ nil) when is_non_empty_binary(query) do
     with {:ok, stmts} <- Parser.parse("bigquery", query),
          ast = Enum.map(stmts, &convert_bq_statement/1),
-         {:ok, query_string} <- Parser.to_string(ast) do
+         {:ok, query_string} <- Parser.to_dialect_string(ast, "postgres") do
       params = AstUtils.extract_parameters(ast)
 
       # explicitly set the schema prefix of the table
