@@ -123,7 +123,10 @@ defmodule LogflareWeb.TeamUserControllerTest do
       |> delete(~p"/profile/#{member_team_user.id}")
 
     assert redirected_to(conn, 302) == "/account/edit"
-    assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Member profile deleted!"
+
+    assert Phoenix.Flash.get(conn.assigns.flash, :info) ==
+             "Member profile deleted! The access tokens listed as created by them were revoked."
+
     refute TeamUsers.get_team_user(member_team_user.id)
   end
 

@@ -2,6 +2,7 @@ defmodule Logflare.TeamsTest do
   @moduledoc false
   use Logflare.DataCase
 
+  alias Logflare.Auth
   alias Logflare.Teams
   alias Logflare.Teams.Team
   alias Logflare.User
@@ -93,6 +94,21 @@ defmodule Logflare.TeamsTest do
     assert_raise Ecto.StaleEntryError, fn ->
       Teams.delete_team(team)
     end
+  end
+
+  test "delete_team/1 revokes the access tokens its members created" do
+    owner = insert(:user)
+    team = insert(:team, user: owner)
+    team_user = insert(:team_user, team: team)
+
+    {:ok, token} =
+      Auth.create_access_token(owner, %{scopes: "private"}, created_by_team_user_id: team_user.id)
+
+    {:ok, owner_token} = Auth.create_access_token(owner, %{scopes: "private"})
+
+    assert {:ok, _team} = Teams.delete_team(team)
+    assert {:error, _} = Auth.verify_access_token(token.token, ["private"])
+    assert {:ok, _, _} = Auth.verify_access_token(owner_token.token, ["private"])
   end
 
   test "change_team/1 returns a team changeset" do

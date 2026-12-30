@@ -5,6 +5,7 @@ defmodule Logflare.TeamUsers do
   import Ecto.Query, warn: false
 
   alias Ecto.Changeset
+  alias Logflare.Auth
   alias Logflare.Teams
   alias Logflare.Teams.Team
   alias Logflare.Billing
@@ -166,7 +167,9 @@ defmodule Logflare.TeamUsers do
   end
 
   @doc """
-  Deletes a TeamUser.
+  Deletes a TeamUser and revokes the access tokens they created.
+
+  With `revoke_tokens?: false` the tokens stay valid, for a member who becomes the account owner.
 
   ## Examples
 
@@ -177,9 +180,23 @@ defmodule Logflare.TeamUsers do
       {:error, %Ecto.Changeset{}}
 
   """
-  def delete_team_user(%TeamUser{} = team_user) do
-    Repo.delete(team_user)
+  @spec delete_team_user(TeamUser.t(), Keyword.t()) :: {:ok, TeamUser.t()} | {:error, term()}
+  def delete_team_user(%TeamUser{id: id} = team_user, opts \\ []) do
+    Repo.transaction(fn ->
+      # A token created at the same time waits for this lock, then fails its foreign key check.
+      Repo.one(from t in TeamUser, where: t.id == ^id, select: t.id, lock: "FOR UPDATE")
+
+      with :ok <- maybe_revoke_tokens(id, Keyword.get(opts, :revoke_tokens?, true)),
+           {:ok, team_user} <- Repo.delete(team_user) do
+        team_user
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
+
+  defp maybe_revoke_tokens(_id, false), do: :ok
+  defp maybe_revoke_tokens(id, true), do: Auth.revoke_access_tokens_created_by([id])
 
   @doc """
   Returns an `%Ecto.Changeset{}` for tracking team_user changes.

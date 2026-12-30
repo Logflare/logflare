@@ -8,6 +8,7 @@ defmodule LogflareWeb.AccessTokensLive do
   alias Logflare.Endpoints
   alias Logflare.RecordUsages
   alias Logflare.Sources
+  alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
   alias LogflareWeb.AccessTokensLive.Form
   alias LogflareWeb.Utils
@@ -65,6 +66,9 @@ defmodule LogflareWeb.AccessTokensLive do
         <:col :let={token} label="Created on">
           <.formatted_timestamp :if={token.inserted_at} value={token.inserted_at} timezone={@user_timezone} format={@timestamp_format} class="tw-text-sm" />
           <span :if={is_nil(token.inserted_at)} class="tw-text-sm tw-italic">Unknown</span>
+        </:col>
+        <:col :let={token} label="Created by">
+          <span :if={token.created_by_team_user} class="tw-text-sm">{token.created_by_team_user.name || token.created_by_team_user.email}</span>
         </:col>
         <:col :let={token} label="Last authenticated">
           <.formatted_timestamp :if={token.usage} value={token.usage.last_used_at} timezone={@user_timezone} format={@timestamp_format} class="tw-text-sm" />
@@ -218,7 +222,7 @@ defmodule LogflareWeb.AccessTokensLive do
       form = Ecto.Changeset.apply_changes(changeset)
       attrs = %{description: form.description, scopes: form |> Form.to_scopes() |> Enum.join(" ")}
 
-      case Auth.create_access_token(user, attrs) do
+      case Auth.create_access_token(user, attrs, created_by_team_user_id: team_user_id(socket)) do
         {:ok, token} ->
           socket =
             socket
@@ -271,6 +275,9 @@ defmodule LogflareWeb.AccessTokensLive do
     {:noreply, socket}
   end
 
+  defp team_user_id(%{assigns: %{team_user: %TeamUser{id: id}}}), do: id
+  defp team_user_id(_socket), do: nil
+
   defp form_params(%{
          "access_token" =>
            %{
@@ -314,7 +321,8 @@ defmodule LogflareWeb.AccessTokensLive do
                 scopes: "ingest query",
                 inserted_at: nil,
                 token: user.api_key,
-                usage: usage
+                usage: usage,
+                created_by_team_user: nil
               }
             ]
 

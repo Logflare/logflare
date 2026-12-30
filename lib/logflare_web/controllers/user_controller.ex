@@ -261,7 +261,7 @@ defmodule LogflareWeb.UserController do
       |> redirect(to: Routes.user_path(conn, :edit) <> "#change-account-owner")
     else
       with {:ok, new_owner} <- Users.change_owner(team_user, user),
-           {:ok, _resp} <- TeamUsers.delete_team_user(team_user) do
+           {:ok, _resp} <- TeamUsers.delete_team_user(team_user, revoke_tokens?: false) do
         maybe_update_stripe_customer(user.billing_account, new_owner)
 
         Logger.info("user audit: account ownership transferred",
@@ -277,7 +277,7 @@ defmodule LogflareWeb.UserController do
         |> put_flash(:info, "Owner successfully changed!")
         |> redirect(to: Routes.user_path(conn, :edit) <> "#team-members")
       else
-        {:error, changeset} ->
+        {:error, %Ecto.Changeset{} = changeset} ->
           Logger.error("user audit: ownership transfer failed",
             action: "user.change_owner_failed",
             user_id: user.id,

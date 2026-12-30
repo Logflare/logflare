@@ -211,6 +211,17 @@ defmodule LogflareWeb.UserControllerTest do
     end
   end
 
+  describe "UserController edit" do
+    test "links to the authorized apps of the team shown", %{conn: conn} do
+      user = insert(:user)
+      team = insert(:team, user: user)
+
+      html = conn |> login_user(user) |> get(~p"/account/edit?t=#{team.id}") |> html_response(200)
+
+      assert html =~ ~p"/oauth/authorized_applications?t=#{team.id}"
+    end
+  end
+
   describe "UserController delete" do
     setup %{conn: conn} do
       user = insert(:user)
@@ -314,6 +325,23 @@ defmodule LogflareWeb.UserControllerTest do
       assert redirected_to(conn, 302) =~ "/account/edit"
       assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Owner successfully changed!"
       refute Logflare.TeamUsers.get_team_user(team_user.id)
+    end
+
+    test "the new owner keeps the access tokens they created as a team member", %{conn: conn} do
+      owner = insert(:user)
+      team = insert(:team, user: owner)
+      team_user = insert(:team_user, team: team, email: "member@example.com")
+
+      {:ok, token} =
+        Logflare.Auth.create_access_token(owner, %{scopes: "private"},
+          created_by_team_user_id: team_user.id
+        )
+
+      conn
+      |> login_user(owner)
+      |> put(~p"/account/edit/owner", %{"user" => %{"team_user_id" => team_user.id}})
+
+      assert {:ok, _token, _user} = Logflare.Auth.verify_access_token(token.token, ["private"])
     end
   end
 

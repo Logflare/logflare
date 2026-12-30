@@ -134,7 +134,7 @@ defmodule Logflare.Auth do
         left_join: usage in assoc(t, :usage),
         where: t.resource_owner_id == ^user_id and is_nil(t.revoked_at),
         where: not ilike(t.scopes, "%partner%"),
-        preload: [usage: usage]
+        preload: [:created_by_team_user, usage: usage]
       )
     )
   end
@@ -185,21 +185,21 @@ defmodule Logflare.Auth do
 
   @doc "Creates an Oauth access token with no expiry, linked to the given user or team's user."
   @typep create_attrs :: %{optional(atom() | String.t()) => String.t()}
-  @spec create_access_token(Team.t() | User.t() | Partner.t(), create_attrs()) ::
+  @spec create_access_token(Team.t() | User.t() | Partner.t(), create_attrs(), Keyword.t()) ::
           {:ok, OauthAccessToken.t() | PartnerOauthAccessToken.t()} | {:error, Changeset.t()}
-  def create_access_token(user_or_team_or_partner, attrs \\ %{})
+  def create_access_token(user_or_team_or_partner, attrs \\ %{}, opts \\ [])
 
-  def create_access_token(%Team{user_id: user_id}, attrs) do
+  def create_access_token(%Team{user_id: user_id}, attrs, opts) do
     user_id
     |> Logflare.Users.get()
-    |> create_access_token(attrs)
+    |> create_access_token(attrs, opts)
   end
 
-  def create_access_token(%User{} = user, attrs) do
-    do_create_user_access_token(user, attrs, [:scopes, :description])
+  def create_access_token(%User{} = user, attrs, opts) do
+    do_create_user_access_token(user, attrs, [:scopes, :description], opts)
   end
 
-  def create_access_token(%Partner{} = partner, attrs) do
+  def create_access_token(%Partner{} = partner, attrs, _opts) do
     run_create_access_token(partner, env_partner_oauth_config(), fn token ->
       token
       |> Changeset.cast(attrs, [:description])
@@ -222,10 +222,12 @@ defmodule Logflare.Auth do
     do_create_user_access_token(user, attrs, [:token, :scopes, :description])
   end
 
-  defp do_create_user_access_token(user, attrs, cast_fields) do
+  defp do_create_user_access_token(user, attrs, cast_fields, opts \\ []) do
     run_create_access_token(user, env_oauth_config(), fn token ->
       token
       |> Changeset.cast(attrs, cast_fields)
+      |> Changeset.put_change(:created_by_team_user_id, opts[:created_by_team_user_id])
+      |> Changeset.foreign_key_constraint(:created_by_team_user_id)
       |> validate_scopes()
       |> Changeset.unique_constraint(:token)
     end)
@@ -364,6 +366,21 @@ defmodule Logflare.Auth do
       true ->
         {:error, :unauthorized}
     end
+  end
+
+  @doc "Revokes the access tokens that the given team users created."
+  @spec revoke_access_tokens_created_by([integer()]) :: :ok | {:error, term()}
+  def revoke_access_tokens_created_by(team_user_ids) when is_list(team_user_ids) do
+    from(t in OauthAccessToken,
+      where: t.created_by_team_user_id in ^team_user_ids and is_nil(t.revoked_at)
+    )
+    |> Repo.all()
+    |> Enum.reduce_while(:ok, fn token, :ok ->
+      case revoke_access_token(token) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
   end
 
   @doc "Revokes a given access token."
