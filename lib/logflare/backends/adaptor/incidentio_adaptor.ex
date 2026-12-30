@@ -83,13 +83,7 @@ defmodule Logflare.Backends.Adaptor.IncidentioAdaptor do
 
     enriched_config = Map.put_new(config, :source_url, url(~p"/backends/#{backend.id}"))
 
-    %{
-      url: url,
-      headers: headers,
-      format_batch: &format_batch(&1, enriched_config),
-      gzip: false,
-      http: "http1"
-    }
+    WebhookAdaptor.http1_batch_config(url, headers, &format_batch(&1, enriched_config))
   end
 
   @impl Logflare.Backends.Adaptor
