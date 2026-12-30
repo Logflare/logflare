@@ -176,6 +176,38 @@ defmodule LogflareWeb.Api.RuleControllerTest do
                |> json_response(422)
     end
 
+    test "returns 422 when the sink belongs to another user", %{conn: conn, source: source} do
+      victim_sink = insert(:source, user: insert(:user))
+
+      for params <- [%{source_id: source.id}, %{}] do
+        assert %{"errors" => %{"sink" => ["does not exist"]}} =
+                 conn
+                 |> post(
+                   ~p"/api/rules",
+                   Map.merge(params, %{sink: victim_sink.token, lql_string: "a"})
+                 )
+                 |> json_response(422)
+      end
+
+      assert Logflare.Rules.list_by_source_id(source.id) == []
+    end
+
+    test "attacker cannot repoint their rule to a victim's sink", %{
+      conn: conn,
+      backend: backend,
+      source: source
+    } do
+      rule = insert(:rule, lql_string: "initial", source: source, backend: backend)
+      victim_sink = insert(:source, user: insert(:user))
+
+      assert %{"errors" => %{"sink" => ["does not exist"]}} =
+               conn
+               |> put(~p"/api/rules/#{rule.token}", %{sink: victim_sink.token})
+               |> json_response(422)
+
+      assert Logflare.Rules.get_rule(rule.id).sink == nil
+    end
+
     test "create rule with bad user", %{conn: conn, backend: backend, source: source} do
       user = insert(:user)
 

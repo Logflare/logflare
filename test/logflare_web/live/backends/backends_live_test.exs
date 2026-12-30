@@ -77,6 +77,30 @@ defmodule LogflareWeb.BackendsLiveTest do
       assert Rules.list_by_source_id(victim_source.id) == []
     end
 
+    test "attacker cannot route to another user's source through a backend rule",
+         %{conn: conn} do
+      attacker = insert(:user, endpoints_beta: true)
+      attacker_source = insert(:source, user: attacker)
+      attacker_backend = insert(:backend, user: attacker)
+      victim_sink = insert(:source, user: insert(:user))
+
+      {:ok, view, _html} =
+        conn
+        |> login_user(attacker)
+        |> live_with_redirect(~p"/backends/#{attacker_backend.id}")
+
+      assert render_hook(view, "save_rule", %{
+               "rule" => %{
+                 "source_id" => to_string(attacker_source.id),
+                 "backend_id" => to_string(attacker_backend.id),
+                 "sink" => Atom.to_string(victim_sink.token),
+                 "lql_string" => "level:error"
+               }
+             }) =~ "sink: does not exist"
+
+      assert Rules.list_by_source_id(attacker_source.id) == []
+    end
+
     test "attacker cannot attach another user's alert to their own backend", %{conn: conn} do
       attacker = insert(:user, endpoints_beta: true)
       victim = insert(:user)

@@ -79,6 +79,7 @@ defmodule Logflare.Rules do
   def create_rule(attrs \\ %{}) do
     %Rule{}
     |> Rule.changeset(attrs)
+    |> validate_sink_owner()
     |> Repo.insert()
     |> case do
       {:ok, %Rule{backend_id: backend_id} = rule} = result when backend_id != nil ->
@@ -99,8 +100,39 @@ defmodule Logflare.Rules do
   def update_rule(%Rule{} = rule, attrs) do
     rule
     |> Rule.changeset(attrs)
+    |> validate_sink_owner()
     |> Repo.update()
   end
+
+  # A sink receives the events of the rule's source, so both need the same owner. Changing
+  # either side is checked, which also covers a sink saved before its source. An unknown sink
+  # is left to the foreign key, and both cases report the same error.
+  @spec validate_sink_owner(Ecto.Changeset.t()) :: Ecto.Changeset.t()
+  defp validate_sink_owner(changeset) do
+    sink = Ecto.Changeset.get_field(changeset, :sink)
+    changed? = Enum.any?([:sink, :source_id], &Map.has_key?(changeset.changes, &1))
+
+    if changed? and not is_nil(sink) and
+         foreign_sink?(sink, Ecto.Changeset.get_field(changeset, :source_id)) do
+      Ecto.Changeset.add_error(changeset, :sink, "does not exist")
+    else
+      changeset
+    end
+  end
+
+  @spec foreign_sink?(sink :: atom(), source_id :: pos_integer() | nil) :: boolean()
+  defp foreign_sink?(sink, source_id) do
+    case Repo.one(from(s in Source, where: s.token == ^sink, select: s.user_id)) do
+      nil -> false
+      sink_owner_id -> sink_owner_id != source_owner_id(source_id)
+    end
+  end
+
+  @spec source_owner_id(source_id :: pos_integer() | nil) :: pos_integer() | nil
+  defp source_owner_id(nil), do: nil
+
+  defp source_owner_id(source_id),
+    do: Repo.one(from(s in Source, where: s.id == ^source_id, select: s.user_id))
 
   @doc "Retrieves a given Rule by id. Returns nil if not present."
   @spec get_rule(non_neg_integer()) :: Rule.t() | nil
@@ -134,12 +166,34 @@ defmodule Logflare.Rules do
            params
            |> Map.drop(["source_id", :source_id])
            |> Map.put("lql_filters", lql_filters),
-         {:ok, rule} <- Rule.changeset(%Rule{source_id: source.id}, params) |> Repo.insert() do
+         {:ok, rule} <-
+           %Rule{source_id: source.id}
+           |> Rule.changeset(params)
+           |> validate_targets_owned_by(source.user_id)
+           |> Repo.insert() do
       {:ok, rule}
     else
       {:error, %Ecto.Changeset{} = changeset} -> {:error, changeset}
       errtup -> errtup
     end
+  end
+
+  @spec validate_targets_owned_by(Ecto.Changeset.t(), pos_integer()) :: Ecto.Changeset.t()
+  defp validate_targets_owned_by(changeset, user_id) do
+    changeset
+    |> Ecto.Changeset.validate_change(:backend_id, fn :backend_id, backend_id ->
+      from(b in Backend, where: b.id == ^backend_id and b.user_id == ^user_id)
+      |> ownership_errors(:backend_id)
+    end)
+    |> Ecto.Changeset.validate_change(:sink, fn :sink, sink ->
+      from(s in Source, where: s.token == ^sink and s.user_id == ^user_id)
+      |> ownership_errors(:sink)
+    end)
+  end
+
+  @spec ownership_errors(Ecto.Query.t(), atom()) :: [{atom(), String.t()}]
+  defp ownership_errors(query, field) do
+    if Repo.exists?(query), do: [], else: [{field, "does not exist"}]
   end
 
   @doc """
