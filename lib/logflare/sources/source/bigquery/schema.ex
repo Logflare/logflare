@@ -341,9 +341,11 @@ defmodule Logflare.Sources.Source.BigQuery.Schema do
       |> Mailer.deliver()
     end
 
-    for id <- source.notifications.team_user_ids_for_schema_updates,
-        team_user = TeamUsers.Cache.get_team_user(id),
-        team_user != nil do
+    for team_user <-
+          TeamUsers.list_notified_by_source(
+            source,
+            source.notifications.team_user_ids_for_schema_updates
+          ) do
       AccountEmail.schema_updated(team_user, source, new_schema, old_schema)
       |> Mailer.deliver()
     end

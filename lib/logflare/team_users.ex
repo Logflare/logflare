@@ -10,7 +10,10 @@ defmodule Logflare.TeamUsers do
   alias Logflare.Teams.Team
   alias Logflare.Billing
   alias Logflare.Repo
+  alias Logflare.Sources.Source
   alias Logflare.TeamUsers.TeamUser
+
+  @max_id 9_223_372_036_854_775_807
 
   @doc """
   Returns the list of team_users.
@@ -43,6 +46,38 @@ defmodule Logflare.TeamUsers do
 
     Repo.all(query)
   end
+
+  @doc """
+  Lists the members of the source's team that the given notification setting selects.
+
+  The setting stores IDs as strings. IDs that are not a member of the team are skipped, such as
+  those of people who have left.
+  """
+  @spec list_notified_by_source(Source.t(), [String.t()] | nil) :: [TeamUser.t()]
+  def list_notified_by_source(%Source{user_id: user_id}, ids) do
+    ids = ids |> List.wrap() |> Enum.flat_map(&parse_id/1)
+
+    if ids == [] do
+      []
+    else
+      Repo.all(
+        from tu in TeamUser,
+          join: t in assoc(tu, :team),
+          where: t.user_id == ^user_id and tu.id in ^ids,
+          order_by: tu.id
+      )
+    end
+  end
+
+  @spec parse_id(String.t() | nil) :: [pos_integer()]
+  defp parse_id(id) when is_binary(id) do
+    case Integer.parse(id) do
+      {id, ""} when id in 1..@max_id//1 -> [id]
+      _ -> []
+    end
+  end
+
+  defp parse_id(_id), do: []
 
   @doc """
   Gets a single team_user.
