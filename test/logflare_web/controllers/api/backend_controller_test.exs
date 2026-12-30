@@ -767,6 +767,38 @@ defmodule LogflareWeb.Api.BackendControllerTest do
       assert stored_url == original_url
       assert Map.get(stored_headers, "x-webhook-secret") == original_header
     end
+
+    for {type, config} <- [
+          webhook: %{url: "https://example.com/logs"},
+          otlp: %{endpoint: "https://example.com/v1/logs", protocol: "http/protobuf"}
+        ] do
+      test "#{type}: keeps the saved value of a header submitted as REDACTED", %{
+        conn: conn,
+        user: user
+      } do
+        backend =
+          insert(:backend,
+            user: user,
+            type: unquote(type),
+            config:
+              Map.put(unquote(Macro.escape(config)), :headers, %{
+                "authorization" => "Bearer stored"
+              })
+          )
+
+        response =
+          conn
+          |> add_access_token(user, "private")
+          |> put("/api/backends/#{backend.token}", %{
+            config: %{headers: %{"Authorization" => "REDACTED", "x-new" => "1"}}
+          })
+          |> json_response(200)
+
+        assert response["config"]["headers"] == %{"authorization" => "REDACTED", "x-new" => "1"}
+        {:ok, saved} = Logflare.Backends.fetch_backend_by(token: backend.token)
+        assert saved.config.headers == %{"authorization" => "Bearer stored", "x-new" => "1"}
+      end
+    end
   end
 
   describe "delete/2" do
@@ -898,6 +930,93 @@ defmodule LogflareWeb.Api.BackendControllerTest do
              |> add_access_token(member, "private")
              |> post("/api/backends/#{backend.token}/test")
              |> response(404)
+    end
+
+    test "tests a submitted config merged over the saved config without saving it", %{
+      conn: conn,
+      user: user
+    } do
+      backend =
+        insert(:backend,
+          user: user,
+          type: :webhook,
+          config: %{
+            url: "https://example.com/logs",
+            headers: %{"authorization" => "Bearer stored"}
+          }
+        )
+
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.expect(:test_connection, fn %Logflare.Backends.Backend{} = tested ->
+        assert tested.id == backend.id
+        assert tested.config.url == "https://example.org/logs"
+        assert tested.config.headers == %{"authorization" => "Bearer stored"}
+        :ok
+      end)
+
+      assert conn
+             |> add_access_token(user, "private")
+             |> post("/api/backends/#{backend.token}/test", %{
+               type: "datadog",
+               config: %{url: "https://example.org/logs"}
+             })
+             |> json_response(200) == %{"connected?" => true}
+
+      {:ok, saved} = Logflare.Backends.fetch_backend_by(token: backend.token)
+      assert saved.type == :webhook
+      assert saved.config.url == "https://example.com/logs"
+    end
+
+    test "returns 422 without testing when the merged config is invalid", %{
+      conn: conn,
+      user: user
+    } do
+      backend =
+        insert(:backend, user: user, type: :webhook, config: %{url: "https://example.com"})
+
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.reject(:test_connection, 1)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/#{backend.token}/test", %{config: %{url: "not-a-url"}})
+        |> json_response(422)
+
+      assert %{"config.url" => [_ | _]} = response["errors"]
+    end
+
+    for {type, config} <- [
+          webhook: %{url: "https://example.com/logs"},
+          otlp: %{endpoint: "https://example.com/v1/logs", protocol: "http/protobuf"}
+        ] do
+      test "#{type}: tests the saved value of a header submitted as REDACTED", %{
+        conn: conn,
+        user: user
+      } do
+        backend =
+          insert(:backend,
+            user: user,
+            type: unquote(type),
+            config:
+              Map.put(unquote(Macro.escape(config)), :headers, %{
+                "authorization" => "Bearer stored"
+              })
+          )
+
+        Logflare.Backends
+        |> Mimic.expect(:test_connection, fn %Logflare.Backends.Backend{} = tested ->
+          assert tested.config.headers == %{"authorization" => "Bearer stored", "x-new" => "1"}
+          :ok
+        end)
+
+        assert conn
+               |> add_access_token(user, "private")
+               |> post("/api/backends/#{backend.token}/test", %{
+                 config: %{headers: %{"Authorization" => "REDACTED", "x-new" => "1"}}
+               })
+               |> json_response(200) == %{"connected?" => true}
+      end
     end
   end
 

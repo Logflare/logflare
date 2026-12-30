@@ -729,6 +729,14 @@ defmodule LogflareWeb.OpenApiSchemas do
     use LogflareWeb.OpenApi, properties: @properties, required: [:type, :config]
   end
 
+  defmodule BackendConnectionTestConfigParams do
+    @properties %{
+      config: BackendApiSchema.schema().properties.config
+    }
+
+    use LogflareWeb.OpenApi, properties: @properties, required: []
+  end
+
   defmodule BackendConnectionTest do
     @properties %{
       connected?: %Schema{type: :boolean},
