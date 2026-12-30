@@ -291,7 +291,7 @@ defmodule Logflare.Sql.DialectTranslation do
           pg_traverse_final_pass(other)
       end
 
-    # Convert INT64 to BigInt for PostgreSQL
+    # Convert INT64 and FLOAT64, which PostgreSQL lacks, to BIGINT and DOUBLE PRECISION
     converted_data_type =
       case data_type do
         "Int64" ->
@@ -299,6 +299,9 @@ defmodule Logflare.Sql.DialectTranslation do
 
         %{"Custom" => %{"ObjectName" => [%{"value" => "INT64"}]}} ->
           %{"BigInt" => nil}
+
+        "Float64" ->
+          "DoublePrecision"
 
         other ->
           other
