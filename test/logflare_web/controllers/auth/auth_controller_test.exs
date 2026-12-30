@@ -136,24 +136,24 @@ defmodule LogflareWeb.AuthControllerTest do
     end
   end
 
-  describe "GET /auth/email/callback/:token - new user sign up" do
+  describe "POST /auth/login/email/verify - new user sign up" do
     test "redirects to new source page", %{conn: conn} do
       email = "newuser_#{System.unique_integer([:positive])}@example.com"
       token = Auth.gen_email_token(email)
 
-      conn = get(conn, "/auth/email/callback/#{token}")
+      conn = post(conn, "/auth/login/email/verify", %{token: token})
 
       assert redirected_to(conn, 302) =~ "/sources/new"
       assert Phoenix.Flash.get(conn.assigns.flash, :info) =~ "Thanks for signing up"
     end
   end
 
-  describe "GET /auth/email/callback/:token - existing user sign in" do
+  describe "POST /auth/login/email/verify - existing user sign in" do
     test "redirects to dashboard", %{conn: conn} do
       user = insert(:user, provider: "email")
       token = Auth.gen_email_token(user.email)
 
-      conn = get(conn, "/auth/email/callback/#{token}")
+      conn = post(conn, "/auth/login/email/verify", %{token: token})
 
       assert redirected_to(conn, 302) == ~p"/dashboard"
       assert Phoenix.Flash.get(conn.assigns.flash, :info) =~ "Welcome back"
@@ -173,7 +173,7 @@ defmodule LogflareWeb.AuthControllerTest do
       conn =
         conn
         |> put_session(:oauth_params, oauth_params)
-        |> get("/auth/email/callback/#{token}")
+        |> post("/auth/login/email/verify", %{token: token})
 
       assert redirected_to(conn, 302) =~ "client_id=test_client"
       assert get_session(conn, :current_email) == user.email
@@ -196,16 +196,16 @@ defmodule LogflareWeb.AuthControllerTest do
       conn =
         conn
         |> put_session(:vercel_setup, vercel_setup)
-        |> get("/auth/email/callback/#{token}")
+        |> post("/auth/login/email/verify", %{token: token})
 
       assert redirected_to(conn, 302) == "https://vercel.com/callback"
       assert get_session(conn, :current_email) == user.email
     end
   end
 
-  describe "GET /auth/email/callback/:token - invalid token" do
+  describe "POST /auth/login/email/verify - invalid token" do
     test "redirects to login with error", %{conn: conn} do
-      conn = get(conn, "/auth/email/callback/garbage_token")
+      conn = post(conn, "/auth/login/email/verify", %{token: "garbage_token"})
 
       assert redirected_to(conn, 302) == ~p"/auth/login"
 
@@ -214,20 +214,20 @@ defmodule LogflareWeb.AuthControllerTest do
     end
   end
 
-  describe "GET /auth/email/callback/:token - team user sign in" do
+  describe "POST /auth/login/email/verify - team user sign in" do
     test "team user without owner account signs in", %{conn: conn} do
       team = insert(:team)
       team_user = insert(:team_user, team: team)
       token = Auth.gen_email_token(team_user.email)
 
-      conn = get(conn, "/auth/email/callback/#{token}")
+      conn = post(conn, "/auth/login/email/verify", %{token: token})
 
       assert redirected_to(conn, 302) == ~p"/dashboard"
       assert Phoenix.Flash.get(conn.assigns.flash, :info) =~ "Welcome back"
     end
   end
 
-  describe "GET /auth/email/callback/:token - with invite token in session" do
+  describe "POST /auth/login/email/verify - with invite token in session" do
     test "with expired invite token redirects to login with error", %{conn: conn} do
       team = insert(:team)
       invitee_email = "invitee_#{System.unique_integer([:positive])}@example.com"
@@ -240,7 +240,7 @@ defmodule LogflareWeb.AuthControllerTest do
       conn =
         conn
         |> put_session(:invite_token, expired_invite_token)
-        |> get("/auth/email/callback/#{email_token}")
+        |> post("/auth/login/email/verify", %{token: email_token})
 
       assert redirected_to(conn, 302) == ~p"/auth/login"
       assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "expired"
@@ -253,7 +253,7 @@ defmodule LogflareWeb.AuthControllerTest do
       conn =
         conn
         |> put_session(:invite_token, "invalid_garbage_token")
-        |> get("/auth/email/callback/#{email_token}")
+        |> post("/auth/login/email/verify", %{token: email_token})
 
       assert redirected_to(conn, 302) == ~p"/auth/login"
       assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "issue with this invite link"
@@ -270,7 +270,7 @@ defmodule LogflareWeb.AuthControllerTest do
       conn =
         conn
         |> put_session(:invite_token, invite_token)
-        |> get("/auth/email/callback/#{email_token}")
+        |> post("/auth/login/email/verify", %{token: email_token})
 
       assert redirected_to(conn, 302) == ~p"/dashboard"
       assert Phoenix.Flash.get(conn.assigns.flash, :info) =~ "Welcome to Logflare"
@@ -286,7 +286,7 @@ defmodule LogflareWeb.AuthControllerTest do
       conn =
         conn
         |> put_session(:invite_token, invite_token)
-        |> get("/auth/email/callback/#{email_token}")
+        |> post("/auth/login/email/verify", %{token: email_token})
 
       assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "already the owner"
     end
@@ -305,7 +305,7 @@ defmodule LogflareWeb.AuthControllerTest do
       conn =
         conn
         |> put_session(:invite_token, invite_token)
-        |> get("/auth/email/callback/#{email_token}")
+        |> post("/auth/login/email/verify", %{token: email_token})
 
       assert redirected_to(conn, 302) == ~p"/auth/login"
       assert Phoenix.Flash.get(conn.assigns.flash, :error) =~ "Team member limit reached"

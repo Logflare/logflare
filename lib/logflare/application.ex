@@ -24,6 +24,7 @@ defmodule Logflare.Application do
   alias Logflare.Sources.Counters
   alias Logflare.Sources.RateCounters
   alias Logflare.Sources.Source.RateSampler
+  alias Logflare.Sources.SystemSourcesWorker
   alias Logflare.PubSubRates
   alias Logflare.Utils
 
@@ -268,6 +269,8 @@ defmodule Logflare.Application do
 
       SystemBackend.on_supabase_start()
     end
+
+    SystemSourcesWorker.new(%{}) |> Oban.insert()
 
     # Schedule all alerts immediately on startup
     if Application.get_env(:logflare, Logflare.Alerting)[:enabled] do

@@ -12,16 +12,27 @@ defmodule Logflare.KeyValues.Cache do
 
   @usage_touch_window :timer.minutes(20)
   @usage_touch_chunk 1_000
+  @lookup_ttl to_timeout(day: 1)
+  @lookup_ttl_jitter to_timeout(hour: 12)
+  @prefetch_chunk 1_000
 
   def child_spec(_) do
     CachexOps.child_spec(__MODULE__,
       limit: 10_000_000,
-      ttl: to_timeout(day: 1),
+      ttl: @lookup_ttl,
       purge_interval: to_timeout(hour: 1),
       compressed: true,
+      transactions: true,
       warmer: {KeyValues.CacheWarmer, interval: :timer.hours(1)}
     )
   end
+
+  @doc """
+  A time-to-live for a cached lookup: one day plus a random part of up to 12 hours, so lookups
+  cached together do not expire together.
+  """
+  @spec lookup_ttl() :: pos_integer()
+  def lookup_ttl, do: @lookup_ttl + :rand.uniform(@lookup_ttl_jitter)
 
   @spec count(integer()) :: non_neg_integer()
   def count(user_id) do
@@ -55,10 +66,89 @@ defmodule Logflare.KeyValues.Cache do
     Cachex.execute!(__MODULE__, &get_or_fetch(&1, cache_key, key_args))
     |> case do
       {:commit, {:cached, v}} -> v
+      {:ignore, {:cached, v}} -> v
       {:ok, {:cached, v}} -> v
       false -> nil
     end
   end
+
+  @doc """
+  Like `lookup/3`, but never queries the database. Returns `:miss` for a key the `KeyFilter`
+  reports may exist and whose full value is not cached.
+  """
+  @spec lookup_cached(integer(), String.t(), String.t() | nil) :: {:ok, term()} | :miss
+  def lookup_cached(user_id, key, accessor_path) do
+    case Cachex.get(__MODULE__, {:lookup, [user_id, key, accessor_path]}) do
+      {:ok, {:cached, value}} -> {:ok, value}
+      {:ok, nil} -> lookup_uncached(user_id, key, accessor_path)
+    end
+  end
+
+  defp lookup_uncached(user_id, key, accessor_path) do
+    if KeyFilter.maybe_exists?(user_id, key),
+      do: extract_cached(user_id, key, accessor_path),
+      else: {:ok, nil}
+  end
+
+  defp extract_cached(_user_id, _key, nil), do: :miss
+
+  defp extract_cached(user_id, key, accessor_path) do
+    case Cachex.get(__MODULE__, {:lookup, [user_id, key, nil]}) do
+      {:ok, {:cached, full_value}} ->
+        value = KeyValues.extract_value(full_value, accessor_path)
+        cache_key = {:lookup, [user_id, key, accessor_path]}
+        {:ok, true} = Cachex.put(__MODULE__, cache_key, {:cached, value}, expire: lookup_ttl())
+        {:ok, value}
+
+      {:ok, nil} ->
+        :miss
+    end
+  end
+
+  @doc """
+  Caches the full values of the given keys, for the keys the `KeyFilter` reports may exist and
+  that are not cached yet, with one database query per 1,000 keys. A key without a row is cached
+  as `nil`. A key cached by another lookup while the query runs keeps that value. Each query's
+  keys share one TTL.
+  """
+  @spec prefetch(integer(), [String.t()]) :: :ok
+  def prefetch(user_id, keys) do
+    keys
+    |> Enum.uniq()
+    |> Enum.filter(&(KeyFilter.maybe_exists?(user_id, &1) and not cached?(user_id, &1)))
+    |> Enum.chunk_every(@prefetch_chunk)
+    |> Enum.each(&fetch_many(user_id, &1))
+  end
+
+  defp fetch_many(user_id, keys) do
+    emit_db_lookup(length(keys))
+    found = Repo.apply_with_replica(KeyValues, :lookup_many, [user_id, keys])
+    entries = for key <- keys, do: {{:lookup, [user_id, key, nil]}, {:cached, found[key]}}
+    cache_keys = Enum.map(entries, &elem(&1, 0))
+
+    {:ok, _} =
+      Cachex.transaction(__MODULE__, cache_keys, fn worker ->
+        entries
+        |> Enum.reject(fn {cache_key, _value} ->
+          Cachex.exists?(worker, cache_key) == {:ok, true}
+        end)
+        |> put_missing(worker)
+      end)
+  end
+
+  defp put_missing([], _worker), do: {:ok, false}
+  defp put_missing(entries, worker), do: Cachex.put_many(worker, entries, expire: lookup_ttl())
+
+  defp emit_db_lookup(key_count) do
+    :telemetry.execute(
+      [:logflare, :key_values, :cache, :db_lookup],
+      %{count: key_count, queries: 1},
+      %{}
+    )
+  end
+
+  defp cached?(user_id, key),
+    do: Cachex.exists?(__MODULE__, {:lookup, [user_id, key, nil]}) == {:ok, true}
 
   defp get_or_fetch(worker, cache_key, [user_id, key, _accessor_path] = key_args) do
     with {:ok, nil} <- Cachex.get(worker, cache_key),
@@ -70,12 +160,30 @@ defmodule Logflare.KeyValues.Cache do
   defp lookup_fallback(worker, [user_id, key, accessor_path] = key_args) do
     case Cachex.get(worker, {:lookup, [user_id, key, nil]}) do
       {:ok, {:cached, full_value}} ->
-        {:commit, {:cached, KeyValues.extract_value(full_value, accessor_path)}}
+        value = KeyValues.extract_value(full_value, accessor_path)
+        {:ignore, keep_cached({:lookup, key_args}, {:cached, value})}
 
       {:ok, nil} ->
-        :telemetry.execute([:logflare, :key_values, :cache, :db_lookup], %{count: 1}, %{})
-        {:commit, {:cached, Repo.apply_with_replica(KeyValues, :lookup, key_args)}}
+        emit_db_lookup(1)
+        value = Repo.apply_with_replica(KeyValues, :lookup, key_args)
+        {:ignore, keep_cached({:lookup, key_args}, {:cached, value})}
     end
+  end
+
+  defp keep_cached(cache_key, cached) do
+    {:ok, kept} =
+      Cachex.transaction(__MODULE__, [cache_key], fn worker ->
+        case Cachex.get(worker, cache_key) do
+          {:ok, nil} ->
+            {:ok, true} = Cachex.put(worker, cache_key, cached, expire: lookup_ttl())
+            cached
+
+          {:ok, existing} ->
+            existing
+        end
+      end)
+
+    kept
   end
 
   @doc """

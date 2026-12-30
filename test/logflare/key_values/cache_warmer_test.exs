@@ -2,6 +2,7 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
   @moduledoc false
   use Logflare.DataCase, async: false
 
+  import Cachex.Spec, only: [entry: 1]
   import ExUnit.CaptureLog
 
   alias Logflare.KeyValues
@@ -14,9 +15,16 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
   @pt_warmed_at {CacheWarmer, :warmed_at}
   @pt_filter_built_at {CacheWarmer, :filter_built_at}
   @pt_recent_since {CacheWarmer, :recent_since}
+  @pt_ready_timeout_reported {CacheWarmer, :ready_timeout_reported}
 
   setup do
-    for key <- [@pt_key, @pt_warmed_at, @pt_filter_built_at, @pt_recent_since] do
+    for key <- [
+          @pt_key,
+          @pt_warmed_at,
+          @pt_filter_built_at,
+          @pt_recent_since,
+          @pt_ready_timeout_reported
+        ] do
       :persistent_term.erase(key)
     end
 
@@ -83,10 +91,132 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
       assert :persistent_term.get(@pt_key, false) == false
     end
 
+    test "a failed first warm is retried in the background", %{user: user} do
+      kv = insert(:key_value, user: user, key: "k1", value: %{"v" => "1"})
+      {:ok, attempts} = Agent.start_link(fn -> 0 end)
+
+      stub(CacheWarmer, :warm_top_n, fn ->
+        if Agent.get_and_update(attempts, &{&1, &1 + 1}) == 0,
+          do: raise(RuntimeError, "boom"),
+          else: call_original(CacheWarmer, :warm_top_n, [])
+      end)
+
+      capture_log([level: :error], fn -> CacheWarmer.execute(nil) end)
+
+      refute :persistent_term.get(@pt_key, false)
+      ref = Process.monitor(Process.get({CacheWarmer, :warm_retry_task}))
+
+      assert_receive {:DOWN, ^ref, :process, _pid, :normal}, 2_000
+      assert :persistent_term.get(@pt_key, false)
+      assert {:cached, kv.value} == Cachex.get!(Cache, {:lookup, [user.id, "k1", nil]})
+      assert Agent.get(attempts, & &1) == 2
+    end
+
+    test "a scheduled run leaves the first warm to a running retry" do
+      test_pid = self()
+      retry = spawn(fn -> Process.sleep(:infinity) end)
+      Process.put({CacheWarmer, :warm_retry_task}, retry)
+      stub(CacheWarmer, :warm_top_n, fn -> send(test_pid, :warm_started) end)
+
+      CacheWarmer.execute(nil)
+
+      refute_received :warm_started
+      Process.exit(retry, :kill)
+    end
+
     test "returns :ignore", %{user: user} do
       insert(:key_value, user: user, key: "k1", value: %{"v" => "1"})
 
       assert :ignore = CacheWarmer.execute(nil)
+    end
+  end
+
+  describe "ready?/0" do
+    setup do
+      put_ready_timeout(to_timeout(day: 365))
+    end
+
+    test "is false until the first run has built the filter and warmed the cache" do
+      refute CacheWarmer.ready?()
+
+      CacheWarmer.execute(nil)
+
+      assert CacheWarmer.ready?()
+    end
+
+    test "stays false after a failed filter build, until the background retry succeeds" do
+      {:ok, attempts} = Agent.start_link(fn -> 0 end)
+
+      stub(CacheWarmer, :rebuild_filter, fn ->
+        if Agent.get_and_update(attempts, &{&1, &1 + 1}) == 0,
+          do: raise(RuntimeError, "boom"),
+          else: call_original(CacheWarmer, :rebuild_filter, [])
+      end)
+
+      capture_log(fn -> CacheWarmer.execute(nil) end)
+
+      ref = Process.monitor(Process.get({CacheWarmer, :filter_retry_task}))
+      assert :persistent_term.get(@pt_key, false)
+      refute CacheWarmer.ready?()
+
+      assert_receive {:DOWN, ^ref, :process, _pid, :normal}, 2_000
+      assert CacheWarmer.ready?()
+    end
+
+    test "after a failed warm, is false until its retry succeeds" do
+      {:ok, attempts} = Agent.start_link(fn -> 0 end)
+
+      stub(CacheWarmer, :warm_top_n, fn ->
+        if Agent.get_and_update(attempts, &{&1, &1 + 1}) == 0,
+          do: raise(RuntimeError, "boom"),
+          else: call_original(CacheWarmer, :warm_top_n, [])
+      end)
+
+      capture_log(fn -> CacheWarmer.execute(nil) end)
+
+      ref = Process.monitor(Process.get({CacheWarmer, :warm_retry_task}))
+      assert KeyFilter.built?()
+      refute CacheWarmer.ready?()
+
+      assert_receive {:DOWN, ^ref, :process, _pid, :normal}, 2_000
+      assert CacheWarmer.ready?()
+    end
+
+    test "after a failed warm, is true once the timeout passes" do
+      stub(CacheWarmer, :warm_top_n, fn -> raise RuntimeError, "boom" end)
+
+      capture_log(fn -> CacheWarmer.execute(nil) end)
+
+      assert KeyFilter.built?()
+      refute CacheWarmer.ready?()
+
+      put_ready_timeout(0)
+      log = capture_log([level: :error], fn -> assert CacheWarmer.ready?() end)
+
+      assert log =~ "filter built: true, warmed: false"
+    end
+
+    test "after the timeout, is true without a filter or a warm, and reports it once" do
+      put_ready_timeout(0)
+
+      log = capture_log([level: :error], fn -> assert CacheWarmer.ready?() end)
+
+      assert log =~ "KeyValues cache was not ready"
+      assert log =~ "filter built: false, warmed: false"
+
+      log = capture_log([level: :error], fn -> assert CacheWarmer.ready?() end)
+
+      refute log =~ "KeyValues cache was not ready"
+    end
+
+    test "once ready, keys missing from the cache are read from the database", %{user: user} do
+      kv = insert(:key_value, user: user, key: "k1", value: %{"v" => "1"})
+      CacheWarmer.execute(nil)
+
+      Cachex.clear!(Cache)
+
+      assert CacheWarmer.ready?()
+      assert Cache.lookup(user.id, "k1") == kv.value
     end
   end
 
@@ -220,7 +350,77 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
     end
   end
 
+  describe "TTL of warmed entries" do
+    test "the initial warm writes entries with a jittered TTL", %{user: user} do
+      insert(:key_value, user: user, key: "k1")
+
+      assert {:ok, :ok} = CacheWarmer.warm_top_n(10)
+
+      assert_jittered_ttl({:lookup, [user.id, "k1", nil]})
+    end
+
+    test "a recent warm writes entries with a jittered TTL", %{user: user} do
+      insert(:key_value, user: user, key: "k1")
+
+      CacheWarmer.warm_recent()
+
+      assert_jittered_ttl({:lookup, [user.id, "k1", nil]})
+    end
+
+    test "a recent warm gives each 500-entry chunk its own TTL", %{user: user} do
+      now = DateTime.utc_now()
+
+      rows =
+        for i <- 1..1000 do
+          %{user_id: user.id, key: "k#{i}", value: %{"v" => i}, inserted_at: now, updated_at: now}
+        end
+
+      Repo.insert_all(KeyValue, rows)
+      first_ttl = to_timeout(day: 1, hour: 1)
+      second_ttl = to_timeout(day: 1, hour: 2)
+
+      Cache
+      |> expect(:lookup_ttl, fn -> first_ttl end)
+      |> expect(:lookup_ttl, fn -> second_ttl end)
+
+      CacheWarmer.warm_recent()
+
+      ttls =
+        for i <- 1..1000 do
+          cache_key = {:lookup, [user.id, "k#{i}", nil]}
+          {:ok, entry(expiration: ttl)} = Cachex.inspect(Cache, {:entry, cache_key})
+          ttl
+        end
+
+      assert Enum.frequencies(ttls) == %{first_ttl => 500, second_ttl => 500}
+    end
+  end
+
   describe "subsequent warm (recent records only)" do
+    test "a database error is logged and the next run warms the records it missed",
+         %{user: user} do
+      mark_warmed()
+      :persistent_term.put(@pt_recent_since, minutes_ago(10))
+      KeyFilter.rebuild(0, fn _filter -> :ok end)
+      insert(:key_value, user: user, key: "missed", updated_at: minutes_ago(8))
+
+      stub(Repo, :all, fn query -> call_original(Repo, :all, [query]) end)
+
+      expect(Repo, :all, fn _query ->
+        raise DBConnection.ConnectionError, "connection not available"
+      end)
+
+      log = capture_log(fn -> assert CacheWarmer.execute(nil) == :ignore end)
+
+      assert log =~ "Error warming recent KeyValues: connection not available"
+      refute KeyFilter.maybe_exists?(user.id, "missed")
+
+      assert CacheWarmer.execute(nil) == :ignore
+
+      assert KeyFilter.maybe_exists?(user.id, "missed")
+      assert {:cached, _value} = Cachex.get!(Cache, {:lookup, [user.id, "missed", nil]})
+    end
+
     test "caches only recently inserted records", %{user: user} do
       old_time = DateTime.add(DateTime.utc_now(), -2, :hour)
 
@@ -289,6 +489,11 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
     end
   end
 
+  defp assert_jittered_ttl(cache_key) do
+    {:ok, entry(expiration: ttl)} = Cachex.inspect(Cache, {:entry, cache_key})
+    assert ttl > to_timeout(day: 1) and ttl <= to_timeout(day: 1, hour: 12)
+  end
+
   defp insert_keys(user, keys) do
     for {key, opts} <- keys do
       updated_at = minutes_ago(Keyword.get(opts, :updated, 0))
@@ -298,6 +503,12 @@ defmodule Logflare.KeyValues.CacheWarmerTest do
         insert(:key_value_usage, key_value: kv, last_used_at: minutes_ago(used))
       end
     end
+  end
+
+  defp put_ready_timeout(timeout) do
+    original = Application.get_env(:logflare, CacheWarmer, [])
+    on_exit(fn -> Application.put_env(:logflare, CacheWarmer, original) end)
+    Application.put_env(:logflare, CacheWarmer, Keyword.put(original, :ready_timeout, timeout))
   end
 
   defp mark_warmed do

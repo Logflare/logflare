@@ -312,4 +312,23 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
       assert Rules.list_rules(managed) == []
     end
   end
+
+  describe "team member of an admin-owned team" do
+    test "cannot mount the rules page for another user's source", %{conn: conn} do
+      admin = insert(:user, admin: true)
+      team = insert(:team, user: admin)
+      team_source = insert(:source, user: admin)
+      member = insert(:team_user, team: team)
+      foreign = insert(:source, user: insert(:user))
+
+      conn =
+        conn
+        |> login_user(admin, member)
+        |> get(~p"/sources/#{team_source.id}/rules?t=#{team.id}")
+
+      conn = %{conn | request_path: ~p"/sources/#{foreign.id}/rules"}
+
+      assert {%{status: 404}, _call} = catch_exit(live(conn))
+    end
+  end
 end

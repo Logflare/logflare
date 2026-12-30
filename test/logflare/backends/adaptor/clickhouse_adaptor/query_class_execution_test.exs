@@ -7,6 +7,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager
   alias Logflare.Backends.QueryError
+  alias Logflare.ClickHouseRequests
   alias Logflare.Endpoints
 
   @policy %{
@@ -184,24 +185,18 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
     end
   end
 
-  test "connection fallback retains the requested API policy", context do
+  test "pre-send failover retains the requested API policy", context do
     assert {:ok, backend} =
              Backends.update_backend(context.backend, %{
                config: %{
                  read_only_urls: %{
-                   "api_paid" => "http://localhost:8123",
+                   "api_paid" => "http://127.0.0.1:8123",
                    "dashboard_logs_paid" => "http://localhost:8123"
                  }
                }
              })
 
-    stub(Ch, :query, fn pool, sql, params, opts ->
-      if pool == ConnectionManager.get_pool_pid(backend, "api_paid") do
-        {:error, %DBConnection.ConnectionError{message: "unreachable"}}
-      else
-        Mimic.call_original(Ch, :query, [pool, sql, params, opts])
-      end
-    end)
+    ClickHouseRequests.stub_closed_queries("127.0.0.1", "getSetting('priority')")
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
@@ -215,6 +210,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryClassExecutionTest do
       end)
 
     assert log =~ "read cluster unhealthy"
+    assert_received {:closed_before_query, "127.0.0.1"}
+    assert_received {:closed_before_query, "127.0.0.1"}
+    refute_received {:closed_before_query, _host}
   end
 
   test "ordinary results stay class-agnostic while refreshes use live policy and the original class",
