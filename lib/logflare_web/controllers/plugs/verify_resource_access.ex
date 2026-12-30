@@ -11,6 +11,8 @@ defmodule LogflareWeb.Plugs.VerifyResourceAccess do
   alias Logflare.User
   alias Logflare.Auth
   alias Logflare.OauthAccessTokens.OauthAccessToken
+  alias Logflare.Partners.Partner
+  alias Logflare.SingleTenant
   alias LogflareWeb.Api.FallbackController
   def init(_opts), do: nil
 
@@ -49,18 +51,10 @@ defmodule LogflareWeb.Plugs.VerifyResourceAccess do
         _opts
       )
       when id == user_id do
-    access_token = Map.get(assigns, :access_token)
-
-    cond do
-      # legacy api key
-      access_token == nil ->
-        conn
-
-      :ok == Auth.check_scopes(access_token, ["query", "query:endpoint:#{endpoint_id}"]) ->
-        conn
-
-      true ->
-        FallbackController.call(conn, {:error, :unauthorized})
+    if endpoint_access?(assigns, endpoint_id) do
+      conn
+    else
+      FallbackController.call(conn, {:error, :unauthorized})
     end
   end
 
@@ -93,6 +87,16 @@ defmodule LogflareWeb.Plugs.VerifyResourceAccess do
   end
 
   def verify_source_access(%Source{}, %User{}, _token), do: false
+
+  # VerifyApiAccess has already checked the partner's token and that the user belongs to the partner.
+  @spec endpoint_access?(map(), pos_integer()) :: boolean()
+  defp endpoint_access?(%{partner: %Partner{}}, _endpoint_id), do: true
+
+  defp endpoint_access?(%{access_token: %OauthAccessToken{} = token}, endpoint_id),
+    do: Auth.check_scopes(token, ["query", "query:endpoint:#{endpoint_id}"]) == :ok
+
+  # Account API keys are for ingestion. Self-hosted installs can also query with them.
+  defp endpoint_access?(_assigns, _endpoint_id), do: SingleTenant.single_tenant?()
 
   def check_resource(%Source{}, nil), do: true
 

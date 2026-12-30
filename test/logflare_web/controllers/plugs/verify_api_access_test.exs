@@ -417,8 +417,7 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
 
       conn
       |> put_req_header("x-api-key", user.api_key)
-      |> VerifyApiAccess.call(%{})
-      |> assert_authorized(user)
+      |> assert_account_key_has_no_user()
     end
 
     test "Authorization header verifies correctly", %{conn: conn, user: user, access_token: token} do
@@ -429,8 +428,7 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
 
       conn
       |> put_req_header("authorization", "Bearer #{user.api_key}")
-      |> VerifyApiAccess.call(%{})
-      |> assert_authorized(user)
+      |> assert_account_key_has_no_user()
     end
 
     test "query params verifies correctly", %{conn: conn, user: user, access_token: access_token} do
@@ -445,8 +443,7 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
 
       conn
       |> Map.put(:params, new_params)
-      |> VerifyApiAccess.call(%{})
-      |> assert_authorized(user)
+      |> assert_account_key_has_no_user()
     end
 
     test "halts request with bad api key", %{conn: conn} do
@@ -454,6 +451,13 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
       |> put_req_header("x-api-key", "123")
       |> VerifyApiAccess.call(%{})
       |> assert_unauthorized()
+    end
+
+    defp assert_account_key_has_no_user(conn) do
+      conn = conn |> assign(:resource_type, :endpoint) |> VerifyApiAccess.call(%{})
+
+      refute conn.halted
+      refute is_map_key(conn.assigns, :user)
     end
   end
 

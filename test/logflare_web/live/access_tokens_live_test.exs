@@ -772,7 +772,7 @@ defmodule LogflareWeb.AccessTokensLiveTest do
           {:legacy,
            [
              "Legacy Account API key",
-             "ingest (all) query (all)",
+             "ingest (all)",
              "Unknown",
              "",
              "10 Oct 2026, 04:24:56 AM",
