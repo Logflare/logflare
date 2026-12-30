@@ -173,6 +173,7 @@ defmodule Logflare.Mixfile do
       {:mix_test_watch, "~> 1.0", only: [:dev, :test], runtime: false},
       {:phoenix_test, "~> 0.14", only: :test, runtime: false},
       {:phoenix_test_playwright, "~> 0.19", only: :test, runtime: false},
+      {:playwright_ex, "~> 0.16", only: [:dev, :test]},
       {:mimic, "~> 2.0", only: [:dev, :test]},
       {:stream_data, "~> 1.4", only: [:dev, :test]},
 
@@ -256,9 +257,9 @@ defmodule Logflare.Mixfile do
       {:grpc, "~> 1.1"},
       {:grpc_server, "~> 1.1"},
       {:protobuf, "~> 0.17.1", override: true},
-      # Only the gRPC test client uses the Gun adapter; lib/ uses GRPC.Client.Adapters.Mint.
+      # The gRPC test client and the QA WebSocket client use Gun; lib/ uses GRPC.Client.Adapters.Mint.
       # grpc declares gun ~> 2.7.0 as optional, hence the override to stay on 2.8.
-      {:gun, "~> 2.0", only: :test, override: true},
+      {:gun, "~> 2.0", only: [:dev, :test], override: true},
       {:phoenix_live_dashboard, "~> 0.8"},
       {:plug_cowboy, "~> 2.0"},
 
