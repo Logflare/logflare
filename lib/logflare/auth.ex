@@ -42,17 +42,40 @@ defmodule Logflare.Auth do
     Token.verify(LogflareWeb.Endpoint, @email_token_salt, token, max_age: max_age)
   end
 
+  @doc "Verifies an email sign-in token once; a replay returns `{:error, :used}`."
+  @spec consume_email_token(binary(), pos_integer()) ::
+          {:ok, any()} | {:error, :expired | :invalid | :missing | :used}
+  def consume_email_token(token, max_age) do
+    used = %{
+      token_hash: :crypto.hash(:sha256, token),
+      inserted_at: NaiveDateTime.utc_now(:second)
+    }
+
+    with {:ok, payload} <- verify_email_token(token, max_age),
+         {1, _} <- Repo.insert_all("used_email_tokens", [used], on_conflict: :nothing) do
+      {:ok, payload}
+    else
+      {0, _} -> {:error, :used}
+      error -> error
+    end
+  end
+
   @doc "Generates a signed token for the UserSocket user-authenticated connection"
-  @spec gen_user_socket_token(integer()) :: String.t()
-  def gen_user_socket_token(user_id) when is_integer(user_id) do
-    Token.sign(LogflareWeb.Endpoint, @user_socket_salt, user_id)
+  @spec gen_user_socket_token(integer(), boolean()) :: String.t()
+  def gen_user_socket_token(user_id, admin? \\ false)
+      when is_integer(user_id) and is_boolean(admin?) do
+    Token.sign(LogflareWeb.Endpoint, @user_socket_salt, %{user_id: user_id, admin: admin?})
   end
 
   @doc "Verifies a user socket token"
   @spec verify_user_socket_token(String.t()) ::
-          {:ok, integer()} | {:error, :expired | :invalid | :missing}
+          {:ok, %{user_id: integer(), admin: boolean()}}
+          | {:error, :expired | :invalid | :missing}
   def verify_user_socket_token(token) do
-    Token.verify(LogflareWeb.Endpoint, @user_socket_salt, token, max_age: @max_age_default)
+    case Token.verify(LogflareWeb.Endpoint, @user_socket_salt, token, max_age: @max_age_default) do
+      {:ok, user_id} when is_integer(user_id) -> {:ok, %{user_id: user_id, admin: false}}
+      result -> result
+    end
   end
 
   @doc "Generates a signed token for a source public_token value"

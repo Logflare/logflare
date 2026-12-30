@@ -127,6 +127,8 @@ Navigate to the [account preferences](https://logflare.app/account/edit) and add
 
 ![Set BigQuery Project ID](./set-project-id.png)
 
+Logflare creates the dataset in your project. To use a dataset that already exists instead, first add the label `logflare_account` to it, with your Logflare account ID as the value. Logflare refuses an existing dataset without that label. Once labeled, Logflare manages the dataset as if it had created it: it replaces the dataset's access list with your team members and the project's default roles, which removes any other access granted on the dataset, such as authorized views or other users, and deletes the dataset with all its contents if you delete your Logflare account.
+
 #### Step 4 (Optional): Update Source Settings in Logflare
 
 You can also optionally update your sources' TTL to tweak how long you want to retain log events in BigQuery.

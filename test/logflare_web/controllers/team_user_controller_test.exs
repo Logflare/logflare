@@ -97,11 +97,7 @@ defmodule LogflareWeb.TeamUserControllerTest do
     team = insert(:team, user: owner)
     team_user = insert(:team_user, team: team)
 
-    expect(
-      GoogleApi.CloudResourceManager.V1.Api.Projects,
-      :cloudresourcemanager_projects_set_iam_policy,
-      fn _, _project_number, [body: _body] -> {:ok, ""} end
-    )
+    TestUtils.expect_set_iam_policy()
 
     conn
     |> login_user(owner, team_user)
@@ -119,11 +115,7 @@ defmodule LogflareWeb.TeamUserControllerTest do
     member_user = insert(:user)
     member_team_user = insert(:team_user, team: team, email: member_user.email)
 
-    expect(
-      GoogleApi.CloudResourceManager.V1.Api.Projects,
-      :cloudresourcemanager_projects_set_iam_policy,
-      fn _, _project_number, [body: _body] -> {:ok, ""} end
-    )
+    TestUtils.expect_set_iam_policy()
 
     conn =
       conn

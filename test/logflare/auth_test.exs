@@ -6,11 +6,21 @@ defmodule Logflare.AuthTest do
   alias Logflare.OauthAccessTokens.OauthAccessToken
   alias Logflare.OauthAccessTokens.PartnerOauthAccessToken
   alias Logflare.Partners.Partner
+  alias Logflare.Repo
   alias Logflare.User
 
   setup do
     user = Factory.insert(:user)
     [user: user, team: Factory.insert(:team, user: user), partner: Factory.insert(:partner)]
+  end
+
+  describe "consume_email_token/2" do
+    test "accepts a token once" do
+      token = Auth.gen_email_token("once@logflare.app")
+
+      assert {:ok, "once@logflare.app"} = Auth.consume_email_token(token, 60)
+      assert {:error, :used} = Auth.consume_email_token(token, 60)
+    end
   end
 
   describe "api access tokens" do

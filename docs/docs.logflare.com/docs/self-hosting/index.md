@@ -100,11 +100,13 @@ Until an instance has passed every check once, `/health` includes the database c
 
 Before the first queue receive and after a failed segment, the spool consumer checks the metadata database primary and all configured read replicas. If a check fails, the consumer backs off and retries the check without receiving another message. Already received work can still finish.
 
+After a node starts, the spool consumer also waits for the node's first consolidated pipeline check and for its key-value cache. The cache is ready once the index of existing keys is built and the first warm has succeeded. A failed index build or warm is retried with backoff. If the cache is not ready 5 minutes after the node started, the consumer continues without it and logs an error. Without the index, keys that are not cached are treated as absent, so events can be written without enrichment. With the index but without the warm, uncached keys are read from the database.
+
 Once the system backend accepts a batch, direct ingestion treats attached backends and routed copies as best effort. A failed attached queue does not stop delivery to later backends. Spool ingestion also attempts the remaining destinations, but a failed queue handoff or a temporary routing failure leaves the entire message unacknowledged for redelivery after the visibility timeout. Previously delivered records may be duplicated.
 
 A deleted destination or a BigQuery rule destination missing its project or dataset ID, once confirmed on the primary, does not trigger redelivery. Only the affected copies are skipped. Incomplete rule destinations emit `logflare.sources.source_router.dropped.count` with reason `invalid_backend_config`. Other rule startup failures remain retryable. The stale acknowledgement setting (`SPOOL_ACK_STALE`) does not override a known failure.
 
-Use `/ready` for readiness probes. It always performs every check, database included, and returns `503` as soon as graceful shutdown begins so load balancers can stop routing new traffic to the instance.
+Use `/ready` for readiness probes. It always performs every check, database included, and returns `503` as soon as graceful shutdown begins so load balancers can stop routing new traffic to the instance. With `SPOOL_MODE=consumer`, `/ready` also returns `503` until the spool consumer's startup waits have passed.
 
 Environment variables that influence the logic are prefixed with `LOGFLARE_HEALTH_*`. Refer to above table for customizing the values.
 

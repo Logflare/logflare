@@ -43,10 +43,16 @@ defmodule Logflare.Backends.Spool.DurableBuffer.Backends.RotatingWalIntegrationT
 
   test "append/3 returns fast even though it triggers a rotation whose upload is slow" do
     test_pid = self()
-    upload_delay_ms = 150
 
+    # The upload parks until the test releases it, so "append returned while
+    # the upload was still in flight" holds by construction, not by timing.
     stub(StorageMod, :put, fn _b, _k, body, _opts ->
-      Process.sleep(upload_delay_ms)
+      send(test_pid, {:put_started, self()})
+
+      receive do
+        :release_upload -> :ok
+      end
+
       send(test_pid, {:put, body})
       {:ok, %{}}
     end)
@@ -81,17 +87,20 @@ defmodule Logflare.Backends.Spool.DurableBuffer.Backends.RotatingWalIntegrationT
     # what the real write path hands to DurableBuffer.append/3.
     payload = <<1::32-big, "hello, rotating wal"::binary>>
 
-    {time_us, {:ok, _offset}} =
-      :timer.tc(fn -> DurableBuffer.append(name, :some_key, payload) end)
+    append_task = Task.async(fn -> DurableBuffer.append(name, :some_key, payload) end)
 
-    # append/3 only waits on the LOCAL fsync — it must return in a small
-    # fraction of the upload's artificial delay, not anywhere near it.
-    assert time_us < upload_delay_ms * 1_000 / 2
+    # append/3 only waits on the LOCAL fsync, so it must complete while the
+    # upload is still parked. If it waited on the upload this would time out.
+    assert {:ok, {:ok, _offset}} = Task.yield(append_task, 5_000) || Task.shutdown(append_task)
 
-    assert_receive {:put, body}, upload_delay_ms * 3
+    assert_receive {:put_started, upload_pid}, 5_000
+    refute_received {:put, _body}
+    send(upload_pid, :release_upload)
+
+    assert_receive {:put, body}, 5_000
     assert {[^payload], _valid, ""} = DurableBuffer.WAL.decode_all(body)
 
-    assert_receive {:publish, "projects/p/topics/t", notify_body}
+    assert_receive {:publish, "projects/p/topics/t", notify_body}, 5_000
     assert %{"event_count" => 1} = Jason.decode!(notify_body)
   end
 
@@ -136,8 +145,8 @@ defmodule Logflare.Backends.Spool.DurableBuffer.Backends.RotatingWalIntegrationT
     # No further traffic after this — simulates the last append before a
     # drain. Without the idle-flush tick, this tail would sit in the local
     # WAL file forever.
-    assert_receive {:put, body}, 200
+    assert_receive {:put, body}, 5_000
     assert {[^payload], _valid, ""} = DurableBuffer.WAL.decode_all(body)
-    assert_receive {:publish, "projects/p/topics/t", _notify_body}, 200
+    assert_receive {:publish, "projects/p/topics/t", _notify_body}, 5_000
   end
 end

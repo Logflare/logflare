@@ -8,6 +8,7 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   alias Logflare.Alerting
   alias Logflare.Backends
   alias Logflare.Billing
+  alias Logflare.Cluster.Utils, as: ClusterUtils
   alias Logflare.ContextCache
   alias Logflare.ContextCache.CacheBuster
   alias Logflare.ContextCache.Tombstones
@@ -15,14 +16,19 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   alias Logflare.EnrichmentRules
   alias Logflare.KeyValues
   alias Logflare.QueryContext
+  alias Logflare.Rules
   alias Logflare.Sources
   alias Logflare.Sources.Catalog
+  alias Logflare.Sources.SourceRouter.RulesTree
   alias Logflare.Users
 
   setup do
     plan = insert(:plan, name: "Free")
     user = insert(:user)
     source = insert(:source, user: user)
+
+    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
+    stub(Rules, :bust_trees_for_backend, fn _backend_id -> :ok end)
 
     for child_spec <- ContextCache.Supervisor.buster_specs() do
       start_supervised!(child_spec)
@@ -544,8 +550,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
        %{
          user: user
        } do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-
     backend =
       insert(:backend,
         user: user,
@@ -576,8 +580,6 @@ defmodule Logflare.ContextCache.CacheBusterTest do
   test "a non-default backend update does not refresh the owner's default ingest lookup", %{
     user: user
   } do
-    stub(Backends, :sync_backend_across_cluster, fn _backend_id -> :ok end)
-
     backend =
       insert(:backend,
         user: user,
@@ -797,6 +799,82 @@ defmodule Logflare.ContextCache.CacheBusterTest do
     }
 
     assert_source_catalog_bust(change, source_id, user_id)
+  end
+
+  test "backend updates invalidate empty rule trees without explicit source links", %{
+    source: first_source,
+    user: user
+  } do
+    backend = insert(:backend, user: user, enabled: false)
+    backend_id = backend.id
+    second_source = insert(:source, user: user)
+    unrelated_source = insert(:source, user: user)
+    first_rule = insert(:rule, source: first_source, backend: backend)
+    _extra_rule = insert(:rule, source: first_source, backend: backend)
+    second_rule = insert(:rule, source: second_source, backend: backend)
+    _unrelated_rule = insert(:rule, source: unrelated_source)
+
+    # Both sources route only to the disabled backend, so their trees are empty.
+    # Cache those trees so the re-enable must evict them before the rules can match.
+    assert Rules.Cache.rules_tree_by_source_id(first_source.id) == []
+    assert Rules.Cache.rules_tree_by_source_id(second_source.id) == []
+    raw_rules = Rules.Cache.list_by_source_id(first_source.id)
+    unrelated_tree = Rules.Cache.rules_tree_by_source_id(unrelated_source.id)
+
+    # Each node gets the WAL update and evicts its own rule trees. If every node
+    # also sent evictions to every node, one update could trigger N × N calls.
+    reject(&ClusterUtils.rpc_multicast/3)
+
+    test_pid = self()
+
+    expect(Backends, :sync_backend_across_cluster, 2, fn ^backend_id ->
+      send(test_pid, {:backend_sync_started, self()})
+      assert_receive :finish_backend_sync, to_timeout(second: 2)
+      :ok
+    end)
+
+    expect(Rules, :bust_trees_for_backend, 2, fn ^backend_id ->
+      result = Mimic.call_original(Rules, :bust_trees_for_backend, [backend_id])
+      send(test_pid, :rule_trees_busted)
+      result
+    end)
+
+    change = %UpdatedRecord{
+      relation: {"public", "backends"},
+      record: %{"id" => Integer.to_string(backend_id)}
+    }
+
+    for enabled <- [true, false] do
+      Backends.get_backend(backend_id)
+      |> Ecto.Changeset.change(enabled: enabled)
+      |> Repo.update!()
+
+      send(CacheBuster, %Transaction{changes: [change]})
+
+      assert_receive {:backend_sync_started, sync_task}, to_timeout(second: 1)
+
+      # Tree eviction should finish even while backend sync is blocked.
+      try do
+        assert_receive :rule_trees_busted, to_timeout(second: 1)
+      after
+        send(sync_task, :finish_backend_sync)
+      end
+
+      # Both sources gain their drain match on enable and lose it on disable.
+      for {drain_source, rule} <- [{first_source, first_rule}, {second_source, second_rule}] do
+        event = build(:log_event, source: drain_source, message: "testing")
+        tree = Rules.Cache.rules_tree_by_source_id(drain_source.id)
+        matching? = rule.id in RulesTree.matching_rule_ids(event, tree)
+        assert matching? == enabled
+      end
+
+      # Toggling a backend only changes the routing trees for sources that reference it.
+      assert {:cached, ^unrelated_tree} =
+               Cachex.get!(Rules.Cache, {:rules_tree_by_source_id, [unrelated_source.id]})
+
+      assert {:cached, ^raw_rules} =
+               Cachex.get!(Rules.Cache, {:list_by_source_id, [first_source.id]})
+    end
   end
 
   defp source_record(source) do

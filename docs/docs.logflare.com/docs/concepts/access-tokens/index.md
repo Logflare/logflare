@@ -14,11 +14,13 @@ Access tokens can be scoped to specific functionality.
 
 1. `ingest` - allows ingestion of events into sources.
 2. `query` - allows querying of Logflare Endpoints.
-3. `management` - allows management of resources and programmatic access to Logflare functionality.
+3. `private` - required for the Logflare Management API.
 
 `ingest` and `query` scopes can be scoped to specific sources and endpoints. It is recommended to use the least privileged token for the given task, especially for public ingestion.
 
-An access token belongs to the account under which it was issued. The management API only returns and changes that account's sources, endpoints, alerts, backends and team. When the account is a member of another account's team, the token cannot reach that team's resources. To manage them, switch to that team in the dashboard and create a token there.
+Access tokens are scoped to the account that issued them, not to a team. The Management API only returns and changes resources owned by that account. Unlike the dashboard, the API does not let you switch teams.
+
+For Terraform or Pulumi, use a `private` token issued under the target team's owner account. A token issued under a team member's own account cannot manage that team's resources, even if the member can edit them in the dashboard.
 
 ## Discovering ingest sources
 
@@ -46,7 +48,7 @@ To revoke access tokens, clikc on the **Revoke** button. This would immediately 
 
 ## Authentication
 
-There are 3 supported methods to attach an accees token with an API request:
+There are 3 supported methods to attach an access token with an API request:
 
 1. Using the `Authorization` header, with the format `Authorization: Bearer your-access-token-here`
 2. Using the `X-API-KEY` header, with the format `X-API-KEY: your-access-token-here`
@@ -54,9 +56,9 @@ There are 3 supported methods to attach an accees token with an API request:
 
 ## Client-side is Public
 
-Access tokens can be exposed for client-side usage. Consider restricting tokens to ingest into specific sources or to considered public for client-side usage. Public-only tokens will not be able to access the Logflare Management API beyond the ingest/query APIs.
+For client-side use, choose the narrowest scope that works, such as `ingest` restricted to a specific source. Tokens scoped only to `ingest` or `query` cannot access the Management API.
 
-Private access tokens should not be exposed to the client side, as private access tokens have complete access to all management APIs used for account control.
+Keep `private` tokens server-side because they grant broad access to the issuing account. For automation, load the token from a secret manager at runtime instead of committing it to your configuration.
 
 ## Rotation
 

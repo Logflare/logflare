@@ -233,11 +233,22 @@ defmodule Logflare.Users do
   end
 
   def update_user_allowed(user, params) do
-    user
-    |> User.user_allowed_changeset(params)
-    |> Repo.update()
+    fn ->
+      user
+      |> lock_stored_fields()
+      |> User.user_allowed_changeset(params)
+      |> Repo.update()
+    end
+    |> Repo.transact()
     |> invalidate_billing_plan_cache(user)
     |> update_system_sources(user.system_monitoring)
+  end
+
+  # Callers may hold an older copy of the user (from the cache, or loaded at the start of a
+  # request), and settings are validated against each other, so validation uses the stored row.
+  defp lock_stored_fields(%User{id: id} = user) do
+    stored = Repo.one!(from(u in User, where: u.id == ^id, lock: "FOR UPDATE"))
+    Map.merge(user, Map.take(stored, User.__schema__(:fields)))
   end
 
   @spec invalidate_billing_plan_cache({:ok, User.t()} | {:error, Ecto.Changeset.t()}, User.t()) ::
@@ -345,8 +356,6 @@ defmodule Logflare.Users do
   end
 
   def delete_user(user) do
-    Supervisor.delete_all_user_sources(user)
-
     case user |> delete_user_and_backends() |> invalidate_query_context() do
       {:ok, _user} = response ->
         BigQuery.delete_dataset(user)
@@ -359,10 +368,17 @@ defmodule Logflare.Users do
   end
 
   defp delete_user_and_backends(user) do
-    Repo.transact(fn ->
-      Backends.delete_user_backends(user)
-      Repo.delete(user)
-    end)
+    Repo.transact(fn -> do_delete_user_and_backends(user) end)
+  end
+
+  defp do_delete_user_and_backends(user) do
+    Backends.delete_user_backends(user)
+    sources = user |> Ecto.assoc(:sources) |> Repo.all()
+
+    with {:ok, deleted} <- Repo.delete(user) do
+      Repo.after_commit(fn -> Enum.each(sources, &Supervisor.stop_source/1) end)
+      {:ok, deleted}
+    end
   end
 
   defp update_user_by_email(user, auth_params) do

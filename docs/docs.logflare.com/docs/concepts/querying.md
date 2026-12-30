@@ -11,8 +11,7 @@ To run adhoc queries for exploratory analysis, use the Querying or Search functi
 
 :::info
 
-You will need to use an access token with the `management` scope to query the management API. 
-An `ingest` or `query` scoped token **cannot** be used to for this querying API.   
+Ad hoc SQL through the Management API (`/api/query`) requires a `private` access token. The `query` scope is for querying saved Logflare Endpoints and does not grant access to `/api/query`. An `ingest` token cannot be used for querying.
 :::
 
 

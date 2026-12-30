@@ -1018,7 +1018,7 @@ defmodule Logflare.EndpointsTest do
   end
 
   test "create endpoint with fully-qualified names " do
-    user = insert(:user, bigquery_project_id: "myproject")
+    user = insert(:user, bigquery_project_id: "myproject", bigquery_dataset_id: "mydataset")
 
     assert {:ok, %_{query: stored_sql, source_mapping: mapping}} =
              Endpoints.create_query(
