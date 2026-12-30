@@ -6,6 +6,20 @@ defmodule Logflare.UtilsTest do
   doctest Logflare.Utils.Map, import: true
   doctest Logflare.Utils.Postgres
 
+  describe "Utils.Map.get/2" do
+    test "returns false stored under an atom key" do
+      assert Logflare.Utils.Map.get(%{enabled: false}, :enabled) == false
+    end
+
+    test "returns false stored under a string key" do
+      assert Logflare.Utils.Map.get(%{"enabled" => false}, :enabled) == false
+    end
+
+    test "falls back to the string key when the atom key is nil" do
+      assert Logflare.Utils.Map.get(%{:test => nil, "test" => 123}, :test) == 123
+    end
+  end
+
   describe "parse_float!/1" do
     test "parses a decimal string" do
       assert Logflare.Utils.parse_float!("1.5") == 1.5

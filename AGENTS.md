@@ -60,6 +60,13 @@ Credo config lives in **`config/.credo.exs`**, not the repo root. `mix credo gen
 - Commit messages use conventional prefixes: `fix:`, `feat:`, `chore:`, `refactor:`, optionally scoped (`fix(otel): ...`)
 - Update `docs/docs.logflare.com/docs` when a change alters user-visible behaviour, configuration, or API
 
+## Security Issues
+
+This repository is public, so anything pushed or posted to it discloses the issue before a fix is deployed.
+
+- **Always** stop and ask what to do when you find a security issue, including one noticed while working on something else
+- **Never** commit, push, or open or edit a PR, issue, or comment that fixes or describes it until the user has said how to handle it
+
 ## Code Style
 
 Credo does not enforce module layout, alias grouping and order, or specs (`StrictModuleLayout`, `MultiAlias`, `AliasOrder`, and `Specs` are disabled), so follow these by hand.

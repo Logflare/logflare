@@ -7,8 +7,8 @@
     "watch": "node ./build.mjs watch"
   },
   "dependencies": {
-    "@base-ui/react": "1.9.0",
-    "@fortawesome/fontawesome-free": "^5.8.2",
+    "@base-ui/react": "1.10.0",
+    "@fortawesome/fontawesome-free": "^7.3.1",
     "bootstrap": "^4.6.0",
     "bootstrap-select": "^1.13.12",
     "clipboard": "^2.0.4",
@@ -23,10 +23,10 @@
     "phoenix_html": "file:../deps/phoenix_html",
     "phoenix_live_react": "file:../deps/phoenix_live_react",
     "phoenix_live_view": "file:../deps/phoenix_live_view",
-    "react": "^18.00.0",
+    "react": "^19.3.1",
     "react-bootstrap": "^2.10.10",
-    "react-dom": "^18.00.0",
-    "react-spinners": "^0.17.1",
+    "react-dom": "^19.3.1",
+    "react-spinners": "^0.18.0",
     "recharts": "^3.11.3"
   },
   "devDependencies": {
@@ -36,9 +36,9 @@
     "esbuild-sass-plugin": "^3.7.0",
     "glob": "^14.0.6",
     "jsdom": "^26.1.0",
-    "playwright": "^1.65.2",
-    "postcss": "^8.5.34",
-    "react-test-renderer": "^18.3.1",
+    "playwright": "^1.66.1",
+    "postcss": "^8.5.35",
+    "react-test-renderer": "^19.3.1",
     "sass": "^1.58.3",
     "tailwindcss": "^3.4.10",
     "vitest": "^5.1.2"
