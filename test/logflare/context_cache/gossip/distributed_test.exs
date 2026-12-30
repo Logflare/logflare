@@ -3,7 +3,9 @@ defmodule Logflare.ContextCache.Gossip.DistributedTest do
   import Logflare.Factory
 
   alias Ecto.Adapters.SQL.Sandbox, as: EctoSandbox
-  alias Logflare.{ContextCache, Users}
+  alias Logflare.ContextCache
+  alias Logflare.TestUtils.Peer
+  alias Logflare.Users
 
   @moduletag :cluster
 
@@ -50,14 +52,22 @@ defmodule Logflare.ContextCache.Gossip.DistributedTest do
       ])
 
     on_exit(fn -> :telemetry.detach(telemetry_ref) end)
-    {:ok, peer: start_peer(), telemetry_ref: telemetry_ref}
+
+    peer =
+      Peer.start!(%{
+        name: :gossip_peer,
+        host: ~c"127.0.0.1",
+        env: [{~c"ERL_AFLAGS", ~c"-setcookie #{:erlang.get_cookie()}"}]
+      })
+
+    {:ok, peer: peer, telemetry_ref: telemetry_ref}
   end
 
   test "cache miss on peer gossips to local node", %{peer: peer, telemetry_ref: telemetry_ref} do
     user = unboxed_insert_then_delete_on_exit(:user)
 
     # trigger cache miss on the peer
-    :erpc.call(peer, Users.Cache, :get_by, [[email: user.email]])
+    :peer.call(peer, Users.Cache, :get_by, [[email: user.email]])
 
     # wait for the local telemetry event indicating gossip was received
     assert_receive {[:logflare, :context_cache_gossip, :receive, :stop], ^telemetry_ref,
@@ -80,7 +90,7 @@ defmodule Logflare.ContextCache.Gossip.DistributedTest do
     ContextCache.Gossip.record_tombstones([{Users, user.id}])
 
     # trigger cache miss ON THE PEER
-    :erpc.call(peer, Users.Cache, :get_by, [[email: user.email]])
+    :peer.call(peer, Users.Cache, :get_by, [[email: user.email]])
 
     # wait for the local telemetry event
     assert_receive {[:logflare, :context_cache_gossip, :receive, :stop], ^telemetry_ref,
@@ -88,31 +98,6 @@ defmodule Logflare.ContextCache.Gossip.DistributedTest do
                    to_timeout(second: 10)
 
     refute Cachex.get!(Users.Cache, {:get_by, [[email: user.email]]})
-  end
-
-  defp start_peer(name \\ :peer) do
-    {:ok, _peer, node} =
-      :peer.start_link(%{
-        name: name,
-        host: ~c"127.0.0.1",
-        env: [{~c"ERL_AFLAGS", ~c"-setcookie #{:erlang.get_cookie()}"}]
-      })
-
-    true = Node.connect(node)
-
-    :erpc.call(node, :code, :add_paths, [:code.get_path()])
-
-    for {app, _, _} <- Application.loaded_applications() do
-      for {key, val} <- Application.get_all_env(app) do
-        :erpc.call(node, Application, :put_env, [app, key, val, [persistent: true]])
-      end
-    end
-
-    :erpc.call(node, Application, :put_env, [:logflare, LogflareWeb.Endpoint, [server: false]])
-    :erpc.call(node, Application, :put_env, [:logflare, :enable_cainophile, false])
-    :erpc.call(node, Application, :ensure_all_started, [:logflare])
-
-    node
   end
 
   defp unboxed_insert_then_delete_on_exit(kind, options \\ []) do
