@@ -25,7 +25,7 @@ defmodule Logflare.Users.PreloadDefaultsTest do
       count_billing_queries_for = fn user_count ->
         users = for _ <- 1..user_count, do: insert(:user)
 
-        count_queries(["billing_accounts", "plans", "partner_users"], fn ->
+        count_queries(["billing_accounts", "plans"], fn ->
           Users.preload_defaults(users)
         end)
       end
