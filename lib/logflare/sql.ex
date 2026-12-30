@@ -1407,12 +1407,19 @@ defmodule Logflare.Sql do
       |> Enum.uniq()
       |> Enum.join("|")
 
-    regexp = Regex.compile!("@(#{str})(?:\\s|$|\\,|\\,|\\)|\\()")
+    # String literals and comments are matched without a capture so they are skipped:
+    # the translated query drops them, and positions must line up with its placeholders.
+    regexp =
+      Regex.compile!(
+        ~S{'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|--[^\n]*|/\*.*?\*/|} <>
+          "@(#{str})(?=\\s|$|,|\\)|\\()",
+        "s"
+      )
 
-    Regex.scan(regexp, query)
+    regexp
+    |> Regex.scan(query, capture: :all_but_first)
+    |> Enum.concat()
     |> Enum.with_index(1)
-    |> Enum.reduce(%{}, fn {[_, param], index}, acc ->
-      Map.put(acc, index, String.trim(param))
-    end)
+    |> Map.new(fn {param, index} -> {index, param} end)
   end
 end
