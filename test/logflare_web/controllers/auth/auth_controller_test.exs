@@ -1,11 +1,10 @@
 defmodule LogflareWeb.AuthControllerTest do
-  use LogflareWeb.ConnCase, async: true
+  use LogflareWeb.ConnCase, async: false
   use Mimic
 
   alias Logflare.Auth
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.SingleTenant
-  alias Logflare.Users.SignupDomains
 
   setup do
     insert(:plan)
@@ -151,8 +150,9 @@ defmodule LogflareWeb.AuthControllerTest do
 
   describe "POST /auth/login/email/verify - allowed signup domains" do
     setup do
-      stub(SignupDomains, :allowed_domains, fn -> ["supabase.com", "supabase.io"] end)
-      :ok
+      previous = Application.fetch_env!(:logflare, :signup_allowed_domains)
+      Application.put_env(:logflare, :signup_allowed_domains, ["supabase.com", "supabase.io"])
+      on_exit(fn -> Application.put_env(:logflare, :signup_allowed_domains, previous) end)
     end
 
     test "signs up a new user on an allowed domain", %{conn: conn} do

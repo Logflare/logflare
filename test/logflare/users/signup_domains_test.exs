@@ -1,6 +1,6 @@
 defmodule Logflare.Users.SignupDomainsTest do
-  use ExUnit.Case, async: true
-  use Mimic
+  use ExUnit.Case, async: false
+  use ExUnitProperties
 
   alias Logflare.Users.SignupDomains
 
@@ -66,8 +66,9 @@ defmodule Logflare.Users.SignupDomainsTest do
 
   describe "allowed?/1 with a configured list" do
     setup do
-      stub(SignupDomains, :allowed_domains, fn -> ["supabase.com", "supabase.io"] end)
-      :ok
+      previous = Application.fetch_env!(:logflare, :signup_allowed_domains)
+      Application.put_env(:logflare, :signup_allowed_domains, ["supabase.com", "supabase.io"])
+      on_exit(fn -> Application.put_env(:logflare, :signup_allowed_domains, previous) end)
     end
 
     test "allows an email address on a listed domain" do
@@ -80,6 +81,19 @@ defmodule Logflare.Users.SignupDomainsTest do
       refute SignupDomains.allowed?("dev@example.com")
       refute SignupDomains.allowed?("dev@supabase.com.example.com")
       refute SignupDomains.allowed?("dev@notsupabase.com")
+    end
+
+    property "allows only an exact listed domain, in any letter case" do
+      check all local <- string(:alphanumeric, min_length: 1),
+                label <- string(:alphanumeric, min_length: 1),
+                domain <- member_of(["supabase.com", "supabase.io"]),
+                casing <- member_of([&String.upcase/1, &String.downcase/1, &String.capitalize/1]) do
+        assert SignupDomains.allowed?(local <> "@" <> casing.(domain))
+
+        for other <- ["#{label}.#{domain}", label <> domain, "#{domain}.#{label}"] do
+          refute SignupDomains.allowed?(local <> "@" <> casing.(other))
+        end
+      end
     end
 
     test "rejects a subdomain of a listed domain" do

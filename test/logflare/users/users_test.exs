@@ -1,5 +1,5 @@
 defmodule Logflare.UsersTest do
-  use Logflare.DataCase, async: true
+  use Logflare.DataCase, async: false
   use ExUnitProperties
 
   alias GoogleApi.BigQuery.V2.Api.Datasets
@@ -429,7 +429,7 @@ defmodule Logflare.UsersTest do
     end
 
     test "rejects a team user whose email domain is not allowed for signups" do
-      stub(Logflare.Users.SignupDomains, :allowed_domains, fn -> ["supabase.com"] end)
+      put_signup_allowed_domains(["supabase.com"])
       team_user = insert(:team_user, email: "member@example.com")
 
       assert {:error, :signup_domain_not_allowed} = Users.create_user(team_user)
@@ -509,7 +509,7 @@ defmodule Logflare.UsersTest do
     end
 
     test "rejects a new user whose email domain is not allowed for signups" do
-      stub(Logflare.Users.SignupDomains, :allowed_domains, fn -> ["supabase.com"] end)
+      put_signup_allowed_domains(["supabase.com"])
 
       params = %{
         name: TestUtils.random_string(),
@@ -525,7 +525,7 @@ defmodule Logflare.UsersTest do
 
     test "creates a new user whose email domain is allowed for signups" do
       expect_post_insert_user_side_effects()
-      stub(Logflare.Users.SignupDomains, :allowed_domains, fn -> ["supabase.com"] end)
+      put_signup_allowed_domains(["supabase.com"])
 
       params = %{
         name: TestUtils.random_string(),
@@ -539,7 +539,7 @@ defmodule Logflare.UsersTest do
     end
 
     test "lets an existing user sign in from a domain that is not allowed for signups" do
-      stub(Logflare.Users.SignupDomains, :allowed_domains, fn -> ["supabase.com"] end)
+      put_signup_allowed_domains(["supabase.com"])
       user = insert(:user, email: "existing@example.com", provider_uid: Ecto.UUID.generate())
 
       params = %{
@@ -554,7 +554,7 @@ defmodule Logflare.UsersTest do
     end
 
     test "rejects an identity from another provider with a colliding provider_uid" do
-      stub(Logflare.Users.SignupDomains, :allowed_domains, fn -> ["supabase.com"] end)
+      put_signup_allowed_domains(["supabase.com"])
 
       user =
         insert(:user, email: "existing@example.com", provider: "google", provider_uid: "1234567")
@@ -885,5 +885,11 @@ defmodule Logflare.UsersTest do
     expect(BigQueryAdaptor, :patch_dataset_access, fn _user -> {:ok, :patch_attempted} end)
 
     :ok
+  end
+
+  defp put_signup_allowed_domains(domains) do
+    previous = Application.fetch_env!(:logflare, :signup_allowed_domains)
+    Application.put_env(:logflare, :signup_allowed_domains, domains)
+    on_exit(fn -> Application.put_env(:logflare, :signup_allowed_domains, previous) end)
   end
 end

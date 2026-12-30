@@ -443,7 +443,9 @@ defmodule LogflareWeb.DashboardLiveTest do
 
     test "hides 'Create your home team' button when the email domain is not allowed for signups",
          %{conn: conn, other_team: other_team} do
-      Mimic.stub(Logflare.Users.SignupDomains, :allowed_domains, fn -> ["not-the-domain.test"] end)
+      previous = Application.fetch_env!(:logflare, :signup_allowed_domains)
+      Application.put_env(:logflare, :signup_allowed_domains, ["not-the-domain.test"])
+      on_exit(fn -> Application.put_env(:logflare, :signup_allowed_domains, previous) end)
 
       {:ok, view, _html} = live(conn, ~p"/dashboard?t=#{other_team.id}")
 
@@ -488,7 +490,7 @@ defmodule LogflareWeb.DashboardLiveTest do
       conn: conn,
       other_team: other_team
     } do
-      Mimic.expect(Logflare.Users, :create_user, fn _team_user ->
+      expect(Logflare.Users, :create_user, fn _team_user ->
         {:error, :signup_domain_not_allowed}
       end)
 

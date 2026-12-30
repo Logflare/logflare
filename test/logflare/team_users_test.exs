@@ -1,6 +1,6 @@
 defmodule Logflare.TeamUsersTest do
   @moduledoc false
-  use Logflare.DataCase, async: true
+  use Logflare.DataCase, async: false
 
   alias Logflare.Billing
   alias Logflare.Repo
@@ -134,7 +134,9 @@ defmodule Logflare.TeamUsersTest do
   describe "insert_or_update_team_user/2 with allowed signup domains" do
     setup do
       insert(:plan)
-      stub(Logflare.Users.SignupDomains, :allowed_domains, fn -> ["supabase.com"] end)
+      previous = Application.fetch_env!(:logflare, :signup_allowed_domains)
+      Application.put_env(:logflare, :signup_allowed_domains, ["supabase.com"])
+      on_exit(fn -> Application.put_env(:logflare, :signup_allowed_domains, previous) end)
       team = insert(:team, user: insert(:user))
 
       [team: Logflare.Teams.preload_user(team)]
