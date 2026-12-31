@@ -15,12 +15,6 @@
     <div class="row">
       <div class="col-md-12">
         <img src="images/marketing/homepage/heroimg11.png" class="imghero" alt="">
-        <img src="images/marketing/homepage/iphoneDesktop.png" class="phonimg" alt="">
-        <div class="ds-embed-iframe">
-          <iframe class="ifreamfordiagram"
-            src="https://datastudio.google.com/embed/reporting/1JuRjywr8r-IeNOg30on8t21Lns4hSJnx/page/FLer"
-            frameborder="0" style="border:0" allowfullscreen loading="lazy"></iframe>
-        </div>
       </div>
     </div>
 
@@ -57,7 +51,6 @@
               the Elixir library.</p>
           <div class="dashboard-cta">
             <%= link "Backend status (Elixir) »", to: "https://datastudio.google.com/s/gIAFsUMbDS4", class: "btn btn-secondary", role: "button", target: "_blank" %>
-            <%= link "CDN status (Cloudflare) »", to: "https://datastudio.google.com/s/pKMWyqEWiTA", class: "btn btn-secondary", role: "button", target: "_blank" %>
           </div>
           </div>
         </div>
