@@ -40,7 +40,7 @@ jobs:
         working-directory: ./docs/docs.logflare.com
         run: npm run build
       - name: Upload static files as artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: ./docs/docs.logflare.com/build
 
