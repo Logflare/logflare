@@ -38,6 +38,83 @@ defmodule Logflare.PartnerTest do
       assert user.partner_id == partner.id
       assert Repo.preload(user, :partner).partner.id == partner.id
     end
+
+    test "keeps the partner's metadata except the query datasets key" do
+      partner = insert(:partner)
+
+      metadata = %{"project_ref" => "abc", User.query_datasets_key() => ["reports"]}
+
+      assert {:ok, user} =
+               Partners.create_user(partner, %{
+                 "email" => TestUtils.gen_email(),
+                 "metadata" => metadata
+               })
+
+      assert Repo.reload!(user).metadata == %{"project_ref" => "abc"}
+    end
+
+    test "creates the user on the default BigQuery dataset" do
+      partner = insert(:partner)
+
+      assert {:ok, user} =
+               Partners.create_user(partner, %{
+                 "email" => TestUtils.gen_email(),
+                 "bigquery_dataset_id" => "reports"
+               })
+
+      user = Repo.reload!(user)
+      assert user.bigquery_project_id == nil
+      assert user.bigquery_dataset_id == nil
+      assert user.partner_id == partner.id
+    end
+
+    test "sets only the profile and plan fields from the params" do
+      partner = insert(:partner)
+
+      profile = %{
+        "name" => "Name",
+        "company" => "Company",
+        "phone" => "123",
+        "image" => "https://example.com/image.png",
+        "email_preferred" => String.downcase(TestUtils.gen_email()),
+        "email_me_product" => true,
+        "partner_upgraded" => true
+      }
+
+      other = %{
+        "api_key" => "a-key",
+        "old_api_key" => "an-old-key",
+        "token" => Ecto.UUID.generate(),
+        "provider_uid" => "a-uid",
+        "api_quota" => 1337,
+        "billing_enabled" => false,
+        "endpoints_beta" => true,
+        "valid_google_account" => true
+      }
+
+      assert {:ok, user} =
+               %{"email" => TestUtils.gen_email()}
+               |> Map.merge(profile)
+               |> Map.merge(other)
+               |> then(&Partners.create_user(partner, &1))
+
+      user = Repo.reload!(user)
+
+      for {key, value} <- profile do
+        assert Map.fetch!(user, String.to_existing_atom(key)) == value
+      end
+
+      for {key, value} <- other do
+        refute Map.fetch!(user, String.to_existing_atom(key)) == value
+      end
+    end
+
+    test "creates a user without metadata" do
+      partner = insert(:partner)
+
+      assert {:ok, user} = Partners.create_user(partner, %{"email" => TestUtils.gen_email()})
+      assert Repo.reload!(user).metadata == nil
+    end
   end
 
   describe "get_partner_by_uuid/1" do
@@ -78,13 +155,7 @@ defmodule Logflare.PartnerTest do
 
   describe "delete_user/2" do
     test "deletes user and removes association with partner" do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       partner = insert(:partner)
 

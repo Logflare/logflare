@@ -3,6 +3,7 @@ defmodule LogflareWeb.UserControllerTest do
 
   import ExUnit.CaptureLog
 
+  alias Logflare.Backends.Adaptor.BigQueryAdaptor
   alias Logflare.Users
 
   setup do
@@ -56,15 +57,75 @@ defmodule LogflareWeb.UserControllerTest do
       assert redirected_to(conn, 302) =~ ~p"/account/edit"
     end
 
+    test "of sign-in and plan fields keeps the stored values", %{conn: conn, users: [u1 | _]} do
+      stored = Users.get_by(id: u1.id)
+      name = TestUtils.random_string()
+
+      conn =
+        conn
+        |> login_user(u1)
+        |> put(~p"/account/edit", %{
+          "user" => %{
+            "name" => name,
+            "email" => TestUtils.gen_email(),
+            "provider" => TestUtils.random_string(),
+            "provider_uid" => TestUtils.random_string(),
+            "partner_upgraded" => "true",
+            "valid_google_account" => "true"
+          }
+        })
+
+      assert redirected_to(conn, 302) =~ ~p"/account/edit"
+
+      keys = [:email, :provider, :provider_uid, :partner_upgraded, :valid_google_account]
+      updated = Users.get_by(id: u1.id)
+      assert updated.name == name
+      assert Map.take(updated, keys) == Map.take(stored, keys)
+    end
+
+    test "of any BigQuery setting asks a free plan user to upgrade", %{conn: conn} do
+      user = insert(:user, billing_enabled: true)
+      insert(:team, user: user)
+      stored = Users.get_by(id: user.id)
+      reject(&BigQueryAdaptor.update_iam_policy/1)
+
+      for {key, value} <- %{
+            "bigquery_additional_projects" => "project-one, project-two",
+            "bigquery_dataset_id" => "my_dataset",
+            "bigquery_dataset_location" => "EU",
+            "bigquery_enable_managed_service_accounts" => "true",
+            "bigquery_processed_bytes_limit" => "1",
+            "bigquery_project_id" => "my-project",
+            "bigquery_reservation_alerts" => "projects/1/reservations/1",
+            "bigquery_reservation_search" => "projects/1/reservations/1"
+          } do
+        conn =
+          conn
+          |> login_user(user)
+          |> put(~p"/account/edit", %{"user" => %{key => value, "name" => "changed"}})
+
+        assert redirected_to(conn, 302) =~ ~p"/account/edit"
+
+        assert conn.assigns.flash
+               |> Phoenix.Flash.get(:error)
+               |> Phoenix.HTML.html_escape()
+               |> Phoenix.HTML.safe_to_string() =~ "upgrade to a paid plan"
+
+        assert Users.get_by(id: user.id) == stored
+      end
+
+      conn =
+        conn |> login_user(user) |> put(~p"/account/edit", %{"user" => %{"name" => "changed"}})
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Account updated!"
+      assert Users.get_by(id: user.id).name == "changed"
+    end
+
     test "of allowed fields succeeds", %{
       conn: conn,
       users: [u1 | _]
     } do
-      new_email = TestUtils.gen_email()
-
       new = %{
-        email: new_email,
-        provider: TestUtils.random_string(),
         email_preferred: TestUtils.gen_email(),
         name: TestUtils.random_string(),
         image: "https://#{TestUtils.random_string()}.com",
@@ -80,12 +141,11 @@ defmodule LogflareWeb.UserControllerTest do
         |> login_user(u1)
         |> put(~p"/account/edit", %{"user" => new})
 
-      comparable_keys = Map.keys(new) -- [:email, :email_preferred]
+      comparable_keys = Map.keys(new) -- [:email_preferred]
 
       s1_new = Users.get_by(id: u1.id)
 
       refute conn.assigns[:changeset]
-      assert s1_new.email == String.downcase(new.email)
       assert s1_new.email_preferred == String.downcase(new.email_preferred)
 
       assert s1_new |> Map.from_struct() |> Map.take(comparable_keys) ==
@@ -96,10 +156,8 @@ defmodule LogflareWeb.UserControllerTest do
       conn =
         conn
         |> recycle()
-        |> Plug.Test.init_test_session(%{current_email: String.downcase(new_email)})
+        |> Plug.Test.init_test_session(%{current_email: u1.email})
         |> get(~p"/account/edit")
-
-      assert conn.assigns.user.email == String.downcase(new_email)
 
       assert conn.assigns.user.system_monitoring
     end
@@ -153,6 +211,17 @@ defmodule LogflareWeb.UserControllerTest do
     end
   end
 
+  describe "UserController edit" do
+    test "links to the authorized apps of the team shown", %{conn: conn} do
+      user = insert(:user)
+      team = insert(:team, user: user)
+
+      html = conn |> login_user(user) |> get(~p"/account/edit?t=#{team.id}") |> html_response(200)
+
+      assert html =~ ~p"/oauth/authorized_applications?t=#{team.id}"
+    end
+  end
+
   describe "UserController delete" do
     setup %{conn: conn} do
       user = insert(:user)
@@ -160,13 +229,7 @@ defmodule LogflareWeb.UserControllerTest do
     end
 
     test "succeeds", %{conn: conn} do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       conn = delete(conn, ~p"/account")
       assert redirected_to(conn, 302) =~ ~p"/auth/login?user_deleted=true"
@@ -174,7 +237,7 @@ defmodule LogflareWeb.UserControllerTest do
 
     test "deletes the stripe customer of a billing account", %{conn: conn, user: user} do
       insert(:billing_account, user: user, stripe_customer: "cus_123")
-      stub_iam_policy()
+      TestUtils.stub_set_iam_policy()
 
       expect(Stripe.Customer, :delete, fn "cus_123" ->
         {:ok, %{id: "cus_123", deleted: true}}
@@ -188,7 +251,7 @@ defmodule LogflareWeb.UserControllerTest do
 
     test "succeeds when the stripe customer no longer exists", %{conn: conn, user: user} do
       insert(:billing_account, user: user, stripe_customer: "cus_gone")
-      stub_iam_policy()
+      TestUtils.stub_set_iam_policy()
 
       expect(Stripe.Customer, :delete, fn "cus_gone" ->
         {:error,
@@ -227,14 +290,6 @@ defmodule LogflareWeb.UserControllerTest do
     end
   end
 
-  defp stub_iam_policy do
-    stub(
-      GoogleApi.CloudResourceManager.V1.Api.Projects,
-      :cloudresourcemanager_projects_set_iam_policy,
-      fn _, _project_number, [body: _body] -> {:ok, ""} end
-    )
-  end
-
   describe "UserController change_owner" do
     test "owner cannot transfer ownership to team member from another team", %{conn: conn} do
       owner_a = insert(:user)
@@ -270,6 +325,23 @@ defmodule LogflareWeb.UserControllerTest do
       assert redirected_to(conn, 302) =~ "/account/edit"
       assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Owner successfully changed!"
       refute Logflare.TeamUsers.get_team_user(team_user.id)
+    end
+
+    test "the new owner keeps the access tokens they created as a team member", %{conn: conn} do
+      owner = insert(:user)
+      team = insert(:team, user: owner)
+      team_user = insert(:team_user, team: team, email: "member@example.com")
+
+      {:ok, token} =
+        Logflare.Auth.create_access_token(owner, %{scopes: "private"},
+          created_by_team_user_id: team_user.id
+        )
+
+      conn
+      |> login_user(owner)
+      |> put(~p"/account/edit/owner", %{"user" => %{"team_user_id" => team_user.id}})
+
+      assert {:ok, _token, _user} = Logflare.Auth.verify_access_token(token.token, ["private"])
     end
   end
 
@@ -338,13 +410,7 @@ defmodule LogflareWeb.UserControllerTest do
     end
 
     test "logs when user account is deleted", %{conn: conn, user: user} do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       log =
         capture_log([level: :info], fn ->
@@ -411,13 +477,7 @@ defmodule LogflareWeb.UserControllerTest do
     end
 
     test "bug: should be able to delete a partner-provisioned account", %{conn: conn} do
-      expect(
-        GoogleApi.CloudResourceManager.V1.Api.Projects,
-        :cloudresourcemanager_projects_set_iam_policy,
-        fn _, _project_number, [body: _body] ->
-          {:ok, ""}
-        end
-      )
+      TestUtils.expect_set_iam_policy()
 
       conn = delete(conn, ~p"/account")
       assert redirected_to(conn, 302) =~ ~p"/auth/login"

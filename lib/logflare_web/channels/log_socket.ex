@@ -1,11 +1,9 @@
 defmodule LogflareWeb.LogSocket do
   use Phoenix.Socket
 
-  alias Logflare.Auth
   alias Logflare.OauthAccessTokens.OauthAccessToken
-  alias Logflare.RecordUsages
   alias Logflare.User
-  alias Logflare.Users
+  alias LogflareWeb.Plugs.VerifyApiAccess
 
   channel "logs:*", LogflareWeb.LogChannel
   channel "logs:erlang:*", LogflareWeb.LogChannel
@@ -15,30 +13,35 @@ defmodule LogflareWeb.LogSocket do
   channel "logs:elixir:logger:*", LogflareWeb.LogChannel
   channel "logs:javascript:node:*", LogflareWeb.LogChannel
 
-  def connect(%{"access_token" => access_token}, socket) do
-    case Auth.Cache.verify_access_token(access_token) do
-      {:ok, token, user} ->
-        RecordUsages.record(OauthAccessToken, token.id)
-        {:ok, assign(socket, :user, user)}
+  def connect(%{"access_token" => access_token}, socket) when is_binary(access_token),
+    do: connect_with(access_token, socket)
 
-      {:error, _reason} ->
-        :error
-    end
-  end
-
-  def connect(%{"api_key" => api_key}, socket) do
-    user = Users.get_by(api_key: api_key)
-
-    if user do
-      RecordUsages.record(User, user.id)
-      {:ok, assign(socket, :user, user)}
-    else
-      :error
-    end
-  end
+  def connect(%{"api_key" => api_key}, socket) when is_binary(api_key),
+    do: connect_with(api_key, socket)
 
   def connect(_params, _socket) do
     :error
+  end
+
+  @doc """
+  Identifies the user again with the credential that opened the socket.
+
+  A socket can stay open for a long time, so the credential may have been revoked since. The token
+  is `nil` for an account API key.
+  """
+  @spec identify(Phoenix.Socket.t()) ::
+          {:ok, OauthAccessToken.t() | nil, User.t()} | {:error, atom()}
+  def identify(%{assigns: %{credential: credential}}),
+    do: VerifyApiAccess.identify_requestor(credential.(), [])
+
+  defp connect_with(credential, socket) do
+    # Wrapped in a function so that a crash report of the channel does not print it.
+    socket = assign(socket, :credential, fn -> credential end)
+
+    case identify(socket) do
+      {:ok, _token, user} -> {:ok, assign(socket, :user, user)}
+      {:error, _reason} -> :error
+    end
   end
 
   def id(socket), do: "log_socket:user:#{socket.assigns.user.id}"

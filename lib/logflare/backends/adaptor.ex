@@ -333,7 +333,7 @@ defmodule Logflare.Backends.Adaptor do
   @doc """
   Optional callback to test the underlying connection for an adaptor. May not be applicable for some adaptors.
   """
-  @callback test_connection(Backend.t()) :: :ok | {:error, :not_implemented} | {:error, atom()}
+  @callback test_connection(Backend.t()) :: :ok | {:error, atom() | String.t()}
 
   @doc """
   Optional callback to transform a stored backend config before usage.
@@ -431,7 +431,16 @@ defmodule Logflare.Backends.Adaptor do
   """
   @callback sanitize_config_for_display(config :: map()) :: map()
 
-  @optional_callbacks ecto_to_sql: 2,
+  @doc """
+  Config fields that decide where the backend sends data and its credentials.
+
+  An update that sets one of them to a new value has to include every secret that
+  `c:redact_config/1` hides. Implement this when the destination can be any host.
+  """
+  @callback destination_fields() :: [atom()]
+
+  @optional_callbacks destination_fields: 0,
+                      ecto_to_sql: 2,
                       format_batch: 1,
                       format_batch: 2,
                       execute_query: 3,

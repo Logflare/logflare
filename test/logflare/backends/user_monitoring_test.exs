@@ -57,6 +57,30 @@ defmodule Logflare.Backends.UserMonitoringTest do
     :ok
   end
 
+  describe "keep_metric_function/1" do
+    test "follows the user's system monitoring setting" do
+      for enabled <- [true, false] do
+        user = insert(:user, system_monitoring: enabled)
+        assert UserMonitoring.keep_metric_function(%{"user_id" => user.id}) == enabled
+      end
+    end
+
+    test "skips metrics without a known user" do
+      for metadata <- [%{"user_id" => -1}, %{"user_id" => "abc"}, %{"user_id" => nil}, %{}] do
+        assert UserMonitoring.keep_metric_function(metadata) == false
+      end
+    end
+
+    test "skips metrics of system sources" do
+      user = insert(:user, system_monitoring: true)
+
+      assert UserMonitoring.keep_metric_function(%{
+               "user_id" => user.id,
+               "system_source" => true
+             }) == false
+    end
+  end
+
   describe "logs" do
     setup do
       :ok =
@@ -233,7 +257,7 @@ defmodule Logflare.Backends.UserMonitoringTest do
       calls = :counters.new(1, [])
       user_id = user.id
 
-      stub(Backends, :ingest_client_logs, fn _batch, _source ->
+      stub(Backends, :ingest_system_logs, fn _batch, _source ->
         :counters.add(calls, 1, 1)
 
         if :counters.get(calls, 1) < 10 do
@@ -252,7 +276,7 @@ defmodule Logflare.Backends.UserMonitoringTest do
       :ok = Backends.ensure_source_sup_started(system_source)
       test_pid = self()
 
-      stub(Backends, :ingest_client_logs, fn _batch, _source ->
+      stub(Backends, :ingest_system_logs, fn _batch, _source ->
         send(test_pid, :ingested)
         :ok
       end)
@@ -504,7 +528,7 @@ defmodule Logflare.Backends.UserMonitoringTest do
     setup :set_mimic_global
 
     setup do
-      Mimic.stub(Logflare.Utils.SSRF, :safe_resolve, fn _ -> {:ok, {127, 0, 0, 1}} end)
+      Mimic.stub(Logflare.Utils.SSRF, :resolve_destination, fn _ -> {:ok, {127, 0, 0, 1}} end)
       insert(:plan)
       :ok
     end
@@ -596,7 +620,7 @@ defmodule Logflare.Backends.UserMonitoringTest do
           user: user,
           query: "SELECT 1",
           labels: "my_label=some_value",
-          parsed_labels: %{"my_label" => "some_value"}
+          parsed_labels: %{"my_label" => "some_value", "system_source" => true}
         )
 
       assert {:ok, _} = Endpoints.run_query(endpoint)

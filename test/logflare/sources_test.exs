@@ -3,6 +3,7 @@ defmodule Logflare.SourcesTest do
 
   import ExUnit.CaptureLog
 
+  alias Logflare.Billing
   alias Logflare.Google.BigQuery
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.Sources.Source
@@ -381,6 +382,33 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "BigQuery source side effects with a single-tenant ClickHouse default" do
+    TestUtils.setup_single_tenant(backend_type: :clickhouse)
+
+    setup do
+      insert(:plan, name: "Free", limit_source_ttl: :timer.hours(24) * 20)
+      [user: insert(:user)]
+    end
+
+    test "creates a source without creating a BigQuery schema", %{user: user} do
+      assert {:ok, source} = Sources.create_source(%{name: TestUtils.random_string()}, user)
+      refute SourceSchemas.get_source_schema_by(source_id: source.id)
+    end
+
+    test "updates TTL and clustering without patching a BigQuery table", %{user: user} do
+      reject(BigQuery, :patch_table_ttl, 4)
+      reject(BigQuery, :patch_table_clustering, 4)
+
+      source = insert(:source, user: user, bigquery_clustering_fields: nil)
+
+      assert {:ok, %Source{retention_days: 12, bigquery_clustering_fields: "session_id"}} =
+               Sources.update_source(source, %{
+                 retention_days: 12,
+                 bigquery_clustering_fields: "session_id"
+               })
+    end
+  end
+
   describe "update_source/2 with different retention_days" do
     setup do
       user = insert(:user)
@@ -423,6 +451,60 @@ defmodule Logflare.SourcesTest do
 
       assert {:ok, %Source{disable_tailing: true}} =
                Sources.update_source_by_user(source, %{disable_tailing: true})
+    end
+  end
+
+  describe "hydrate_retention_days/1" do
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      source = insert(:source, user: user)
+      {:ok, source: source}
+    end
+
+    test "sets retention_days from the user's plan", %{source: source} do
+      assert %Source{retention_days: retention_days} = Sources.hydrate_retention_days(source)
+      assert is_integer(retention_days)
+    end
+
+    test "returns nil for nil" do
+      assert Sources.hydrate_retention_days(nil) == nil
+    end
+
+    test "returns an error when the user lookup cannot reach the database", %{source: source} do
+      stub(Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Sources.hydrate_retention_days(source)
+    end
+
+    test "returns an error when the plan lookup cannot reach the database", %{source: source} do
+      stub(Billing.Cache, :get_plan_by_user, fn _user -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Sources.hydrate_retention_days(source)
+    end
+
+    test "get_by/1 returns the error instead of raising", %{source: source} do
+      stub(Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Sources.get_by(id: source.id)
+    end
+
+    test "get_by_and_preload/1 returns the error instead of raising", %{source: source} do
+      stub(Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Sources.get_by_and_preload(id: source.id)
+    end
+
+    test "Sources.Cache.get_by/1 does not cache a source whose retention days could not be read",
+         %{source: source} do
+      stub(Users.Cache, :get, fn _id -> {:error, :database_unavailable} end)
+
+      assert {:error, :database_unavailable} = Sources.Cache.get_by(id: source.id)
+
+      stub(Users.Cache, :get, fn id -> call_original(Users.Cache, :get, [id]) end)
+
+      assert %Source{retention_days: retention_days} = Sources.Cache.get_by(id: source.id)
+      assert is_integer(retention_days)
     end
   end
 
@@ -796,6 +878,42 @@ defmodule Logflare.SourcesTest do
     end
   end
 
+  describe "Source.Supervisor with a single-tenant ClickHouse default" do
+    TestUtils.setup_single_tenant(backend_type: :clickhouse)
+
+    setup do
+      reject(BigQuery, :init_table!, 6)
+      reject(BigQuery, :delete_table, 1)
+
+      insert(:plan)
+      user = insert(:user)
+
+      on_exit(fn ->
+        for {_id, child, _, _} <- DynamicSupervisor.which_children(Logflare.Backends.SourcesSup) do
+          DynamicSupervisor.terminate_child(Logflare.Backends.SourcesSup, child)
+        end
+      end)
+
+      [user: user]
+    end
+
+    test "starts and deletes a source without BigQuery table lifecycle calls", %{user: user} do
+      %{token: token} = source = insert(:source, user: user)
+      Sources.Cache.get_by_id(source.id)
+      start_supervised!(Source.Supervisor)
+
+      assert {:ok, ^token} = Source.Supervisor.start_source(token)
+      TestUtils.retry_assert(fn -> assert {:ok, _pid} = Backends.lookup(SourceSup, source) end)
+
+      assert {:ok, ^token} = Source.Supervisor.reset_source(token)
+      assert {:ok, ^token} = Source.Supervisor.delete_source(token)
+
+      TestUtils.retry_assert(fn ->
+        assert {:error, :not_started} = Backends.lookup(SourceSup, source)
+      end)
+    end
+  end
+
   test "ingest_ets_tables_started?/0" do
     assert Sources.ingest_ets_tables_started?()
   end
@@ -869,6 +987,52 @@ defmodule Logflare.SourcesTest do
 
       :ok = Sources.shutdown_idle_sources()
       assert Backends.source_sup_started?(source)
+    end
+  end
+
+  describe "shutdown_idle_sources/0 with a single-tenant ClickHouse default" do
+    TestUtils.setup_single_tenant(backend_type: :clickhouse)
+
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      source = insert(:source, user: user)
+
+      backend = Backends.get_default_backend(user)
+
+      Sources.Cache.get_by_id(source.id)
+      :ok = Backends.start_source_sup(source)
+
+      {:ok, source: source, backend: backend}
+    end
+
+    test "shuts down idle sources without removing their pending ClickHouse events", %{
+      source: source,
+      backend: backend
+    } do
+      idle = insert(:source, user_id: source.user_id)
+      Sources.Cache.get_by_id(idle.id)
+      :ok = Backends.start_source_sup(idle)
+
+      event =
+        build(:log_event, source: source, ingested_at: DateTime.add(DateTime.utc_now(), -600))
+
+      queue_key = {:consolidated, backend.id}
+      Backends.IngestEventQueue.upsert_tid({:consolidated, backend.id, self()})
+      Backends.IngestEventQueue.add_to_table(queue_key, [event])
+
+      assert Backends.system_default_ingest_queue_key(source) == queue_key
+      assert Backends.IngestEventQueue.total_pending(queue_key) == 1
+      TestUtils.retry_assert(fn -> assert Backends.source_sup_started?(source) end)
+      assert Backends.source_sup_started?(idle)
+      :ok = Sources.shutdown_idle_sources()
+
+      TestUtils.retry_assert(fn ->
+        refute Backends.source_sup_registered?(source)
+        refute Backends.source_sup_registered?(idle)
+      end)
+
+      assert Backends.IngestEventQueue.total_pending(queue_key) == 1
     end
   end
 
@@ -1036,14 +1200,24 @@ defmodule Logflare.SourcesTest do
     end
   end
 
-  describe "create_user_system_sources/1" do
+  describe "system sources" do
     setup do
       insert(:plan)
-      user = insert(:user)
-      %{user: user}
+      %{user: insert(:user)}
     end
 
-    test "creates system sources with correct partition type", %{user: user} do
+    test "create_alerts_source/1 creates system.alerts once", %{user: user} do
+      assert {:ok, %Source{id: id}} = Sources.create_alerts_source(user.id)
+      assert {:ok, %Source{id: nil}} = Sources.create_alerts_source(user.id)
+      assert is_integer(id)
+
+      assert [%Source{name: "system.alerts", default_ingest_backend_enabled?: false}] =
+               Sources.list_system_sources_by_user(user.id)
+    end
+
+    test "create_user_system_sources/1 creates system sources with correct partition type", %{
+      user: user
+    } do
       sources = Sources.create_user_system_sources(user.id)
 
       assert length(sources) == length(Source.system_source_types())
@@ -1058,14 +1232,84 @@ defmodule Logflare.SourcesTest do
       end
     end
 
-    test "loads a traces system source without creating one", %{user: user} do
-      traces = insert(:source, user: user, system_source: true, system_source_type: :traces)
+    for existing <- [[:logs], [:traces, "retired"]] do
+      test "create_user_system_sources/1 with existing system sources #{inspect(existing)}", %{
+        user: user
+      } do
+        before = insert_system_sources(user, unquote(existing))
+        types = Enum.sort(Source.system_source_types())
 
-      sources = Sources.create_user_system_sources(user.id)
+        assert ^types =
+                 user.id
+                 |> Sources.create_user_system_sources()
+                 |> Enum.map(& &1.system_source_type)
+                 |> Enum.sort()
 
-      assert Sources.get(traces.id).system_source_type == :traces
-      assert Enum.count(sources, &(&1.system_source_type == :traces)) == 1
+        assert ^before = Map.take(raw_system_source_types(user), Map.keys(before))
+      end
     end
+
+    test "create_missing_system_sources/0 with users in different states" do
+      test_pid = self()
+
+      stub(Source.Supervisor, :reset_source, fn token ->
+        send(test_pid, {:reset_source, token})
+        {:ok, token}
+      end)
+
+      users =
+        for {monitoring?, existing} <- [
+              {true, []},
+              {true, [:logs]},
+              {true, [:traces, "retired"]},
+              {false, []}
+            ] do
+          user = insert(:user, system_monitoring: monitoring?)
+          missing = if monitoring?, do: Source.system_source_types() -- existing, else: []
+          {user, Enum.sort(missing), insert_system_sources(user, existing)}
+        end
+
+      created = Sources.create_missing_system_sources()
+
+      for %Source{token: token} <- created, do: assert_received({:reset_source, ^token})
+      created_types = Enum.group_by(created, & &1.user_id, & &1.system_source_type)
+
+      for {user, missing, before} <- users do
+        assert ^missing = created_types |> Map.get(user.id, []) |> Enum.sort()
+        assert ^before = Map.take(raw_system_source_types(user), Map.keys(before))
+      end
+    end
+
+    test "type unknown to this release", %{user: user} do
+      before = insert_system_sources(user, ["retired"])
+      [id] = Map.keys(before)
+
+      assert %Source{system_source_type: {:unknown, "retired"}} = source = Sources.get(id)
+      assert [%Source{id: ^id}] = Sources.list_system_sources_by_user(user.id)
+      assert {:ok, _} = Sources.update_source(source, %{description: "x"})
+      assert ^before = raw_system_source_types(user)
+    end
+  end
+
+  defp insert_system_sources(user, types) do
+    for type <- types do
+      {1, _} =
+        :source
+        |> insert(user: user, system_source: true, system_source_type: nil)
+        |> then(&Ecto.Query.from(s in "sources", where: s.id == ^&1.id))
+        |> Logflare.Repo.update_all(set: [system_source_type: to_string(type)])
+    end
+
+    raw_system_source_types(user)
+  end
+
+  defp raw_system_source_types(user) do
+    Ecto.Query.from(s in "sources",
+      where: s.user_id == ^user.id and s.system_source,
+      select: {s.id, s.system_source_type}
+    )
+    |> Logflare.Repo.all()
+    |> Map.new()
   end
 
   describe "labels validation and normalization" do
@@ -1105,6 +1349,31 @@ defmodule Logflare.SourcesTest do
         assert %_{valid?: false} = changeset = Source.changeset(source, %{labels: input})
         assert expected_error in errors_on(changeset).labels
       end
+    end
+  end
+
+  describe "reserved label names" do
+    setup do
+      insert(:plan)
+      :ok
+    end
+
+    test "labels can't use the names of ingest metric fields" do
+      source = insert(:source, user: insert(:user))
+
+      for name <- ~w(user_id source_id source_uuid backend_id system_source) do
+        changeset = Source.changeset(source, %{labels: "lvl=m.level, #{name} = m.value"})
+        assert "#{name} is a reserved label name" in errors_on(changeset).labels
+      end
+
+      for labels <- ["my_user_id=m.user_id", "project=m.source_id", "backend=m.backend_id"] do
+        assert Source.changeset(source, %{labels: labels}).valid?
+      end
+    end
+
+    test "sources with an older label can still be updated" do
+      source = insert(:source, user: insert(:user), labels: "user_id=m.user_id")
+      assert Source.changeset(source, %{description: "new"}).valid?
     end
   end
 
@@ -1156,27 +1425,44 @@ defmodule Logflare.SourcesTest do
       {:ok, user: user}
     end
 
-    test "updates source.log_events_updated_at", %{
-      user: user
-    } do
-      timestamp =
-        NaiveDateTime.utc_now() |> NaiveDateTime.add(-2, :hour) |> NaiveDateTime.truncate(:second)
-
-      source = insert(:source, user_id: user.id, log_events_updated_at: timestamp)
+    test "updates source.log_events_updated_at across a month boundary", %{user: user} do
+      timestamp = ~N[2026-12-01 01:29:00]
+      last_update = NaiveDateTime.add(timestamp, -2, :hour)
+      source = insert(:source, user_id: user.id, log_events_updated_at: last_update)
       Sources.Cache.get_by_id(source.id)
       start_supervised!({SourceSup, source})
-      timestamp = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
-      assert {:ok, 1} = Sources.recent_events_touch(timestamp)
-      updated = Sources.get_by(id: source.id)
-      assert updated.log_events_updated_at == timestamp
 
-      # does not update again if recently updated
+      assert {:ok, 1} = Sources.recent_events_touch(timestamp)
+      assert Sources.get_by(id: source.id).log_events_updated_at == timestamp
+
       Sources.Cache.get_by_id(source.id)
-      timestamp = NaiveDateTime.add(timestamp, 1, :second)
+      assert {:ok, 0} = Sources.recent_events_touch(NaiveDateTime.add(timestamp, 1, :second))
+      assert Sources.get_by(id: source.id).log_events_updated_at == timestamp
+    end
+
+    test "skips missing and fresh cache timestamps even when the database rows are stale", %{
+      user: user
+    } do
+      timestamp = ~N[2026-12-01 00:29:00]
+      last_update = NaiveDateTime.add(timestamp, -2, :hour)
+
+      source_ids =
+        for cached_timestamp <- [nil, timestamp] do
+          source = insert(:source, user_id: user.id, log_events_updated_at: last_update)
+          cached = Sources.Cache.get_by_id(source.id)
+          :ok = Sources.Cache.update_by_id(%{cached | log_events_updated_at: cached_timestamp})
+
+          assert %Source{log_events_updated_at: ^cached_timestamp} =
+                   Sources.Cache.get_by_id(source.id)
+
+          source.id
+        end
+
       assert {:ok, 0} = Sources.recent_events_touch(timestamp)
 
-      updated = Sources.get_by(id: source.id)
-      assert updated.log_events_updated_at != timestamp
+      Enum.each(source_ids, fn id ->
+        assert Sources.get_by(id: id).log_events_updated_at == last_update
+      end)
     end
   end
 

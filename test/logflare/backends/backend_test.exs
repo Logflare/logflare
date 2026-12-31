@@ -1,10 +1,96 @@
 defmodule Logflare.Backends.BackendTest do
   use Logflare.DataCase
+  alias GoogleApi.BigQuery.V2.Api.Datasets
+  alias GoogleApi.BigQuery.V2.Model.Dataset
+  alias Logflare.Backends
   alias Logflare.Backends.Backend
+  alias Logflare.User
+
+  describe "changeset/2 for a BigQuery dataset" do
+    setup do
+      stub(Goth, :fetch, fn _mod -> {:ok, %Goth.Token{token: "token"}} end)
+      [user: insert(:user)]
+    end
+
+    test "the shared project takes the account's own dataset", %{user: user} do
+      reject(&Datasets.bigquery_datasets_get/3)
+      other = insert(:user)
+      project_id = User.bq_project_id()
+
+      assert dataset_errors(user, project_id, User.generate_bq_dataset_id(user)) == nil
+
+      for dataset_id <- [User.generate_bq_dataset_id(other), "custom"] do
+        assert dataset_errors(user, project_id, dataset_id) == [
+                 "can only be customized with your own BigQuery project"
+               ]
+      end
+    end
+
+    test "other projects take a dataset with the account's label", %{user: user} do
+      other = insert(:user)
+
+      for {response, valid?} <- [
+            {{:ok, %Dataset{labels: %{"logflare_account" => "#{user.id}"}}}, true},
+            {{:ok, %Dataset{labels: %{"logflare_account" => "#{other.id}"}}}, false},
+            {{:ok, %Dataset{labels: nil}}, false},
+            {{:error, %Tesla.Env{status: 404}}, false}
+          ] do
+        expect(Datasets, :bigquery_datasets_get, fn _conn, "own-project", "own_dataset" ->
+          response
+        end)
+
+        errors = dataset_errors(user, "own-project", "own_dataset")
+        assert is_nil(errors) == valid?
+        assert valid? or hd(errors) =~ "logflare_account=#{user.id}"
+      end
+    end
+
+    test "an unchanged dataset is not checked again", %{user: user} do
+      reject(&Datasets.bigquery_datasets_get/3)
+      config = %{project_id: "own-project", dataset_id: "own_dataset"}
+      backend = insert(:backend, type: :bigquery, user: user, config: config)
+
+      assert {:ok, %{name: "renamed"}} =
+               Backends.update_backend(Backends.get_backend(backend.id), %{
+                 name: "renamed",
+                 config: config
+               })
+    end
+
+    test "a type change to BigQuery is checked", %{user: user} do
+      backend =
+        insert(:backend, type: :webhook, user: user, config: %{url: "https://example.com"})
+
+      changeset =
+        Backend.changeset(backend, %{
+          "type" => "bigquery",
+          "config" => %{"project_id" => User.bq_project_id(), "dataset_id" => "custom"}
+        })
+
+      assert errors_on(changeset)[:"config.dataset_id"]
+    end
+
+    defp dataset_errors(user, project_id, dataset_id) do
+      user
+      |> Ecto.build_assoc(:backends)
+      |> Backend.changeset(%{
+        name: "BigQuery",
+        type: :bigquery,
+        config: %{project_id: project_id, dataset_id: dataset_id}
+      })
+      |> errors_on()
+      |> Map.get(:"config.dataset_id")
+    end
+  end
 
   describe "changeset/2" do
     setup do
       user = insert(:user)
+
+      stub(Logflare.Google.BigQuery, :account_dataset?, fn _user_id, _project, _dataset ->
+        true
+      end)
+
       {:ok, user: user}
     end
 

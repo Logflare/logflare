@@ -16,7 +16,7 @@ defmodule Logflare.Endpoints.ResolverRaceTest do
   end
 
   test "a taken registration is ignored without returning a potentially stale PID", context do
-    args = {context.endpoint, %{}, [], :legacy}
+    args = {context.endpoint, %{}, [], {:legacy, false}}
     pid = start_supervised!({ResultsCache, args})
     assert ResultsCache.init(args) == :ignore
     assert GenServer.whereis(ResultsCache.name(context.endpoint, %{})) == pid

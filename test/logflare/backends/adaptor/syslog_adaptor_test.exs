@@ -390,6 +390,7 @@ defmodule Logflare.Backends.Adaptor.SyslogAdaptorTest do
   end
 
   defp start_syslog(backend_config) do
+    stub(Logflare.Google.BigQuery, :get_table, fn _ -> {:error, :not_found} end)
     start_supervised!(Logflare.SystemMetrics.AllLogsLogged)
     insert(:plan)
 
@@ -399,7 +400,7 @@ defmodule Logflare.Backends.Adaptor.SyslogAdaptorTest do
     backend =
       insert(:backend, type: :syslog, sources: [source], config: backend_config, user: user)
 
-    start_supervised!({Logflare.Backends.AdaptorSupervisor, {source, backend}})
+    start_supervised!({Logflare.Backends.SourceSup, source})
 
     {source, backend}
   end

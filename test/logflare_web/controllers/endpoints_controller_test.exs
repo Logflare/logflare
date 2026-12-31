@@ -10,6 +10,8 @@ defmodule LogflareWeb.EndpointsControllerTest do
   alias Logflare.Backends.Adaptor.PostgresAdaptor.SharedRepo
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Endpoints
+  alias Logflare.Endpoints.Resolver
+  alias Logflare.Endpoints.ResultsCache
   alias Logflare.Google.BigQuery.GenUtils
   alias Logflare.SingleTenant
   alias Logflare.Sources
@@ -203,7 +205,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/api/endpoints/query/#{downstream.name}")
 
       assert %{
@@ -287,7 +289,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       refute conn.halted
     end
 
-    test "GET query with user.api_key", %{conn: init_conn, user: user} do
+    test "GET query with an access token by UUID and by name", %{conn: init_conn, user: user} do
       endpoint = insert(:endpoint, user: user, enable_auth: true)
 
       GoogleApi.BigQuery.V2.Api.Jobs
@@ -297,7 +299,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         init_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/endpoints/query/#{endpoint.token}")
 
       response =
@@ -323,7 +325,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       # should be able to query with endpoint name (deprecated path)
       conn =
         init_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/api/endpoints/query/name/#{endpoint.name}")
 
       response =
@@ -349,7 +351,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
       # should be able to query with endpoint name
       conn =
         init_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/api/endpoints/query/#{endpoint.name}")
 
       response =
@@ -368,13 +370,98 @@ defmodule LogflareWeb.EndpointsControllerTest do
       refute conn.halted
     end
 
-    test "GET query with other user's api key", %{conn: init_conn, user: user} do
+    test "endpoints with authentication need an access token", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user, enable_auth: true)
+      reject(&BigQueryJobs.bigquery_jobs_query/3)
+
+      for path <- [
+            ~p"/endpoints/query/#{endpoint.token}",
+            ~p"/api/endpoints/query/#{endpoint.token}",
+            ~p"/api/endpoints/query/#{endpoint.name}",
+            ~p"/api/endpoints/query/name/#{endpoint.name}"
+          ],
+          {header, value} <- [
+            {"x-api-key", user.api_key},
+            {"authorization", "Bearer #{user.api_key}"}
+          ] do
+        assert conn
+               |> put_req_header(header, value)
+               |> get(path)
+               |> json_response(401) == %{"error" => "Unauthorized"}
+      end
+
+      assert conn
+             |> get(~p"/api/endpoints/query/#{endpoint.token}?api_key=#{user.api_key}")
+             |> json_response(401) == %{"error" => "Unauthorized"}
+
+      assert conn
+             |> put_req_header("x-api-key", user.api_key)
+             |> post(~p"/api/endpoints/query/#{endpoint.token}", %{})
+             |> json_response(401) == %{"error" => "Unauthorized"}
+    end
+
+    test "endpoints without authentication are found by UUID, not by name, with an account key",
+         %{
+           conn: conn,
+           user: user
+         } do
+      endpoint = insert(:endpoint, user: user, enable_auth: false)
+      conn = put_req_header(conn, "x-api-key", user.api_key)
+
+      expect(BigQueryJobs, :bigquery_jobs_query, 1, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response()}
+      end)
+
+      assert %{"result" => [_]} =
+               conn |> get(~p"/api/endpoints/query/#{endpoint.token}") |> json_response(200)
+
+      for path <- [
+            ~p"/api/endpoints/query/#{endpoint.name}",
+            ~p"/api/endpoints/query/name/#{endpoint.name}"
+          ] do
+        assert conn |> get(path) |> json_response(401) == %{"error" => "Unauthorized"}
+      end
+    end
+
+    test "single tenant installs can query with the account key", %{conn: conn, user: user} do
+      stub(SingleTenant, :single_tenant?, fn -> true end)
+      endpoint = insert(:endpoint, user: user, enable_auth: true)
+
+      expect(BigQueryJobs, :bigquery_jobs_query, 1, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response()}
+      end)
+
+      assert %{"result" => [_]} =
+               conn
+               |> put_req_header("x-api-key", user.api_key)
+               |> get(~p"/api/endpoints/query/#{endpoint.name}")
+               |> json_response(200)
+    end
+
+    test "a partner token can query a partner user's endpoint", %{conn: conn} do
+      partner = insert(:partner)
+      user = insert(:user, partner: partner)
+      endpoint = insert(:endpoint, user: user, enable_auth: true)
+
+      expect(BigQueryJobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        {:ok, TestUtils.gen_bq_response()}
+      end)
+
+      assert %{"result" => [_]} =
+               conn
+               |> add_partner_access_token(partner)
+               |> put_req_header("x-lf-partner-user", user.token)
+               |> get(~p"/api/endpoints/query/#{endpoint.token}")
+               |> json_response(200)
+    end
+
+    test "GET query with an access token from a different account", %{conn: init_conn, user: user} do
       user2 = insert(:user)
       endpoint = insert(:endpoint, user: user, enable_auth: true)
 
       conn =
         init_conn
-        |> put_req_header("x-api-key", user2.api_key)
+        |> add_access_token(user2, "query")
         |> get(~p"/endpoints/query/#{endpoint.token}")
 
       assert conn
@@ -398,7 +485,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
         conn =
           init_conn
-          |> put_req_header("x-api-key", user.api_key)
+          |> add_access_token(user, "query")
           |> get(~p"/api/endpoints/query/#{endpoint.name}")
 
         response =
@@ -416,6 +503,27 @@ defmodule LogflareWeb.EndpointsControllerTest do
         refute response["error"]
         refute conn.halted
       end
+    end
+
+    test "GET query explains unsupported sandboxed LQL aggregates", %{conn: conn, user: user} do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          enable_auth: false,
+          sandboxable: true,
+          query:
+            "WITH sample AS (SELECT CURRENT_TIMESTAMP() AS timestamp, 1 AS latency) SELECT latency FROM sample"
+        )
+
+      response =
+        conn
+        |> get(~p"/endpoints/query/#{endpoint.token}", %{
+          "lql" => "c:count(*) c:avg(latency) c:group_by(t::minute)"
+        })
+        |> json_response(200)
+
+      assert response["error"] == "Sandboxed SQL supports at most one chart rule"
+      refute response["result"]
     end
 
     test "GET query with lql and multiple CTEs requires `FromRule`", %{
@@ -652,7 +760,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         init_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> put_req_header("lf-endpoint-version", "1")
         |> get(~p"/api/endpoints/query/#{endpoint.name}")
 
@@ -660,7 +768,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         init_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> put_req_header("lf-endpoint-version", "1")
         |> post(~p"/api/endpoints/query/#{endpoint.name}", %{})
 
@@ -678,7 +786,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         init_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> put_req_header("content-type", "application/json")
         |> put_req_header("lf-endpoint-version", "1")
 
@@ -767,7 +875,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         init_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> put_req_header("content-type", "application/json")
         |> put_req_header("lf-endpoint-version", "1")
         |> get(~p"/api/endpoints/query/#{endpoint.name}")
@@ -814,7 +922,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> put_req_header("content-type", "application/json")
         |> put_req_header("lf-endpoint-labels", "other_value=1234,omit=334")
         |> get(
@@ -865,7 +973,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> put_req_header("content-type", "application/json")
         |> get(~p"/api/endpoints/query/#{endpoint.name}", Jason.encode!(%{sql: "select 2"}))
 
@@ -895,7 +1003,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> post(~p"/api/endpoints/query/#{endpoint.name}", %{sql: "select 2"})
 
       assert [%{"event_message" => "some event message"}] = json_response(conn, 200)["result"]
@@ -922,7 +1030,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
           query: "with a as (select 1 as b) select b from a"
         )
 
-      conn = put_req_header(conn, "x-api-key", user.api_key)
+      conn = add_access_token(conn, user, "query")
 
       for {sql, error_prefix} <- [
             {"SELECT b FROM unpublished", ~s(Table "unpublished" does not exist.)},
@@ -957,7 +1065,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/api/endpoints/query/#{endpoint.name}", %{
           sql: "SELECT b FROM a SETTINGS max_threads = 1"
         })
@@ -983,7 +1091,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/api/endpoints/query/#{endpoint.name}", %{sql: "select b from"})
 
       assert json_response(conn, 200)["error"] =~ "sql parser error: "
@@ -1017,7 +1125,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/api/endpoints/query/#{endpoint.name}", %{sql: "select b, count() from a"})
 
       assert json_response(conn, 200)["error"] ==
@@ -1047,7 +1155,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/api/endpoints/query/#{endpoint.name}?lql=s:err")
 
       response = json_response(conn, 200)
@@ -1081,7 +1189,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> post(~p"/api/endpoints/query/#{endpoint.name}", %{lql: "s:id s:value"})
 
       assert [%{"event_message" => "some event message"}] = json_response(conn, 200)["result"]
@@ -1113,7 +1221,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> post(~p"/api/endpoints/query/#{endpoint.name}", %{
           lql: "c:count(*) c:group_by(t::minute)"
         })
@@ -1150,7 +1258,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/endpoints/query/#{endpoint.token}")
 
       assert [%{"event_message" => "some event message"}] = json_response(conn, 200)["result"]
@@ -1231,7 +1339,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
     test "GET a basic sandboxed query", %{conn: conn, user: user} do
       conn =
         conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/endpoints/query/logs.all?#{%{sql: ~s(select 'hello' as world)}}")
 
       assert [%{"world" => "hello"}] = json_response(conn, 200)["result"]
@@ -1260,7 +1368,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
         TestUtils.retry_assert(fn ->
           conn =
             initial_conn
-            |> put_req_header("x-api-key", user.api_key)
+            |> add_access_token(user, "query")
             |> get(~p"/endpoints/query/logs.all?#{params}")
 
           assert [%{"event_message" => "some message", "timestamp" => timestamp}] =
@@ -1285,7 +1393,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         initial_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/endpoints/query/logs.all?#{params}")
 
       assert [%{"event_message" => "some message", "id" => log_id}] =
@@ -1305,7 +1413,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         initial_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/endpoints/query/logs.all?#{params}")
 
       assert [] = json_response(conn, 200)["result"]
@@ -1323,7 +1431,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         initial_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/endpoints/query/logs.all?#{params}")
 
       assert [%{"count" => 1}] = json_response(conn, 200)["result"]
@@ -1341,7 +1449,7 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       conn =
         initial_conn
-        |> put_req_header("x-api-key", user.api_key)
+        |> add_access_token(user, "query")
         |> get(~p"/endpoints/query/logs.all?#{params}")
 
       assert [%{"event_message" => "some message", "id" => ^log_id}] =
@@ -1423,6 +1531,73 @@ defmodule LogflareWeb.EndpointsControllerTest do
       refute conn.halted
     end
 
+    test "keeps the endpoint setting for other header values", %{conn: conn, user: user} do
+      endpoint = insert(:endpoint, user: user, enable_auth: false, redact_pii: true)
+      stub_ip_rows()
+
+      for value <- ["false", "FALSE", "", "no"] do
+        assert query_ips(conn, endpoint, [{"lf-endpoint-redact-pii", value}]) == ["REDACTED"]
+      end
+
+      endpoint = insert(:endpoint, user: user, enable_auth: false, redact_pii: false)
+      assert query_ips(conn, endpoint, [{"lf-endpoint-redact-pii", "false"}]) == ["192.168.1.1"]
+      assert query_ips(conn, endpoint, [{"lf-endpoint-redact-pii", "TRUE"}]) == ["REDACTED"]
+    end
+
+    test "caches redacted and unredacted results separately", %{conn: conn, user: user} do
+      endpoint =
+        insert(:endpoint,
+          user: user,
+          enable_auth: false,
+          redact_pii: false,
+          cache_duration_seconds: 60
+        )
+
+      on_exit(fn ->
+        for pid <- Resolver.list_caches(endpoint, :all_versions), do: ResultsCache.invalidate(pid)
+      end)
+
+      header = [{"lf-endpoint-redact-pii", "true"}]
+      stub_ip_rows()
+
+      assert query_ips(conn, endpoint, []) == ["192.168.1.1"]
+      assert query_ips(conn, endpoint, header) == ["REDACTED"]
+      assert query_ips(conn, endpoint, []) == ["192.168.1.1"]
+      assert query_ips(conn, endpoint, header) == ["REDACTED"]
+      assert length(Resolver.list_caches(endpoint)) == 2
+      assert_received :queried
+      assert_received :queried
+      refute_received :queried
+    end
+
+    for {saved, current} <- [{false, true}, {true, false}], cache_duration <- [0, 60] do
+      @saved saved
+      @current current
+      @cache_duration cache_duration
+      test "a version saved with redact_pii #{saved} is redacted when the current setting is #{current}, cache #{cache_duration}",
+           %{conn: conn, user: user} do
+        attrs = %{
+          name: "versioned-redaction",
+          query: "select 'a' as ip",
+          language: :bq_sql,
+          enable_auth: false,
+          cache_duration_seconds: @cache_duration,
+          redact_pii: @saved
+        }
+
+        {:ok, endpoint} = Endpoints.create_query(user, attrs, user)
+        {:ok, endpoint} = Endpoints.update_query(user, endpoint, %{redact_pii: @current}, user)
+
+        on_exit(fn ->
+          for pid <- Resolver.list_caches(endpoint, :all_versions),
+              do: ResultsCache.invalidate(pid)
+        end)
+
+        stub_ip_rows()
+        assert query_ips(conn, endpoint, [{"lf-endpoint-version", "1"}]) == ["REDACTED"]
+      end
+    end
+
     test "does not redact IP addresses when redact_pii is disabled", %{
       conn: init_conn,
       user: user
@@ -1456,6 +1631,24 @@ defmodule LogflareWeb.EndpointsControllerTest do
 
       refute response["error"]
       refute conn.halted
+    end
+
+    defp stub_ip_rows do
+      pid = self()
+
+      stub(BigQueryJobs, :bigquery_jobs_query, fn _conn, _proj_id, _opts ->
+        send(pid, :queried)
+        {:ok, TestUtils.gen_bq_response([%{"ip" => "192.168.1.1"}])}
+      end)
+    end
+
+    defp query_ips(conn, endpoint, headers) do
+      headers
+      |> Enum.reduce(conn, fn {name, value}, conn -> put_req_header(conn, name, value) end)
+      |> get(~p"/endpoints/query/#{endpoint.token}")
+      |> json_response(200)
+      |> Map.fetch!("result")
+      |> Enum.map(& &1["ip"])
     end
   end
 

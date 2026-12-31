@@ -4,11 +4,13 @@ defmodule Logflare.Auth do
   import Ecto.Query
 
   alias Ecto.Changeset
+  alias Logflare.Endpoints.EndpointQuery
   alias Logflare.OauthAccessTokens.OauthAccessToken
   alias Logflare.OauthAccessTokens.PartnerOauthAccessToken
   alias Logflare.Partners
   alias Logflare.Partners.Partner
   alias Logflare.Repo
+  alias Logflare.Sources.Source
   alias Logflare.Teams.Team
   alias Logflare.User
   alias Logflare.Users
@@ -17,42 +19,94 @@ defmodule Logflare.Auth do
   @max_age_default 86_400
 
   @email_token_salt "logflare email auth token"
+  @invite_token_salt "logflare team invite token"
+  @unsubscribe_token_salt "logflare unsubscribe token"
   @user_socket_salt "logflare user socket auth"
   @public_source_salt "logflare public source token"
 
   @scopes_main_allowed ~w(public ingest query private)
-  @scopes_ingest_pattern ~r/^ingest:(?:source|collection):\d+$/
-  @scopes_query_pattern ~r/^query:endpoint:\d+$/
+  @scopes_ingest_pattern ~r/^ingest:(?:source|collection):(\d+)$/
+  @scopes_query_pattern ~r/^query:endpoint:(\d+)$/
+  @max_id 9_223_372_036_854_775_807
+
+  @typedoc "`recipient` is a user id, a team user id, or for `:other_email` an email address."
+  @type unsubscribe_claims :: %{
+          type: :user_email | :user_schema | :team_user_email | :team_user_schema | :other_email,
+          source_id: integer(),
+          recipient: integer() | String.t()
+        }
 
   defp env_oauth_config, do: Application.get_env(:logflare, ExOauth2Provider)
   defp env_partner_oauth_config, do: Application.get_env(:logflare, ExOauth2ProviderPartner)
 
-  @doc "Generates an email/invite token, accepting either an email or id"
-  @spec gen_email_token(String.t() | number) :: String.t()
-  @spec gen_email_token(String.t() | number, Keyword.t()) :: String.t()
-  def gen_email_token(email_or_id, opts \\ [])
-      when is_binary(email_or_id) or is_integer(email_or_id) do
-    Token.sign(LogflareWeb.Endpoint, @email_token_salt, email_or_id, opts)
+  @doc "Generates an email sign-in token"
+  @spec gen_email_token(String.t(), Keyword.t()) :: String.t()
+  def gen_email_token(email, opts \\ []) when is_binary(email),
+    do: Token.sign(LogflareWeb.Endpoint, @email_token_salt, email, opts)
+
+  @doc "Verifies an email sign-in token once; a replay returns `{:error, :used}`."
+  @spec consume_email_token(String.t(), pos_integer()) ::
+          {:ok, String.t()} | {:error, :expired | :invalid | :missing | :used}
+  def consume_email_token(token, max_age) do
+    with {:ok, email} when is_binary(email) <-
+           Token.verify(LogflareWeb.Endpoint, @email_token_salt, token, max_age: max_age),
+         used = %{token_hash: token_hash(token), inserted_at: NaiveDateTime.utc_now(:second)},
+         {1, _} <- Repo.insert_all("used_email_tokens", [used], on_conflict: :nothing) do
+      {:ok, email}
+    else
+      {0, _} -> {:error, :used}
+      {:ok, _other} -> {:error, :invalid}
+      error -> error
+    end
   end
 
-  @doc "Verifies an email/invite token"
-  @spec verify_email_token(nil | binary, any) ::
-          {:error, :expired | :invalid | :missing} | {:ok, any}
-  def verify_email_token(token, max_age \\ @max_age_default) do
-    Token.verify(LogflareWeb.Endpoint, @email_token_salt, token, max_age: max_age)
+  # Hashes the decoded token, so equivalent encodings have the same hash.
+  @spec token_hash(String.t()) :: binary()
+  defp token_hash(token) do
+    signature = token |> String.split(".") |> List.last()
+
+    :crypto.hash(:sha256, Base.url_decode64!(signature, padding: false))
+  end
+
+  @doc "Generates a team invite token"
+  @spec gen_invite_token(integer(), Keyword.t()) :: String.t()
+  def gen_invite_token(team_id, opts \\ []) when is_integer(team_id),
+    do: Token.sign(LogflareWeb.Endpoint, @invite_token_salt, team_id, opts)
+
+  @doc "Verifies a team invite token and returns the team id"
+  @spec verify_invite_token(String.t()) ::
+          {:ok, integer()} | {:error, :expired | :invalid | :missing}
+  def verify_invite_token(token),
+    do: Token.verify(LogflareWeb.Endpoint, @invite_token_salt, token, max_age: @max_age_default)
+
+  @doc "Generates a token that turns off one notification of a source for one recipient"
+  @spec gen_unsubscribe_token(unsubscribe_claims(), Keyword.t()) :: String.t()
+  def gen_unsubscribe_token(%{type: _, source_id: _, recipient: _} = claims, opts \\ []),
+    do: Token.sign(LogflareWeb.Endpoint, @unsubscribe_token_salt, claims, opts)
+
+  @doc "Verifies an unsubscribe token"
+  @spec verify_unsubscribe_token(String.t()) ::
+          {:ok, unsubscribe_claims()} | {:error, :expired | :invalid | :missing}
+  def verify_unsubscribe_token(token) do
+    Token.verify(LogflareWeb.Endpoint, @unsubscribe_token_salt, token, max_age: @max_age_default)
   end
 
   @doc "Generates a signed token for the UserSocket user-authenticated connection"
-  @spec gen_user_socket_token(integer()) :: String.t()
-  def gen_user_socket_token(user_id) when is_integer(user_id) do
-    Token.sign(LogflareWeb.Endpoint, @user_socket_salt, user_id)
+  @spec gen_user_socket_token(integer(), boolean()) :: String.t()
+  def gen_user_socket_token(user_id, admin? \\ false)
+      when is_integer(user_id) and is_boolean(admin?) do
+    Token.sign(LogflareWeb.Endpoint, @user_socket_salt, %{user_id: user_id, admin: admin?})
   end
 
   @doc "Verifies a user socket token"
   @spec verify_user_socket_token(String.t()) ::
-          {:ok, integer()} | {:error, :expired | :invalid | :missing}
+          {:ok, %{user_id: integer(), admin: boolean()}}
+          | {:error, :expired | :invalid | :missing}
   def verify_user_socket_token(token) do
-    Token.verify(LogflareWeb.Endpoint, @user_socket_salt, token, max_age: @max_age_default)
+    case Token.verify(LogflareWeb.Endpoint, @user_socket_salt, token, max_age: @max_age_default) do
+      {:ok, user_id} when is_integer(user_id) -> {:ok, %{user_id: user_id, admin: false}}
+      result -> result
+    end
   end
 
   @doc "Generates a signed token for a source public_token value"
@@ -83,7 +137,7 @@ defmodule Logflare.Auth do
         left_join: usage in assoc(t, :usage),
         where: t.resource_owner_id == ^user_id and is_nil(t.revoked_at),
         where: not ilike(t.scopes, "%partner%"),
-        preload: [usage: usage]
+        preload: [:created_by_team_user, usage: usage]
       )
     )
   end
@@ -134,21 +188,21 @@ defmodule Logflare.Auth do
 
   @doc "Creates an Oauth access token with no expiry, linked to the given user or team's user."
   @typep create_attrs :: %{optional(atom() | String.t()) => String.t()}
-  @spec create_access_token(Team.t() | User.t() | Partner.t(), create_attrs()) ::
+  @spec create_access_token(Team.t() | User.t() | Partner.t(), create_attrs(), Keyword.t()) ::
           {:ok, OauthAccessToken.t() | PartnerOauthAccessToken.t()} | {:error, Changeset.t()}
-  def create_access_token(user_or_team_or_partner, attrs \\ %{})
+  def create_access_token(user_or_team_or_partner, attrs \\ %{}, opts \\ [])
 
-  def create_access_token(%Team{user_id: user_id}, attrs) do
+  def create_access_token(%Team{user_id: user_id}, attrs, opts) do
     user_id
     |> Logflare.Users.get()
-    |> create_access_token(attrs)
+    |> create_access_token(attrs, opts)
   end
 
-  def create_access_token(%User{} = user, attrs) do
-    do_create_user_access_token(user, attrs, [:scopes, :description])
+  def create_access_token(%User{} = user, attrs, opts) do
+    do_create_user_access_token(user, attrs, [:scopes, :description], opts)
   end
 
-  def create_access_token(%Partner{} = partner, attrs) do
+  def create_access_token(%Partner{} = partner, attrs, _opts) do
     run_create_access_token(partner, env_partner_oauth_config(), fn token ->
       token
       |> Changeset.cast(attrs, [:description])
@@ -171,11 +225,13 @@ defmodule Logflare.Auth do
     do_create_user_access_token(user, attrs, [:token, :scopes, :description])
   end
 
-  defp do_create_user_access_token(user, attrs, cast_fields) do
+  defp do_create_user_access_token(user, attrs, cast_fields, opts \\ []) do
     run_create_access_token(user, env_oauth_config(), fn token ->
       token
       |> Changeset.cast(attrs, cast_fields)
-      |> validate_scopes()
+      |> Changeset.put_change(:created_by_team_user_id, opts[:created_by_team_user_id])
+      |> Changeset.foreign_key_constraint(:created_by_team_user_id)
+      |> validate_scopes(user)
       |> Changeset.unique_constraint(:token)
     end)
   end
@@ -192,7 +248,7 @@ defmodule Logflare.Auth do
     end)
   end
 
-  defp validate_scopes(changeset) do
+  defp validate_scopes(changeset, user) do
     Changeset.validate_change(changeset, :scopes, fn field, scopes ->
       tokens = String.split(scopes)
 
@@ -200,13 +256,31 @@ defmodule Logflare.Auth do
         "partner" in tokens ->
           [{field, "cannot be assigned by users"}]
 
-        Enum.all?(tokens, &valid_scope_token?/1) ->
+        Enum.all?(tokens, &valid_scope_token?/1) and
+          owns_all?(Source, user, scoped_ids(tokens, @scopes_ingest_pattern)) and
+            owns_all?(EndpointQuery, user, scoped_ids(tokens, @scopes_query_pattern)) ->
           []
 
         true ->
           [{field, "contains unrecognized scope"}]
       end
     end)
+  end
+
+  @spec scoped_ids([String.t()], Regex.t()) :: [non_neg_integer()]
+  defp scoped_ids(tokens, pattern) do
+    for token <- tokens, [_, id] <- [Regex.run(pattern, token)], uniq: true do
+      String.to_integer(id)
+    end
+  end
+
+  @spec owns_all?(module(), User.t(), [non_neg_integer()]) :: boolean()
+  defp owns_all?(_schema, _user, []), do: true
+
+  defp owns_all?(schema, %User{id: user_id}, ids) do
+    Enum.all?(ids, &(&1 <= @max_id)) and
+      Repo.aggregate(from(r in schema, where: r.user_id == ^user_id and r.id in ^ids), :count) ==
+        length(ids)
   end
 
   defp valid_scope_token?(token) do
@@ -268,7 +342,8 @@ defmodule Logflare.Auth do
   @doc """
   Checks that an access token contains any scopes that are provided in a given required scopes list.
 
-  Private scope will allways return `:ok`
+  Private scope will allways return `:ok`, except for the partner scope, which only partner tokens
+  have. A partner token has no other scope.
   iex> check_scopes(access_token, ["private"])
 
   iex> check_scopes(%OauthAccessToken{scopes: "ingest:source:1"}, ["ingest:source:1"])
@@ -287,6 +362,10 @@ defmodule Logflare.Auth do
     token_scopes = String.split(access_token.scopes || "")
 
     cond do
+      # Partner tokens belong to a partner, so only they match the partner scope.
+      "partner" in token_scopes != "partner" in required_scopes ->
+        {:error, :unauthorized}
+
       "private" in token_scopes ->
         :ok
 
@@ -308,6 +387,21 @@ defmodule Logflare.Auth do
       true ->
         {:error, :unauthorized}
     end
+  end
+
+  @doc "Revokes the access tokens that the given team users created."
+  @spec revoke_access_tokens_created_by([integer()]) :: :ok | {:error, term()}
+  def revoke_access_tokens_created_by(team_user_ids) when is_list(team_user_ids) do
+    from(t in OauthAccessToken,
+      where: t.created_by_team_user_id in ^team_user_ids and is_nil(t.revoked_at)
+    )
+    |> Repo.all()
+    |> Enum.reduce_while(:ok, fn token, :ok ->
+      case revoke_access_token(token) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
   end
 
   @doc "Revokes a given access token."

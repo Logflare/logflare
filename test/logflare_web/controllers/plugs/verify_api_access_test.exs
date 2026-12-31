@@ -277,6 +277,72 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
     end
   end
 
+  describe "credential types per route" do
+    test "legacy keys are used on routes without a private or partner scope", %{user: user} do
+      partner_user = insert(:user, partner: insert(:partner))
+
+      for legacy_user <- [user, partner_user], scopes <- [[], ["private"], ["partner"]] do
+        conn =
+          build_conn(:get, "/any")
+          |> put_req_header("x-api-key", legacy_user.api_key)
+
+        if scopes == [] do
+          conn |> VerifyApiAccess.call(%{scopes: scopes}) |> assert_authorized(legacy_user)
+        else
+          conn |> VerifyApiAccess.call(%{scopes: scopes}) |> assert_unauthorized()
+        end
+
+        for header <- [legacy_user.token, "some-value", ""] do
+          conn
+          |> put_req_header("x-lf-partner-user", header)
+          |> VerifyApiAccess.call(%{scopes: scopes})
+          |> assert_unauthorized()
+        end
+      end
+    end
+
+    test "user tokens and partner tokens each identify their own kind of account", %{user: user} do
+      partner = insert(:partner, id: user.id)
+      partner_user = insert(:user, partner: partner)
+      {:ok, user_token} = Auth.create_access_token(user, %{scopes: "private"})
+      {:ok, partner_token} = Auth.create_access_token(partner)
+
+      request = fn token -> put_req_header(build_conn(:get, "/any"), "x-api-key", token.token) end
+
+      for scopes <- [[], ["private"]] do
+        user_token
+        |> request.()
+        |> VerifyApiAccess.call(%{scopes: scopes})
+        |> assert_authorized(user)
+
+        partner_token
+        |> request.()
+        |> VerifyApiAccess.call(%{scopes: scopes})
+        |> assert_unauthorized()
+
+        partner_token
+        |> request.()
+        |> put_req_header("x-lf-partner-user", partner_user.token)
+        |> VerifyApiAccess.call(%{scopes: scopes})
+        |> assert_authorized(partner_user)
+
+        user_token
+        |> request.()
+        |> put_req_header("x-lf-partner-user", partner_user.token)
+        |> VerifyApiAccess.call(%{scopes: scopes})
+        |> assert_unauthorized()
+      end
+
+      user_token
+      |> request.()
+      |> VerifyApiAccess.call(%{scopes: ["partner"]})
+      |> assert_unauthorized()
+
+      conn = partner_token |> request.() |> VerifyApiAccess.call(%{scopes: ["partner"]})
+      assert conn.assigns.partner.id == partner.id
+    end
+  end
+
   describe "source ingestion auth" do
     setup %{source: source} do
       conn =
@@ -351,8 +417,7 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
 
       conn
       |> put_req_header("x-api-key", user.api_key)
-      |> VerifyApiAccess.call(%{})
-      |> assert_authorized(user)
+      |> assert_account_key_has_no_user()
     end
 
     test "Authorization header verifies correctly", %{conn: conn, user: user, access_token: token} do
@@ -363,8 +428,7 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
 
       conn
       |> put_req_header("authorization", "Bearer #{user.api_key}")
-      |> VerifyApiAccess.call(%{})
-      |> assert_authorized(user)
+      |> assert_account_key_has_no_user()
     end
 
     test "query params verifies correctly", %{conn: conn, user: user, access_token: access_token} do
@@ -379,8 +443,7 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
 
       conn
       |> Map.put(:params, new_params)
-      |> VerifyApiAccess.call(%{})
-      |> assert_authorized(user)
+      |> assert_account_key_has_no_user()
     end
 
     test "halts request with bad api key", %{conn: conn} do
@@ -388,6 +451,13 @@ defmodule LogflareWeb.Plugs.VerifyApiAccessTest do
       |> put_req_header("x-api-key", "123")
       |> VerifyApiAccess.call(%{})
       |> assert_unauthorized()
+    end
+
+    defp assert_account_key_has_no_user(conn) do
+      conn = conn |> assign(:resource_type, :endpoint) |> VerifyApiAccess.call(%{})
+
+      refute conn.halted
+      refute is_map_key(conn.assigns, :user)
     end
   end
 

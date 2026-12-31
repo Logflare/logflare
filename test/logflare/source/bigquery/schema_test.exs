@@ -237,6 +237,32 @@ defmodule Logflare.Sources.Source.BigQuery.SchemaTest do
     Schema.notify_maybe(source.token, new_schema, old_schema)
   end
 
+  test "schema notifications go to the selected members of the source's team" do
+    pid = self()
+    stub(Logflare.Mailer, :deliver, fn email -> send(pid, {:sent, email.to}) end)
+
+    user = insert(:user)
+    team = insert(:team, user: user)
+    member = insert(:team_user, team: team, email_preferred: "member@example.com")
+    insert(:team_user, team: team, email_preferred: "unselected@example.com")
+    other = insert(:team_user, email_preferred: "other@example.com")
+
+    source =
+      insert(:source,
+        user: user,
+        notifications: %{
+          user_schema_update_notifications: false,
+          team_user_ids_for_schema_updates: ["#{member.id}", "#{other.id}", "", "x"]
+        }
+      )
+
+    new_schema = TestUtils.build_bq_schema(%{"test" => "value"})
+    Schema.notify_maybe(source.token, new_schema, TestUtils.default_bq_schema())
+
+    assert_received {:sent, [{_name, "member@example.com"}]}
+    refute_received {:sent, _to}
+  end
+
   test "no team user - invalid or deleted id" do
     reject(&Logflare.Mailer.deliver/1)
     user = insert(:user)

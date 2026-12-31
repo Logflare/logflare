@@ -9,9 +9,11 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.FinchPoolTimeoutNormalizer
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.QueryTemplates
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.RowBinaryEncoder
+  alias Logflare.Backends.Adaptor.HttpBased.SSRFProtection
   alias Logflare.Backends.Backend
   alias Logflare.LogEvent
   alias Logflare.LogEvent.TypeDetection
+  alias Logflare.Utils.SSRF
 
   @finch_pool Logflare.FinchClickHouseIngest
   @async_finch_pool Logflare.FinchClickHouseAsyncIngest
@@ -161,11 +163,6 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
     middleware = [
       {Tesla.Middleware.Headers,
        [{"content-type", "application/octet-stream"}, {"content-encoding", "gzip"}]},
-      {Tesla.Middleware.BasicAuth,
-       %{
-         username: Keyword.get(connection_opts, :username),
-         password: Keyword.get(connection_opts, :password)
-       }},
       {Tesla.Middleware.Retry,
        delay: @initial_delay,
        max_retries: @max_retries,
@@ -173,6 +170,21 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.Ingester do
        should_retry: &retriable?/1},
       FinchPoolTimeoutNormalizer
     ]
+
+    middleware =
+      if SSRF.public_addresses_only?(),
+        do: middleware ++ [{SSRFProtection, on_unresolved: :continue}],
+        else: middleware
+
+    middleware =
+      case connection_opts[:username] do
+        username when is_non_empty_binary(username) ->
+          auth = %{username: username, password: connection_opts[:password]}
+          [{Tesla.Middleware.BasicAuth, auth} | middleware]
+
+        _ ->
+          middleware
+      end
 
     adapter =
       {Tesla.Adapter.Finch,

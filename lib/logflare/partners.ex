@@ -8,6 +8,20 @@ defmodule Logflare.Partners do
   alias Logflare.Repo
   alias Logflare.Users
   alias Logflare.User
+
+  @user_params ~w(
+    company
+    email
+    email_me_product
+    email_preferred
+    image
+    metadata
+    name
+    partner_upgraded
+    phone
+    team
+  )
+
   @spec get_partner(integer()) :: Partner.t() | nil
   @doc """
   Fetch single partner by given id
@@ -39,13 +53,25 @@ defmodule Logflare.Partners do
   @spec create_user(Partner.t(), map()) ::
           {:ok, User.t()} | {:error, any()}
   @doc """
-  Creates a new user and associates it with given partner
+  Creates a new user and associates it with given partner.
+
+  Ignores params other than the profile, plan, metadata and team ones. The account starts on
+  the default BigQuery project and dataset.
   """
   def create_user(%Partner{} = partner, params) do
-    params = Map.merge(params, %{"provider" => "email", "partner_id" => partner.id})
+    params =
+      params
+      |> Map.take(@user_params)
+      |> drop_query_datasets()
+      |> Map.merge(%{"provider" => "email", "partner_id" => partner.id})
 
     Users.insert_user(params)
   end
+
+  defp drop_query_datasets(%{"metadata" => %{} = metadata} = params),
+    do: %{params | "metadata" => Map.delete(metadata, User.query_datasets_key())}
+
+  defp drop_query_datasets(params), do: params
 
   @spec delete_partner_by_token(binary()) :: {:ok, Partner.t()} | {:error, any()}
   @doc """

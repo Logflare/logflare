@@ -5,10 +5,15 @@ defmodule Logflare.TeamUsers do
   import Ecto.Query, warn: false
 
   alias Ecto.Changeset
+  alias Logflare.Auth
   alias Logflare.Teams
+  alias Logflare.Teams.Team
   alias Logflare.Billing
   alias Logflare.Repo
+  alias Logflare.Sources.Source
   alias Logflare.TeamUsers.TeamUser
+
+  @max_id 9_223_372_036_854_775_807
 
   @doc """
   Returns the list of team_users.
@@ -41,6 +46,38 @@ defmodule Logflare.TeamUsers do
 
     Repo.all(query)
   end
+
+  @doc """
+  Lists the members of the source's team that the given notification setting selects.
+
+  The setting stores IDs as strings. IDs that are not a member of the team are skipped, such as
+  those of people who have left.
+  """
+  @spec list_notified_by_source(Source.t(), [String.t()] | nil) :: [TeamUser.t()]
+  def list_notified_by_source(%Source{user_id: user_id}, ids) do
+    ids = ids |> List.wrap() |> Enum.flat_map(&parse_id/1)
+
+    if ids == [] do
+      []
+    else
+      Repo.all(
+        from tu in TeamUser,
+          join: t in assoc(tu, :team),
+          where: t.user_id == ^user_id and tu.id in ^ids,
+          order_by: tu.id
+      )
+    end
+  end
+
+  @spec parse_id(String.t() | nil) :: [pos_integer()]
+  defp parse_id(id) when is_binary(id) do
+    case Integer.parse(id) do
+      {id, ""} when id in 1..@max_id//1 -> [id]
+      _ -> []
+    end
+  end
+
+  defp parse_id(_id), do: []
 
   @doc """
   Gets a single team_user.
@@ -76,15 +113,25 @@ defmodule Logflare.TeamUsers do
         update_team_user(team_user, auth_params)
 
       true ->
-        count = list_team_users_by(team_id: team_id) |> Enum.count()
-        %Billing.Plan{limit_team_users_limit: limit} = Billing.get_plan_by_user(user)
-
-        if count < limit do
-          create_team_user(team_id, auth_params)
-        else
-          {:error, :limit_reached}
-        end
+        create_team_user_within_limit(team_id, user, auth_params)
     end
+  end
+
+  # Locks the team row so concurrent joins count and insert one at a time.
+  defp create_team_user_within_limit(team_id, user, auth_params) do
+    Repo.transaction(fn ->
+      Repo.one!(from t in Team, where: t.id == ^team_id, select: t.id, lock: "FOR UPDATE")
+      count = list_team_users_by(team_id: team_id) |> Enum.count()
+      %Billing.Plan{limit_team_users_limit: limit} = Billing.get_plan_by_user(user)
+
+      with true <- count < limit,
+           {:ok, team_user} <- create_team_user(team_id, auth_params) do
+        team_user
+      else
+        false -> Repo.rollback(:limit_reached)
+        {:error, changeset} -> Repo.rollback(changeset)
+      end
+    end)
   end
 
   def get_team_user!(id), do: Repo.get!(TeamUser, id)
@@ -155,7 +202,9 @@ defmodule Logflare.TeamUsers do
   end
 
   @doc """
-  Deletes a TeamUser.
+  Deletes a TeamUser and revokes the access tokens they created.
+
+  With `revoke_tokens?: false` the tokens stay valid, for a member who becomes the account owner.
 
   ## Examples
 
@@ -166,9 +215,23 @@ defmodule Logflare.TeamUsers do
       {:error, %Ecto.Changeset{}}
 
   """
-  def delete_team_user(%TeamUser{} = team_user) do
-    Repo.delete(team_user)
+  @spec delete_team_user(TeamUser.t(), Keyword.t()) :: {:ok, TeamUser.t()} | {:error, term()}
+  def delete_team_user(%TeamUser{id: id} = team_user, opts \\ []) do
+    Repo.transaction(fn ->
+      # A token created at the same time waits for this lock, then fails its foreign key check.
+      Repo.one(from t in TeamUser, where: t.id == ^id, select: t.id, lock: "FOR UPDATE")
+
+      with :ok <- maybe_revoke_tokens(id, Keyword.get(opts, :revoke_tokens?, true)),
+           {:ok, team_user} <- Repo.delete(team_user) do
+        team_user
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
+
+  defp maybe_revoke_tokens(_id, false), do: :ok
+  defp maybe_revoke_tokens(id, true), do: Auth.revoke_access_tokens_created_by([id])
 
   @doc """
   Returns an `%Ecto.Changeset{}` for tracking team_user changes.

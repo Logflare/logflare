@@ -7,9 +7,11 @@ defmodule Logflare.Application do
   alias Logflare.Alerting.AlertSchedulerWorker
   alias Logflare.Networking
   alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionLogFilter
   alias Logflare.Backends.Spool.Health, as: SpoolHealth
   alias Logflare.Backends.Spool.ObjectDeleter
   alias Logflare.Backends.Spool.SpoolAck
+  alias Logflare.Backends.SystemBackend
   alias Logflare.Backends.UserMonitoring
   alias Logflare.ContextCache
   alias Logflare.IngressGate
@@ -23,6 +25,7 @@ defmodule Logflare.Application do
   alias Logflare.Sources.Counters
   alias Logflare.Sources.RateCounters
   alias Logflare.Sources.Source.RateSampler
+  alias Logflare.Sources.SystemSourcesWorker
   alias Logflare.PubSubRates
   alias Logflare.Utils
 
@@ -36,6 +39,7 @@ defmodule Logflare.Application do
     Inspect.Opts.default_inspect_fun(&Utils.inspect_fun(prev, &1, &2))
 
     set_global_logger_metadata()
+    add_connection_log_filter()
     start_user_log_interceptor()
     :ok = JsonLogHandler.add()
     add_logger_backends()
@@ -193,6 +197,13 @@ defmodule Logflare.Application do
     :logger.update_primary_config(%{metadata: global_logger_metadata()})
   end
 
+  defp add_connection_log_filter do
+    :logger.add_primary_filter(
+      :clickhouse_connection_errors,
+      {&ConnectionLogFilter.filter/2, []}
+    )
+  end
+
   defp start_user_log_interceptor do
     if Application.get_env(:logflare, :env) == :test do
       :ok
@@ -250,15 +261,13 @@ defmodule Logflare.Application do
   def startup_tasks do
     Logger.info("Executing startup tasks")
 
-    if !SingleTenant.postgres_backend?() do
-      BigQueryAdaptor.create_managed_service_accounts()
-      BigQueryAdaptor.update_iam_policy()
-    end
+    SystemBackend.on_system_start()
 
     if SingleTenant.single_tenant?() do
       Logger.info("Ensuring single tenant user is seeded...")
       SingleTenant.create_default_plan()
       SingleTenant.create_default_user()
+      SingleTenant.ensure_default_backend()
       SingleTenant.create_access_tokens()
     end
 
@@ -267,14 +276,10 @@ defmodule Logflare.Application do
       SingleTenant.create_supabase_endpoints()
       SingleTenant.ensure_supabase_sources_started()
 
-      unless SingleTenant.postgres_backend?() do
-        # buffer time for all sources to init and create tables
-        # in case of latency.
-        :timer.sleep(3_000)
-
-        SingleTenant.update_supabase_source_schemas()
-      end
+      SystemBackend.on_supabase_start()
     end
+
+    SystemSourcesWorker.new(%{}) |> Oban.insert()
 
     # Schedule all alerts immediately on startup
     if Application.get_env(:logflare, Logflare.Alerting)[:enabled] do

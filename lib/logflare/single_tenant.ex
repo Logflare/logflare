@@ -13,11 +13,16 @@ defmodule Logflare.SingleTenant do
   alias Logflare.Sources.Source.BigQuery.Schema
   alias Logflare.LogEvent
   alias Logflare.Backends
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor.EndpointUtils
   alias Logflare.Backends.Backend
   alias Logflare.User
   alias Logflare.Auth
+  alias Logflare.OauthAccessTokens.OauthAccessToken
+  alias Logflare.Repo
   alias Logflare.SourceSchemas
   require Logger
+
+  @single_tenant_clickhouse_backend_id 0
 
   @user_attrs %{
     name: "default",
@@ -54,6 +59,8 @@ defmodule Logflare.SingleTenant do
     "postgREST.logs.prod",
     "pgbouncer.logs.prod"
   ]
+
+  @type backend_type :: :bigquery | :clickhouse | :postgres
 
   defp endpoint_params do
     [
@@ -110,6 +117,36 @@ defmodule Logflare.SingleTenant do
   end
 
   @doc """
+  Builds the synthetic backend when ClickHouse is selected in single-tenant mode.
+
+  Uses the supplied user's ID, looking up the default user only when omitted.
+  Returns nil when ClickHouse is not selected or the user is nil.
+
+  Backend ID `0` is reserved for this synthetic backend and identifies its
+  consolidated pipeline and ingestion queues. The backend is not persisted.
+  """
+  @spec get_default_clickhouse_backend(User.t() | nil) :: Backend.t() | nil
+  @spec get_default_clickhouse_backend() :: Backend.t() | nil
+  def get_default_clickhouse_backend do
+    if clickhouse_backend?(), do: get_default_clickhouse_backend(get_default_user())
+  end
+
+  def get_default_clickhouse_backend(nil), do: nil
+
+  def get_default_clickhouse_backend(%User{id: user_id}) do
+    if clickhouse_backend?() do
+      %Backend{
+        id: @single_tenant_clickhouse_backend_id,
+        type: :clickhouse,
+        config: Enum.into(clickhouse_backend_adapter_opts(), %{username: nil, password: nil}),
+        user_id: user_id,
+        name: "Default ClickHouse backend",
+        consolidated_ingest?: true
+      }
+    end
+  end
+
+  @doc """
   Creates an enterprise user
   """
   @spec create_default_user() :: {:ok, User.t()} | {:error, :already_created}
@@ -125,47 +162,105 @@ defmodule Logflare.SingleTenant do
     end
   end
 
-  @doc """
-  Create access tokens
-  """
+  @doc "Ensures the selected single-tenant ClickHouse pipeline is running"
+  @spec ensure_default_backend() :: :ok
+  def ensure_default_backend do
+    if clickhouse_backend?() do
+      get_default_backend()
+      |> Backends.maybe_restart_consolidated_pipeline()
+    end
+
+    :ok
+  end
+
   @public_env_var "LOGFLARE_PUBLIC_ACCESS_TOKEN"
   @private_env_var "LOGFLARE_PRIVATE_ACCESS_TOKEN"
+  @env_vars [@public_env_var, @private_env_var]
+
+  @doc """
+  Makes the configured access tokens the active ones for the default user.
+
+  When a configured value changes, the token it replaces is revoked, and the user's account API key
+  follows the public token. An API key that was reset from the account page is kept, and so is the
+  revocation of a token that is still configured.
+  """
+  @spec create_access_tokens() :: {:ok, [OauthAccessToken.t()]}
   def create_access_tokens do
     user = get_default_user()
-    public = Application.get_env(:logflare, :public_access_token)
-    private = Application.get_env(:logflare, :private_access_token)
 
-    tokens = Auth.list_valid_access_tokens(user)
+    configured =
+      for {env_var, scope, key} <- [
+            {@public_env_var, "public", :public_access_token},
+            {@private_env_var, "private", :private_access_token}
+          ],
+          value = Application.get_env(:logflare, key),
+          do: {env_var, scope, value}
 
-    if public != nil && !Auth.get_access_token(user, public) do
-      # revoke all keys having the same description
-      for token <- tokens, token.description == @public_env_var do
-        Auth.revoke_access_token(token)
-      end
+    replaced = revoke_replaced_tokens(user, configured)
 
-      {:ok, _res} =
-        Auth.create_access_token_with_token(user, %{
-          token: public,
-          scopes: "public",
-          description: @public_env_var
-        })
+    for {env_var, scope, value} <- configured do
+      attrs = %{token: value, scopes: scope, description: env_var}
+      {:ok, _token} = ensure_access_token(user, attrs, env_var in replaced)
     end
 
-    if private != nil && !Auth.get_access_token(user, private) do
-      # revoke all keys having the same description
-      for token <- tokens, token.description == @private_env_var do
-        Auth.revoke_access_token(token)
-      end
-
-      {:ok, _res} =
-        Auth.create_access_token_with_token(user, %{
-          token: private,
-          scopes: "private",
-          description: @private_env_var
-        })
-    end
+    :ok = update_api_key(user, Application.get_env(:logflare, :public_access_token))
 
     {:ok, Auth.list_valid_access_tokens(user)}
+  end
+
+  @spec revoke_replaced_tokens(User.t(), [{String.t(), String.t(), String.t()}]) :: [String.t()]
+  defp revoke_replaced_tokens(user, configured) do
+    values = Map.new(configured, fn {env_var, _scope, value} -> {env_var, value} end)
+
+    for %{description: env_var} = token <- Auth.list_valid_access_tokens(user),
+        is_map_key(values, env_var) and values[env_var] != token.token do
+      :ok = Auth.revoke_access_token(token)
+      env_var
+    end
+  end
+
+  # Token values are unique, so returning to an earlier value reuses its row.
+  @spec ensure_access_token(User.t(), map(), boolean()) ::
+          {:ok, OauthAccessToken.t()} | {:error, Ecto.Changeset.t()}
+  defp ensure_access_token(user, attrs, replaced?) do
+    case Auth.get_access_token(user, attrs.token) do
+      nil ->
+        Auth.create_access_token_with_token(user, attrs)
+
+      %{description: description} = token when replaced? and description in @env_vars ->
+        token
+        |> Ecto.Changeset.change(
+          scopes: attrs.scopes,
+          description: attrs.description,
+          revoked_at: nil
+        )
+        |> Repo.update()
+
+      token ->
+        {:ok, token}
+    end
+  end
+
+  # The API key starts out as the public token's value, so it is replaced once that value is no
+  # longer the configured one or its token was revoked.
+  @spec update_api_key(User.t(), String.t() | nil) :: :ok
+  defp update_api_key(%User{api_key: api_key} = user, public) do
+    api_key_token = Auth.get_access_token(user, api_key)
+    public_active? = public != nil and Auth.get_valid_access_token(user, public) != nil
+
+    cond do
+      is_nil(api_key_token) or api_key_token.description not in @env_vars -> :ok
+      is_nil(public) and is_nil(api_key_token.revoked_at) -> :ok
+      api_key == public and public_active? -> :ok
+      public_active? -> put_api_key(user, public)
+      true -> put_api_key(user, Base.url_encode64(:crypto.strong_rand_bytes(24)))
+    end
+  end
+
+  @spec put_api_key(User.t(), String.t()) :: :ok
+  defp put_api_key(user, api_key) do
+    {:ok, _user} = Users.update_user_all_fields(user, %{api_key: api_key})
+    :ok
   end
 
   @doc """
@@ -261,10 +356,10 @@ defmodule Logflare.SingleTenant do
   end
 
   defp start_supabase_source(source) do
-    if postgres_backend?() do
-      Backends.start_source_sup(source)
-    else
+    if bigquery_backend?() do
       Supervisor.ensure_started(source)
+    else
+      Backends.start_source_sup(source)
     end
   end
 
@@ -294,31 +389,75 @@ defmodule Logflare.SingleTenant do
   @spec single_tenant? :: boolean()
   def single_tenant?, do: !!Application.get_env(:logflare, :single_tenant)
 
+  @doc "Builds ClickHouse adapter configuration from a connection URL"
+  @spec clickhouse_backend_adapter_opts_from_url!(String.t()) :: keyword()
+  def clickhouse_backend_adapter_opts_from_url!(url) when is_binary(url) do
+    uri = parse_clickhouse_backend_url!(url)
+    {username, password} = clickhouse_credentials(uri)
+    {_, _, port} = EndpointUtils.origin(url, nil)
+
+    sanitized_url =
+      uri
+      |> Map.merge(%{userinfo: nil, path: nil, query: nil, fragment: nil, port: port})
+      |> URI.to_string()
+
+    [
+      url: sanitized_url,
+      username: username,
+      password: password,
+      database: clickhouse_database(uri),
+      port: port
+    ]
+    |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+  end
+
   @doc "Returns true if supabase mode flag is set via config and if is single tenant"
   @spec supabase_mode? :: boolean()
   def supabase_mode?, do: !!Application.get_env(:logflare, :supabase_mode) and single_tenant?()
 
-  @doc "Returns postgres backend adapter configurations if single tenant and env is set"
-  @spec postgres_backend_adapter_opts :: Keyword.t() | nil
+  @doc "Returns PostgreSQL backend adapter configuration in single-tenant mode"
+  @spec postgres_backend_adapter_opts :: keyword() | nil
   def postgres_backend_adapter_opts do
     if single_tenant?() do
       Application.get_env(:logflare, :postgres_backend_adapter)
     end
   end
 
+  @doc "Returns ClickHouse backend adapter configuration when selected in single-tenant mode"
+  @spec clickhouse_backend_adapter_opts :: keyword() | nil
+  def clickhouse_backend_adapter_opts do
+    if clickhouse_backend?() do
+      Application.get_env(:logflare, :clickhouse_backend_adapter)
+    end
+  end
+
   @doc """
-  Adds ingestion samples for supabase sources, so that schema is built and stored correctly.
+  Adds ingestion samples for the default user's seeded supabase sources, so that schema is built and stored correctly.
+  Sources outside the seeded set are skipped.
   """
   @spec update_supabase_source_schemas :: nil
   def update_supabase_source_schemas do
     if supabase_mode?() do
-      tasks =
+      {seeded, skipped} =
         get_default_user()
         |> Sources.list_sources_by_user()
-        |> Enum.map(&async_update_source_schema/1)
+        |> Enum.split_with(&(&1.name in @source_names))
 
-      Task.await_many(tasks)
+      log_skipped_sources(skipped)
+
+      seeded
+      |> Enum.map(&async_update_source_schema/1)
+      |> Task.await_many()
     end
+  end
+
+  @spec log_skipped_sources([Source.t()]) :: :ok
+  defp log_skipped_sources([]), do: :ok
+
+  defp log_skipped_sources(sources) do
+    Logger.info(
+      "Skipping schema samples for sources outside the seeded set: #{inspect(Enum.map(sources, & &1.name))}"
+    )
   end
 
   defp async_update_source_schema(source) do
@@ -364,7 +503,7 @@ defmodule Logflare.SingleTenant do
 
     source_schemas_updated =
       cond do
-        postgres_backend?() -> :ok
+        not bigquery_backend?() -> :ok
         # for mocking, use full qualified function name
         __MODULE__.supabase_mode_source_schemas_updated?() -> :ok
         true -> nil
@@ -380,33 +519,38 @@ defmodule Logflare.SingleTenant do
   end
 
   @doc """
-  Returns true if postgres backend is enabled for single tenant
+  Returns the selected single-tenant backend type.
   """
-  @spec postgres_backend? :: boolean()
-  def postgres_backend? do
-    opts = postgres_backend_adapter_opts() || []
-
-    url = Keyword.get(opts, :url)
-    single_tenant?() && url != nil
+  @spec backend_type :: backend_type()
+  def backend_type do
+    Application.fetch_env!(:logflare, :single_tenant_backend)
   end
 
-  @doc """
-  Whether PostgreSQL backends accept BigQuery SQL, translated before it runs.
-  """
+  @doc "Returns true if BigQuery is selected in single-tenant mode"
+  @spec bigquery_backend? :: boolean()
+  def bigquery_backend?, do: selected_backend?(:bigquery)
+
+  @doc "Returns true if PostgreSQL is selected in single-tenant mode"
+  @spec postgres_backend? :: boolean()
+  def postgres_backend?, do: selected_backend?(:postgres)
+
+  @doc "Returns true if ClickHouse is selected in single-tenant mode"
+  @spec clickhouse_backend? :: boolean()
+  def clickhouse_backend?, do: selected_backend?(:clickhouse)
+
+  @doc "Whether PostgreSQL backends accept BigQuery SQL, translated before it runs."
   @spec bigquery_sql_on_postgres?() :: boolean()
   def bigquery_sql_on_postgres?, do: supabase_mode?() and postgres_backend?()
 
-  @doc """
-  Returns the type of the default backend
-  """
-  @spec backend_type :: :postgres | :bigquery
-  def backend_type do
-    if postgres_backend?() do
-      :postgres
-    else
-      :bigquery
-    end
-  end
+  @doc "Returns whether this is the default backend in a single-tenant ClickHouse mode."
+  @spec default_clickhouse_backend?(Backend.t()) :: boolean()
+  def default_clickhouse_backend?(%Backend{
+        id: @single_tenant_clickhouse_backend_id,
+        type: :clickhouse
+      }),
+      do: clickhouse_backend?()
+
+  def default_clickhouse_backend?(%Backend{}), do: false
 
   def supabase_mode_source_schemas_updated? do
     user = get_default_user()
@@ -433,5 +577,33 @@ defmodule Logflare.SingleTenant do
     Application.app_dir(:logflare, "priv/supabase/ingest_samples/#{source_name}.json")
     |> File.read!()
     |> Jason.decode!()
+  end
+
+  defp parse_clickhouse_backend_url!(url) do
+    case URI.parse(url) do
+      %URI{host: host} = uri when host not in [nil, ""] -> uri
+      %URI{} -> raise "CLICKHOUSE_BACKEND_URL must include a hostname"
+    end
+  end
+
+  defp clickhouse_database(%URI{path: path}) when path in [nil, "", "/"], do: "default"
+
+  defp clickhouse_database(%URI{path: path}) do
+    path
+    |> String.trim_leading("/")
+    |> URI.decode()
+  end
+
+  defp clickhouse_credentials(%URI{userinfo: nil}), do: {nil, nil}
+
+  defp clickhouse_credentials(%URI{userinfo: userinfo}) do
+    case String.split(userinfo, ":", parts: 2) do
+      [username, password] -> {URI.decode(username), URI.decode(password)}
+      [username] -> {URI.decode(username), nil}
+    end
+  end
+
+  defp selected_backend?(backend_type) do
+    single_tenant?() and backend_type() == backend_type
   end
 end

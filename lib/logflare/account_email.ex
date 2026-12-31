@@ -53,7 +53,7 @@ defmodule Logflare.AccountEmail do
   end
 
   def source_notification(%User{} = user, rate, source) do
-    signature = Auth.gen_email_token(user.email_preferred)
+    signature = unsubscribe_token(:user_email, source, user.id)
     source_link = Routes.source_url(Endpoint, :show, source.id)
     unsubscribe_link = Routes.unsubscribe_url(Endpoint, :unsubscribe, source.id, signature)
 
@@ -67,7 +67,7 @@ defmodule Logflare.AccountEmail do
   end
 
   def source_notification(%TeamUser{} = user, rate, source) do
-    signature = Auth.gen_email_token(user.email_preferred)
+    signature = unsubscribe_token(:team_user_email, source, user.id)
     source_link = Routes.source_url(Endpoint, :show, source.id)
 
     unsubscribe_link =
@@ -83,7 +83,7 @@ defmodule Logflare.AccountEmail do
   end
 
   def source_notification_for_others(email, rate, source) do
-    signature = Auth.gen_email_token(email)
+    signature = unsubscribe_token(:other_email, source, email)
     source_link = Routes.source_url(Endpoint, :show, source.id)
 
     unsubscribe_link =
@@ -112,40 +112,29 @@ defmodule Logflare.AccountEmail do
     """)
   end
 
-  def schema_updated(
-        %User{email_preferred: email},
-        %Source{} = source,
-        new_schema,
-        old_schema
-      ),
-      do: schema_updated(email, source, new_schema, old_schema, type: :user)
+  def schema_updated(%User{} = user, %Source{} = source, new_schema, old_schema) do
+    token = unsubscribe_token(:user_schema, source, user.id)
+    link = Routes.unsubscribe_url(Endpoint, :unsubscribe, source.id, token, type: :user)
 
-  def schema_updated(
-        %TeamUser{email_preferred: email},
-        %Source{} = source,
-        new_schema,
-        old_schema
-      ),
-      do: schema_updated(email, source, new_schema, old_schema, type: :team_user)
+    schema_updated_email(user.email_preferred, source, new_schema, old_schema, link)
+  end
 
-  def schema_updated(
-        email,
-        %Source{} = source,
-        new_schema,
-        old_schema,
-        opts
-      )
-      when is_binary(email) do
-    [type: type] = opts
+  def schema_updated(%TeamUser{} = user, %Source{} = source, new_schema, old_schema) do
+    token = unsubscribe_token(:team_user_schema, source, user.id)
+    link = Routes.unsubscribe_url(Endpoint, :unsubscribe, source.id, token, type: :team_user)
+
+    schema_updated_email(user.email_preferred, source, new_schema, old_schema, link)
+  end
+
+  defp unsubscribe_token(type, source, recipient) do
+    Auth.gen_unsubscribe_token(%{type: type, source_id: source.id, recipient: recipient})
+  end
+
+  defp schema_updated_email(email, source, new_schema, old_schema, unsubscribe_link) do
     source_link = Routes.source_url(Endpoint, :show, source.id)
 
     manage_schema_notifications_link =
       Routes.source_url(Endpoint, :edit, source.id) <> "#schema-change-alerts"
-
-    signature = Auth.gen_email_token(email)
-
-    unsubscribe_link =
-      Routes.unsubscribe_url(Endpoint, :unsubscribe, source.id, signature, type: type)
 
     formatted_new = BqSchema.format_bq_schema(new_schema, type: :text)
     formatted_old = BqSchema.format_bq_schema(old_schema, type: :text)

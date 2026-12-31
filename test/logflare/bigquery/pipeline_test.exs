@@ -447,6 +447,58 @@ defmodule Logflare.BigQuery.PipelineTest do
       assert metadata["lvl"] == "error"
     end
 
+    test "handle_batch keeps the source and user ids next to labels and backend metadata", %{
+      source: source
+    } do
+      # Saved before these names were reserved.
+      source =
+        insert(:source,
+          user_id: source.user_id,
+          labels: "user_id=m.uid,source_id=m.sid,system_source=m.sys,lvl=m.level"
+        )
+
+      backend =
+        insert(:backend,
+          type: :bigquery,
+          user_id: source.user_id,
+          metadata: %{
+            "user_id" => 0,
+            "backend_id" => 0,
+            "system_source" => true,
+            "region" => "us-west"
+          }
+        )
+
+      context = %{bq_context(source) | backend_id: backend.id}
+      batch_info = %Broadway.BatchInfo{batcher: :bq, batch_key: :bq, size: 1, trigger: :flush}
+
+      stub(Logflare.Google.BigQuery, :stream_batch!, fn _ctx, _rows ->
+        {:ok, %GoogleApi.BigQuery.V2.Model.TableDataInsertAllResponse{insertErrors: nil}}
+      end)
+
+      le =
+        build(:log_event,
+          source: source,
+          metadata: %{"uid" => 0, "sid" => 0, "sys" => true, "level" => "error"}
+        )
+
+      {messages, _tid} = setup_queue(source, [le])
+
+      event = [:logflare, :backends, :ingest]
+      ref = :telemetry_test.attach_event_handlers(self(), [event])
+      on_exit(fn -> :telemetry.detach(ref) end)
+
+      Pipeline.handle_batch(:bq, messages, batch_info, context)
+
+      source_id = source.id
+      assert_receive {^event, ^ref, _measurements, %{"source_id" => ^source_id} = metadata}
+      assert metadata["user_id"] == source.user_id
+      assert metadata["backend_id"] == backend.id
+      assert metadata["system_source"] == source.system_source
+      assert metadata["lvl"] == "error"
+      assert metadata["region"] == "us-west"
+    end
+
     test "handle_batch emits ingest telemetry with no labels when source has none", %{
       source: source
     } do

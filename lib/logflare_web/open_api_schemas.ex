@@ -493,6 +493,11 @@ defmodule LogflareWeb.OpenApiSchemas do
         description: "Label from read_only_urls used when a query names no cluster",
         example: "prod-a"
       },
+      log_read_query_comments: %Schema{
+        type: :boolean,
+        description:
+          "Record query-class and routing information in ClickHouse system.query_log. Off for new backends unless enabled; omitting the field from an update preserves the existing value."
+      },
       use_async_inserts_for_small_batches: %Schema{type: :boolean, nullable: true},
       use_async_inserts_only: %Schema{
         type: :boolean,
@@ -715,6 +720,15 @@ defmodule LogflareWeb.OpenApiSchemas do
     use LogflareWeb.OpenApi, properties: @properties, required: [:name, :type, :config]
   end
 
+  defmodule BackendConnectionTestParams do
+    @properties %{
+      type: %Schema{type: :string},
+      config: BackendApiSchema.schema().properties.config
+    }
+
+    use LogflareWeb.OpenApi, properties: @properties, required: [:type, :config]
+  end
+
   defmodule BackendConnectionTest do
     @properties %{
       connected?: %Schema{type: :boolean},
@@ -728,7 +742,6 @@ defmodule LogflareWeb.OpenApiSchemas do
     @properties %{
       email: %Schema{type: :string},
       provider: %Schema{type: :string},
-      api_key: %Schema{type: :string},
       email_preferred: %Schema{type: :string},
       name: %Schema{type: :string},
       image: %Schema{type: :string, nullable: true},
@@ -749,7 +762,7 @@ defmodule LogflareWeb.OpenApiSchemas do
     }
     use LogflareWeb.OpenApi,
       properties: @properties,
-      required: [:email, :provider, :token, :api_key]
+      required: [:email, :provider, :token]
   end
 
   defmodule TeamParams do

@@ -22,9 +22,11 @@ defmodule Logflare.Sql do
   alias Logflare.Sql.BigQueryConsumer
   alias Logflare.Sql.BigQuerySandbox
   alias Logflare.Sql.ClickHouseConsumer
+  alias Logflare.Sql.ClickHouseSandbox
   alias Logflare.Sql.DialectTransformer
   alias Logflare.Sql.DialectTranslation
   alias Logflare.Sql.Parser
+  alias Logflare.Sql.PostgresTables
   alias Logflare.User
   alias Logflare.Users
 
@@ -39,8 +41,8 @@ defmodule Logflare.Sql do
 
   @dml_statement_keys ~w(Delete Insert Update Truncate Merge Drop ShowVariable Copy SetVariable Grant Revoke CreateTable CreateFunction AlterTable AlterSystem Execute Do CreateView Call)
 
-  # Postgres validation blocks all `pg_*`, `lo_*`, and `dblink*` functions by
-  # prefix, plus the non-prefixed functions below. The small allowlist exempts
+  # Postgres validation blocks the functions with these prefixes, plus the
+  # non-prefixed functions below. The small allowlist exempts
   # benign helpers users embed in analytics SELECTs.
   @pg_safe_prefixed_functions ~w(
     pg_typeof
@@ -54,36 +56,146 @@ defmodule Logflare.Sql do
     current_role
   )
 
+  @pg_restricted_prefixes ~w(
+    autoprewarm_
+    binary_upgrade_
+    brin_
+    bt_index_
+    bt_metap
+    bt_multi_page_
+    bt_page_
+    citus_
+    crosstab
+    dblink
+    dbms_
+    file_fdw_
+    gin_leafpage_
+    gin_metapage_
+    gin_page_
+    gist_page_
+    hash_bitmap_
+    hash_metapage_
+    hash_page_
+    heap_force_
+    heap_page_
+    hypopg
+    lo_
+    pg_
+    pgr_
+    pgrowlocks
+    pgstat
+    plpgsql_
+    postgres_fdw_
+    run_command_on_
+    ssl_
+    txid_
+    utl_
+  )
+
+  # Includes the schemas of common extensions, because every part of a function
+  # name is checked.
   @pg_other_restricted_functions ~w(
+    ag_catalog
+    amvalidate
+    bag_eq
+    bag_has
+    bag_hasnt
+    bag_ne
+    connectby
+    cron
     current_catalog
     current_database
+    current_query
     current_role
-    current_setting
     current_schema
     current_schemas
+    current_setting
     current_user
+    currtid2
+    currval
     cursor_to_xml
+    cursor_to_xmlschema
+    cypher
     database_to_xml
     database_to_xml_and_xmlschema
     database_to_xmlschema
+    do_tap
+    duckdb
+    fsm_page_contents
+    get_raw_page
+    getpgusername
+    gin_clean_pending_list
+    graphql
+    heap_tuple_infomask_flags
+    http
+    http_delete
+    http_get
+    http_head
+    http_list_curlopt
+    http_patch
+    http_post
+    http_put
+    http_reset_curlopt
+    http_set_curlopt
+    index_advisor
     inet_client_addr
     inet_client_port
     inet_server_addr
     inet_server_port
+    is_empty
+    isnt_empty
+    lastval
+    lives_ok
     loread
     lowrite
+    net
+    nextval
+    page_checksum
+    page_header
+    partman
+    performs_ok
+    performs_within
+    pgmq
+    pgroonga_command
+    pgsodium
+    pgtle
     query_to_xml
     query_to_xml_and_xmlschema
     query_to_xmlschema
+    realtime
+    repack
+    results_eq
+    results_ne
+    row_eq
+    runtests
     schema_to_xml
     schema_to_xml_and_xmlschema
     schema_to_xmlschema
     session_user
     set_config
+    set_eq
+    set_has
+    set_hasnt
+    set_limit
+    set_ne
+    setseed
+    setval
     table_to_xml
     table_to_xml_and_xmlschema
     table_to_xmlschema
+    throws_ilike
+    throws_imatching
+    throws_like
+    throws_matching
+    throws_ok
+    ts_rewrite
+    ts_stat
+    tuple_data_split
+    vault
+    verify_heapam
     version
+    xpath_table
+    xslt_process
   )
 
   @ch_restricted_functions [
@@ -247,7 +359,7 @@ defmodule Logflare.Sql do
           [dialect: dialect, error_string: reason] ++ metadata
         )
 
-        Parser.to_string(statements)
+        Parser.to_dialect_string(statements, dialect)
     end
   end
 
@@ -352,7 +464,7 @@ defmodule Logflare.Sql do
 
       statements
       |> do_transform(%{data | sandboxed_query_ast: consumer_ast})
-      |> Parser.to_string(sandboxed_clickhouse_sql: is_list(consumer_ast))
+      |> serialize_clickhouse(consumer_ast)
     end
   end
 
@@ -374,10 +486,11 @@ defmodule Logflare.Sql do
            logflare_project_id: nil,
            sandboxed_query_ast: nil
          },
-         :ok <- validate_query(statements, data) do
-      statements
-      |> do_transform(data)
-      |> Parser.to_string()
+         :ok <- validate_query(statements, data),
+         transformed = do_transform(statements, data),
+         tables = MapSet.new(sources, &postgres_table_name/1),
+         :ok <- PostgresTables.validate(transformed, &(match?([_], &1) and hd(&1) in tables)) do
+      Parser.to_string_verified(transformed, "postgres")
     end
   end
 
@@ -411,7 +524,7 @@ defmodule Logflare.Sql do
 
       statements
       |> do_transform(data)
-      |> serialize_bigquery(sandboxed_query_ast)
+      |> serialize_bigquery()
     end
   end
 
@@ -435,6 +548,83 @@ defmodule Logflare.Sql do
   def translate(:bq_sql, :pg_sql, query, schema_prefix \\ nil) when is_non_empty_binary(query) do
     DialectTranslation.translate_bq_to_pg(query, schema_prefix)
   end
+
+  @doc """
+  Applies the rules for Postgres queries to SQL returned by `translate/4`.
+
+  Tables other than CTEs must be the log event tables of the `original` BigQuery query, in
+  `schema_prefix` when it is set. Returns the SQL to run.
+  """
+  @spec verify_translated(
+          query :: String.t(),
+          original :: String.t(),
+          schema_prefix :: String.t() | nil
+        ) :: {:ok, String.t()} | {:error, String.t()}
+  def verify_translated(query, original, schema_prefix)
+      when is_non_empty_binary(query) and is_non_empty_binary(original) do
+    with {:ok, original_statements} <- Parser.parse("bigquery", original),
+         :ok <- original_statements |> table_names() |> check_log_events_names(),
+         names = original_statements |> DialectTranslation.convert_statements() |> table_names(),
+         tables = log_events_tables(names, schema_prefix),
+         {:ok, statements} <- Parser.parse("postgres", query),
+         :ok <- validate_query_shape(statements, %{dialect: "postgres"}),
+         :ok <- PostgresTables.validate(statements, &(&1 in tables)),
+         :ok <- check_same_log_events_tables(statements, tables),
+         do: Parser.to_string_verified(statements, "postgres")
+  end
+
+  @spec table_names([map()]) :: [String.t()]
+  defp table_names(statements) do
+    AstUtils.collect_from_ast(statements, fn
+      {"Table", %{"name" => [_ | _] = parts}} ->
+        {:collect, parts |> AstUtils.object_name_values() |> Enum.join(".")}
+
+      _node ->
+        :skip
+    end)
+  end
+
+  # These names are reserved for the translation.
+  @spec check_log_events_names([String.t()]) :: :ok | {:error, String.t()}
+  defp check_log_events_names(names) do
+    case Enum.find(names, &log_events_name?/1) do
+      nil -> :ok
+      name -> {:error, "can't find source #{name}"}
+    end
+  end
+
+  # The printed SQL must name the same tables as the translation. `tables` are those the
+  # translation prints, not all those the original names.
+  @spec check_same_log_events_tables([map()], [[String.t()]]) :: :ok | {:error, String.t()}
+  defp check_same_log_events_tables(statements, tables) do
+    expected = Enum.map(tables, &(&1 |> Enum.join(".") |> String.downcase()))
+
+    found =
+      statements
+      |> table_names()
+      |> Enum.filter(&log_events_name?/1)
+      |> Enum.map(&String.downcase/1)
+
+    if Enum.sort(found) == Enum.sort(expected),
+      do: :ok,
+      else: {:error, "Unsupported query syntax"}
+  end
+
+  defp log_events_name?(name), do: name =~ ~r/(\A|\.)log_events_\w{36}\z/i
+
+  @spec log_events_tables([String.t()], String.t() | nil) :: [[String.t()]]
+  defp log_events_tables(names, schema_prefix) do
+    Enum.flat_map(names, fn name ->
+      case Regex.run(~r/\A[\w-]*\.[\w-]+\.(\w{36})\z/, name) do
+        [_name, token] when is_nil(schema_prefix) -> [["log_events_" <> token]]
+        [_name, token] -> [[schema_prefix, "log_events_" <> token]]
+        nil -> []
+      end
+    end)
+  end
+
+  defp postgres_table_name(%{token: token}),
+    do: "log_events_" <> String.replace(to_string(token), "-", "_")
 
   @doc """
   Returns a name-token mapping of all sources detected in the query.
@@ -704,10 +894,17 @@ defmodule Logflare.Sql do
 
   defp replace_subquery_reference(node, _subqueries), do: {:recurse, node}
 
-  @spec serialize_bigquery([map()], [map()] | nil) :: {:ok, String.t()} | {:error, String.t()}
-  defp serialize_bigquery(statements, nil), do: Parser.to_string(statements)
+  @spec serialize_clickhouse([map()], [map()] | nil) :: {:ok, String.t()} | {:error, String.t()}
+  defp serialize_clickhouse(statements, nil) do
+    with :ok <- ClickHouseSandbox.validate_identifiers(statements),
+         do: Parser.to_string_verified(statements, "clickhouse")
+  end
 
-  defp serialize_bigquery(statements, _consumer) do
+  defp serialize_clickhouse(statements, _consumer),
+    do: Parser.to_string(statements, sandboxed_clickhouse_sql: true)
+
+  @spec serialize_bigquery([map()]) :: {:ok, String.t()} | {:error, String.t()}
+  defp serialize_bigquery(statements) do
     with :ok <- BigQuerySandbox.validate(statements),
          do: Parser.to_string_verified(statements, "bigquery")
   end
@@ -725,11 +922,22 @@ defmodule Logflare.Sql do
   defp validate_query_shape(ast, %{dialect: dialect} = data) do
     with :ok <- check_single_query_only(ast),
          :ok <- check_select_statement_only(ast, dialect),
+         :ok <- check_cte_names(ast, dialect),
          :ok <- maybe_check_restricted_functions(ast, dialect, data),
          :ok <- maybe_check_restricted_settings(ast, dialect, data) do
       has_wildcard_in_select(ast)
     end
   end
+
+  # BigQuery reads a quoted name containing dots as a table path, so a dotted CTE name can't be
+  # told apart from a table reference.
+  defp check_cte_names(ast, "bigquery") do
+    if Enum.any?(do_extract_cte_aliases(ast), &String.contains?(&1, ".")),
+      do: {:error, "CTE names cannot contain \".\""},
+      else: :ok
+  end
+
+  defp check_cte_names(_ast, _dialect), do: :ok
 
   defp validate_consumer_query(ast, %{dialect: "bigquery"} = data),
     do: validate_query_shape(ast, data)
@@ -766,14 +974,20 @@ defmodule Logflare.Sql do
 
   defp check_all_sources_allowed(_kv, {:error, _} = err, _data), do: err
 
-  defp check_all_sources_allowed({"Table", %{"name" => name}}, _acc, %{
-         source_names: source_names,
-         user_project_id: user_project_id,
-         logflare_project_id: logflare_project_id,
-         sandboxed_query_ast: sandboxed_query_ast,
-         ast: ast
-       })
+  defp check_all_sources_allowed(
+         {"Table", %{"name" => name}},
+         _acc,
+         %{
+           source_names: source_names,
+           user_project_id: user_project_id,
+           logflare_project_id: logflare_project_id,
+           sandboxed_query_ast: sandboxed_query_ast,
+           ast: ast
+         } = data
+       )
        when is_list(name) do
+    user_query_datasets = Map.get(data, :user_query_datasets, [])
+
     cte_names = do_extract_cte_aliases(ast)
 
     sandboxed_cte_names =
@@ -781,14 +995,15 @@ defmodule Logflare.Sql do
 
     qualified_name = name |> AstUtils.object_name_values() |> Enum.join(".")
 
+    # A CTE is referenced by a single-part name, the same rule the rewriter uses.
+    cte_reference? =
+      match?([_part], name) and qualified_name in (cte_names ++ sandboxed_cte_names)
+
     [qualified_name]
     # remove known names
     |> Enum.reject(fn name ->
       cond do
-        name in cte_names ->
-          true
-
-        name in sandboxed_cte_names ->
+        cte_reference? ->
           true
 
         name in source_names ->
@@ -800,7 +1015,7 @@ defmodule Logflare.Sql do
           true
 
         user_project_id not in [nil, logflare_project_id] ->
-          project_fully_qualified_name?(name, user_project_id)
+          project_dataset_name?(name, user_project_id, user_query_datasets)
 
         # all else are unknown
 
@@ -923,18 +1138,14 @@ defmodule Logflare.Sql do
 
   @spec function_restricted?(String.t(), String.t()) :: boolean()
   defp function_restricted?(name, "postgres") do
-    cond do
-      name in @pg_safe_prefixed_functions -> false
-      String.starts_with?(name, "pg_") -> true
-      String.starts_with?(name, "lo_") -> true
-      String.starts_with?(name, "dblink") -> true
-      name in @pg_other_restricted_functions -> true
-      String.starts_with?(name, "has_") -> true
-      true -> false
-    end
+    name not in @pg_safe_prefixed_functions and
+      (name in @pg_other_restricted_functions or
+         String.starts_with?(name, @pg_restricted_prefixes) or
+         (String.starts_with?(name, "has_") and String.ends_with?(name, "_privilege")))
   end
 
   defp function_restricted?(name, "bigquery"), do: name in @bq_restricted_functions
+
   defp function_restricted?(name, "clickhouse"), do: name in @ch_restricted_functions
   defp function_restricted?(_name, _dialect), do: false
 
@@ -1032,7 +1243,7 @@ defmodule Logflare.Sql do
     end)
     |> case do
       true -> {:error, "restricted wildcard (*) in a result column"}
-      false -> :ok
+      false -> check_table_expressions(proj)
     end
   end
 
@@ -1050,6 +1261,19 @@ defmodule Logflare.Sql do
   end
 
   defp has_wildcard_in_select(_kv, acc), do: acc
+
+  # `TABLE x` reads every column of `x`.
+  defp check_table_expressions(ast) do
+    ast
+    |> AstUtils.collect_from_ast(fn
+      {"Table", %{"table_name" => name}} -> {:collect, name}
+      _node -> :skip
+    end)
+    |> case do
+      [] -> :ok
+      _found -> {:error, "restricted wildcard (*) in a result column"}
+    end
+  end
 
   defp do_transform(statements, data) when is_list(statements) do
     data = Map.merge(data, %{cte_names: [], source_qualifiers: data.source_names})
@@ -1347,6 +1571,20 @@ defmodule Logflare.Sql do
     case String.split(table_name, project_id <> ".", parts: 2) do
       ["", rest] -> rest |> String.split(".") |> dataset_and_table?()
       _parts -> false
+    end
+  end
+
+  # returns true if the name is fully qualified with the project id prefix and names one of the
+  # given datasets.
+  @spec project_dataset_name?(String.t(), String.t(), [String.t()]) :: boolean()
+  defp project_dataset_name?(table_name, project_id, datasets) do
+    case String.split(table_name, project_id <> ".", parts: 2) do
+      ["", rest] ->
+        parts = String.split(rest, ".")
+        dataset_and_table?(parts) and hd(parts) in datasets
+
+      _parts ->
+        false
     end
   end
 

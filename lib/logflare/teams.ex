@@ -3,6 +3,7 @@ defmodule Logflare.Teams do
 
   import Ecto.Query, warn: false
 
+  alias Logflare.Auth
   alias Logflare.Repo
   alias Logflare.Teams.Team
   alias Logflare.TeamUsers.TeamUser
@@ -87,9 +88,21 @@ defmodule Logflare.Teams do
     |> Repo.update()
   end
 
-  @doc "Deletes a Team"
-  @spec delete_team(Team.t()) :: {:ok, Team.t()} | {:error, Ecto.Changeset.t()}
-  def delete_team(%Team{} = team), do: Repo.delete(team)
+  @doc "Deletes a Team with its members, and revokes the access tokens the members created"
+  @spec delete_team(Team.t()) :: {:ok, Team.t()} | {:error, term()}
+  def delete_team(%Team{id: id} = team) do
+    Repo.transaction(fn ->
+      member_ids =
+        Repo.all(from t in TeamUser, where: t.team_id == ^id, select: t.id, lock: "FOR UPDATE")
+
+      with :ok <- Auth.revoke_access_tokens_created_by(member_ids),
+           {:ok, team} <- Repo.delete(team) do
+        team
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
 
   @doc "Returns an `%Ecto.Changeset{}` for tracking team changes"
   @spec change_team(Team.t()) :: Ecto.Changeset.t()

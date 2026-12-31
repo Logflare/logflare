@@ -345,6 +345,70 @@ defmodule Logflare.EndpointsTest do
     assert {:ok, %{rows: [_ | _]}} = Endpoints.run_query(endpoint)
   end
 
+  test "records the query class and routing in ClickHouse log_comment when enabled" do
+    owner = insert(:user)
+
+    {_source, backend} =
+      setup_clickhouse_test(
+        user: owner,
+        config: %{
+          log_read_query_comments: true,
+          read_cluster_overrides: [
+            %{"match" => %{"label" => "api_free"}, "read_cluster" => "quarantine"}
+          ]
+        }
+      )
+
+    start_supervised!({ClickHouseAdaptor, backend})
+
+    endpoint =
+      insert(:endpoint,
+        user: owner,
+        backend: backend,
+        language: :ch_sql,
+        query: "SELECT 1 AS n"
+      )
+
+    for requested <- ["api_paid", "api_free"] do
+      assert {:ok, %{rows: [%{"n" => 1}]}} =
+               Endpoints.run_query(endpoint, %{}, read_cluster: requested)
+    end
+
+    expected_comments = [
+      %{
+        "class" => "api_paid",
+        "requested" => "api_paid",
+        "endpoint_id" => endpoint.id,
+        "rule" => nil
+      },
+      %{
+        "class" => "quarantine",
+        "requested" => "api_free",
+        "endpoint_id" => endpoint.id,
+        "rule" => 1
+      }
+    ]
+
+    TestUtils.retry_assert([sleep: 100], fn ->
+      assert {:ok, _} = ClickHouseAdaptor.execute_ch_query(backend, "SYSTEM FLUSH LOGS")
+
+      assert {:ok, {rows, _bytes}} =
+               ClickHouseAdaptor.execute_ch_query(
+                 backend,
+                 "SELECT DISTINCT log_comment FROM system.query_log " <>
+                   "WHERE type = 'QueryFinish' AND JSONExtractInt(log_comment, 'endpoint_id') = #{endpoint.id} " <>
+                   "AND query LIKE 'SELECT 1 AS n%'"
+               )
+
+      comments =
+        rows
+        |> Enum.map(fn %{"log_comment" => comment} -> Jason.decode!(comment) end)
+        |> Enum.sort_by(& &1["class"])
+
+      assert comments == expected_comments
+    end)
+  end
+
   test "enforced read limits are observed by ClickHouse execution" do
     owner = insert(:user)
     admin = insert(:user, admin: true)
@@ -543,6 +607,23 @@ defmodule Logflare.EndpointsTest do
       assert "Backend not found" in errors_on(changeset).base
       assert Endpoints.get_endpoint_query(endpoint.id).backend_id == endpoint.backend_id
       assert nil == Endpoints.get_endpoint_query_version(endpoint.id, 1)
+    end
+
+    test "update_query/4 verifies the endpoint account's access to backend", %{user: user} do
+      member = insert(:team_user, team: insert(:team, user: user))
+      member_team = insert(:team, user: insert(:user))
+      insert(:team_user, team: member_team, email: member.email)
+      backend = insert(:backend, user: member_team.user)
+      endpoint = insert(:endpoint, user: user)
+      params = %{backend_id: backend.id}
+
+      assert {:error, changeset} = Endpoints.update_query(member, endpoint, params, member)
+      assert "Backend not found" in errors_on(changeset).base
+
+      insert(:team_user, team: member_team, email: user.email)
+
+      assert {:ok, updated} = Endpoints.update_query(member, endpoint, params, member)
+      assert updated.backend_id == backend.id
     end
 
     test "delete_query/2 stores the next version after prior history", %{user: user} do
@@ -954,7 +1035,7 @@ defmodule Logflare.EndpointsTest do
   end
 
   test "create endpoint with fully-qualified names " do
-    user = insert(:user, bigquery_project_id: "myproject")
+    user = insert(:user, bigquery_project_id: "myproject", bigquery_dataset_id: "mydataset")
 
     assert {:ok, %_{query: stored_sql, source_mapping: mapping}} =
              Endpoints.create_query(
@@ -1004,7 +1085,7 @@ defmodule Logflare.EndpointsTest do
       insert(:endpoint,
         user: user,
         name: "saved",
-        query: ~S|select 'a\\b' as a|,
+        query: ~S|select cast(b as DateTime64(3, 'x\\')) as a|,
         language: :ch_sql
       )
 
@@ -1028,7 +1109,7 @@ defmodule Logflare.EndpointsTest do
       endpoint =
         insert(:endpoint,
           user: user,
-          query: ~S|select a from old_name where a = 'a\\b'|,
+          query: ~S|select cast(b as DateTime64(3, 'x\\')) as a from old_name|,
           language: :ch_sql,
           source_mapping: %{"old_name" => Atom.to_string(source.token)}
         )
@@ -1364,6 +1445,77 @@ defmodule Logflare.EndpointsTest do
 
       assert_received {:backend_used, backend_id}
       assert backend_id == backend2.id
+    end
+
+    test "run_query_string/3 uses a backend the actor can access" do
+      owner = insert(:user)
+      team = insert(:team, user: owner)
+      member = insert(:team_user, team: team)
+      other_team = insert(:team, user: insert(:user))
+      insert(:team_user, team: other_team, email: member.email)
+      other_team_backend = insert(:backend, user: other_team.user, type: :clickhouse)
+      unrelated_backend = insert(:backend, user: insert(:user), type: :clickhouse)
+      query = {:ch_sql, "SELECT 1 as testing"}
+
+      expect(ClickHouseAdaptor, :execute_query, 1, fn backend, _query, _opts ->
+        assert backend.id == other_team_backend.id
+        {:ok, QueryResult.new([%{"testing" => "123"}])}
+      end)
+
+      assert {:ok, %{rows: [%{"testing" => "123"}]}} =
+               Endpoints.run_query_string(owner, query,
+                 backend_id: other_team_backend.id,
+                 actor: member
+               )
+
+      for opts <- [
+            [backend_id: other_team_backend.id],
+            [backend_id: unrelated_backend.id],
+            [backend_id: unrelated_backend.id, actor: member],
+            [backend_id: unrelated_backend.id + 1_000]
+          ] do
+        assert {:error, "Backend not found"} = Endpoints.run_query_string(owner, query, opts)
+      end
+    end
+
+    test "saved endpoints use a backend their account can access" do
+      user = insert(:user)
+      team = insert(:team, user: insert(:user))
+      insert(:team_user, team: team, email: user.email)
+      own_backend = insert(:backend, user: user, type: :clickhouse)
+      team_backend = insert(:backend, user: team.user, type: :clickhouse)
+      unrelated_backend = insert(:backend, user: insert(:user), type: :clickhouse)
+      test_pid = self()
+
+      stub(ClickHouseAdaptor, :execute_query, fn backend, _query, _opts ->
+        send(test_pid, {:backend_used, backend.id})
+        {:ok, QueryResult.new([%{"testing" => "123"}])}
+      end)
+
+      endpoint = fn backend ->
+        insert(:endpoint,
+          user: user,
+          backend_id: backend.id,
+          language: :ch_sql,
+          query: "SELECT 1 as testing",
+          cache_duration_seconds: 0
+        )
+      end
+
+      for backend <- [own_backend, team_backend], run <- [:run_query, :run_cached_query] do
+        assert {:ok, %{rows: [%{"testing" => "123"}]}} =
+                 apply(Endpoints, run, [endpoint.(backend), %{}])
+
+        assert_received {:backend_used, backend_id}
+        assert backend_id == backend.id
+      end
+
+      for run <- [:run_query, :run_cached_query] do
+        assert {:error, "Backend not found"} =
+                 apply(Endpoints, run, [endpoint.(unrelated_backend), %{}])
+      end
+
+      refute_received {:backend_used, _backend_id}
     end
 
     test "run_query_string/3 falls back to first backend of type when backend_id is nil" do

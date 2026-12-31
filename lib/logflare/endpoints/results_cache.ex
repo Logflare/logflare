@@ -7,6 +7,7 @@ defmodule Logflare.Endpoints.ResultsCache do
 
   require Logger
 
+  alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.QueryError
   alias Logflare.Endpoints
   alias Logflare.Endpoints.EndpointQuery
@@ -21,7 +22,7 @@ defmodule Logflare.Endpoints.ResultsCache do
             waiting_callers: [],
             params: %{},
             opts: [],
-            route: :legacy,
+            route: {:legacy, false},
             label_definition: nil,
             cached_result: nil,
             cache_name: nil,
@@ -34,7 +35,7 @@ defmodule Logflare.Endpoints.ResultsCache do
             parsed_labels: %{}
 
   @type route ::
-          :legacy
+          {:legacy, boolean()}
           | {:quarantine, pos_integer(), boolean()}
           | {:routed, {pos_integer(), String.t(), boolean()}}
   @type execution_route :: {route(), String.t() | nil}
@@ -57,7 +58,8 @@ defmodule Logflare.Endpoints.ResultsCache do
           parsed_labels: map()
         }
 
-  def start_link({query, params, opts}), do: start_link({query, params, opts, :legacy})
+  def start_link({query, params, opts}),
+    do: start_link({query, params, opts, default_route(query, opts)})
 
   def start_link({query, params, opts, route}) do
     GenServer.start_link(__MODULE__, {query, params, opts, route}, hibernate_after: 5_000)
@@ -146,14 +148,7 @@ defmodule Logflare.Endpoints.ResultsCache do
         do: nil,
         else: schedule_refresh(query.proactive_requerying_seconds)
 
-    opts =
-      case route do
-        {:quarantine, _backend_id, redact_pii} ->
-          Keyword.put(opts, :redact_pii, redact_pii)
-
-        _route ->
-          opts
-      end
+    opts = Keyword.put(opts, :redact_pii, route_redact_pii(route))
 
     state =
       %__MODULE__{
@@ -250,6 +245,25 @@ defmodule Logflare.Endpoints.ResultsCache do
   def handle_info({ref, {:error, {:stale_route, _snapshot} = error, _query}}, state)
       when is_reference(ref) do
     retire_cache(state, ref, error)
+  end
+
+  def handle_info(
+        {ref,
+         {:error,
+          %QueryError{
+            backend: ClickHouseAdaptor,
+            kind: :connection_error,
+            raw_error: %Mint.TransportError{reason: :closed}
+          } = error,
+          %EndpointQuery{cache_duration_seconds: ttl, proactive_requerying_seconds: interval}}},
+        %__MODULE__{draining?: false, cached_result: cached, shutdown_timer: shutdown_timer} =
+          state
+      )
+      when is_reference(ref) and is_map(cached) and is_reference(shutdown_timer) and
+             is_pos_integer(ttl) and is_pos_integer(interval) do
+    state = complete_query(state, ref, {:error, error})
+    cancel_timer(state.refresh_timer)
+    {:noreply, %{state | refresh_timer: schedule_refresh(interval)}}
   end
 
   def handle_info({ref, {:error, response, _query}}, state) when is_reference(ref) do
@@ -350,18 +364,35 @@ defmodule Logflare.Endpoints.ResultsCache do
 
   @spec version_cache_scopes(tuple()) :: [atom()]
   def version_cache_scopes(endpoint_key),
-    do: [cache_scope(:legacy, endpoint_key), @isolated_scope]
+    do: [cache_scope({:legacy, false}, endpoint_key), @isolated_scope]
 
   @spec cache_scope(route(), tuple()) :: atom()
-  defp cache_scope(:legacy, partition_key) do
+  defp cache_scope({:legacy, _redact_pii}, partition_key) do
     part = :erlang.phash2(partition_key, System.schedulers_online())
     "endpoints_#{part}" |> String.to_existing_atom()
   end
 
   defp cache_scope(_isolated_route, _partition_key), do: @isolated_scope
 
+  @doc """
+  The route for a query that has no backend-specific routing.
+
+  Redacted and unredacted results are stored apart, so the route carries the redaction setting.
+  """
+  @spec default_route(EndpointQuery.t(), keyword()) :: route()
+  def default_route(%EndpointQuery{} = query, opts \\ []),
+    do: {:legacy, Keyword.get(opts, :redact_pii, query.redact_pii)}
+
+  @spec route_redact_pii(route()) :: boolean()
+  defp route_redact_pii({:legacy, redact_pii}), do: redact_pii
+  defp route_redact_pii({:quarantine, _backend_id, redact_pii}), do: redact_pii
+  defp route_redact_pii({:routed, {_backend_id, _label, redact_pii}}), do: redact_pii
+
+  @spec name(EndpointQuery.t(), map()) :: {:via, :syn, {atom(), tuple()}}
+  def name(%EndpointQuery{} = query, params), do: name(query, params, default_route(query))
+
   @spec name(EndpointQuery.t(), map(), route()) :: {:via, :syn, {atom(), tuple()}}
-  def name(%EndpointQuery{} = query, params, route \\ :legacy) do
+  def name(%EndpointQuery{} = query, params, route) do
     {query_id, version_key} = endpoint_cache_key(query)
     scope = cache_scope(route, {query_id, version_key, params})
     key = result_key({query_id, version_key}, params, route)
@@ -369,9 +400,6 @@ defmodule Logflare.Endpoints.ResultsCache do
   end
 
   @spec result_key({integer(), tuple()}, map(), route()) :: tuple()
-  defp result_key({query_id, version_key}, params, :legacy),
-    do: {query_id, version_key, cache_params_key(params, params["sql"], params["lql"])}
-
   defp result_key({query_id, version_key}, params, route),
     do: {query_id, version_key, cache_params_key(params, params["sql"], params["lql"]), route}
 

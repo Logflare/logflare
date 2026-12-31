@@ -72,6 +72,9 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptor do
   end
 
   @impl Adaptor
+  def destination_fields, do: [:endpoint]
+
+  @impl Adaptor
   def redact_config(config) do
     Map.update!(config, :headers, &Headers.redact/1)
   end

@@ -21,27 +21,27 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptor.Common do
       {:ok, %Tesla.Env{status: 200, body: %{partial_success: %{error_message: ""}}}} ->
         :ok
 
-      {:ok, %Tesla.Env{status: status, body: resp_body}} when status in 400..499 ->
+      {:ok, %Tesla.Env{status: status}} when status in 400..499 ->
         Logger.warning(
-          "Client error when testing OTLP backend connection: #{status} #{inspect(resp_body)}",
+          "Client error when testing OTLP backend connection: #{status}",
           backend_id: backend.id,
           user_id: backend.user_id
         )
 
         {:error, :http_client_error}
 
-      {:ok, %Tesla.Env{status: status, body: resp_body}} when status in 500..599 ->
+      {:ok, %Tesla.Env{status: status}} when status in 500..599 ->
         Logger.warning(
-          "Server error when testing OTLP backend connection: #{status} #{inspect(resp_body)}",
+          "Server error when testing OTLP backend connection: #{status}",
           backend_id: backend.id,
           user_id: backend.user_id
         )
 
         {:error, :http_server_error}
 
-      {:ok, %Tesla.Env{status: status, body: resp_body}} ->
+      {:ok, %Tesla.Env{status: status}} ->
         Logger.warning(
-          "Unknown http error #{status} when testing OTLP backend connection: #{inspect(resp_body)}",
+          "Unknown http error #{status} when testing OTLP backend connection",
           backend_id: backend.id,
           user_id: backend.user_id
         )
@@ -49,7 +49,8 @@ defmodule Logflare.Backends.Adaptor.OtlpAdaptor.Common do
         {:error, :http_unknown_error}
 
       {:error, reason} ->
-        Logger.warning("Request error when testing OTLP backend connection: #{inspect(reason)}",
+        Logger.warning(
+          "Request error when testing OTLP backend connection: #{HttpBased.Client.describe_error(reason)}",
           backend_id: backend.id,
           user_id: backend.user_id
         )

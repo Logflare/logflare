@@ -101,13 +101,17 @@ export function scrollBottom() {
 }
 
 export async function logTemplate(e) {
-  const { via_rule_id, source_uuid, body } = e;
+  const { via_rule_id, body } = e;
+  const source_uuid = escape(e.source_uuid);
+  const timestamp = escape(body.timestamp);
   const metadata = JSON.stringify(body, null, 2);
   const formatter = await userSelectedFormatter();
-  const formattedDatetime = formatter(body.timestamp);
+  const formattedDatetime = escape(formatter(body.timestamp));
   const randomId = Math.random() * 10e16;
-  const metadataId = `metadata-${body.timestamp}-${randomId}`;
-  const log_level = _.get(body, "level", _.get(body, ["metadata", "level"]));
+  const metadataId = `metadata-${timestamp}-${randomId}`;
+  const log_level = escape(
+    _.get(body, "level", _.get(body, ["metadata", "level"])),
+  );
 
   const logLevelTemplate = log_level
     ? `<mark class="log-level-${log_level}">${log_level}</mark>`
@@ -124,9 +128,7 @@ export async function logTemplate(e) {
     ""
 
   return `<li class="hover:tw-bg-gray-800">
-    <mark class="log-datestamp" data-timestamp="${
-      body.timestamp
-    }">${formattedDatetime}</mark> ${logLevelTemplate}
+    <mark class="log-datestamp" data-timestamp="${timestamp}">${formattedDatetime}</mark> ${logLevelTemplate}
     ${escape(body.event_message)}
     ${metadataElement}
     ${via_rule_id

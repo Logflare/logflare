@@ -40,7 +40,7 @@ jobs:
       erlang: ${{ steps.v.outputs.erlang }}
       rust: ${{ steps.v.outputs.rust }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Read versions from .tool-versions
         id: v
         run: |
@@ -97,7 +97,7 @@ jobs:
       E2E: true
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Elixir
         uses: erlef/setup-beam@v1
@@ -111,7 +111,7 @@ jobs:
           toolchain: ${{ needs.versions.outputs.rust }}
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: lts/*
           cache: npm
@@ -121,7 +121,7 @@ jobs:
       - run: npx --prefix assets playwright install --with-deps
 
       - name: Restore Cargo cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo
@@ -132,7 +132,7 @@ jobs:
             cargo-v2-${{ runner.os }}-${{ needs.versions.outputs.rust }}-elixir-e2e-
 
       - name: Restore Mix cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             deps

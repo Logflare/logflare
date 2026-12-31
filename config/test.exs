@@ -2,6 +2,7 @@ import Config
 
 config :logflare,
   env: :test,
+  allow_private_backend_addresses: true,
   cache_stats: true,
   sql_sandbox: true,
   static_gzip: false,
@@ -41,11 +42,16 @@ config :logflare, Logflare.Repo,
 
 config :logflare, :postgres_backend_adapter, pool_size: 1
 
+config :logflare, :clickhouse_table_suffix, "test"
+
 config :logflare, Logflare.Repo.Migrator, replication_sets: []
 
 config :logflare, Logflare.PubSub, pool_size: 10
 
 config :logflare, Logflare.Cache.CachexOps, warmer_refresh_enabled: false
+
+config :logflare, Logflare.Vercel.Client,
+  install_vercel_uri: "https://vercel.com/integrations/logflare-test/new"
 
 config :logflare, :stripe_webhook_secret, "whsec_test_only_secret_for_testing"
 

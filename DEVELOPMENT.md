@@ -53,7 +53,7 @@ docker-compose up -d db clickhouse telegraf
 # install dependencies
 make setup
 
-# start in single tenant postgres backend (logflare_dev)
+# start in single tenant postgres backend (logflare_dev). See [Developing for Single Tenant](#developing-for-single-tenant) for other backends.
 make start.st.pg
 
 # run tests
@@ -73,12 +73,44 @@ To configure the BigQuery backend, please follow the [BigQuery setup documentati
 
 ### Developing for Single Tenant
 
-Use the single tenant `make start.*` variations. This works by switching out the `LOGFLARE_SINGLE_TENANT` env var.
+Use a backend-specific single tenant target. Each target loads its corresponding
+`.single_tenant_*.env` file and enables `LOGFLARE_SINGLE_TENANT`.
 
 ```bash
 make start.st.pg
 make start.st.bq
+make start.st.ch
 ```
+
+#### ClickHouse
+
+Start the application PostgreSQL database and ClickHouse service, then start Logflare:
+
+```bash
+docker compose up -d db clickhouse telegraf
+make start.st.ch
+```
+
+`make start.st.ch` loads `.single_tenant_ch.env`. The main settings are:
+
+- `CLICKHOUSE_BACKEND_URL` - the ClickHouse HTTP connection URL, including the database name
+- `CLICKHOUSE_BACKEND_POOL_SIZE` - optional default query read pool size (defaults to 50; does not change ingestion pools)
+- `LOGFLARE_CLICKHOUSE_TABLE_SUFFIX` - suffix for the single-tenant `otel_logs`, `otel_metrics`, and `otel_traces` tables (defaults to `default`; use 1 to 186 ASCII letters, digits, or underscores)
+- `LOGFLARE_PUBLIC_ACCESS_TOKEN` and `LOGFLARE_PRIVATE_ACCESS_TOKEN` - local API tokens
+
+PostgreSQL is still required for Logflare application data. ClickHouse becomes the default
+log backend and uses one shared ingestion pipeline configured from `CLICKHOUSE_BACKEND_URL`; the
+default ClickHouse backend is not stored as a database record.
+
+The local URL is typically:
+
+```text
+http://logflare:logflare@localhost:8123/logflare_test
+```
+
+In single-tenant mode, Logflare raises at startup if more than one of `GOOGLE_SERVICE_ACCOUNT`,
+`POSTGRES_BACKEND_URL`, or `CLICKHOUSE_BACKEND_URL` is set to a non-blank value.
+Unset `GOOGLE_SERVICE_ACCOUNT` and `POSTGRES_BACKEND_URL` when using `make start.st.ch`.
 
 To develop with Supabase mode:
 
@@ -164,7 +196,8 @@ bin/compose down -v
 make setup
 make start
 make start.{orange|pink}
-make start.{st|sb}.{bq|pg}
+make start.st.{bq|ch|pg}
+make start.sb.{bq|ch|pg}
 make decrypt.dev
 make encrypt.dev
 make reset
@@ -261,10 +294,11 @@ unreleased work from `main`. The examples below patch `v1.56.0` to `v1.56.1`.
 5. **Cut the release** once CI passes and the fix is verified:
    1. Run the [Docker CI Multi-Platform](https://github.com/Logflare/logflare/actions/workflows/docker-ci-amd-and-arm.yml)
       workflow on `hotfix/1-56-1` to build `supabase/logflare:dev-<short_sha>`.
-   2. Run the [Docker Retag Dev Image to Versioned Image](https://github.com/Logflare/logflare/actions/workflows/docker-retag-versioned.yml)
-      workflow on `hotfix/1-56-1` to publish `supabase/logflare:1.56.1`.
-   3. Create the GitHub release `v1.56.1` targeting `hotfix/1-56-1`, listing
-      the cherry-picked PRs.
+   2. Once that image is published, create the GitHub release `v1.56.1` targeting
+      `hotfix/1-56-1`, listing the cherry-picked PRs. This runs the
+      [Docker Retag Dev Image to Versioned Image](https://github.com/Logflare/logflare/actions/workflows/docker-retag-versioned.yml)
+      workflow, which publishes `supabase/logflare:1.56.1`. If it fails because the
+      dev image was missing, re-run it.
 
 6. **Roll out** `1.56.1` through the usual deployment flow, verifying on dev,
    then staging, then production.
