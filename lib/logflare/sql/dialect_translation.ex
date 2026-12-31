@@ -364,8 +364,11 @@ defmodule Logflare.Sql.DialectTranslation do
                   }
                 }
 
+              %{"Unnamed" => %{"Expr" => %{"Cast" => _cast}}} = cast_arg ->
+                pg_traverse_final_pass(cast_arg)
+
               other_arg ->
-                pg_traverse_final_pass(other_arg)
+                other_arg
             end)
 
           %{v | "args" => %{args_wrapper | "List" => %{list_args | "args" => converted_args}}}
