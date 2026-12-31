@@ -74,35 +74,6 @@
     position: relative;
     overflow: hidden;
     margin-bottom: 7em;
-    .ifreamfordiagram {
-      width: 269px;
-      height: 600px;
-      position: absolute;
-      z-index: 1;
-      right: 0;
-      top: 0;
-      overflow-y: hidden;
-    }
-
-    .ds-embed-iframe {
-      display: none;
-      @include tablet() {
-        display: block;
-        width: 269px;
-        height: 500px;
-        position: absolute;
-        z-index: 1;
-        right: 56px;
-        top: 200px;
-        overflow: hidden;
-        -webkit-transform: rotate3d(5, -5, 5, 5deg);
-        transform: rotate3d(5, -5, 5, 5deg);
-      }
-    }
-    .report-embedding .lego-reporting-view .mainBlock {
-      overflow: hidden;
-    }
-
     .cta {
       position: relative;
       z-index: 1;
@@ -161,18 +132,6 @@
       }
     }
 
-    .phonimg {
-      display: none;
-      @include tablet {
-        display: block;
-        position: absolute;
-        right: -94px;
-        top: -37px;
-        -webkit-transform: rotate3d(5, -5, 5, 5deg);
-        transform: rotate3d(5, -5, 5, 5deg);
-        max-width: 565px;
-      }
-    }
     .h3div {
       margin-top: 40px;
       margin-bottom: 100px;
