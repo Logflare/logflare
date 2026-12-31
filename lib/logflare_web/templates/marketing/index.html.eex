@@ -1,7 +1,7 @@
 <div class="homepage">
 
   <% # hero %>
-  <div class="container-fluid hero">
+  <div class="container-fluid hero tw-bg-marketing-hero tw-bg-center tw-bg-no-repeat tw-bg-cover">
     <div class="row hero-banner">
       <div class="col-lg-6 col-12 taglines">
         <h1>Never get surprised by a logging bill again</h1>
