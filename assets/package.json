@@ -34,7 +34,7 @@
     "esbuild": "^0.28.2",
     "esbuild-plugin-copy": "^2.1.1",
     "esbuild-sass-plugin": "^3.7.0",
-    "glob": "^14.0.6",
+    "glob": "^15.0.17",
     "jsdom": "^26.1.0",
     "playwright": "^1.66.1",
     "postcss": "^8.5.35",
