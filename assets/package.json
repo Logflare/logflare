@@ -26,7 +26,7 @@
     "react": "^19.3.1",
     "react-bootstrap": "^2.10.10",
     "react-dom": "^19.3.1",
-    "react-spinners": "^0.18.0",
+    "react-spinners": "^0.20.0",
     "recharts": "^3.11.3"
   },
   "devDependencies": {
