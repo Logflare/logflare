@@ -27,6 +27,8 @@ defmodule Logflare.BackendsTest do
   alias Logflare.KeyValues.KeyFilter
   alias Logflare.LogEvent
   alias Logflare.LogEvent.PipelineError
+  alias Logflare.Logs
+  alias Logflare.Logs.Processor
   alias Logflare.Logs.RejectedLogEvents
   alias Logflare.Logs.Validators.BigQuerySchemaChange
   alias Logflare.Lql
@@ -38,8 +40,10 @@ defmodule Logflare.BackendsTest do
   alias Logflare.Sources.Counters
   alias Logflare.Sources.Source
   alias Logflare.Sources.Source.BigQuery.Pipeline
+  alias Logflare.Sources.Source.BillingWriter
   alias Logflare.Sources.Source.ChannelTopics
   alias Logflare.Sources.Source.Data
+  alias Logflare.Sources.Source.EmailNotificationServer
   alias Logflare.Sources.Source.RateCounterServer
   alias Logflare.Sources.Source.RateSampler
   alias Logflare.Sources.SourceRouter
@@ -4368,6 +4372,77 @@ defmodule Logflare.BackendsTest do
       assert {:ok, 1} = Backends.ingest_client_logs([le], source)
 
       assert_receive :put_called, 1000
+    end
+
+    test "in :producer mode, ingest starts the SourceSup without backend pipelines and still tracks usage",
+         %{source: source} do
+      stop_supervised!({SourceSup, source.id})
+      on_exit(fn -> Backends.stop_source_sup(source) end)
+
+      attached = insert(:backend, sources: [source])
+      insert(:rule, source: source, backend: insert(:backend))
+      # The setup's SourceSup cached this source's backends as empty.
+      Cachex.clear(Backends.Cache)
+      merge_spool_config!(mode: :producer)
+
+      params = [%{"message" => "hello", "timestamp" => System.system_time(:microsecond)}]
+      assert {:ok, 1} = Processor.ingest(params, Logs.Raw, source)
+
+      assert Backends.source_sup_started?(source)
+      assert backend_child_ids(source) == []
+      refute SourceSup.backend_child_started?(attached.id, source.id)
+
+      for worker <- [BillingWriter, RecentInsertsCacher, EmailNotificationServer] do
+        assert {:ok, _pid} = Backends.lookup(worker, source)
+      end
+
+      # The server resets the counter while it boots, so ingest again once it is up.
+      {:ok, rate_counter} = Backends.lookup(RateCounterServer, source)
+      :sys.get_state(rate_counter)
+      assert {:ok, 1} = Processor.ingest(params, Logs.Raw, source)
+      send(rate_counter, :put_rate)
+      :sys.get_state(rate_counter)
+
+      assert %{sum: sum} = Sources.get_node_rate_limiter_metrics(source, bucket: :default)
+      assert sum > 0
+    end
+
+    test "in :producer mode, attaching a backend or rule to a running source starts no pipeline",
+         %{source: source} do
+      stop_supervised!({SourceSup, source.id})
+      merge_spool_config!(mode: :producer)
+      start_supervised!({SourceSup, source})
+
+      backend = insert(:backend)
+      rule = insert(:rule, source: source, backend: insert(:backend))
+
+      assert :noop = SourceSup.start_backend_child(source, backend)
+      assert :noop = SourceSup.start_rule_child(rule)
+      assert backend_child_ids(source) == []
+    end
+
+    for mode <- [:disable, :consumer, :both] do
+      test "in #{inspect(mode)} mode, the SourceSup runs backend pipelines", %{source: source} do
+        stop_supervised!({SourceSup, source.id})
+        attached = insert(:backend, sources: [source])
+        rule = insert(:rule, source: source, backend: insert(:backend))
+        Cachex.clear(Backends.Cache)
+        merge_spool_config!(mode: unquote(mode))
+        start_supervised!({SourceSup, source})
+
+        added = insert(:backend)
+        assert {:ok, _pid} = SourceSup.start_backend_child(source, added)
+
+        for backend_id <- [attached.id, rule.backend_id, added.id] do
+          assert SourceSup.backend_child_started?(backend_id, source.id)
+        end
+      end
+    end
+
+    defp backend_child_ids(source) do
+      for {{_adaptor, _source_id, backend_id}, _pid, _type, _modules} <-
+            source |> Backends.via_source(SourceSup) |> Supervisor.which_children(),
+          do: backend_id
     end
   end
 

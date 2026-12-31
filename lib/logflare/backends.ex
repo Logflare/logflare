@@ -1356,6 +1356,13 @@ defmodule Logflare.Backends do
   def spool_consumer_mode?, do: spool_mode() in [:consumer, :both]
 
   @doc """
+  Whether sources on this node run their own backend pipelines. False in `:producer`-only mode,
+  where client events go to the spool and the consumer nodes deliver them.
+  """
+  @spec backend_pipelines_enabled?() :: boolean()
+  def backend_pipelines_enabled?, do: spool_mode() != :producer
+
+  @doc """
   Whether spool health should gate this node's own healthcheck. Only
   `:producer`-only mode gates on it — that's the only mode where a failing
   spool has no working fallback (see `ingest_logs/4`); `:both` still falls
