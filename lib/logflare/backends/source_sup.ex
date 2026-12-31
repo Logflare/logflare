@@ -72,7 +72,8 @@ defmodule Logflare.Backends.SourceSup do
          {:ok, _plan, [default_backend | backends], rule_backends} <- load_ingest_config(source) do
       backends = Enum.reject(backends ++ rule_backends, & &1.consolidated_ingest?)
 
-      if Enum.any?([default_backend | backends], &match?(%Backend{type: :bigquery}, &1)) do
+      if Backends.backend_pipelines_enabled?() and
+           Enum.any?([default_backend | backends], &match?(%Backend{type: :bigquery}, &1)) do
         prefetch_schema(source.id)
       else
         :ok
@@ -117,7 +118,7 @@ defmodule Logflare.Backends.SourceSup do
     end
   end
 
-  defp init_children(source, plan, backends, rule_backends) do
+  defp backend_specs(source, backends, rule_backends) do
     # A malformed legacy rule must not prevent the source itself from starting.
     # The router confirms the failure against the primary when the rule matches.
     rule_backends =
@@ -125,13 +126,21 @@ defmodule Logflare.Backends.SourceSup do
         %{backend | register_for_ingest: false}
       end
 
+    backends
+    |> Enum.concat(rule_backends)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.reject(& &1.consolidated_ingest?)
+    |> Enum.map(&Backend.child_spec(source, &1))
+    |> Enum.uniq()
+  end
+
+  # The other children must run even without backend pipelines: a spool producer is the only
+  # node that counts spooled events, and rate limits, billing and alerts read that count.
+  defp init_children(source, plan, backends, rule_backends) do
     specs =
-      backends
-      |> Enum.concat(rule_backends)
-      |> Enum.reject(&is_nil/1)
-      |> Enum.reject(& &1.consolidated_ingest?)
-      |> Enum.map(&Backend.child_spec(source, &1))
-      |> Enum.uniq()
+      if Backends.backend_pipelines_enabled?(),
+        do: backend_specs(source, backends, rule_backends),
+        else: []
 
     children =
       [
@@ -266,7 +275,7 @@ defmodule Logflare.Backends.SourceSup do
   Starts a given backend-souce combination when SourceSup is already running.
   This allows for zero-downtime ingestion, as we don't restart the SourceSup supervision tree.
 
-  Consolidated backends are excluded.
+  Returns `:noop` for consolidated backends, and on nodes that run no backend pipelines.
   """
   @spec start_backend_child(Source.t(), Backend.t()) :: Supervisor.on_start_child() | :noop
   def start_backend_child(%Source{}, %Backend{consolidated_ingest?: true}), do: :noop
@@ -281,8 +290,12 @@ defmodule Logflare.Backends.SourceSup do
   end
 
   defp start_child(source, backend) do
-    via = Backends.via_source(source, __MODULE__)
-    Supervisor.start_child(via, Backend.child_spec(source, backend))
+    if Backends.backend_pipelines_enabled?() do
+      via = Backends.via_source(source, __MODULE__)
+      Supervisor.start_child(via, Backend.child_spec(source, backend))
+    else
+      :noop
+    end
   end
 
   @doc """
