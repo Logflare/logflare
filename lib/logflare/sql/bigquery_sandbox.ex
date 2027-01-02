@@ -1,17 +1,24 @@
 defmodule Logflare.Sql.BigQuerySandbox do
   @moduledoc """
-  Rejects raw strings and backtick identifiers in sandboxed BigQuery SQL that BigQuery would end
-  at a different place than the parser, because BigQuery lets a backslash escape the closing quote.
+  Rejects raw strings, byte strings and backtick identifiers that BigQuery would read differently
+  than the parser. BigQuery lets a backslash escape the closing quote and decodes escape sequences
+  in quoted identifiers, while the parser keeps the backslash as an ordinary character.
+
+  Also rejects `X'...'`, `N'...'` and `$$...$$`, which the parser accepts but BigQuery doesn't have.
   """
 
   alias Logflare.Sql.AstUtils
 
-  @raw_literals ~w(
+  @verbatim_literals ~w(
     SingleQuotedRawStringLiteral DoubleQuotedRawStringLiteral
     TripleSingleQuotedRawStringLiteral TripleDoubleQuotedRawStringLiteral
+    SingleQuotedByteStringLiteral DoubleQuotedByteStringLiteral
+    TripleSingleQuotedByteStringLiteral TripleDoubleQuotedByteStringLiteral
   )
-  @identifier_error "Quoted identifiers in sandboxed BigQuery SQL cannot contain backslashes or backticks"
-  @raw_string_error "Raw string literals in sandboxed BigQuery SQL cannot end with an odd number of backslashes"
+  @unsupported_literals ~w(HexStringLiteral NationalStringLiteral DollarQuotedString)
+  @identifier_error "Quoted identifiers in BigQuery SQL cannot contain backslashes or backticks"
+  @verbatim_literal_error "Raw string and byte literals in BigQuery SQL cannot end with an odd number of backslashes"
+  @unsupported_literal_error "X'...', 0x..., N'...' and $$...$$ literals are not supported in BigQuery SQL"
 
   @spec validate(term()) :: :ok | {:error, String.t()}
   def validate(ast) do
@@ -26,9 +33,12 @@ defmodule Logflare.Sql.BigQuerySandbox do
     if String.contains?(value, ["\\", "`"]), do: {:collect, @identifier_error}, else: :skip
   end
 
-  defp quoting_error({kind, value}) when kind in @raw_literals and is_binary(value) do
-    if odd_trailing_backslashes?(value), do: {:collect, @raw_string_error}, else: :skip
+  defp quoting_error({kind, value}) when kind in @verbatim_literals and is_binary(value) do
+    if odd_trailing_backslashes?(value), do: {:collect, @verbatim_literal_error}, else: :skip
   end
+
+  defp quoting_error({kind, _value}) when kind in @unsupported_literals,
+    do: {:collect, @unsupported_literal_error}
 
   defp quoting_error(_node), do: :skip
 

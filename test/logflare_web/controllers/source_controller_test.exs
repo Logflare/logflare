@@ -831,6 +831,41 @@ defmodule LogflareWeb.SourceControllerTest do
     end
   end
 
+  describe "ingest examples" do
+    setup do
+      insert(:plan)
+      user = insert(:user)
+      team = insert(:team, user: user)
+      source = insert(:source, user: user, public_token: TestUtils.random_string())
+      [user: user, team: team, source: source]
+    end
+
+    test "use the API key for the owner and a placeholder for others", %{
+      conn: conn,
+      user: user,
+      team: team,
+      source: source
+    } do
+      team_user = insert(:team_user, team: team, email: "member@example.com")
+      owner_conn = login_user(conn, user)
+      member_conn = login_user(conn, user, team_user)
+
+      html = owner_conn |> get(~p"/sources/#{source.id}") |> html_response(200)
+      assert html =~ "?api_key=#{user.api_key}&"
+      refute html =~ "YOUR_ACCESS_TOKEN"
+
+      for path <- [~p"/sources/#{source.id}", ~p"/sources/public/#{source.public_token}"] do
+        html = member_conn |> get(path) |> html_response(200)
+        refute html =~ user.api_key
+        assert html =~ "?api_key=YOUR_ACCESS_TOKEN&"
+      end
+
+      html = conn |> get(~p"/sources/public/#{source.public_token}") |> html_response(200)
+      refute html =~ user.api_key
+      assert html =~ "?api_key=SIGN_IN_FIRST&"
+    end
+  end
+
   describe "public" do
     setup [:create_plan, :old_setup]
 

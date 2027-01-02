@@ -208,7 +208,7 @@ defmodule LogflareWeb.Router do
 
   # Oauth2 Provider Routes
   scope "/" do
-    pipe_through([:browser, :require_auth])
+    pipe_through([:browser, :require_auth, :check_owner])
     oauth_routes()
   end
 

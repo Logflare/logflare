@@ -17,6 +17,7 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Client do
   alias Logflare.Backends.Adaptor.HttpBased.SSRFProtection
   alias Logflare.Backends.Backend
   alias Logflare.Sources.Source
+  alias Logflare.Utils.SSRF
 
   @type t() :: Tesla.Client.t()
 
@@ -64,7 +65,7 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Client do
   * `:http2` - Whether to use HTTP/2. Defaults to `true`.
   * `:ssrf` - Whether to resolve the destination host through
     `#{inspect(SSRFProtection)}`, rejecting private or reserved addresses.
-    Defaults to `false`, and should be enabled for user-supplied URLs.
+    Defaults to `#{inspect(SSRF)}.public_addresses_only?/0`.
   """
   @spec new(opts()) :: t()
   def new(opts \\ []) do
@@ -81,7 +82,8 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Client do
         formatter_middleware(opts),
         Keyword.get(opts, :json, true) && Tesla.Middleware.JSON,
         opts[:gzip] && {Tesla.Middleware.CompressRequest, format: "gzip"},
-        opts[:ssrf] && SSRFProtection,
+        Keyword.get_lazy(opts, :ssrf, &SSRF.public_addresses_only?/0) &&
+          {SSRFProtection, on_unresolved: :continue},
         EgressTracer
       ]
       |> Enum.filter(& &1),
@@ -170,6 +172,42 @@ defmodule Logflare.Backends.Adaptor.HttpBased.Client do
       opts: [metadata: metadata, source: source]
     )
   end
+
+  @doc """
+  Describes a request error for logs, traces and connection test results.
+
+  Errors can carry request headers or the response, so only the error module and the atoms
+  that name the reason are kept.
+  """
+  @spec describe_error(term()) :: String.t()
+  def describe_error({middleware, operation, _reason})
+      when is_atom(middleware) and is_atom(operation),
+      do: "#{inspect(middleware)} #{operation} error"
+
+  def describe_error(%module{reason: reason}),
+    do: Enum.join([inspect(module) | reason_names(reason)], " ")
+
+  def describe_error(reason) when is_binary(reason), do: reason
+
+  def describe_error(reason) do
+    case reason_names(reason) do
+      [] -> "request error"
+      names -> Enum.join(names, " ")
+    end
+  end
+
+  @spec reason_names(term()) :: [String.t()]
+  defp reason_names(reason) when is_atom(reason), do: [inspect(reason)]
+
+  defp reason_names(reason) when is_tuple(reason) and tuple_size(reason) > 1,
+    do: reason_names(elem(reason, 0)) ++ nested_reason_names(elem(reason, 1))
+
+  defp reason_names(_reason), do: []
+
+  defp nested_reason_names(reason) when is_atom(reason) or is_tuple(reason),
+    do: reason_names(reason)
+
+  defp nested_reason_names(_reason), do: []
 
   @doc """
   Callback providing options for `new/1`, allowing to create the client.

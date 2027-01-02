@@ -3,6 +3,7 @@ defmodule LogflareWeb.Api.AccessTokenController do
   use OpenApiSpex.ControllerSpecs
 
   alias Logflare.Auth
+  alias Logflare.OauthAccessTokens.OauthAccessToken
   alias LogflareWeb.OpenApi.Accepted
   alias LogflareWeb.OpenApi.Created
   alias LogflareWeb.OpenApi.List
@@ -43,8 +44,10 @@ defmodule LogflareWeb.Api.AccessTokenController do
   )
 
   def create(%{assigns: %{user: user}} = conn, params) do
+    attrs = Map.take(params, ["description", "scopes"])
+
     with {:ok, access_token} <-
-           Auth.create_access_token(user, Map.take(params, ["description", "scopes"])) do
+           Auth.create_access_token(user, attrs, created_by_team_user_id: creator_id(conn)) do
       conn
       |> put_status(201)
       |> json(format_access_token(access_token))
@@ -73,6 +76,12 @@ defmodule LogflareWeb.Api.AccessTokenController do
       {:error, _} = err -> err
     end
   end
+
+  # A token made with another token has the same creator.
+  defp creator_id(%{assigns: %{access_token: %OauthAccessToken{created_by_team_user_id: id}}}),
+    do: id
+
+  defp creator_id(_conn), do: nil
 
   defp maybe_redact_token(%{scopes: scopes} = t) do
     if "public" in String.split(scopes), do: t, else: %{t | token: nil}

@@ -57,9 +57,15 @@ defmodule LogflareWeb.UserController do
     )
   end
 
-  def update(%{assigns: %{plan: %{name: "Free"}, user: user}} = conn, %{
-        "user" => %{"bigquery_project_id" => _id}
-      }) do
+  def update(%{assigns: %{plan: %{name: "Free"}}} = conn, %{"user" => params}) do
+    if Enum.any?(@bq_fields, &is_map_key(params, Atom.to_string(&1))),
+      do: refuse_bigquery_update(conn),
+      else: update_account(conn, params)
+  end
+
+  def update(conn, %{"user" => params}), do: update_account(conn, params)
+
+  defp refuse_bigquery_update(%{assigns: %{user: user}} = conn) do
     Logger.warning("user audit: BigQuery backend update blocked for free plan",
       action: "user.bq_update_blocked",
       user_id: user.id,
@@ -79,7 +85,7 @@ defmodule LogflareWeb.UserController do
     |> redirect(to: ~p"/account/edit")
   end
 
-  def update(%{assigns: %{user: user}} = conn, %{"user" => params}) do
+  defp update_account(%{assigns: %{user: user}} = conn, params) do
     case Users.update_user_allowed(user, params) do
       {:ok, updated_user} ->
         Logger.info("user audit: user account updated",
@@ -255,7 +261,7 @@ defmodule LogflareWeb.UserController do
       |> redirect(to: Routes.user_path(conn, :edit) <> "#change-account-owner")
     else
       with {:ok, new_owner} <- Users.change_owner(team_user, user),
-           {:ok, _resp} <- TeamUsers.delete_team_user(team_user) do
+           {:ok, _resp} <- TeamUsers.delete_team_user(team_user, revoke_tokens?: false) do
         maybe_update_stripe_customer(user.billing_account, new_owner)
 
         Logger.info("user audit: account ownership transferred",
@@ -271,7 +277,7 @@ defmodule LogflareWeb.UserController do
         |> put_flash(:info, "Owner successfully changed!")
         |> redirect(to: Routes.user_path(conn, :edit) <> "#team-members")
       else
-        {:error, changeset} ->
+        {:error, %Ecto.Changeset{} = changeset} ->
           Logger.error("user audit: ownership transfer failed",
             action: "user.change_owner_failed",
             user_id: user.id,

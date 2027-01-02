@@ -6,12 +6,15 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
 
   Authentication api key can either be through access tokens or legacy `user.api_key`.
 
-  Access token usage is preferred and `user.api_key` is only used as a fallback.
+  Access token usage is preferred and `user.api_key` is only used as a fallback, on routes that
+  don't need the `private` or `partner` scope. Outside single-tenant mode it doesn't identify a user
+  on endpoint query routes.
   """
   import Plug.Conn
   alias Logflare.Auth
   alias Logflare.OauthAccessTokens.OauthAccessToken
   alias Logflare.RecordUsages
+  alias Logflare.SingleTenant
   alias Logflare.Users
   alias Logflare.User
   alias Logflare.Partners.Partner
@@ -30,6 +33,7 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
 
     opts = Enum.into(opts, %{scopes: [], require_token: false})
     resource_type = Map.get(conn.assigns, :resource_type)
+    single_tenant? = SingleTenant.single_tenant?()
 
     impersonate_user_token = get_req_header(conn, "x-lf-partner-user") |> List.first()
     # generic access
@@ -58,6 +62,10 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
           _ ->
             FallbackController.call(conn, {:error, :unauthorized})
         end)
+
+      # Endpoint queries don't take the account API key, so the request continues without a user.
+      {:ok, nil, %User{}} when resource_type == :endpoint and not single_tenant? ->
+        conn
 
       {:ok, token, %User{} = user} ->
         conn
@@ -90,7 +98,7 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
   end
 
   def identify_requestor(extracted_token, scopes) when is_tuple(extracted_token) do
-    is_private_route? = "private" in scopes
+    legacy_key_route? = "private" not in scopes and "partner" not in scopes
 
     with {:ok, access_token_or_api_key} <- extracted_token,
          {:ok, token, %User{id: user_id}} <-
@@ -106,31 +114,28 @@ defmodule LogflareWeb.Plugs.VerifyApiAccess do
       {:error, :no_token} = err ->
         err
 
-      {:error, _} = err ->
-        handle_legacy_api_key(extracted_token, err, is_private_route?)
+      {:error, _reason} ->
+        handle_legacy_api_key(extracted_token, legacy_key_route?)
 
       nil ->
         {:error, :unauthorized}
     end
   end
 
-  defp handle_legacy_api_key({:ok, api_key}, err, is_private_route?) do
+  defp handle_legacy_api_key({:ok, api_key}, legacy_key_route?) do
     case Users.Cache.get_by(api_key: api_key) do
-      %User{} = user when is_private_route? == false ->
-        RecordUsages.record(User, user.id)
-        {:ok, nil, user}
-
       {:error, :database_unavailable} = db_err ->
         db_err
 
-      _ when is_private_route? == false ->
-        {:error, :no_token}
-
-      _ when is_private_route? == true ->
+      _user_or_nil when not legacy_key_route? ->
         {:error, :unauthorized}
 
-      _ ->
-        err
+      %User{} = user ->
+        RecordUsages.record(User, user.id)
+        {:ok, nil, user}
+
+      nil ->
+        {:error, :no_token}
     end
   end
 

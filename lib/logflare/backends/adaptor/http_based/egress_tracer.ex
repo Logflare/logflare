@@ -5,6 +5,7 @@ defmodule Logflare.Backends.Adaptor.HttpBased.EgressTracer do
   Should be used as last middleware called before the `Tesla.Adapter`
   """
 
+  alias Logflare.Backends.Adaptor.HttpBased.Client
   alias Logflare.Utils
   require OpenTelemetry.Tracer
 
@@ -68,8 +69,9 @@ defmodule Logflare.Backends.Adaptor.HttpBased.EgressTracer do
           result
 
         {:error, reason} = result ->
-          OpenTelemetry.Tracer.set_attribute(:error, inspect(reason))
-          OpenTelemetry.Tracer.set_status(:error, inspect(reason))
+          error = Client.describe_error(reason)
+          OpenTelemetry.Tracer.set_attribute(:error, error)
+          OpenTelemetry.Tracer.set_status(:error, error)
           result
       end
     end

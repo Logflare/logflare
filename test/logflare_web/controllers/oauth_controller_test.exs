@@ -217,6 +217,34 @@ defmodule LogflareWeb.OAuthControllerTest do
                alert_query.slack_hook_url
     end
 
+    test "a hook url that can't be saved is reported with the field errors", %{
+      conn: conn,
+      user: user
+    } do
+      alert_query = insert(:alert, user: user)
+
+      stub(Logflare.Alerting, :update_alert_query, fn alert_query, attrs ->
+        {:error,
+         alert_query
+         |> Ecto.Changeset.change(attrs)
+         |> Ecto.Changeset.add_error(:name, "is not valid")}
+      end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(
+          [metadata: :all, format: {Logflare.TestUtils, :format_log_with_metadata}],
+          fn ->
+            slack_callback(conn, user, %{
+              "action" => "save_hook_url",
+              "alert_query_id" => alert_query.id
+            })
+          end
+        )
+
+      assert log =~ "is not valid"
+      refute log =~ "slack_hook_url"
+    end
+
     test "does not save the hook url on a managed source", %{conn: conn, user: user} do
       source = insert(:source, user: user, managed_by: "logflare-iac")
 

@@ -24,6 +24,18 @@ A backend can be any one of the following types:
 
 Logflare skips disabled backends when sending alert notifications.
 
+## Network access
+
+On logflare.app, a backend must have a publicly reachable address. Logflare doesn't connect to private or reserved IP addresses. Self-hosted Logflare can use most backends on a private network. Webhook, Splunk, Loki and Elastic backends always need a public address.
+
+## Updating a backend
+
+Stored secrets, such as passwords, API keys and authorization headers, are shown as `REDACTED` in the dashboard and the API. An update that leaves a secret out, or sends `REDACTED` back, keeps the stored value.
+
+Include the secrets again when an update changes where the backend sends data: its URL, endpoint, host or port, or the read-only and async insert URLs of a ClickHouse backend. Otherwise the update fails with a `must be entered again when the destination changes` error. A URL that contains a password must include it again after any edit to the URL.
+
+An update that changes the type of a backend must include the full config for the new type.
+
 ## Default ingest backend
 
 Backends with a consolidated ingest pipeline (_currently ClickHouse_) can be marked as the account's **default ingest** backend, one per backend type. While the backend is enabled, every source in the account that has *default ingest* enabled sends its events there without a direct attachment.

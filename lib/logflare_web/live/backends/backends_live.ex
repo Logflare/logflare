@@ -11,8 +11,8 @@ defmodule LogflareWeb.BackendsLive do
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Adaptor.HttpBased.Headers
-  alias Logflare.Backends.Adaptor.WebhookAdaptor
   alias Logflare.Backends.Backend
+  alias Logflare.Backends.ConfigSecrets
   alias Logflare.ManagedBy
   alias Logflare.Rules
   alias Logflare.Rules.Rule
@@ -88,7 +88,7 @@ defmodule LogflareWeb.BackendsLive do
         %{"backend" => params},
         %{assigns: %{live_action: :edit}} = socket
       ) do
-    with {:ok, params} <- transform_params(params, existing_headers(socket.assigns.backend)) do
+    with {:ok, params} <- transform_params(params) do
       socket =
         case Backends.update_backend(socket.assigns.backend, params) do
           {:ok, backend} ->
@@ -498,8 +498,21 @@ defmodule LogflareWeb.BackendsLive do
   defp read_cluster_component_id(%Backend{id: id}), do: "read-cluster-urls-#{id}"
   defp read_cluster_component_id(_backend), do: "read-cluster-urls-new"
 
-  @spec transform_params(map(), map()) :: {:ok, map()} | {:error, String.t()}
-  defp transform_params(params, existing_headers \\ %{}) do
+  @spec transform_params(map()) :: {:ok, map()} | {:error, String.t()}
+  defp transform_params(params) do
+    config = params["config"] || %{}
+    rows = config |> Map.take(header_form_keys(config)) |> header_rows()
+
+    case Enum.find(renamed_headers(rows), fn {key, stored_key} ->
+           Headers.sensitive?(stored_key) and not Headers.sensitive?(key)
+         end) do
+      nil -> do_transform_params(params)
+      {key, _stored_key} -> {:error, "Enter the value of the header #{key} again"}
+    end
+  end
+
+  @spec do_transform_params(map()) :: {:ok, map()} | {:error, String.t()}
+  defp do_transform_params(params) do
     type = params["type"]
 
     params
@@ -510,7 +523,11 @@ defmodule LogflareWeb.BackendsLive do
         if map_size(header_params) == 0 do
           config
         else
-          Map.put(config, "headers", build_headers(header_params, existing_headers))
+          rows = header_rows(header_params)
+
+          config
+          |> Map.put("headers", build_headers(rows))
+          |> Map.put("renamed_headers", renamed_headers(rows))
         end
 
       transform_config_for_type(config, type)
@@ -518,12 +535,14 @@ defmodule LogflareWeb.BackendsLive do
     |> assemble_read_clusters()
   end
 
-  @spec existing_headers(Backend.t() | nil) :: map()
-  defp existing_headers(%Backend{config: config}) when is_map(config) do
-    Headers.normalize_keys(Map.get(config, :headers) || %{})
-  end
+  @spec form_config(Backend.t()) :: map() | nil
+  defp form_config(%Backend{config: nil}), do: nil
 
-  defp existing_headers(_backend), do: %{}
+  defp form_config(%Backend{type: type, config: config}) do
+    config
+    |> ConfigSecrets.redact(Map.fetch!(Backend.adaptor_mapping(), type))
+    |> Logflare.Utils.stringify_keys()
+  end
 
   @spec header_form_keys(map()) :: [String.t()]
   defp header_form_keys(config) when is_map(config) do
@@ -532,32 +551,26 @@ defmodule LogflareWeb.BackendsLive do
 
   defp header_form_keys(_config), do: []
 
-  @spec build_headers(map(), map()) :: map()
-  defp build_headers(header_params, existing_headers) do
+  @spec build_headers([{String.t(), String.t(), String.t() | nil}]) :: map()
+  defp build_headers(rows), do: Map.new(rows, fn {key, value, _stored_key} -> {key, value} end)
+
+  # A renamed row that still holds the redacted value keeps the stored value of its old name.
+  @spec renamed_headers([{String.t(), String.t(), String.t() | nil}]) :: map()
+  defp renamed_headers(rows) do
+    for {key, value, stored_key} <- rows,
+        value == Headers.redacted_value(),
+        stored_key not in [nil, "", key],
+        into: %{},
+        do: {key, stored_key}
+  end
+
+  @spec header_rows(map()) :: [{String.t(), String.t(), String.t() | nil}]
+  defp header_rows(header_params) do
     for index <- header_form_indexes(header_params),
         key = header_params["header#{index}_key"],
         is_binary(key),
-        key != "",
-        into: %{} do
-      {key, header_value(header_params, index, existing_headers)}
-    end
-  end
-
-  # Restores the stored secret for a row whose value input still holds the redaction
-  # sentinel. The lookup uses the key the row was rendered with, so renaming a key
-  # carries its stored value over instead of writing the sentinel or dropping the
-  # header. Rows the user actually edited pass through untouched.
-  @spec header_value(map(), String.t(), map()) :: term()
-  defp header_value(header_params, index, existing_headers) do
-    value = header_params["header#{index}_value"]
-    stored_key = header_params["header#{index}_stored_key"]
-
-    with true <- value == WebhookAdaptor.redacted_value(),
-         true <- is_binary(stored_key) and stored_key != "",
-         {:ok, stored_value} <- Map.fetch(existing_headers, Headers.normalize_key(stored_key)) do
-      stored_value
-    else
-      _ -> value
+        key != "" do
+      {key, header_params["header#{index}_value"], header_params["header#{index}_stored_key"]}
     end
   end
 

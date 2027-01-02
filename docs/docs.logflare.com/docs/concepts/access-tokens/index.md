@@ -46,6 +46,12 @@ To revoke access tokens, clikc on the **Revoke** button. This would immediately 
 
 ![Revoke token](./revoke.png)
 
+### Tokens created by team members
+
+The **Created by** column shows which team member created a token. When that member leaves or is removed from the team, or the team is deleted, their tokens are revoked. Create the tokens that your integrations use as the account owner, so that they keep working when the team changes. Tokens with no recorded creator stay valid until you revoke them.
+
+Only the account owner can authorize OAuth applications and manage authorized applications.
+
 ## Authentication
 
 There are 3 supported methods to attach an access token with an API request:

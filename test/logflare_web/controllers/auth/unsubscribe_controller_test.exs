@@ -1,6 +1,7 @@
 defmodule LogflareWeb.Auth.UnsubscribeControllerTest do
   use LogflareWeb.ConnCase, async: true
 
+  alias Logflare.AccountEmail
   alias Logflare.Auth
   alias Logflare.Sources
 
@@ -10,6 +11,143 @@ defmodule LogflareWeb.Auth.UnsubscribeControllerTest do
     source = insert(:source, user: user)
 
     {:ok, user: user, source: source}
+  end
+
+  describe "links in emails" do
+    setup %{user: user} do
+      team = insert(:team, user: user)
+      team_user = insert(:team_user, team: team)
+      other_team_user = insert(:team_user, team: team)
+      ids = [to_string(team_user.id), to_string(other_team_user.id)]
+
+      notifications = %{
+        user_email_notifications: true,
+        user_schema_update_notifications: true,
+        team_user_ids_for_email: ids,
+        team_user_ids_for_schema_updates: ids,
+        other_email_notifications: "one@example.com, two@example.com"
+      }
+
+      [source, other_source] =
+        for _ <- 1..2 do
+          {:ok, source} =
+            Sources.update_source(insert(:source, user: user), %{notifications: notifications})
+
+          source
+        end
+
+      schema = TestUtils.default_bq_schema()
+      other_id = [to_string(other_team_user.id)]
+
+      emails = [
+        {AccountEmail.source_notification(user, 1, source), %{user_email_notifications: false}},
+        {AccountEmail.source_notification(team_user, 1, source),
+         %{team_user_ids_for_email: other_id}},
+        {AccountEmail.source_notification_for_others("one@example.com", 1, source),
+         %{other_email_notifications: "two@example.com"}},
+        {AccountEmail.schema_updated(user, source, schema, schema),
+         %{user_schema_update_notifications: false}},
+        {AccountEmail.schema_updated(team_user, source, schema, schema),
+         %{team_user_ids_for_schema_updates: other_id}}
+      ]
+
+      %{emails: emails, source: source, other_source: other_source, notifications: notifications}
+    end
+
+    test "turn off one notification for the recipient", %{
+      conn: conn,
+      emails: emails,
+      source: source,
+      notifications: notifications
+    } do
+      for {email, change} <- emails do
+        Sources.update_source(Sources.get(source.id), %{notifications: notifications})
+
+        conn = get(conn, unsubscribe_path(email))
+
+        assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Unsubscribed!"
+
+        assert source.id |> Sources.get() |> notification_settings() ==
+                 Map.merge(notifications, change)
+      end
+    end
+
+    test "work only for their own source", %{
+      conn: conn,
+      emails: emails,
+      source: source,
+      other_source: other_source,
+      notifications: notifications
+    } do
+      for {email, _change} <- emails do
+        path =
+          email
+          |> unsubscribe_path()
+          |> String.replace("/sources/#{source.id}/", "/sources/#{other_source.id}/")
+
+        conn = get(conn, path)
+
+        assert Phoenix.Flash.get(conn.assigns.flash, :error) == "Bad link!"
+        assert other_source.id |> Sources.get() |> notification_settings() == notifications
+      end
+    end
+
+    test "are separate from sign-in links", %{conn: conn, emails: emails} do
+      for {email, _change} <- emails do
+        token = email |> unsubscribe_path() |> URI.parse() |> Map.get(:path) |> Path.basename()
+        conn = post(conn, ~p"/auth/login/email/verify", %{token: token})
+
+        assert redirected_to(conn) == ~p"/auth/login"
+        refute get_session(conn, :current_email)
+      end
+    end
+
+    test "need an unsubscribe token", %{
+      conn: conn,
+      source: source,
+      user: user,
+      notifications: notifications
+    } do
+      for token <- [Auth.gen_email_token(user.email), Auth.gen_invite_token(user.id)],
+          path <- [
+            ~p"/sources/#{source.id}/unsubscribe/#{token}",
+            ~p"/sources/#{source.id}/unsubscribe/#{token}?type=user",
+            ~p"/sources/#{source.id}/unsubscribe/stranger/#{token}",
+            ~p"/sources/#{source.id}/unsubscribe/team-member/#{token}"
+          ] do
+        conn = get(conn, path)
+
+        assert Phoenix.Flash.get(conn.assigns.flash, :error) == "Bad link!"
+        assert source.id |> Sources.get() |> notification_settings() == notifications
+      end
+    end
+
+    test "show an error when the source is gone", %{
+      conn: conn,
+      emails: [{email, _change} | _],
+      source: source
+    } do
+      Logflare.Repo.delete!(source)
+      conn = get(conn, unsubscribe_path(email))
+
+      assert Phoenix.Flash.get(conn.assigns.flash, :error) == "Bad link!"
+    end
+
+    defp unsubscribe_path(email) do
+      [url] = Regex.run(~r{https?://\S+/unsubscribe/\S+}, email.text_body)
+      uri = URI.parse(url)
+      if uri.query, do: "#{uri.path}?#{uri.query}", else: uri.path
+    end
+
+    defp notification_settings(source) do
+      Map.take(source.notifications, [
+        :user_email_notifications,
+        :user_schema_update_notifications,
+        :team_user_ids_for_email,
+        :team_user_ids_for_schema_updates,
+        :other_email_notifications
+      ])
+    end
   end
 
   describe "unsubscribe/2" do
@@ -26,7 +164,12 @@ defmodule LogflareWeb.Auth.UnsubscribeControllerTest do
           }
         })
 
-      token = Auth.gen_email_token(team_user.email)
+      token =
+        Auth.gen_unsubscribe_token(%{
+          type: :team_user_schema,
+          source_id: source.id,
+          recipient: team_user.id
+        })
 
       conn = get(conn, ~p"/sources/#{source.id}/unsubscribe/#{token}?type=team_user")
 
@@ -49,7 +192,12 @@ defmodule LogflareWeb.Auth.UnsubscribeControllerTest do
           }
         })
 
-      token = Auth.gen_email_token(user.email)
+      token =
+        Auth.gen_unsubscribe_token(%{
+          type: :user_schema,
+          source_id: source.id,
+          recipient: user.id
+        })
 
       conn = get(conn, ~p"/sources/#{source.id}/unsubscribe/#{token}?type=user")
 
@@ -72,7 +220,8 @@ defmodule LogflareWeb.Auth.UnsubscribeControllerTest do
           }
         })
 
-      token = Auth.gen_email_token(user.email)
+      token =
+        Auth.gen_unsubscribe_token(%{type: :user_email, source_id: source.id, recipient: user.id})
 
       conn = get(conn, ~p"/sources/#{source.id}/unsubscribe/#{token}")
 
@@ -163,7 +312,12 @@ defmodule LogflareWeb.Auth.UnsubscribeControllerTest do
           }
         })
 
-      token = Auth.gen_email_token(stranger_email)
+      token =
+        Auth.gen_unsubscribe_token(%{
+          type: :other_email,
+          source_id: source.id,
+          recipient: stranger_email
+        })
 
       conn = get(conn, ~p"/sources/#{source.id}/unsubscribe/stranger/#{token}")
 
@@ -186,7 +340,12 @@ defmodule LogflareWeb.Auth.UnsubscribeControllerTest do
           }
         })
 
-      token = Auth.gen_email_token(stranger_email)
+      token =
+        Auth.gen_unsubscribe_token(%{
+          type: :other_email,
+          source_id: source.id,
+          recipient: stranger_email
+        })
 
       conn = get(conn, ~p"/sources/#{source.id}/unsubscribe/stranger/#{token}")
 
@@ -247,7 +406,12 @@ defmodule LogflareWeb.Auth.UnsubscribeControllerTest do
           }
         })
 
-      token = Auth.gen_email_token(team_user.email)
+      token =
+        Auth.gen_unsubscribe_token(%{
+          type: :team_user_email,
+          source_id: source.id,
+          recipient: team_user.id
+        })
 
       conn = get(conn, ~p"/sources/#{source.id}/unsubscribe/team-member/#{token}")
 
@@ -272,7 +436,12 @@ defmodule LogflareWeb.Auth.UnsubscribeControllerTest do
           }
         })
 
-      token = Auth.gen_email_token(team_user.email)
+      token =
+        Auth.gen_unsubscribe_token(%{
+          type: :team_user_email,
+          source_id: source.id,
+          recipient: team_user.id
+        })
 
       conn = get(conn, ~p"/sources/#{source.id}/unsubscribe/team-member/#{token}")
 

@@ -2,6 +2,7 @@ import Config
 
 config :logflare,
   env: :test,
+  allow_private_backend_addresses: true,
   cache_stats: true,
   sql_sandbox: true,
   static_gzip: false,

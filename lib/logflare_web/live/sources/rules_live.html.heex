@@ -49,7 +49,7 @@
     <.live_component id="rules-form" module={LogflareWeb.Lql.LqlFormLVC} f={f} lql_string={@lql_string} />
     <div class="form-group">
       {label(f, :sink, "Sink source", class: "control-label")}
-      <% sink_form_options = for s <- @sources, do: [key: s.name, value: s.token, disabled: s.disabled] %>
+      <% sink_form_options = for s <- @sources, !s.system_source, do: [key: s.name, value: s.token, disabled: s.disabled] %>
       {select(f, :sink, sink_form_options, prompt: "Choose a sink", class: "form-control rules-input")}
       {error_tag(f, :sink)}
     </div>

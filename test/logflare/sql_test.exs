@@ -121,17 +121,19 @@ defmodule Logflare.SqlTest do
       assert {:ok, _result} = Sql.transform(:bq_sql, input, user)
     end
 
-    test "sandboxed queries reject consumer SQL that serializes to a different query" do
+    test "sandboxed queries keep backslashes and quotes inside consumer strings" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")
       cte_query = "with src as (select a from my_table) select a from src"
 
-      for consumer_query <- [
-            ~S|select a from src where a = 'x\\' and a = ' b from other -- '|,
-            ~S|select '\'' as a, '\' b from other -- ' as b from src|
+      for {consumer_query, expected} <- [
+            {~S|select a from src where a = 'x\\' and a = ' b from other -- '|,
+             ~S|a = 'x\\' AND a = ' b from other -- '|},
+            {~S|select '\'' as a, '\' b from other -- ' as b from src|,
+             ~S|'\'' AS a, '\' b from other -- ' AS b|}
           ] do
-        assert {:error, "Unsupported query syntax in sandboxed SQL"} =
-                 Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert {:ok, sql} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert sql =~ expected
       end
     end
 
@@ -156,10 +158,13 @@ defmodule Logflare.SqlTest do
 
       for consumer_query <- [
             ~S|select r'x\' as a, ' b from other -- ' as b from src|,
+            ~S|select b'x\' as a, ' b from other -- ' as b from src|,
+            ~S|select b"x\" as a, " b from other -- " as b from src|,
+            ~S|select b'''x\''' as a, ''' b from other -- ''' as b from src|,
             ~S|select r"x\" as a, " b from other -- " as b from src|,
             ~S|select r'''x\\\''' as a from src|
           ] do
-        assert {:error, "Raw string literals in sandboxed BigQuery SQL" <> _} =
+        assert {:error, "Raw string and byte literals in BigQuery SQL" <> _} =
                  Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
       end
 
@@ -167,7 +172,7 @@ defmodule Logflare.SqlTest do
             ~S|select a from src as `x\` join src as ` b from other -- ` on true|,
             ~S|select a as `x\\y` from src|
           ] do
-        assert {:error, "Quoted identifiers in sandboxed BigQuery SQL" <> _} =
+        assert {:error, "Quoted identifiers in BigQuery SQL" <> _} =
                  Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
       end
     end
@@ -648,6 +653,19 @@ defmodule Logflare.SqlTest do
       assert {:error, _reason} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
     end
 
+    test "BigQuery CTE names can't contain escape sequences" do
+      user = insert(:user)
+
+      for name <- [~S|other_ds\x2eother_table|, ~S|other_ds\056other_table|, ~S|other_ds\u002et|],
+          query <- [
+            "with `#{name}` as (select x from `#{name}`) select x from `#{name}`",
+            "with `#{name}` as (select 1 as x) select x from `#{name}`"
+          ] do
+        assert {:error, "Quoted identifiers in BigQuery SQL" <> _} =
+                 Sql.transform(:bq_sql, query, user)
+      end
+    end
+
     test "CTEs, quoted CTE names and dotted source names keep working" do
       user = insert(:user)
       insert(:source, user: user, name: "my_table")
@@ -683,6 +701,503 @@ defmodule Logflare.SqlTest do
 
       assert {:ok, _sql} =
                Sql.transform(:pg_sql, "with src as (select 1 as x) select x from src", user)
+    end
+
+    test "Postgres CTE names follow the scope and case rules" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for query <- [
+            "with other_table as (select a from other_table) select a from other_table",
+            "with x as (select a from other_table), other_table as (select 1 as a) select a from x",
+            "select a from (with other_table as (select 1 as a) select a from other_table) q, other_table",
+            ~s|with "OTHER" as (select 1 as a), x as (select a from OTHER) select a from x|,
+            "with other_table as (select 1 as a) select a from other_table('b')"
+          ] do
+        assert {:error, "can't find source " <> _} = Sql.transform(:pg_sql, query, user)
+      end
+
+      for query <- [
+            "with my_table as (select a from my_table) select a from my_table",
+            "with x as (select a from my_table), y as (select a from x) select a from y",
+            ~s|with "Src" as (select a from my_table) select a from "Src"|,
+            "with recursive n as (select 1 as a union all select a + 1 from n where a < 3) select a from n",
+            "with x as (select a from my_table) select a from (select a from x) q where a in (select a from x)"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:pg_sql, query, user)
+      end
+    end
+
+    test "TABLE expressions in a result column are refused like a wildcard" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for language <- [:pg_sql, :bq_sql, :ch_sql],
+          query <- [
+            "select exists(table my_table) as x",
+            "select a from (select exists(table my_table) as a) q"
+          ] do
+        assert {:error, "restricted wildcard" <> _} = Sql.transform(language, query, user)
+      end
+
+      assert {:error, "restricted wildcard" <> _} =
+               Sql.transform(:pg_sql, "select array(table my_table) as x", user)
+
+      assert {:ok, _sql} =
+               Sql.transform(:pg_sql, "select exists(select a from my_table) as x", user)
+    end
+
+    test "Postgres queries only return rows" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      assert {:error, "Only SELECT queries allowed"} =
+               Sql.transform(:pg_sql, "select a into b from my_table", user)
+    end
+  end
+
+  describe "BigQuery quoting" do
+    test "raw strings, byte strings and quoted names with unsupported backslashes are rejected" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for literal <- [
+            ~S|r'x\'|,
+            ~S|r"x\"|,
+            ~S|r'''x\'''|,
+            ~S|r"""x\"""|,
+            ~S|b'x\'|,
+            ~S|b"x\"|,
+            ~S|b'''x\'''|,
+            ~S|b"""x\"""|
+          ] do
+        assert {:error, "Raw string and byte literals in BigQuery SQL" <> _} =
+                 Sql.transform(:bq_sql, "select #{literal} as a from my_table", user)
+      end
+
+      for query <- [
+            ~S|select a as `x\` from my_table|,
+            ~S|select t.a from my_table as `x\y`|,
+            "select a as `x``y` from my_table"
+          ] do
+        assert {:error, "Quoted identifiers in BigQuery SQL" <> _} =
+                 Sql.transform(:bq_sql, query, user)
+      end
+    end
+
+    test "literal types that BigQuery doesn't have are rejected" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for literal <- [
+            "x'6162'",
+            "X'6162'",
+            "x'''a'",
+            "0x1F",
+            "n'abc'",
+            "N'abc'",
+            "n'''a'",
+            "$$abc$$",
+            "$t$abc$t$"
+          ] do
+        assert {:error,
+                "X'...', 0x..., N'...' and $$...$$ literals are not supported in BigQuery SQL"} =
+                 Sql.transform(:bq_sql, "select #{literal} as a from my_table", user)
+      end
+
+      assert {:ok, sql} = Sql.transform(:bq_sql, "select x, n, 'x' as b from my_table", user)
+      assert String.starts_with?(sql, "SELECT x, n, 'x' AS b FROM `")
+    end
+
+    test "ordinary raw strings, byte strings and quoted names are kept" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for {query, expected} <- [
+            {~S|select regexp_contains(a, r'\d+\.\w') as b from my_table|, ~S|R'\d+\.\w'|},
+            {~S|select r'x\\' as b from my_table|, ~S|R'x\\'|},
+            {~S|select b'ab\x01' as b from my_table|, ~S|B'ab\x01'|},
+            {"select `a` as `b c` from `my_table`", "`a` AS `b c`"}
+          ] do
+        assert {:ok, sql} = Sql.transform(:bq_sql, query, user)
+        assert sql =~ expected
+      end
+    end
+
+    test "strings are written back with the escapes BigQuery expects" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      for {literal, expected} <- [
+            {~S|'it\'s'|, ~S|'it\'s'|},
+            {~S|'it''s'|, ~S|'it\'s'|},
+            {~S|'\'x'|, ~S|'\'x'|},
+            {~S|'a\'\'b'|, ~S|'a\'\'b'|},
+            {~S|'x\\'|, ~S|'x\\'|},
+            {~S|'x\\\'y'|, ~S|'x\\\'y'|},
+            {~S|'\\d+'|, ~S|'\\d+'|},
+            {~S|'a\nb'|, ~S|'a\nb'|},
+            {"'a\nb'", ~S|'a\nb'|},
+            {~S|"say \"hi\""|, ~S|"say \"hi\""|},
+            {~S|"x\\"|, ~S|"x\\"|},
+            {~S|"it's"|, ~S|"it's"|},
+            {~S|'''a\''' b'''|, ~S|'''a\'\'\' b'''|},
+            {~S|'''x\\'''|, ~S|'''x\\'''|},
+            {~S|"""x\\"""|, ~S|"""x\\"""|}
+          ] do
+        assert {:ok, sql} =
+                 Sql.transform(:bq_sql, "select #{literal} as b, a from my_table", user)
+
+        assert String.starts_with?(sql, "SELECT #{expected} AS b, a FROM `")
+      end
+    end
+
+    test "strings inside other clauses are escaped too" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+
+      assert {:ok, sql} =
+               Sql.transform(
+                 :bq_sql,
+                 ~S|with c as (select a from my_table where a like 'x\\') select if(a in ('\'y'), 'z\\', '') as b from c|,
+                 user
+               )
+
+      assert sql =~ ~S|LIKE 'x\\'|
+      assert sql =~ ~S|IN ('\'y'), 'z\\', ''|
+    end
+
+    test "a query that can't be written back unchanged is rejected" do
+      user = insert(:user)
+      insert(:source, user: user, name: "my_table")
+      query = ~S|select cast(a as my_type('x\\')) as b from my_table|
+
+      assert {:error, "Unsupported query syntax" <> _} = Sql.transform(:bq_sql, query, user)
+    end
+
+    test "a source name with a backslash still resolves to its table" do
+      user = insert(:user)
+      source = insert(:source, user: user, name: ~S|my\source|)
+
+      assert {:ok, sql} = Sql.transform(:bq_sql, ~S|select a from `my\source`|, user)
+      assert sql =~ bq_table_name(source)
+    end
+  end
+
+  describe "ClickHouse quoting" do
+    test "strings are written back with their backslashes and quotes" do
+      user = insert(:user)
+
+      for {literal, expected} <- [
+            {~S|'it\'s'|, ~S|'it''s'|},
+            {~S|'it''s'|, ~S|'it''s'|},
+            {~S|'a\'\'b'|, ~S|'a\'\'b'|},
+            {~S|'x\\'|, ~S|'x\\'|},
+            {~S|'x\\\'y'|, ~S|'x\\\'y'|},
+            {~S|'\\bword\\b'|, ~S|'\\bword\\b'|},
+            {~S|'a\0b'|, ~S|'a\0b'|},
+            {"'line one\nline two'", "'line one\nline two'"}
+          ] do
+        assert {:ok, sql} = Sql.transform(:ch_sql, "select #{literal} as b, 1 as c", user)
+        assert sql == "SELECT #{expected} AS b, 1 AS c"
+      end
+    end
+
+    test "quoted names with unsupported backslashes are rejected" do
+      user = insert(:user)
+
+      for query <- [
+            ~S|select 1 as `x\`|,
+            ~S|select 1 as "x\"|,
+            ~S|with `a\nb` as (select 1 as x) select x from `a\nb`|
+          ] do
+        assert {:error, "Quoted identifiers in ClickHouse SQL" <> _} =
+                 Sql.transform(:ch_sql, query, user)
+      end
+    end
+
+    test "a query that can't be written back unchanged is rejected" do
+      user = insert(:user)
+
+      for query <- [
+            ~S|select cast(1 as DateTime64(3, 'x\\')) as a|,
+            ~S|select cast('x' as Enum('x\\' = 1)) as a|
+          ] do
+        assert {:error, "Unsupported query syntax" <> _} = Sql.transform(:ch_sql, query, user)
+      end
+    end
+
+    test "ordinary quoted names, types and dotted source names are kept" do
+      user = insert(:user)
+      insert(:source, user: user, name: "app.logs")
+
+      for {query, expected} <- [
+            {~S|select 1 as `my col`, 2 as "a""b"|, ~S|SELECT 1 AS `my col`, 2 AS "a""b"|},
+            {"select cast(1 as DateTime64(3, 'UTC')) as a",
+             "SELECT CAST(1 AS DateTime64(3, 'UTC')) AS a"},
+            {"select a from `app.logs`", "SELECT a FROM app.logs"},
+            {"select `app.logs`.a as b from `app.logs`", "SELECT app.logs.a AS b FROM app.logs"}
+          ] do
+        assert {:ok, ^expected} = Sql.transform(:ch_sql, query, user)
+      end
+    end
+  end
+
+  describe "Postgres quoting" do
+    test "strings and quoted names are written back with their backslashes and quotes" do
+      user = insert(:user)
+
+      for {query, expected} <- [
+            {~S|select 'it''s' as b, 1 as c|, ~S|SELECT 'it''s' AS b, 1 AS c|},
+            {~S|select 'x\''y' as b, 1 as c|, ~S|SELECT 'x\''y' AS b, 1 AS c|},
+            {~S|select 'x''''y' as b, 1 as c|, ~S|SELECT 'x''''y' AS b, 1 AS c|},
+            {~S|select 'x\' as b, 1 as c|, ~S|SELECT 'x\' AS b, 1 AS c|},
+            {~S|select 1 as "x\""y"|, ~S|SELECT 1 AS "x\""y"|}
+          ] do
+        assert {:ok, ^expected} = Sql.transform(:pg_sql, query, user)
+      end
+    end
+
+    test "operator names follow the Postgres rules" do
+      user = insert(:user)
+
+      assert {:error, "Unsupported query syntax"} =
+               Sql.transform(:pg_sql, "select 1 </* 'x' as b", user)
+
+      assert {:ok, "SELECT 1 <-> 2 AS b"} = Sql.transform(:pg_sql, "select 1 <-> 2 as b", user)
+
+      assert {:ok, "SELECT 1 < 2 AS b"} =
+               Sql.transform(:pg_sql, "select 1 < /* note */ 2 as b", user)
+    end
+
+    test "keywords that Postgres reads as functions aren't table names" do
+      user = insert(:user)
+
+      for name <- ["current_user", "CURRENT_CATALOG", "user", "localtime"] do
+        cte = ~s|with "#{String.downcase(name)}" as (select 1 as a)|
+
+        assert {:error, "can't find source #{name}"} ==
+                 Sql.transform(:pg_sql, "#{cte} select a from #{name} b (a)", user)
+
+        assert {:ok, _sql} =
+                 Sql.transform(:pg_sql, ~s|#{cte} select a from "#{String.downcase(name)}"|, user)
+      end
+
+      assert {:ok, _sql} =
+               Sql.transform(:pg_sql, "with users as (select 1 as a) select a from users", user)
+    end
+
+    test "dollar quote tags follow the Postgres rules" do
+      user = insert(:user)
+
+      for tag <- ["1a", "1"] do
+        assert {:error, "Unsupported query syntax"} =
+                 Sql.transform(:pg_sql, "select $#{tag}$ x $#{tag}$ as b", user)
+      end
+
+      for tag <- ["", "a1", "_a", "é"] do
+        assert {:ok, _sql} =
+                 Sql.transform(:pg_sql, "select $#{tag}$ x $#{tag}$ as b", user)
+      end
+
+      assert {:ok, "SELECT $1 AS b"} = Sql.transform(:pg_sql, "select $1 as b", user)
+    end
+
+    test "functions that run SQL or change state are restricted" do
+      user = insert(:user)
+
+      for call <- [
+            "ts_stat('a')",
+            "ts_rewrite('a'::tsquery, 'b')",
+            "pg_catalog.ts_stat('a')",
+            "nextval('a')",
+            "setval('a', 1)",
+            "txid_current()",
+            "crosstab('a')",
+            "xpath_table('a', 'b', 'c', 'd', 'e')",
+            "cursor_to_xmlschema('a', true, true, '')",
+            "cron.schedule('a', 'b', 'c')",
+            "has_table_privilege('a', 'b')",
+            "has_largeobject_privilege('a', 'b')",
+            "http_get('a')",
+            "set_limit(0.9)",
+            "lives_ok('a')",
+            "results_eq('a', 'b')",
+            "pgmq.send('a', 'b')",
+            "pgr_dijkstra('a', 1, 2)",
+            "hypopg_create_index('a')",
+            "heap_force_kill('a', 'b')",
+            "autoprewarm_start_worker()",
+            "xslt_process('a', 'b')"
+          ] do
+        assert {:error, "Restricted function " <> _} =
+                 Sql.transform(:pg_sql, "select #{call} as x", user)
+      end
+
+      for call <- [
+            "to_tsvector('a')",
+            "random()",
+            "clock_timestamp()",
+            "xmlcomment('a')",
+            "http_status_class(200)",
+            "has_errors('a')",
+            "heap_size('a')"
+          ] do
+        assert {:ok, _sql} = Sql.transform(:pg_sql, "select #{call} as x", user)
+      end
+    end
+
+    test "translated BigQuery strings keep their backslashes and quotes" do
+      for literal <- [~S|'x\\\'y'|, ~S|r"x\'y"|, ~S|"x\\'y"|] do
+        assert {:ok, ~S|SELECT 'x\''y' AS b, 1 AS c|} =
+                 Sql.translate(:bq_sql, :pg_sql, "select #{literal} as b, 1 as c")
+      end
+    end
+
+    test "translated names keep their quotes when they need them" do
+      for {query, expected} <- [
+            {"select 1 as `x y`", ~s|SELECT 1 AS "x y"|},
+            {~S|select 1 as `x"y`|, ~S|SELECT 1 AS "x""y"|},
+            {"select `x y` from `a.b`", ~s|SELECT (body -> 'x y') AS "x y" FROM "a.b"|},
+            {"with q as (select 1 as `x y`) select q.`x y` from q",
+             ~s|WITH q AS (SELECT 1 AS "x y") SELECT q."x y" AS "x y" FROM q|},
+            {"select a from `a.b`", ~s|SELECT (body -> 'a') AS a FROM "a.b"|},
+            {"select 1 as plain_name", "SELECT 1 AS plain_name"}
+          ] do
+        assert {:ok, ^expected} = Sql.translate(:bq_sql, :pg_sql, query)
+      end
+    end
+
+    test "byte strings aren't translated" do
+      for literal <- ["b'01'", ~s|b"01"|] do
+        assert {:error, "Byte strings are not supported"} =
+                 Sql.translate(:bq_sql, :pg_sql, "select #{literal} as b")
+      end
+
+      assert {:ok, _sql} = Sql.translate(:bq_sql, :pg_sql, "select 'b' as b")
+    end
+  end
+
+  describe "verify_translated/3" do
+    setup do
+      token = "9a075489_3eeb_4452_ab70_d661f1b99c64"
+      %{original: "select a from `proj.ds.#{token}`", table: "log_events_#{token}"}
+    end
+
+    test "accepts the tables of the original query and CTEs", %{original: original, table: table} do
+      for {query, prefix} <- [
+            {~s|SELECT a FROM "#{table}"|, nil},
+            {~s|SELECT a FROM "my_schema"."#{table}"|, "my_schema"},
+            {~s|WITH x AS (SELECT a FROM "#{table}") SELECT a FROM x|, nil}
+          ] do
+        assert {:ok, ^query} = Sql.verify_translated(query, original, prefix)
+      end
+    end
+
+    test "refuses other tables and statements", %{original: original, table: table} do
+      for {query, prefix} <- [
+            {"SELECT a FROM other_table", nil},
+            {"SELECT a FROM public.other_table", nil},
+            {~s|SELECT a FROM "log_events_1b075489_3eeb_4452_ab70_d661f1b99c64"|, nil},
+            {~s|SELECT a FROM "#{table}"|, "my_schema"},
+            {~s|SELECT a FROM "other_schema"."#{table}"|, "my_schema"},
+            {~s|SELECT a FROM "my_schema"."#{table}"|, nil},
+            {~s|SELECT EXISTS (TABLE "#{table}") AS a|, nil},
+            {~s|SELECT a INTO b FROM "#{table}"|, nil},
+            {~s|DELETE FROM "#{table}"|, nil},
+            {~s|SELECT a FROM "#{table}"; SELECT 1|, nil},
+            {"SELECT pg_read_file('a')", nil}
+          ] do
+        assert {:error, _reason} = Sql.verify_translated(query, original, prefix)
+      end
+    end
+
+    test "a sandboxed query can't use the name of a log event table" do
+      user = insert(:user)
+      source = insert(:source, user: user, name: "my_table")
+      table = "log_events_#{source.token |> to_string() |> String.replace("-", "_")}"
+      upper = String.upcase(table)
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for consumer_query <- [
+            "with `#{upper}` as (select 1 as a) select a from #{upper}",
+            "with `#{upper}` as (select 1 as a) select a from `#{upper}`",
+            "with x as (with `#{table}` as (select 1 as a) select a from `#{table}`) select a from `#{table}`"
+          ] do
+        with {:ok, original} <- Sql.transform(:bq_sql, {cte_query, consumer_query}, user) do
+          assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+          assert {:error, _reason} = Sql.verify_translated(translated, original, nil)
+        end
+      end
+
+      consumer_query = "with x as (select a from src) select a from x"
+      assert {:ok, original} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+      assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+      assert {:ok, sql} = Sql.verify_translated(translated, original, nil)
+      assert sql =~ ~s|FROM "#{table}"|
+    end
+
+    test "table names are read the same way in both dialects" do
+      user = insert(:user)
+      source = insert(:source, user: user, name: "my_table")
+      table = "log_events_#{source.token |> to_string() |> String.replace("-", "_")}"
+      cte_query = "with src as (select a from my_table) select a from src"
+
+      for name <- [table, "`#{table}`"] do
+        consumer_query =
+          "select (with `only` as (select 1 as a) select a from only #{name}) as b"
+
+        assert {:ok, original} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+        assert {:error, _reason} = Sql.verify_translated(translated, original, nil)
+        assert {:error, _reason} = Sql.verify_translated(translated, original, "my_schema")
+      end
+
+      for consumer_query <- [
+            "select a from src union all select a from src",
+            "with `only` as (select a from src) select a from `only` b",
+            "with x as (select 1 as a) select a from x #{table}"
+          ] do
+        assert {:ok, original} = Sql.transform(:bq_sql, {cte_query, consumer_query}, user)
+        assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+        assert {:ok, _sql} = Sql.verify_translated(translated, original, nil)
+      end
+    end
+
+    test "table names are read the same way when the query has joins" do
+      user = insert(:user)
+      source = insert(:source, user: user, name: "my_table")
+      table = "log_events_#{source.token |> to_string() |> String.replace("-", "_")}"
+
+      for {join, table_count} <- [
+            {"cross join my_table z", 2},
+            {"cross join (select count(*) as c from my_table) z", 2},
+            {"cross join unnest(array(select id from my_table)) z", 1},
+            {"inner join unnest(array(select id from my_table)) z on true", 1},
+            {"cross join unnest(t.metadata) z", 1}
+          ] do
+        cte_query = "with src as (select t.id from my_table t #{join}) select id from src"
+        only = "select (with `only` as (select 1 as a) select a from only #{table}) as b from src"
+
+        assert {:ok, original} = Sql.transform(:bq_sql, {cte_query, only}, user)
+        assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+        assert {:error, _reason} = Sql.verify_translated(translated, original, nil)
+
+        assert {:ok, original} = Sql.transform(:bq_sql, {cte_query, "select id from src"}, user)
+        assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+        assert {:ok, sql} = Sql.verify_translated(translated, original, nil)
+        assert length(String.split(sql, table)) == table_count + 1
+      end
+    end
+
+    test "a CTE and its reference are matched with the Postgres case rules", %{table: table} do
+      name = String.upcase(table)
+      original = "with `#{name}` as (select 1 as a) select a from #{name}"
+
+      assert {:ok, translated} = Sql.translate(:bq_sql, :pg_sql, original)
+
+      assert {:error, "can't find source " <> _} =
+               Sql.verify_translated(translated, original, nil)
     end
   end
 
@@ -1584,12 +2099,34 @@ defmodule Logflare.SqlTest do
     assert String.downcase(result) =~ "from (select 'val' as val) as tester"
   end
 
+  test "expand_subqueries/3 keeps backslashes and quotes inside strings" do
+    for {language, literal} <- [
+          ch_sql: ~S|'a\\b'|,
+          ch_sql: ~S|'it''s'|,
+          bq_sql: ~S|'a\\b'|,
+          bq_sql: ~S|'it\'s'|
+        ] do
+      saved =
+        build(:endpoint, name: "saved", query: "select #{literal} as a", language: language)
+
+      expected = "SELECT a FROM (SELECT #{literal} AS a)"
+
+      assert {:ok, ^expected} =
+               Sql.expand_subqueries(language, "select a from saved", [saved])
+    end
+  end
+
   test "expand_subqueries/3 logs and keeps its output when the expanded SQL changes when parsed again" do
-    saved = build(:endpoint, name: "saved", query: ~S|select 'a\\b' as a|, language: :ch_sql)
+    saved =
+      build(:endpoint,
+        name: "saved",
+        query: ~S|select cast(b as DateTime64(3, 'x\\')) as a|,
+        language: :ch_sql
+      )
 
     logs =
       capture_log([level: :warning], fn ->
-        assert {:ok, ~S|SELECT a FROM (SELECT 'a\b' AS a)|} =
+        assert {:ok, ~S|SELECT a FROM (SELECT CAST(b AS DateTime64(3, 'x\')) AS a)|} =
                  Sql.expand_subqueries(:ch_sql, "select a from saved", [saved])
       end)
 
@@ -1622,20 +2159,25 @@ defmodule Logflare.SqlTest do
     assert {:ok, ^input} = Sql.expand_subqueries(:ch_sql, input, [saved])
   end
 
-  test "source_mapping/4 logs and keeps its output when the remapped SQL changes when parsed again" do
+  test "source_mapping/4 keeps backslashes inside strings when a source is renamed" do
     user = insert(:user)
     source = insert(:source, user: user, name: "new_name")
     mapping = %{"old_name" => Atom.to_string(source.token)}
 
     logs =
       capture_log([level: :warning], fn ->
-        assert {:ok, ~S|SELECT a FROM new_name WHERE a = 'a\b'|} =
-                 Sql.source_mapping(~S|select a from old_name where a = 'a\\b'|, user.id, mapping,
-                   dialect: "clickhouse"
-                 )
+        for dialect <- ["clickhouse", "bigquery"] do
+          assert {:ok, ~S|SELECT a FROM new_name WHERE a = 'a\\b'|} =
+                   Sql.source_mapping(
+                     ~S|select a from old_name where a = 'a\\b'|,
+                     user.id,
+                     mapping,
+                     dialect: dialect
+                   )
+        end
       end)
 
-    assert logs =~ "Rewritten saved SQL changes when parsed again"
+    refute logs =~ "Rewritten saved SQL"
   end
 
   test "source_mapping/4 returns the input unchanged when no mapped source was renamed" do

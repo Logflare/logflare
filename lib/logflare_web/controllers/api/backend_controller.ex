@@ -139,6 +139,7 @@ defmodule LogflareWeb.Api.BackendController do
 
   defp render_connection_test(conn, :ok), do: json(conn, %{connected?: true})
 
-  defp render_connection_test(conn, {:error, reason}) when is_atom(reason),
-    do: json(conn, %{connected?: false, reason: reason})
+  defp render_connection_test(conn, {:error, reason})
+       when is_atom(reason) or is_binary(reason),
+       do: json(conn, %{connected?: false, reason: reason})
 end

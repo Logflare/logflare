@@ -6,6 +6,8 @@ defmodule LogflareWeb.EndpointsLiveTest do
   import Logflare.ClickHouseMappedEvents, only: [build_mapped_log_event: 1]
   import Logflare.DataCase, only: [setup_clickhouse_test: 1]
 
+  alias Logflare.Backends.Adaptor.BigQueryAdaptor
+  alias Logflare.Backends.Adaptor.PostgresAdaptor
   alias Logflare.Backends.Adaptor.QueryResult
   alias Logflare.Endpoints
   alias Logflare.Repo
@@ -106,7 +108,7 @@ defmodule LogflareWeb.EndpointsLiveTest do
       member_conn = login_user(conn, owner, member)
       {:ok, view, _html} = live(member_conn, ~p"/endpoints/new?t=#{team.id}")
 
-      [view: view, owner: owner, member_team: member_team]
+      [view: view, owner: owner, team: team, member: member, member_team: member_team]
     end
 
     test "can save a team endpoint on a team backend", %{view: view, owner: owner} do
@@ -118,11 +120,23 @@ defmodule LogflareWeb.EndpointsLiveTest do
       assert backend_id == team_backend.id
     end
 
-    test "can save a team endpoint on a backend from another team the member belongs to", %{
+    test "cannot save a team endpoint on a backend only the member can access", %{
       view: view,
       owner: owner,
       member_team: member_team
     } do
+      member_team_backend = insert(:postgres_backend, user: member_team.user)
+
+      assert save_endpoint(view, member_team_backend) =~ "Backend not found"
+      assert Endpoints.list_endpoints_by(user_id: owner.id) == []
+    end
+
+    test "can save a team endpoint on a backend both the member and the account can access", %{
+      view: view,
+      owner: owner,
+      member_team: member_team
+    } do
+      insert(:team_user, team: member_team, email: owner.email)
       member_team_backend = insert(:postgres_backend, user: member_team.user)
 
       save_endpoint(view, member_team_backend)
@@ -169,6 +183,62 @@ defmodule LogflareWeb.EndpointsLiveTest do
       end)
 
       assert preview_query(view, member_team_backend) =~ "preview-ok"
+    end
+
+    test "a backend in the page link runs when the member can use it", %{
+      conn: conn,
+      member: member,
+      owner: owner,
+      team: team,
+      member_team: member_team
+    } do
+      owner_backend = insert(:postgres_backend, user: owner)
+      member_team_backend = insert(:postgres_backend, user: member_team.user)
+
+      for backend <- [owner_backend, member_team_backend] do
+        expect(PostgresAdaptor, :execute_query, fn used, _query, _opts ->
+          assert used.id == backend.id
+          {:ok, QueryResult.new([%{"testing" => "linked-backend"}])}
+        end)
+
+        {:ok, view, _html} =
+          conn
+          |> login_user(owner, member)
+          |> live(~p"/endpoints/new?t=#{team.id}&backend_id=#{backend.id}")
+
+        html = run_test_query(view, "select 1 as testing")
+
+        assert html =~ "linked-backend"
+        refute html =~ "Backend not found"
+      end
+    end
+
+    test "a backend in the page link is picked from the member's backends", %{
+      conn: conn,
+      member: member,
+      owner: owner,
+      team: team
+    } do
+      reject(&PostgresAdaptor.execute_query/3)
+
+      other_backend = insert(:postgres_backend, user: insert(:user))
+      invited_backend = insert(:postgres_backend, user: invited_team(owner).user)
+
+      for id <- [other_backend.id, invited_backend.id, 0, "abc", "99999999999999999999"] do
+        {:ok, view, html} =
+          conn
+          |> login_user(owner, member)
+          |> live(~p"/endpoints/new?t=#{team.id}&backend_id=#{id}&name=linked")
+
+        assert html =~ "Backend not found"
+        assert html =~ "linked"
+
+        expect(BigQueryAdaptor, :execute_query, fn _identifier, _query, _opts ->
+          {:ok, QueryResult.new([%{"testing" => "default-backend"}])}
+        end)
+
+        assert run_test_query(view, "select 1 as testing") =~ "default-backend"
+      end
     end
 
     test "an owner viewing a team they were invited to can save on its backends", %{
@@ -223,9 +293,13 @@ defmodule LogflareWeb.EndpointsLiveTest do
         }
       })
 
+      run_test_query(view, "SELECT 1 as testing")
+    end
+
+    defp run_test_query(view, query) do
       view
       |> element("form[phx-submit='run-query']")
-      |> render_submit(%{run: %{query: "SELECT 1 as testing", params: %{}}})
+      |> render_submit(%{run: %{query: query, params: %{}}})
     end
 
     defp save_endpoint(view, backend) do

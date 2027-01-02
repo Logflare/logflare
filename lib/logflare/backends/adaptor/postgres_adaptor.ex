@@ -195,7 +195,9 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
   def transform_query(query, :bq_sql, context) do
     if SingleTenant.bigquery_sql_on_postgres?() do
       schema_prefix = Map.get(context, :schema_prefix)
-      Sql.translate(:bq_sql, :pg_sql, query, schema_prefix)
+
+      with {:ok, translated} <- Sql.translate(:bq_sql, :pg_sql, query, schema_prefix),
+           do: Sql.verify_translated(translated, query, schema_prefix)
     else
       {:error, "BigQuery SQL not supported by this PostgreSQL backend"}
     end
@@ -212,7 +214,7 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
   @impl Logflare.Backends.Adaptor
   def validate_config(changeset) do
     changeset
-    |> validate_format(:url, ~r/(?:postgres|postgresql)\:\/\/.+/)
+    |> validate_format(:url, ~r/\A(?:postgres|postgresql)\:\/\/.+/)
     |> then(fn changeset ->
       url = get_field(changeset, :url)
       hostname = get_field(changeset, :hostname)
@@ -228,6 +230,9 @@ defmodule Logflare.Backends.Adaptor.PostgresAdaptor do
       end
     end)
   end
+
+  @impl Logflare.Backends.Adaptor
+  def destination_fields, do: [:url, :hostname, :port]
 
   @impl Logflare.Backends.Adaptor
   def redact_config(config) do

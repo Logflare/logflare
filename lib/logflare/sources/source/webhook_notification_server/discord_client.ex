@@ -4,6 +4,7 @@ defmodule Logflare.Sources.Source.WebhookNotificationServer.DiscordClient do
 
   import Logflare.Utils.Guards
 
+  alias Logflare.Backends.Adaptor.HttpBased.SSRFProtection
   alias LogflareWeb.Router.Helpers, as: Routes
   alias LogflareWeb.Endpoint
 
@@ -22,7 +23,7 @@ defmodule Logflare.Sources.Source.WebhookNotificationServer.DiscordClient do
         #     {:error, _} -> true
         #   end},
         {Tesla.Middleware.Query, [wait: "true"]}
-      ] ++ @middleware
+      ] ++ @middleware ++ SSRFProtection.middleware()
 
     adapter = {Tesla.Adapter.Mint, timeout: 60_000, mode: :passive}
 
@@ -50,22 +51,24 @@ defmodule Logflare.Sources.Source.WebhookNotificationServer.DiscordClient do
       ]
     }
 
-    send(client, source.webhook_notification_url, payload)
+    send(client, source, payload)
   end
 
-  defp send(client, url, payload) do
-    case Tesla.post(client, url, payload) do
+  defp send(client, source, payload) do
+    case Tesla.post(client, source.webhook_notification_url, payload) do
       {:ok, %Tesla.Env{status: status} = response} when status in [200, 204] ->
         {:ok, response}
 
       {:ok, %Tesla.Env{} = response} ->
         Logger.warning("Webhook error!",
-          webhook_request: %{url: url, body: inspect(payload)},
+          webhook_request: %{
+            source_id: source.id,
+            size: payload |> Jason.encode!() |> byte_size()
+          },
           webhook_response: %{
             body: inspect(response.body),
             method: response.method,
-            status: response.status,
-            url: response.url
+            status: response.status
           }
         )
 

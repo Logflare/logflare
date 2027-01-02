@@ -11,5 +11,7 @@ defmodule LogflareWeb.Api.AccountControllerTest do
       |> json_response(200)
 
     assert response["token"] == user.token
+    assert response["email"] == user.email
+    refute is_map_key(response, "api_key")
   end
 end

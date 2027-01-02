@@ -110,6 +110,7 @@ defmodule Logflare.Backends.Adaptor.GoogleSecOpsAdaptorTest do
 
         assert {:error, reason} = @subject.test_connection(ctx.backend)
         assert is_binary(reason)
+        refute reason =~ "message"
       end
     end
   end

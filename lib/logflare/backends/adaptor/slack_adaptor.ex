@@ -47,7 +47,7 @@ defmodule Logflare.Backends.Adaptor.SlackAdaptor do
     body = build_message(source, log_events, rate)
 
     Logger.metadata(
-      slackhook_request: %{url: url, body: inspect(body)},
+      slackhook_request: %{source_id: source.id, events: length(log_events)},
       user_id: source.user_id,
       system_source: source.system_source
     )

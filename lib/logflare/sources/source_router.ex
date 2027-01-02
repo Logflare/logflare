@@ -132,17 +132,25 @@ defmodule Logflare.Sources.SourceRouter do
     end
   end
 
-  defp deliver(%Rule{sink: sink} = rule, le, _source, _only_default?) when sink != nil do
-    with %Source{} = target <- Sources.Cache.get_by_token_or_primary(sink) do
-      routed = %{
-        le
-        | source_id: target.id,
-          source_uuid: target.token,
-          source_name: target.name,
-          via_rule_id: rule.id
-      }
+  defp deliver(%Rule{sink: sink} = rule, le, source, _only_default?) when sink != nil do
+    case Sources.Cache.get_by_token_or_primary(sink) do
+      %Source{user_id: user_id, system_source: system_source} = target
+      when user_id == source.user_id and system_source != true ->
+        routed = %{
+          le
+          | source_id: target.id,
+            source_uuid: target.token,
+            source_name: target.name,
+            via_rule_id: rule.id
+        }
 
-      Backends.ingest_logs([routed], Sources.refresh_source_metrics_for_ingest(target))
+        Backends.ingest_logs([routed], Sources.refresh_source_metrics_for_ingest(target))
+
+      %Source{} ->
+        nil
+
+      nil_or_error ->
+        nil_or_error
     end
   end
 

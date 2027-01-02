@@ -21,6 +21,39 @@ defmodule Logflare.AuthTest do
       assert {:ok, "once@logflare.app"} = Auth.consume_email_token(token, 60)
       assert {:error, :used} = Auth.consume_email_token(token, 60)
     end
+
+    test "equivalent encodings of a token have the same hash" do
+      token = Auth.gen_email_token("once@logflare.app")
+      [protected, payload, signature] = String.split(token, ".")
+      bytes = Base.url_decode64!(signature, padding: false)
+      prefix = binary_part(signature, 0, byte_size(signature) - 1)
+
+      spellings =
+        for char <- Enum.concat([?A..?Z, ?a..?z, ?0..?9, ~c"-_"]),
+            spelling = prefix <> <<char>>,
+            {:ok, ^bytes} <- [Base.url_decode64(spelling, padding: false)],
+            suffix <- ["", "="],
+            do: "#{protected}.#{payload}.#{spelling}#{suffix}"
+
+      assert length(spellings) > 1
+      assert {:ok, "once@logflare.app"} = Auth.consume_email_token(token, 60)
+
+      for spelling <- spellings do
+        assert {:error, :used} = Auth.consume_email_token(spelling, 60)
+      end
+    end
+  end
+
+  describe "invite tokens" do
+    test "are separate from sign-in tokens", %{team: team} do
+      invite = Auth.gen_invite_token(team.id)
+
+      assert {:ok, team.id} == Auth.verify_invite_token(invite)
+      assert {:error, :invalid} = Auth.consume_email_token(invite, 60)
+
+      assert {:error, :invalid} =
+               Auth.verify_invite_token(Auth.gen_email_token("once@logflare.app"))
+    end
   end
 
   describe "api access tokens" do
@@ -96,6 +129,30 @@ defmodule Logflare.AuthTest do
       assert_scope_error(Auth.create_access_token(user, %{scopes: "ingest  partner"}))
     end
 
+    test "scoped ids are the user's own sources and endpoints", %{user: user} do
+      source = insert(:source, user: user)
+      endpoint = insert(:endpoint, user: user)
+      other_source = insert(:source, user: insert(:user))
+      other_endpoint = insert(:endpoint, user: insert(:user))
+
+      scopes =
+        "ingest:source:#{source.id} ingest:collection:#{source.id} query:endpoint:#{endpoint.id}"
+
+      assert {:ok, %{scopes: ^scopes}} = Auth.create_access_token(user, %{scopes: scopes})
+
+      for scope <- [
+            "ingest:source:#{other_source.id}",
+            "ingest:collection:#{other_source.id}",
+            "query:endpoint:#{other_endpoint.id}",
+            "ingest:source:#{source.id} ingest:source:#{other_source.id}",
+            "ingest:source:#{other_source.id + 1_000}",
+            "ingest:source:0",
+            "query:endpoint:99999999999999999999"
+          ] do
+        assert_scope_error(Auth.create_access_token(user, %{scopes: scope}))
+      end
+    end
+
     test "partner token always receives partner scope regardless of attrs", %{partner: partner} do
       {:ok, token} = Auth.create_access_token(partner, %{})
       assert token.scopes == "partner"
@@ -163,11 +220,13 @@ defmodule Logflare.AuthTest do
     # scope to a specific resource
     # source and collection are resource aliases. i.e. they refer to the same resource.
     for name <- ["source", "collection"] do
-      {:ok, key} =
-        Auth.create_access_token(user, %{scopes: "ingest:#{name}:3 ingest:#{name}:1"})
+      [first, second] =
+        for %{id: id} <- insert_pair(:source, user: user), do: "ingest:#{name}:#{id}"
 
-      assert {:ok, _, _} = Auth.verify_access_token(key.token, ~w(ingest:#{name}:1))
-      assert {:ok, _, _} = Auth.verify_access_token(key.token, ~w(ingest:#{name}:3))
+      {:ok, key} = Auth.create_access_token(user, %{scopes: "#{first} #{second}"})
+
+      assert {:ok, _, _} = Auth.verify_access_token(key.token, [first])
+      assert {:ok, _, _} = Auth.verify_access_token(key.token, [second])
     end
   end
 
@@ -183,9 +242,12 @@ defmodule Logflare.AuthTest do
     assert {:ok, _, _} = Auth.verify_access_token(key.token)
 
     # scope to a specific resource
-    {:ok, key} = Auth.create_access_token(user, %{scopes: "query:endpoint:3 query:endpoint:1"})
-    assert {:ok, _, _} = Auth.verify_access_token(key.token, ~w(query:endpoint:1))
-    assert {:ok, _, _} = Auth.verify_access_token(key.token, ~w(query:endpoint:3))
+    [first, second] =
+      for %{id: id} <- insert_pair(:endpoint, user: user), do: "query:endpoint:#{id}"
+
+    {:ok, key} = Auth.create_access_token(user, %{scopes: "#{first} #{second}"})
+    assert {:ok, _, _} = Auth.verify_access_token(key.token, [first])
+    assert {:ok, _, _} = Auth.verify_access_token(key.token, [second])
   end
 
   test "check_scopes/2 private scope ", %{user: user} do
@@ -194,6 +256,20 @@ defmodule Logflare.AuthTest do
     assert :ok = Auth.check_scopes(key, ~w(ingest))
     assert :ok = Auth.check_scopes(key, ~w(ingest:endpoint:3))
     assert :ok = Auth.check_scopes(key, ~w(ingest:source:3))
+  end
+
+  test "check_scopes/2 partner scope", %{user: user, partner: partner} do
+    partner_key = access_token_fixture(partner)
+    assert :ok = Auth.check_scopes(partner_key, ~w(partner))
+
+    for scopes <- [[], ~w(ingest), ~w(query), ~w(private)] do
+      assert {:error, :unauthorized} = Auth.check_scopes(partner_key, scopes)
+    end
+
+    for scopes <- ["", "public", "private", "ingest query"] do
+      {:ok, key} = Auth.create_access_token(user, %{scopes: scopes})
+      assert {:error, :unauthorized} = Auth.check_scopes(key, ~w(partner))
+    end
   end
 
   test "check_scopes/2 default empty scopes", %{user: user} do
@@ -214,7 +290,7 @@ defmodule Logflare.AuthTest do
 
   test "check_scopes/2 matches all required scopes ", %{user: user} do
     # should only allow ingest into source 1
-    {:ok, key} = Auth.create_access_token(user, %{scopes: "ingest:source:1 ingest:source:4"})
+    key = insert(:access_token, resource_owner: user, scopes: "ingest:source:1 ingest:source:4")
     assert {:error, _} = Auth.check_scopes(key, ~w(ingest))
     assert {:error, _} = Auth.check_scopes(key, ~w(ingest:source:3))
     assert {:error, _} = Auth.check_scopes(key, ~w(query))

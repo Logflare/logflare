@@ -25,7 +25,6 @@ defmodule Logflare.User do
            only: [
              :email,
              :provider,
-             :api_key,
              :email_preferred,
              :name,
              :image,
@@ -114,8 +113,6 @@ defmodule Logflare.User do
   end
 
   @user_allowed_fields [
-    :email,
-    :provider,
     :email_preferred,
     :name,
     :image,
@@ -129,15 +126,17 @@ defmodule Logflare.User do
     :bigquery_processed_bytes_limit,
     :bigquery_enable_managed_service_accounts,
     :bigquery_additional_projects,
-    :valid_google_account,
-    :provider_uid,
     :company,
-    :partner_upgraded,
     :system_monitoring
   ]
 
   @fields @user_allowed_fields ++
             [
+              :email,
+              :provider,
+              :provider_uid,
+              :valid_google_account,
+              :partner_upgraded,
               :metadata,
               :token,
               :api_key,
@@ -149,7 +148,10 @@ defmodule Logflare.User do
             ]
 
   @doc """
-  Users are not allowed to modify :token, :admin, :api_quota, :api_key and others
+  Casts the fields of the account settings form.
+
+  Sign-in fields such as `:email` and plan fields such as `:partner_upgraded` are set through
+  `changeset/2` instead.
   """
   def user_allowed_changeset(user, attrs) do
     user

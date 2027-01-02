@@ -13,10 +13,6 @@ defmodule LogflareWeb.BillingAccountLive.Edit do
 
   @impl true
   def mount(_params, _session, socket) do
-    if connected?(socket) do
-      Phoenix.PubSub.subscribe(Logflare.PubSub, "billing")
-    end
-
     user =
       socket.assigns.user
       |> Users.preload_sources()
@@ -31,7 +27,11 @@ defmodule LogflareWeb.BillingAccountLive.Edit do
 
         {:ok, socket}
 
-      _billing_account ->
+      billing_account ->
+        if connected?(socket) and is_binary(billing_account.stripe_customer) do
+          Billing.subscribe_payment_methods(billing_account.stripe_customer)
+        end
+
         plan = Billing.get_plan_by_user(user)
 
         socket =
