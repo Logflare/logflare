@@ -2,6 +2,8 @@ defmodule Logflare.TeamUsersTest do
   @moduledoc false
   use Logflare.DataCase, async: true
 
+  alias Logflare.Auth
+  alias Logflare.Billing
   alias Logflare.Repo
   alias Logflare.TeamUsers
   alias Logflare.Teams.Team
@@ -237,6 +239,36 @@ defmodule Logflare.TeamUsersTest do
       assert {:ok, %TeamUser{}} = TeamUsers.delete_team_user(team_user)
       assert TeamUsers.get_team_user(team_user.id) == nil
     end
+
+    test "revokes the access tokens the team user created" do
+      owner = insert(:user)
+      team = insert(:team, user: owner)
+      [team_user, other_team_user] = insert_pair(:team_user, team: team)
+
+      {:ok, token} =
+        Auth.create_access_token(owner, %{scopes: "private"},
+          created_by_team_user_id: team_user.id
+        )
+
+      {:ok, other_token} =
+        Auth.create_access_token(owner, %{scopes: "private"},
+          created_by_team_user_id: other_team_user.id
+        )
+
+      {:ok, owner_token} = Auth.create_access_token(owner, %{scopes: "private"})
+
+      assert {:ok, _, _} = Auth.verify_access_token(token.token, ["private"])
+      assert {:ok, %TeamUser{}} = TeamUsers.delete_team_user(team_user)
+
+      assert {:error, _} = Auth.verify_access_token(token.token, ["private"])
+      assert {:ok, _, _} = Auth.verify_access_token(other_token.token, ["private"])
+      assert {:ok, _, _} = Auth.verify_access_token(owner_token.token, ["private"])
+
+      assert {:error, %Ecto.Changeset{}} =
+               Auth.create_access_token(owner, %{scopes: "private"},
+                 created_by_team_user_id: team_user.id
+               )
+    end
   end
 
   describe "change_team_user/1" do
@@ -291,6 +323,24 @@ defmodule Logflare.TeamUsersTest do
       insert(:team_user, team: team)
 
       assert {:error, :limit_reached} = TeamUsers.insert_or_update_team_user(team, @valid_attrs)
+    end
+
+    test "concurrent joins cannot exceed the plan limit", %{team: team} do
+      # widens the gap between counting team users and inserting one
+      stub(Billing, :get_plan_by_user, fn _user ->
+        Process.sleep(100)
+        %Billing.Plan{limit_team_users_limit: 1}
+      end)
+
+      results =
+        for i <- 1..2 do
+          attrs = %{@valid_attrs | email: "race_#{i}@example.com", provider_uid: "race_#{i}"}
+          Task.async(fn -> TeamUsers.insert_or_update_team_user(team, attrs) end)
+        end
+        |> Task.await_many()
+
+      assert [{:error, :limit_reached}, {:ok, %TeamUser{}}] = Enum.sort(results)
+      assert [_] = TeamUsers.list_team_users_by(team_id: team.id)
     end
   end
 end

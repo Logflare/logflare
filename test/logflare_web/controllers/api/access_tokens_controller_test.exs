@@ -69,6 +69,24 @@ defmodule LogflareWeb.Api.AccessTokensTest do
       assert response["scopes"] =~ "public"
     end
 
+    test "a token made with a team member's token has the same creator", %{conn: conn, user: user} do
+      team_user = insert(:team_user, team: insert(:team, user: user))
+
+      {:ok, token} =
+        Logflare.Auth.create_access_token(user, %{scopes: "private"},
+          created_by_team_user_id: team_user.id
+        )
+
+      response =
+        conn
+        |> put_req_header("authorization", "Bearer #{token.token}")
+        |> post(~p"/api/access-tokens", %{scopes: "private", created_by_team_user_id: nil})
+        |> json_response(201)
+
+      assert Logflare.Auth.get_access_token(user, response["token"]).created_by_team_user_id ==
+               team_user.id
+    end
+
     test "creates a token with a requested scope", %{conn: conn, user: user} do
       response =
         conn

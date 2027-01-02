@@ -39,9 +39,11 @@ defmodule LogflareWeb.QueryErrorHelpers do
     "Query is too large to parse",
     "Query is too complex to parse",
     "restricted wildcard (*) in a result column",
-    "Unsupported query syntax in sandboxed SQL",
-    "Quoted identifiers in sandboxed BigQuery SQL",
-    "Raw string literals in sandboxed BigQuery SQL",
+    "Unsupported query syntax",
+    "Quoted identifiers in BigQuery SQL",
+    "Quoted identifiers in ClickHouse SQL",
+    "Raw string and byte literals in BigQuery SQL",
+    "X'...', 0x..., N'...' and $$...$$ literals are not supported in BigQuery SQL",
     "Pipe syntax is not supported in sandboxed BigQuery SQL",
     "Table functions and other non-CTE relations are not allowed in sandboxed BigQuery SQL"
   ]
@@ -133,6 +135,11 @@ defmodule LogflareWeb.QueryErrorHelpers do
         nil
     end
   end
+
+  defp classified_sandbox_error_message(
+         "Sandboxed SQL supports at most one chart rule" = message
+       ),
+       do: message
 
   defp classified_sandbox_error_message(message) do
     if String.starts_with?(message, @user_facing_sandbox_error_prefixes) or

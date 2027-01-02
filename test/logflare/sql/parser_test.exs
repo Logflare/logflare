@@ -1,7 +1,10 @@
 defmodule Logflare.Sql.ParserTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
+  alias Logflare.Sql.AstUtils
   alias Logflare.Sql.Parser
+
   doctest Parser
 
   describe "parse/2" do
@@ -268,7 +271,7 @@ defmodule Logflare.Sql.ParserTest do
 
         assert {:ok, "SELECT a AS n FROM other -- FROM t"} = Parser.to_string(ast)
 
-        assert {:error, "Unsupported query syntax in sandboxed SQL"} =
+        assert {:error, "Unsupported query syntax"} =
                  Parser.to_string_verified(ast, @dialect)
       end
 
@@ -279,12 +282,105 @@ defmodule Logflare.Sql.ParserTest do
     end
   end
 
+  describe "to_string_verified/2 with Postgres operators" do
+    test "refuses operator names that Postgres doesn't allow" do
+      for operator <-
+            ~w[-/* </* |/* #/* <>/* >-- %-- <<-- >+-- OPERATOR(pg_catalog.-/*) OPERATOR(>--)] do
+        {:ok, ast} = Parser.parse("postgres", "SELECT a #{operator} 'b' AS n FROM t")
+
+        assert {:error, "Unsupported query syntax"} = Parser.to_string_verified(ast, "postgres")
+      end
+    end
+
+    test "refuses them wherever an operator can appear" do
+      for query <- [
+            "SELECT a FROM t WHERE a </* 'b'",
+            "SELECT a FROM t ORDER BY a </* 'b'",
+            "SELECT a FROM t ORDER BY a USING </*",
+            "SELECT a FROM t ORDER BY a USING OPERATOR(pg_catalog.>--), a",
+            "SELECT array_agg(a ORDER BY a USING >--) FROM t",
+            "SELECT a OPERATOR(</*.+) 'b' FROM t",
+            "SELECT /*+ hint */ a FROM t",
+            "SELECT a FROM (SELECT a >-- 'b' AS a FROM t) AS s",
+            "SELECT a FROM t JOIN u ON t.a </* u.a"
+          ] do
+        assert {:ok, ast} = Parser.parse("postgres", query)
+        assert {:error, "Unsupported query syntax"} = Parser.to_string_verified(ast, "postgres")
+      end
+    end
+
+    test "keeps other operators" do
+      for operator <-
+            ~w(+ - * / <-> @> <@ -> ->> #> #>> @@ && || ~ ~* !~ !~* <<= >>= &< -|-) ++
+              ["OPERATOR(pg_catalog.+)"] do
+        query = "SELECT a #{operator} 'b' AS n FROM t"
+        {:ok, ast} = Parser.parse("postgres", query)
+
+        assert {:ok, ^query} = Parser.to_string_verified(ast, "postgres")
+      end
+    end
+
+    test "keeps comment markers inside strings, names and types" do
+      for query <- [
+            ~S|SELECT 'a -- b /* c */' AS "d -- /*", a::mytype FROM t|,
+            ~S|SELECT 'it''s -- \' AS a, "b""-- " FROM t|,
+            ~S|SELECT E'it\'s -- \\' AS a FROM t|,
+            ~S|SELECT $$it's -- /*$$ AS a, $tag$ $$ -- $tag$ AS b FROM t|,
+            ~S|SELECT a$b, 'c -- d' AS e FROM t|,
+            ~S|SELECT - -1 AS a, 2 - -1 AS b FROM t|
+          ] do
+        {:ok, ast} = Parser.parse("postgres", query)
+
+        assert {:ok, ^query} = Parser.to_string_verified(ast, "postgres")
+      end
+    end
+  end
+
+  describe "to_dialect_string/2" do
+    property "BigQuery strings survive being printed and parsed again" do
+      check all value <- string([?', ?", ?\\, ?\n, ?\r, ?\t, ?a, ?d, ?n, ?\s, ?-, 0x1F600]),
+                kind <-
+                  member_of(~w(SingleQuotedString DoubleQuotedString
+                               TripleSingleQuotedString TripleDoubleQuotedString)) do
+        {:ok, ast} = Parser.parse("bigquery", "SELECT 'placeholder' AS s, 'after' AS t")
+        ast = replace_string(ast, "placeholder", kind, value)
+
+        assert {:ok, sql} = Parser.to_dialect_string(ast, "bigquery")
+        assert {:ok, reparsed} = Parser.parse("bigquery", sql)
+        assert strings(reparsed) == [{kind, value}, {"SingleQuotedString", "after"}]
+      end
+    end
+
+    property "ClickHouse strings survive being printed and parsed again" do
+      check all value <- string([?', ?", ?\\, ?\n, ?\r, ?\t, 0, ?a, ?d, ?n, ?\s, ?-, 0x1F600]) do
+        {:ok, ast} = Parser.parse("clickhouse", "SELECT 'placeholder' AS s, 'after' AS t")
+        ast = replace_string(ast, "placeholder", "SingleQuotedString", value)
+
+        assert {:ok, sql} = Parser.to_dialect_string(ast, "clickhouse")
+        assert {:ok, reparsed} = Parser.parse("clickhouse", sql)
+
+        assert strings(reparsed) ==
+                 [{"SingleQuotedString", value}, {"SingleQuotedString", "after"}]
+      end
+    end
+
+    property "Postgres strings survive being printed and parsed again" do
+      check all value <- string([?', ?", ?\\, ?\n, ?\t, ?a, ?n, ?\s, ?-, 0x1F600]) do
+        {:ok, ast} = Parser.parse("postgres", "SELECT 'placeholder' AS s, 'after' AS t")
+        ast = replace_string(ast, "placeholder", "SingleQuotedString", value)
+
+        assert {:ok, sql} = Parser.to_dialect_string(ast, "postgres")
+        assert sql == "SELECT '#{String.replace(value, "'", "''")}' AS s, 'after' AS t"
+      end
+    end
+  end
+
   describe "to_string/2 with sandboxed ClickHouse SQL" do
     test "refuses an AST that prints as a different query" do
       {:ok, ast} = Parser.parse("clickhouse", "SELECT a AS n FROM t")
       ast = rename_identifier(ast, "n", "n FROM other --")
 
-      assert {:error, "Unsupported query syntax in sandboxed SQL"} =
+      assert {:error, "Unsupported query syntax"} =
                Parser.to_string(ast, sandboxed_clickhouse_sql: true)
     end
 
@@ -321,6 +417,26 @@ defmodule Logflare.Sql.ParserTest do
     |> Map.get("Table")
     |> Map.get("name")
     |> Enum.map(&Map.fetch!(&1, "Identifier"))
+  end
+
+  defp replace_string(%{"SingleQuotedString" => from}, from, kind, to), do: %{kind => to}
+
+  defp replace_string(%{} = node, from, kind, to),
+    do: Map.new(node, fn {key, value} -> {key, replace_string(value, from, kind, to)} end)
+
+  defp replace_string(nodes, from, kind, to) when is_list(nodes),
+    do: Enum.map(nodes, &replace_string(&1, from, kind, to))
+
+  defp replace_string(value, _from, _kind, _to), do: value
+
+  defp strings(ast) do
+    AstUtils.collect_from_ast(ast, fn
+      {kind, value} when is_binary(value) ->
+        if String.ends_with?(kind, "QuotedString"), do: {:collect, {kind, value}}, else: :skip
+
+      _node ->
+        :skip
+    end)
   end
 
   defp rename_identifier(%{"value" => from, "quote_style" => nil} = identifier, from, to),

@@ -11,6 +11,7 @@ defmodule Logflare.Rules do
   alias Logflare.Backends.Backend
   alias Logflare.Backends.SourceSup
   alias Logflare.Cluster
+  alias Logflare.ContextCache
 
   @doc """
   Lists rules for a given Source or Backend
@@ -48,8 +49,17 @@ defmodule Logflare.Rules do
     where(query, [r], r.backend_id == ^backend_id)
   end
 
+  @spec rules_tree_by_source_id(pos_integer) :: RulesTree.t()
   def rules_tree_by_source_id(id) do
-    rules = list_by_source_id(id)
+    rules =
+      Repo.all(
+        from r in Rule,
+          left_join: b in Backend,
+          on: r.backend_id == b.id,
+          where: r.source_id == ^id,
+          where: is_nil(r.backend_id) or b.enabled
+      )
+
     RulesTree.build(rules)
   end
 
@@ -69,6 +79,7 @@ defmodule Logflare.Rules do
   def create_rule(attrs \\ %{}) do
     %Rule{}
     |> Rule.changeset(attrs)
+    |> validate_sink()
     |> Repo.insert()
     |> case do
       {:ok, %Rule{backend_id: backend_id} = rule} = result when backend_id != nil ->
@@ -89,17 +100,50 @@ defmodule Logflare.Rules do
   def update_rule(%Rule{} = rule, attrs) do
     rule
     |> Rule.changeset(attrs)
+    |> validate_sink()
     |> Repo.update()
+  end
+
+  # The error matches the one from the foreign key on `sink`.
+  defp validate_sink(%Ecto.Changeset{valid?: true, changes: changes} = changeset)
+       when is_map_key(changes, :sink) or is_map_key(changes, :source_id) do
+    sink = Ecto.Changeset.get_field(changeset, :sink)
+    source_id = Ecto.Changeset.get_field(changeset, :source_id)
+
+    if sink == nil or sink_for_source?(sink, source_id) do
+      changeset
+    else
+      Ecto.Changeset.add_error(changeset, :sink, "does not exist",
+        constraint: :foreign,
+        constraint_name: "rules_sink_fkey"
+      )
+    end
+  end
+
+  defp validate_sink(changeset), do: changeset
+
+  defp sink_for_source?(_sink, nil), do: false
+
+  defp sink_for_source?(sink, source_id) do
+    from(s in Source,
+      join: target in Source,
+      on: target.user_id == s.user_id,
+      where: s.id == ^source_id and target.token == ^sink,
+      where: is_nil(target.system_source) or not target.system_source
+    )
+    |> Repo.exists?()
   end
 
   @doc "Retrieves a given Rule by id. Returns nil if not present."
   @spec get_rule(non_neg_integer()) :: Rule.t() | nil
   def get_rule(id), do: Repo.get(Rule, id)
 
+  @doc "Fetches a rule on one of the user's sources. Requires `:user_id`."
+  @spec fetch_rule_by(keyword()) :: {:ok, Rule.t()} | {:error, :not_found}
   def fetch_rule_by(kw) do
-    {user_id, kw} = Keyword.pop(kw, :user_id)
+    {user_id, kw} = Keyword.pop!(kw, :user_id)
 
-    from(r in Rule, join: s in Source, on: s.user_id == ^user_id)
+    from(r in Rule, join: s in Source, on: r.source_id == s.id and s.user_id == ^user_id)
     |> where([r], ^kw)
     |> Repo.one()
     |> case do
@@ -124,7 +168,11 @@ defmodule Logflare.Rules do
            params
            |> Map.drop(["source_id", :source_id])
            |> Map.put("lql_filters", lql_filters),
-         {:ok, rule} <- Rule.changeset(%Rule{source_id: source.id}, params) |> Repo.insert() do
+         {:ok, rule} <-
+           %Rule{source_id: source.id}
+           |> Rule.changeset(params)
+           |> validate_sink()
+           |> Repo.insert() do
       {:ok, rule}
     else
       {:error, %Ecto.Changeset{} = changeset} -> {:error, changeset}
@@ -157,6 +205,20 @@ defmodule Logflare.Rules do
         SourceSup.start_rule_child(rule)
       end
     end
+
+    :ok
+  end
+
+  @spec bust_trees_for_backend(pos_integer) :: :ok
+  def bust_trees_for_backend(backend_id) do
+    source_ids =
+      Repo.all(
+        from r in Rule, where: r.backend_id == ^backend_id, select: r.source_id, distinct: true
+      )
+
+    source_ids
+    |> Enum.map(&{__MODULE__, tree_source_id: &1})
+    |> ContextCache.bust_keys()
 
     :ok
   end

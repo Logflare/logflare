@@ -43,6 +43,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
   alias Logflare.SingleTenant
   alias Logflare.Sources.Source
   alias Logflare.Sql.DialectTransformer.ClickHouse, as: ClickHouseSqlTransformer
+  alias Logflare.Utils.SSRF
   alias Mint.Types, as: MintTypes
 
   @min_pipelines 1
@@ -195,6 +196,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
         error
     end
   end
+
+  @impl Logflare.Backends.Adaptor
+  def destination_fields, do: [:url, :port, :read_only_urls, :async_insert_cluster_url]
 
   @impl Logflare.Backends.Adaptor
   def redact_config(config) do
@@ -606,9 +610,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
         {:error, :permissions_missing}
 
-      {:error, _} = error_result ->
+      {:error, error} ->
         Logger.warning(
-          "ClickHouse ingest cluster connection/GRANT check failed for #{config.url}. Unexpected error #{inspect(error_result)}",
+          "ClickHouse ingest cluster connection/GRANT check failed for #{config.url}. Unexpected error: #{describe_direct_error(error)}",
           backend_id: backend.id,
           ingest_url: config.url
         )
@@ -616,6 +620,17 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
         {:error, :grant_check_unknown_failure}
     end
   end
+
+  # Only connection errors are described in full. Other errors can hold text from the server.
+  @spec describe_direct_error(QueryError.t()) :: String.t()
+  defp describe_direct_error(%QueryError{kind: kind, raw_error: %Ch.Error{code: code}}),
+    do: "#{kind}, code #{inspect(code)}"
+
+  defp describe_direct_error(%QueryError{kind: kind, raw_error: %module{} = error})
+       when module in [DBConnection.ConnectionError, Mint.TransportError],
+       do: "#{kind}, #{Exception.message(error)}"
+
+  defp describe_direct_error(%QueryError{kind: kind}), do: to_string(kind)
 
   @spec check_read_grants(Backend.t(), map()) ::
           :ok | {:error, :read_permissions_missing} | {:error, term()}
@@ -671,9 +686,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
         {:error, :read_permissions_missing}
 
-      {:error, _} = error_result ->
+      {:error, error} ->
         Logger.warning(
-          "ClickHouse read cluster connection/GRANT check failed for #{target}. Unexpected error #{inspect(error_result)}",
+          "ClickHouse read cluster connection/GRANT check failed for #{target}. Unexpected error: #{describe_direct_error(error)}",
           backend_id: backend.id,
           clickhouse_read_cluster: label,
           clickhouse_read_cluster_url: url,
@@ -775,9 +790,9 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
 
         {:error, :async_permissions_missing}
 
-      {:error, _} = error_result ->
+      {:error, error} ->
         Logger.warning(
-          "ClickHouse async insert cluster GRANT check failed. Unexpected error #{inspect(error_result)}",
+          "ClickHouse async insert cluster GRANT check failed. Unexpected error: #{describe_direct_error(error)}",
           backend_id: backend.id
         )
 
@@ -1327,7 +1342,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor do
       timeout: timeout
     ]
 
-    case Ch.start_link(ch_opts) do
+    case Ch.start_link(ch_opts ++ SSRF.db_connection_opts({:scheme, "https"})) do
       {:ok, pid} ->
         try do
           run_direct_query(pid, statement, timeout)

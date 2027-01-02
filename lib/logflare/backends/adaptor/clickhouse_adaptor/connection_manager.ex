@@ -40,6 +40,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor
   alias Logflare.Backends.Backend
   alias Logflare.Backends.BackendRegistry
+  alias Logflare.Utils.SSRF
 
   @inactivity_timeout :timer.minutes(5)
   @resolve_interval :timer.seconds(30)
@@ -688,7 +689,7 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptor.ConnectionManager do
         connection_listeners: {[@telemetry_listener], {backend.id, label}}
       ]
 
-      {:ok, ch_opts}
+      {:ok, ch_opts ++ SSRF.db_connection_opts({:scheme, "https"})}
     end
   end
 

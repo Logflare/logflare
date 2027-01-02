@@ -85,10 +85,6 @@ defmodule LogflareWeb.EndpointsController do
       end
 
     parsed_labels = Endpoints.parse_labels(endpoint_query.labels, header_str, params)
-    override = get_req_header(conn, "lf-endpoint-redact-pii") |> List.first()
-
-    redact_pii =
-      if override, do: String.downcase(override) == "true", else: endpoint_query.redact_pii
 
     reservation =
       if endpoint_query.enable_dynamic_reservation do
@@ -101,7 +97,7 @@ defmodule LogflareWeb.EndpointsController do
     case Endpoints.run_cached_query(
            %{endpoint_query | parsed_labels: parsed_labels},
            params,
-           redact_pii: redact_pii,
+           redact_pii: redact_pii?(conn),
            reservation: reservation,
            read_cluster: read_cluster
          ) do
@@ -150,6 +146,16 @@ defmodule LogflareWeb.EndpointsController do
       {:error, _errors} ->
         render(conn, "query.json", error: QueryErrorHelpers.generic_query_error_message())
     end
+  end
+
+  # A pinned version carries the setting it was saved with, so the endpoint's current setting is
+  # checked as well.
+  @spec redact_pii?(Plug.Conn.t()) :: boolean()
+  defp redact_pii?(%{assigns: %{endpoint: endpoint, endpoint_query: endpoint_query}} = conn) do
+    endpoint.redact_pii == true or endpoint_query.redact_pii == true or
+      conn
+      |> get_req_header("lf-endpoint-redact-pii")
+      |> Enum.any?(&(String.downcase(&1) == "true"))
   end
 
   @spec load_endpoint_query(Plug.Conn.t(), any()) :: Plug.Conn.t()

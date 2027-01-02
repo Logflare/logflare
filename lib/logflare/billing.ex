@@ -199,6 +199,29 @@ defmodule Logflare.Billing do
   @spec list_payment_methods_by(keyword()) :: [PaymentMethod.t()]
   def list_payment_methods_by(kv), do: Repo.all(from pm in PaymentMethod, where: ^kv)
 
+  @doc """
+  Subscribes the calling process to payment method changes of one Stripe customer.
+
+  Changes arrive as `{:update_payment_methods, "attached" | "detached", %PaymentMethod{}}`.
+  """
+  @spec subscribe_payment_methods(String.t()) :: :ok | {:error, term()}
+  def subscribe_payment_methods(customer_id) when is_binary(customer_id),
+    do: Phoenix.PubSub.subscribe(Logflare.PubSub, payment_methods_topic(customer_id))
+
+  @doc "Tells the subscribers of the payment method's customer that it was attached or detached."
+  @spec broadcast_payment_method(String.t(), PaymentMethod.t()) :: :ok | {:error, term()}
+  def broadcast_payment_method(action, %PaymentMethod{customer_id: customer_id} = payment_method)
+      when action in ["attached", "detached"] do
+    Phoenix.PubSub.broadcast(
+      Logflare.PubSub,
+      payment_methods_topic(customer_id),
+      {:update_payment_methods, action, payment_method}
+    )
+  end
+
+  @spec payment_methods_topic(String.t()) :: String.t()
+  defp payment_methods_topic(customer_id), do: "billing:#{customer_id}"
+
   @doc "Gets a single payment_method.Raises `Ecto.NoResultsError` if the Payment method does not exist."
   @spec get_payment_method!(number() | String.t()) :: PaymentMethod.t()
   def get_payment_method!(id), do: Repo.get!(PaymentMethod, id)

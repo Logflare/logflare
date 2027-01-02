@@ -11,6 +11,7 @@ defmodule Logflare.Backends.Adaptor.LokiAdaptor do
   """
 
   alias Logflare.Backends.Adaptor
+  alias Logflare.Backends.Adaptor.HttpBased.Headers
   alias Logflare.Backends.Adaptor.WebhookAdaptor
   alias Logflare.Backends.Backend
   alias Logflare.Sources
@@ -126,7 +127,12 @@ defmodule Logflare.Backends.Adaptor.LokiAdaptor do
   end
 
   @impl Logflare.Backends.Adaptor
+  def destination_fields, do: [:url]
+
+  @impl Logflare.Backends.Adaptor
   def redact_config(config) do
+    config = Map.replace_lazy(config, :headers, &Headers.redact/1)
+
     if Map.get(config, :password) do
       Map.put(config, :password, "REDACTED")
     else

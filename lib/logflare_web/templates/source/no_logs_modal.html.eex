@@ -9,6 +9,10 @@
         </button>
       </div>
       <div class="modal-body">
+        <%= if @team_user do %>
+        <p>Replace <code><%= @api_key %></code> in the examples with an <%= link "access token", to: ~p"/access-tokens" %> that can ingest.</p>
+        <% end %>
+
         <h5 class="header-margin">Source ID</h5>
         <p>You'll need this source ID for some integrations or libraries.</p>
         <span class="pointer-cursor logflare-tooltip" id="source-id" data-toggle="tooltip" 
@@ -28,7 +32,7 @@
         <p>Install the Gigalixir command line tool, and navigate to your project directory.</p>
         <pre class="py-3">
           <code>
-    gigalixir drains:add "<%= log_url(:syslog) %>?api_key=<%= if @user do @user.api_key else "SIGN_IN_FIRST" end %>&source=<%= @source.token %>"</code>
+    gigalixir drains:add "<%= log_url(:syslog) %>?api_key=<%= @api_key %>&source=<%= @source.token %>"</code>
         </pre>
 
         <h5 class="header-margin">Cloudflare App</h5>
@@ -44,7 +48,7 @@
         <p>Add our log drain with a simple command.</p>
         <pre class="py-3">
           <code>
-    heroku drains:add "<%= log_url(:syslog) %>?api_key=<%= if @user do @user.api_key else "SIGN_IN_FIRST" end %>&source=<%= @source.token %>"</code>
+    heroku drains:add "<%= log_url(:syslog) %>?api_key=<%= @api_key %>&source=<%= @source.token %>"</code>
         </pre>
 
         <h5 class="header-margin">Elixir Logger</h5>
@@ -64,7 +68,7 @@
 
         <pre class="px-4 py-3">
         <code>
-        <%= log_url(:github) %>?api_key=<%= if @user do @user.api_key else "SIGN_IN_FIRST" end %>&source=<%= @source.token %></code>
+        <%= log_url(:github) %>?api_key=<%= @api_key %>&source=<%= @source.token %></code>
         </pre>
 
         <h5 class="header-margin">Github Action</h5>
@@ -85,7 +89,7 @@
         tls              On
         Host             api.logflare.app
         Port             443
-        URI              /logs/json?api_key=<%= if @user do @user.api_key else "SIGN_IN_FIRST" end %>&source=<%= @source.token %>
+        URI              /logs/json?api_key=<%= @api_key %>&source=<%= @source.token %>
         Format           json
         Retry_Limit      5
         json_date_format iso8601
@@ -98,14 +102,14 @@
         <p>e.g. you can set a Github webhook to send events to:</p>
         <pre class="py-3 px-4">
           <code>
-    <%= log_url(:generic_json) %>?api_key=<%= if @user do @user.api_key else "SIGN_IN_FIRST" end %>&source=<%= @source.token %></code>
+    <%= log_url(:generic_json) %>?api_key=<%= @api_key %>&source=<%= @source.token %></code>
         </pre>
         <p>Or send generic JSON events yourself.</p>
         <pre class="py-3">
           <code>
     curl -X "POST" "<%= log_url(:generic_json) %>?source=<%= @source.token %>" \
          -H 'Content-Type: application/json; charset=utf-8' \
-         -H 'X-API-KEY: <%= if @user do @user.api_key else "SIGN_IN_FIRST" end %>' \
+         -H 'X-API-KEY: <%= @api_key %>' \
          -d $'[
       {
         "yellow": true,
@@ -132,7 +136,7 @@
           <code>
     curl -X "POST" "<%= log_url(:create) %>?source=<%= @source.token %>" \
     -H 'Content-Type: application/json' \
-    -H 'X-API-KEY: <%= if @user do @user.api_key else "SIGN_IN_FIRST" end %>' \
+    -H 'X-API-KEY: <%= @api_key %>' \
     -d $'{
       "event_message": "This is another log message.",
       "metadata": {
@@ -198,7 +202,7 @@
         const requestMetadata = buildMetadataFromHeaders(request.headers)
 
         const sourceKey = "<%= @source.token %>"
-        const apiKey = "<%= if @user do @user.api_key else "SIGN IN FIRST" end %>"
+        const apiKey = "<%= @api_key %>"
 
         const t1 = Date.now()
         const response = await fetch(request)

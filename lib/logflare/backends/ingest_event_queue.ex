@@ -663,8 +663,7 @@ defmodule Logflare.Backends.IngestEventQueue do
         |> maybe_emit_not_initialized(:clickhouse, batch)
 
       targets ->
-        Logflare.Utils.chunked_round_robin(batch, targets, chunk_size, &add_to_target_table/2)
-        |> Enum.find(:ok, &match?({:error, _}, &1))
+        add_to_targets(batch, targets, chunk_size)
     end
   end
 
@@ -691,12 +690,7 @@ defmodule Logflare.Backends.IngestEventQueue do
     if no_get_tid do
       with all = [_ | _] <- list_counts_with_tids(sid_bid),
            available_queues = [_ | _] <- Enum.reduce(all, [], reducer) do
-        Logflare.Utils.chunked_round_robin(
-          batch,
-          available_queues,
-          chunk_size,
-          &add_to_target_table/2
-        )
+        add_to_targets(batch, available_queues, chunk_size)
       else
         _ ->
           add_to_table(startup_queue, batch)
@@ -715,16 +709,9 @@ defmodule Logflare.Backends.IngestEventQueue do
       if procs == [] do
         add_to_table({sid, bid, nil}, batch)
       else
-        Logflare.Utils.chunked_round_robin(
-          batch,
-          procs,
-          chunk_size,
-          &add_to_target_table/2
-        )
+        add_to_targets(batch, procs, chunk_size)
       end
     end
-
-    :ok
   end
 
   def add_to_table({sid_bid_pid, tid}, batch, _opts) when is_tuple(sid_bid_pid) do
@@ -809,6 +796,11 @@ defmodule Logflare.Backends.IngestEventQueue do
   defp pointer_queues_key({:consolidated, bid, _pid}), do: {:consolidated, bid}
   defp pointer_queues_key({:spool_producer, nil, _pid}), do: {:spool_producer, nil}
   defp pointer_queues_key({sid, bid, _pid}), do: {sid, bid}
+
+  defp add_to_targets(batch, targets, chunk_size) do
+    Logflare.Utils.chunked_round_robin(batch, targets, chunk_size, &add_to_target_table/2)
+    |> Enum.find(:ok, &match?({:error, _}, &1))
+  end
 
   defp add_to_target_table(chunk, target), do: add_to_table(target, chunk)
 

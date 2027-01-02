@@ -230,4 +230,19 @@ defmodule Logflare.Teams.TeamContextTest do
       assert TeamContext.resource_team_id_query(LogflareWeb.DashboardLive, %{}, user) == nil
     end
   end
+
+  describe "acting_admin?/1" do
+    test "is true only for an admin user acting as themselves", %{
+      team: team,
+      team_user: team_user
+    } do
+      admin = insert(:user, admin: true)
+
+      assert TeamContext.acting_admin?(%{user: admin, team_user: nil})
+      assert TeamContext.acting_admin?(%{user: admin})
+      refute TeamContext.acting_admin?(%{user: admin, team_user: team_user})
+      refute TeamContext.acting_admin?(%{user: team.user, team_user: nil})
+      refute TeamContext.acting_admin?(%{user: nil})
+    end
+  end
 end

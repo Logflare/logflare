@@ -14,7 +14,7 @@ import Logflare.Factory
 
 # Setup Mimic to stub Processor.ingest to avoid actual ingestion
 Mimic.copy(Logflare.Logs.Processor)
-Mimic.stub(Processor, :ingest, fn _, _, _ -> :ok end)
+Mimic.stub(Processor, :ingest_system, fn _, _, _ -> :ok end)
 
 # Create users with different monitoring states
 user_with_monitoring = insert(:user, system_monitoring: true)

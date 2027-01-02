@@ -847,6 +847,21 @@ defmodule LogflareWeb.Api.BackendControllerTest do
       assert response == %{"connected?" => false, "reason" => "some_reason"}
     end
 
+    test "returns the message when the adaptor describes the failure", %{conn: conn, user: user} do
+      backend = insert(:backend, user: user)
+
+      Logflare.Backends
+      |> Mimic.expect(:test_connection, fn _ -> {:error, "Unexpected response: 503"} end)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/#{backend.token}/test")
+        |> json_response(200)
+
+      assert response == %{"connected?" => false, "reason" => "Unexpected response: 503"}
+    end
+
     test "returns a documented error when an S3 connection test fails", %{
       conn: conn,
       user: user
@@ -898,6 +913,58 @@ defmodule LogflareWeb.Api.BackendControllerTest do
              |> add_access_token(member, "private")
              |> post("/api/backends/#{backend.token}/test")
              |> response(404)
+    end
+  end
+
+  describe "test_unsaved_connection/2" do
+    test "tests the submitted config without saving a backend", %{conn: conn, user: user} do
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.expect(:test_connection, fn %Logflare.Backends.Backend{} = backend ->
+        assert backend.id == nil
+        assert backend.config.url == "https://example.com/logs"
+        :ok
+      end)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/test", %{
+          type: "webhook",
+          config: %{url: "https://example.com/logs"}
+        })
+        |> json_response(200)
+
+      assert response == %{"connected?" => true}
+      assert Logflare.Backends.list_backends(user_id: user.id) == []
+    end
+
+    test "returns the failure reason", %{conn: conn, user: user} do
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.expect(:test_connection, fn _ -> {:error, :econnrefused} end)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/test", %{
+          type: "webhook",
+          config: %{url: "https://example.com/logs"}
+        })
+        |> json_response(200)
+
+      assert response == %{"connected?" => false, "reason" => "econnrefused"}
+    end
+
+    test "returns 422 without testing an invalid config", %{conn: conn, user: user} do
+      Logflare.Backends.Adaptor.WebhookAdaptor
+      |> Mimic.reject(:test_connection, 1)
+
+      response =
+        conn
+        |> add_access_token(user, "private")
+        |> post("/api/backends/test", %{type: "webhook", config: %{url: "not-a-url"}})
+        |> json_response(422)
+
+      assert %{"config.url" => [_ | _]} = response["errors"]
     end
   end
 end

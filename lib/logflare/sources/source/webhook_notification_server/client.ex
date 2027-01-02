@@ -2,6 +2,8 @@ defmodule Logflare.Sources.Source.WebhookNotificationServer.Client do
   @moduledoc false
   require Logger
 
+  alias Logflare.Backends.Adaptor.HttpBased.SSRFProtection
+
   @middleware [Tesla.Middleware.JSON]
 
   def new do
@@ -16,7 +18,7 @@ defmodule Logflare.Sources.Source.WebhookNotificationServer.Client do
         #     {:ok, _} -> false
         #     {:error, _} -> true
         #   end}
-      ] ++ @middleware
+      ] ++ @middleware ++ SSRFProtection.middleware()
 
     adapter = {Tesla.Adapter.Mint, timeout: 60_000, mode: :passive}
 
@@ -33,22 +35,24 @@ defmodule Logflare.Sources.Source.WebhookNotificationServer.Client do
       recent_events: prepped_recent_events
     }
 
-    send(client, source.webhook_notification_url, payload)
+    send(client, source, payload)
   end
 
-  defp send(client, url, payload) do
-    case Tesla.post(client, url, payload) do
+  defp send(client, source, payload) do
+    case Tesla.post(client, source.webhook_notification_url, payload) do
       {:ok, %Tesla.Env{status: status} = response} when status in [200, 204] ->
         {:ok, response}
 
       {:ok, %Tesla.Env{} = response} ->
         Logger.warning("Webhook error!",
-          webhook_request: %{url: url, body: inspect(payload)},
+          webhook_request: %{
+            source_id: source.id,
+            size: payload |> Jason.encode!() |> byte_size()
+          },
           webhook_response: %{
             body: inspect(response.body),
             method: response.method,
-            status: response.status,
-            url: response.url
+            status: response.status
           }
         )
 

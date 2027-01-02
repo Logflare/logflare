@@ -2126,6 +2126,62 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
       assert log =~ backend.config.url
     end
 
+    test "logs the error code without the response text" do
+      {_source, backend} = setup_clickhouse_test(cleanup?: false)
+
+      stub(Ch, :query, fn _pool, _statement, _params, _opts ->
+        {:error, %Ch.Error{code: 516, message: "text-from-the-response"}}
+      end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, :grant_check_unknown_failure} =
+                   ClickHouseAdaptor.test_connection(backend)
+        end)
+
+      assert log =~ "516"
+      refute log =~ "text-from-the-response"
+    end
+
+    test "connection errors are logged without the response text" do
+      for {headers, expected} <- [
+            {[{"x-clickhouse-exception-code", "516"}], "516"},
+            {[], "unexpected response"}
+          ] do
+        server =
+          start_supervised!(
+            {Bandit,
+             plug: fn conn, _opts ->
+               conn
+               |> Plug.Conn.merge_resp_headers(headers)
+               |> Plug.Conn.send_resp(403, "text-from-the-response")
+             end,
+             ip: :loopback,
+             port: 0,
+             startup_log: false},
+            id: expected
+          )
+
+        {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+
+        {_source, backend} =
+          setup_clickhouse_test(
+            config: %{url: "http://localhost", port: port},
+            cleanup?: false
+          )
+
+        log =
+          ExUnit.CaptureLog.capture_log(
+            [metadata: :all, format: {Logflare.TestUtils, :format_log_with_metadata}],
+            fn -> assert {:error, _reason} = ClickHouseAdaptor.test_connection(backend) end
+          )
+
+        assert log =~ "Ch.Connection failed to connect"
+        assert log =~ expected
+        refute log =~ "text-from-the-response"
+      end
+    end
+
     test "fails when the read cluster returns a connection error" do
       {_source, backend} =
         setup_clickhouse_test(
@@ -2332,13 +2388,14 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
         )
 
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        ExUnit.CaptureLog.capture_log([metadata: [:clickhouse_query_user]], fn ->
           assert {:error, :grant_check_unknown_failure} =
                    ClickHouseAdaptor.test_connection(backend)
         end)
 
       assert log =~ "read cluster"
-      assert log =~ "ch_reader: Authentication failed"
+      assert log =~ "clickhouse_query_user=ch_reader"
+      assert log =~ "516"
     end
 
     test "falls back to the default credentials when only query_user is set" do
@@ -2378,12 +2435,13 @@ defmodule Logflare.Backends.Adaptor.ClickHouseAdaptorTest do
         )
 
       log =
-        ExUnit.CaptureLog.capture_log(fn ->
+        ExUnit.CaptureLog.capture_log([metadata: [:clickhouse_query_user]], fn ->
           assert :ok = ClickHouseAdaptor.test_ingest_connection(backend)
         end)
 
       assert log =~ "read cluster"
-      assert log =~ "ch_reader: Authentication failed"
+      assert log =~ "clickhouse_query_user=ch_reader"
+      assert log =~ "516"
     end
 
     test "a failing ingest grant check query" do

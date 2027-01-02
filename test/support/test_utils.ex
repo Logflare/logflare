@@ -7,6 +7,7 @@ defmodule Logflare.TestUtils do
 
   alias GoogleApi.BigQuery.V2.Model.TableFieldSchema
   alias GoogleApi.BigQuery.V2.Model.TableSchema
+  alias GoogleApi.CloudResourceManager.V1.Api.Projects
 
   alias Logflare.Backends
   alias Logflare.Backends.Adaptor.ClickHouseAdaptor.Pipeline, as: ClickHousePipeline
@@ -742,4 +743,30 @@ defmodule Logflare.TestUtils do
   def reset_associations(%schema{} = struct) do
     Ecto.reset_fields(struct, schema.__schema__(:associations))
   end
+
+  @spec stub_set_iam_policy() :: module()
+  def stub_set_iam_policy do
+    Mimic.stub(Projects, :cloudresourcemanager_projects_set_iam_policy, &ok_set_iam_policy/3)
+  end
+
+  @spec expect_set_iam_policy(pos_integer()) :: module()
+  def expect_set_iam_policy(times \\ 1) do
+    Mimic.expect(
+      Projects,
+      :cloudresourcemanager_projects_set_iam_policy,
+      times,
+      &ok_set_iam_policy/3
+    )
+  end
+
+  defp ok_set_iam_policy(_conn, _project_number, body: _body) do
+    {:ok, %Tesla.Env{status: 200, body: ""}}
+  end
+
+  @doc """
+  A `Logger` format function that prints all metadata, including maps.
+  """
+  @spec format_log_with_metadata(atom(), term(), term(), keyword()) :: String.t()
+  def format_log_with_metadata(level, message, _timestamp, metadata),
+    do: inspect({level, message, metadata}, limit: :infinity, printable_limit: :infinity)
 end

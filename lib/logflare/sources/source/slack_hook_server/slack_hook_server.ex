@@ -155,7 +155,7 @@ defmodule Logflare.Sources.Source.SlackHookServer do
 
   defp prep_tesla_resp_for_log(response) do
     Map.from_struct(response)
-    |> Map.drop([:__client__, :__module__, :headers, :opts, :query])
+    |> Map.drop([:__client__, :__module__, :headers, :opts, :query, :url])
     |> Map.put(:body, inspect(response.body))
   end
 end

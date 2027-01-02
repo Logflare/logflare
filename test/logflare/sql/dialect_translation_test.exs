@@ -277,12 +277,24 @@ defmodule Logflare.Sql.DialectTranslationTest do
              String.contains?(pg_query, "metadata ->> 'msg'")
   end
 
-  test "drops a CROSS JOIN against a plain table" do
-    bq_query = "SELECT t.id FROM `c.d.e` t CROSS JOIN `c.d.f` u"
+  test "keeps a CROSS JOIN with a table or a subquery" do
+    for relation <- ["`c.d.f` u", "(SELECT count(*) AS c FROM `c.d.f`) u"] do
+      bq_query = "SELECT t.id FROM `c.d.e` t CROSS JOIN #{relation}"
 
-    assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
-    refute String.contains?(String.upcase(pg_query), "CROSS JOIN")
-    refute String.contains?(pg_query, ~s("c.d.f"))
+      assert {:ok, pg_query} = DialectTranslation.translate_bq_to_pg(bq_query)
+      assert pg_query =~ "CROSS JOIN"
+      assert pg_query =~ ~s("c.d.f")
+    end
+  end
+
+  test "drops a join with UNNEST" do
+    for join <- ["CROSS JOIN UNNEST(t.metadata) m", "INNER JOIN UNNEST(t.metadata) m ON true"] do
+      assert {:ok, pg_query} =
+               DialectTranslation.translate_bq_to_pg("SELECT t.id FROM `c.d.e` t #{join}")
+
+      refute pg_query =~ "JOIN"
+      refute pg_query =~ "UNNEST"
+    end
   end
 
   test "handles CROSS JOIN UNNEST being dropped from AST" do

@@ -48,6 +48,21 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
     assert Rules.get_rule(rule.id)
   end
 
+  test "offers the account's regular sources as sinks", %{conn: conn} do
+    user = insert(:user)
+    source = insert(:source, user: user)
+    sink = insert(:source, user: user)
+    system_source = insert(:source, user: user, system_source: true)
+
+    {:ok, view, _html} =
+      conn
+      |> login_user(user)
+      |> live(~p"/sources/#{source}/rules")
+
+    assert has_element?(view, "select option[value='#{sink.token}']")
+    refute has_element?(view, "select option[value='#{system_source.token}']")
+  end
+
   describe "team member access" do
     setup %{conn: conn} do
       team = insert(:team)
@@ -310,6 +325,25 @@ defmodule LogflareWeb.Sources.RulesLiveTest do
       assert [%{source_id: source_id}] = Rules.list_rules(source)
       assert source_id == source.id
       assert Rules.list_rules(managed) == []
+    end
+  end
+
+  describe "team member of an admin-owned team" do
+    test "cannot mount the rules page for another user's source", %{conn: conn} do
+      admin = insert(:user, admin: true)
+      team = insert(:team, user: admin)
+      team_source = insert(:source, user: admin)
+      member = insert(:team_user, team: team)
+      foreign = insert(:source, user: insert(:user))
+
+      conn =
+        conn
+        |> login_user(admin, member)
+        |> get(~p"/sources/#{team_source.id}/rules?t=#{team.id}")
+
+      conn = %{conn | request_path: ~p"/sources/#{foreign.id}/rules"}
+
+      assert {%{status: 404}, _call} = catch_exit(live(conn))
     end
   end
 end

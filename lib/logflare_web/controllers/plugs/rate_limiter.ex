@@ -5,6 +5,9 @@ defmodule LogflareWeb.Plugs.RateLimiter do
 
   import Plug.Conn
 
+  alias Logflare.Billing.Plan
+  alias Logflare.Sources.Source
+  alias Logflare.User
   alias Logflare.Users
   alias LogflareWeb.Api.FallbackController
 
@@ -20,22 +23,11 @@ defmodule LogflareWeb.Plugs.RateLimiter do
     declared
     |> Map.values()
     |> Enum.reduce_while(conn, fn source, acc ->
-      case Users.API.verify_api_rates_quotas(%{
-             user: user,
-             source: source,
-             plan: plan,
-             type: {:api_call, :logs_post}
-           }) do
+      case check_rates(source, user, plan) do
         {:ok, _} ->
           {:cont, acc}
 
         {:error, %{message: message, metrics: metrics}} ->
-          :telemetry.execute(
-            [:logflare, :rate_limiter],
-            %{rejected: true},
-            %{user_id: user.id, source_id: source.id, source_token: source.token}
-          )
-
           {:halt,
            acc
            |> put_x_rate_limit_headers(metrics)
@@ -45,30 +37,35 @@ defmodule LogflareWeb.Plugs.RateLimiter do
   end
 
   def call(%{assigns: %{user: user, source: source, plan: plan}} = conn, _opts) do
-    %{
-      user: user,
-      source: source,
-      plan: plan,
-      type: {:api_call, :logs_post}
-    }
-    |> Users.API.verify_api_rates_quotas()
-    |> case do
+    case check_rates(source, user, plan) do
       {:ok, %{metrics: metrics}} ->
         conn
         |> put_x_rate_limit_headers(metrics)
 
       {:error, %{message: message, metrics: metrics}} ->
-        :telemetry.execute(
-          [:logflare, :rate_limiter],
-          %{
-            rejected: true
-          },
-          %{user_id: user.id, source_id: source.id, source_token: source.token}
-        )
-
         conn
         |> put_x_rate_limit_headers(metrics)
         |> FallbackController.call({:error, :too_many_requests, message})
+    end
+  end
+
+  @doc """
+  Checks the ingest rates of a source and its user against their limits.
+
+  A refusal emits the `[:logflare, :rate_limiter]` event.
+  """
+  @spec check_rates(Source.t(), User.t(), Plan.t()) :: Users.API.ok_err_tup()
+  def check_rates(source, user, plan) do
+    action = %{user: user, source: source, plan: plan, type: {:api_call, :logs_post}}
+
+    with {:error, _reason} = error <- Users.API.verify_api_rates_quotas(action) do
+      :telemetry.execute([:logflare, :rate_limiter], %{rejected: true}, %{
+        user_id: user.id,
+        source_id: source.id,
+        source_token: source.token
+      })
+
+      error
     end
   end
 

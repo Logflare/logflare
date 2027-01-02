@@ -68,6 +68,9 @@ defmodule Logflare.Backends.Adaptor.SigNozAdaptor do
   end
 
   @impl Adaptor
+  def destination_fields, do: [:endpoint]
+
+  @impl Adaptor
   def redact_config(config) do
     if Map.get(config, :ingestion_key) do
       Map.put(config, :ingestion_key, "REDACTED")

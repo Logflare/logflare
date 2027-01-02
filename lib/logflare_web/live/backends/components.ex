@@ -14,7 +14,7 @@ defmodule LogflareWeb.Backends.Components do
 
   Renders one blank row beyond the stored headers so another can always be added. Stored
   values are masked, and the hidden `header{i}_stored_key` carries the original key so
-  `BackendsLive.header_value/3` can restore the real value on submit.
+  a renamed header keeps its stored value on submit.
   """
   def header_inputs(assigns) do
     stored = input_value(assigns.form, :headers) || %{}

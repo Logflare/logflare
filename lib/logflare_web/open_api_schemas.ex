@@ -720,6 +720,15 @@ defmodule LogflareWeb.OpenApiSchemas do
     use LogflareWeb.OpenApi, properties: @properties, required: [:name, :type, :config]
   end
 
+  defmodule BackendConnectionTestParams do
+    @properties %{
+      type: %Schema{type: :string},
+      config: BackendApiSchema.schema().properties.config
+    }
+
+    use LogflareWeb.OpenApi, properties: @properties, required: [:type, :config]
+  end
+
   defmodule BackendConnectionTest do
     @properties %{
       connected?: %Schema{type: :boolean},
@@ -733,7 +742,6 @@ defmodule LogflareWeb.OpenApiSchemas do
     @properties %{
       email: %Schema{type: :string},
       provider: %Schema{type: :string},
-      api_key: %Schema{type: :string},
       email_preferred: %Schema{type: :string},
       name: %Schema{type: :string},
       image: %Schema{type: :string, nullable: true},
@@ -754,7 +762,7 @@ defmodule LogflareWeb.OpenApiSchemas do
     }
     use LogflareWeb.OpenApi,
       properties: @properties,
-      required: [:email, :provider, :token, :api_key]
+      required: [:email, :provider, :token]
   end
 
   defmodule TeamParams do

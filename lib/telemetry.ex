@@ -586,6 +586,13 @@ defmodule Logflare.Telemetry do
         description:
           "Times a backend's ClickHouse insert circuit breaker opened, tagged `:threshold` when the failure count in the window was reached or `:forced` when opened immediately by a TOO_MANY_PARTS response"
       ),
+      counter("logflare.backends.address.refused.count",
+        event_name: [:logflare, :backends, :address, :refused],
+        measurement: :count,
+        tags: [],
+        description:
+          "Backend requests and connection attempts refused because the host has a private or reserved address"
+      ),
       sum("logflare.logs.ingest_logs.drop_future",
         event_name: [:logflare, :logs, :ingest_logs, :drop_future],
         measurement: :count,
@@ -602,7 +609,7 @@ defmodule Logflare.Telemetry do
         measurement: :count,
         tags: [:reason],
         description:
-          "Count of routed event copies that a rule could not write, because the SourceSup of the target did not start. These are copies of user logs; the original event is written to its own source. Tagged `:source_unavailable` when the start failed or timed out, or `:source_not_found` when the target was deleted"
+          "Count of routed copies that could not be handed off, by reason. `:invalid_backend_config` means the primary confirmed an incomplete rule destination. Unavailable destinations may be retried on spool redelivery."
       ),
       sum("logflare.user_monitoring.system_logs.dropped.count",
         event_name: [:logflare, :user_monitoring, :system_logs, :dropped],
@@ -726,6 +733,9 @@ defmodule Logflare.Telemetry do
       last_value("logflare.backends.spool.throttled.consumer_throttled",
         description:
           "Spool consumer backpressure state: 1 if any recently-seen source's destination ingest buffer is backed up, 0 otherwise"
+      ),
+      last_value("logflare.backends.spool.consumer.poll.probe_required",
+        description: "1 when the next spool receive requires a successful metadata check"
       ),
       last_value("logflare.backends.spool.write_health.healthy",
         tags: [:scope],

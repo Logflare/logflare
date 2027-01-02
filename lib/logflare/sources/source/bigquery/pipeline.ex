@@ -699,16 +699,17 @@ defmodule Logflare.Sources.Source.BigQuery.Pipeline do
   end
 
   defp emit_event_telemetry({sid, bid, _}, source, event_labels, measurements, backend_metadata) do
+    # The ids take precedence over labels and backend metadata.
     metadata =
-      %{
+      event_labels
+      |> Map.merge(backend_metadata)
+      |> Map.merge(%{
         "source_id" => sid,
         "backend_id" => bid,
         "source_uuid" => Utils.stringify(source.token),
         "user_id" => source.user_id,
         "system_source" => source.system_source
-      }
-      |> Map.merge(event_labels)
-      |> Map.merge(backend_metadata)
+      })
 
     :telemetry.execute(
       [:logflare, :backends, :ingest],

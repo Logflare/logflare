@@ -8,8 +8,12 @@ defmodule Logflare.Backends.Backend do
   alias Logflare.Alerting.AlertQuery
   alias Logflare.Backends.Adaptor
   alias Logflare.Backends.Backend
+  alias Logflare.Backends.ConfigSecrets
   alias Logflare.Endpoints.EndpointQuery
+  alias Logflare.Google.BigQuery
+  alias Logflare.Google.BigQuery.GCPConfig
   alias Logflare.Rules.Rule
+  alias Logflare.SingleTenant
   alias Logflare.Sources.Source
   alias Logflare.User
 
@@ -111,6 +115,7 @@ defmodule Logflare.Backends.Backend do
     |> validate_required([:user_id, :type, :config, :name])
     |> validate_inclusion(:type, Map.keys(@adaptor_mapping))
     |> validate_config()
+    |> validate_bigquery_dataset()
     |> protect_admin_config(:query_class_settings, %{}, opts)
     |> protect_admin_config(:read_cluster_overrides, [], opts)
     |> validate_default_ingest()
@@ -165,11 +170,15 @@ defmodule Logflare.Backends.Backend do
   defp validate_config(%{valid?: true} = changeset) do
     type = Changeset.get_field(changeset, :type)
     mod = adaptor_mapping()[type]
-    existing_config = changeset.data.config_encrypted || %{}
+    {submitted, existing_config} = config_to_merge(changeset, type)
 
-    with %{} = config <- Changeset.get_change(changeset, :config),
+    with %{} = submitted <- submitted,
+         config = ConfigSecrets.restore(submitted, mod, existing_config),
          %{valid?: true} = merged_cs <-
-           Adaptor.cast_and_validate_config(mod, config, existing_config) do
+           mod
+           |> Adaptor.cast_and_validate_config(config, existing_config)
+           |> ConfigSecrets.validate_destination(mod, submitted, existing_config)
+           |> ConfigSecrets.validate_redacted(mod, config, existing_config) do
       Changeset.put_change(changeset, :config, Ecto.Changeset.apply_changes(merged_cs))
     else
       nil ->
@@ -183,6 +192,73 @@ defmodule Logflare.Backends.Backend do
   end
 
   defp validate_config(changeset), do: changeset
+
+  # The same rule as for the BigQuery settings of the account: its own dataset in the shared
+  # project, and a labelled dataset anywhere else.
+  @spec validate_bigquery_dataset(Changeset.t()) :: Changeset.t()
+  defp validate_bigquery_dataset(
+         %Changeset{valid?: true, changes: %{config: %{project_id: project_id, dataset_id: id}}} =
+           changeset
+       ) do
+    if get_field(changeset, :type) == :bigquery and not SingleTenant.single_tenant?() and
+         not stored_dataset?(changeset.data, project_id, id) do
+      check_account_dataset(changeset, get_field(changeset, :user_id), project_id, id)
+    else
+      changeset
+    end
+  end
+
+  defp validate_bigquery_dataset(changeset), do: changeset
+
+  @spec stored_dataset?(t(), String.t(), String.t()) :: boolean()
+  defp stored_dataset?(
+         %__MODULE__{type: :bigquery, config_encrypted: %{} = config},
+         project_id,
+         id
+       ) do
+    (config[:project_id] || config["project_id"]) == project_id and
+      (config[:dataset_id] || config["dataset_id"]) == id
+  end
+
+  defp stored_dataset?(_backend, _project_id, _id), do: false
+
+  @spec check_account_dataset(Changeset.t(), pos_integer(), String.t(), String.t()) ::
+          Changeset.t()
+  defp check_account_dataset(changeset, user_id, project_id, id) do
+    shared_project? = GCPConfig.default_project?(project_id)
+
+    cond do
+      shared_project? and id == User.generate_bq_dataset_id(user_id) ->
+        changeset
+
+      shared_project? ->
+        add_error(
+          changeset,
+          :"config.dataset_id",
+          "can only be customized with your own BigQuery project"
+        )
+
+      BigQuery.account_dataset?(user_id, project_id, id) ->
+        changeset
+
+      true ->
+        add_error(
+          changeset,
+          :"config.dataset_id",
+          "needs the label logflare_account=#{user_id}. Check that the dataset exists, " <>
+            "that Logflare can read it, and that it has the label."
+        )
+    end
+  end
+
+  # The config of one type means nothing to another, so a new type starts without it.
+  @spec config_to_merge(Changeset.t(), atom()) :: {map() | nil, map()}
+  defp config_to_merge(%Changeset{data: %{type: current}} = changeset, type)
+       when current not in [nil, type],
+       do: {changeset.params["config"] || %{}, %{}}
+
+  defp config_to_merge(changeset, _type),
+    do: {get_change(changeset, :config), changeset.data.config_encrypted || %{}}
 
   defp validate_default_ingest(%Changeset{changes: %{default_ingest?: true}} = changeset) do
     type = get_field(changeset, :type)

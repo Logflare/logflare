@@ -58,9 +58,7 @@ defmodule LogflareWeb.BillingAccountLive.EditTest do
       end
     end
 
-    test "handles Stripe webhook events", %{conn: conn} do
-      billing_account = insert(:billing_account)
-
+    test "handles Stripe webhook events", %{conn: conn, user: %{billing_account: billing_account}} do
       payload_json =
         Jason.encode!(%{
           "id" => "evt_#{TestUtils.random_string()}",
@@ -94,6 +92,30 @@ defmodule LogflareWeb.BillingAccountLive.EditTest do
       TestUtils.retry_assert(fn ->
         assert render(view) =~ "VISA ending in 4242 expires 3/1995"
       end)
+    end
+
+    test "the live page follows its own customer", %{conn: conn, user: user} do
+      other = insert(:billing_account)
+      {:ok, view, _html} = live(conn, ~p"/billing/edit")
+
+      for {customer, last_four} <- [
+            {other.stripe_customer, "1111"},
+            {user.billing_account.stripe_customer, "2222"}
+          ] do
+        payment_method =
+          insert(:payment_method,
+            customer_id: customer,
+            brand: "visa",
+            last_four: last_four,
+            exp_month: 12,
+            exp_year: 2099
+          )
+
+        Billing.broadcast_payment_method("attached", payment_method)
+      end
+
+      TestUtils.retry_assert(fn -> assert render(view) =~ "VISA ending in 2222" end)
+      refute render(view) =~ "VISA ending in 1111"
     end
 
     test "payment_method.detached webhook removes the method from the live page", %{
@@ -377,6 +399,30 @@ defmodule LogflareWeb.BillingAccountLive.EditTest do
       assert html =~ "VISA ending in 9999 expires 6/2040"
       assert_received {:stripe_attach, "pm_new", _}
       assert Billing.get_payment_method_by(stripe_id: "pm_new")
+    end
+
+    test "saves to the billing account of the page", %{conn: conn, user: user} do
+      other = insert(:billing_account)
+      customer = user.billing_account.stripe_customer
+
+      expect(Stripe.PaymentMethod, :attach, fn pm_id, %{customer: ^customer} ->
+        {:ok, %{id: pm_id}}
+      end)
+
+      {:ok, view, _html} = live(conn, ~p"/billing/edit")
+
+      view
+      |> element("#payment-form")
+      |> render_hook("save", %{
+        "customer_id" => other.stripe_customer,
+        "stripe_id" => "pm_page",
+        "brand" => "visa",
+        "last_four" => "9999",
+        "exp_month" => 6,
+        "exp_year" => 2040
+      })
+
+      assert %{customer_id: ^customer} = Billing.get_payment_method_by(stripe_id: "pm_page")
     end
 
     test "swallows the error when stripe attach fails", %{conn: conn, user: user} do

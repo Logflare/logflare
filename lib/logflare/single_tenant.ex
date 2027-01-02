@@ -17,6 +17,8 @@ defmodule Logflare.SingleTenant do
   alias Logflare.Backends.Backend
   alias Logflare.User
   alias Logflare.Auth
+  alias Logflare.OauthAccessTokens.OauthAccessToken
+  alias Logflare.Repo
   alias Logflare.SourceSchemas
   require Logger
 
@@ -171,47 +173,94 @@ defmodule Logflare.SingleTenant do
     :ok
   end
 
-  @doc """
-  Create access tokens
-  """
   @public_env_var "LOGFLARE_PUBLIC_ACCESS_TOKEN"
   @private_env_var "LOGFLARE_PRIVATE_ACCESS_TOKEN"
+  @env_vars [@public_env_var, @private_env_var]
+
+  @doc """
+  Makes the configured access tokens the active ones for the default user.
+
+  When a configured value changes, the token it replaces is revoked, and the user's account API key
+  follows the public token. An API key that was reset from the account page is kept, and so is the
+  revocation of a token that is still configured.
+  """
+  @spec create_access_tokens() :: {:ok, [OauthAccessToken.t()]}
   def create_access_tokens do
     user = get_default_user()
-    public = Application.get_env(:logflare, :public_access_token)
-    private = Application.get_env(:logflare, :private_access_token)
 
-    tokens = Auth.list_valid_access_tokens(user)
+    configured =
+      for {env_var, scope, key} <- [
+            {@public_env_var, "public", :public_access_token},
+            {@private_env_var, "private", :private_access_token}
+          ],
+          value = Application.get_env(:logflare, key),
+          do: {env_var, scope, value}
 
-    if public != nil && !Auth.get_access_token(user, public) do
-      # revoke all keys having the same description
-      for token <- tokens, token.description == @public_env_var do
-        Auth.revoke_access_token(token)
-      end
+    replaced = revoke_replaced_tokens(user, configured)
 
-      {:ok, _res} =
-        Auth.create_access_token_with_token(user, %{
-          token: public,
-          scopes: "public",
-          description: @public_env_var
-        })
+    for {env_var, scope, value} <- configured do
+      attrs = %{token: value, scopes: scope, description: env_var}
+      {:ok, _token} = ensure_access_token(user, attrs, env_var in replaced)
     end
 
-    if private != nil && !Auth.get_access_token(user, private) do
-      # revoke all keys having the same description
-      for token <- tokens, token.description == @private_env_var do
-        Auth.revoke_access_token(token)
-      end
-
-      {:ok, _res} =
-        Auth.create_access_token_with_token(user, %{
-          token: private,
-          scopes: "private",
-          description: @private_env_var
-        })
-    end
+    :ok = update_api_key(user, Application.get_env(:logflare, :public_access_token))
 
     {:ok, Auth.list_valid_access_tokens(user)}
+  end
+
+  @spec revoke_replaced_tokens(User.t(), [{String.t(), String.t(), String.t()}]) :: [String.t()]
+  defp revoke_replaced_tokens(user, configured) do
+    values = Map.new(configured, fn {env_var, _scope, value} -> {env_var, value} end)
+
+    for %{description: env_var} = token <- Auth.list_valid_access_tokens(user),
+        is_map_key(values, env_var) and values[env_var] != token.token do
+      :ok = Auth.revoke_access_token(token)
+      env_var
+    end
+  end
+
+  # Token values are unique, so returning to an earlier value reuses its row.
+  @spec ensure_access_token(User.t(), map(), boolean()) ::
+          {:ok, OauthAccessToken.t()} | {:error, Ecto.Changeset.t()}
+  defp ensure_access_token(user, attrs, replaced?) do
+    case Auth.get_access_token(user, attrs.token) do
+      nil ->
+        Auth.create_access_token_with_token(user, attrs)
+
+      %{description: description} = token when replaced? and description in @env_vars ->
+        token
+        |> Ecto.Changeset.change(
+          scopes: attrs.scopes,
+          description: attrs.description,
+          revoked_at: nil
+        )
+        |> Repo.update()
+
+      token ->
+        {:ok, token}
+    end
+  end
+
+  # The API key starts out as the public token's value, so it is replaced once that value is no
+  # longer the configured one or its token was revoked.
+  @spec update_api_key(User.t(), String.t() | nil) :: :ok
+  defp update_api_key(%User{api_key: api_key} = user, public) do
+    api_key_token = Auth.get_access_token(user, api_key)
+    public_active? = public != nil and Auth.get_valid_access_token(user, public) != nil
+
+    cond do
+      is_nil(api_key_token) or api_key_token.description not in @env_vars -> :ok
+      is_nil(public) and is_nil(api_key_token.revoked_at) -> :ok
+      api_key == public and public_active? -> :ok
+      public_active? -> put_api_key(user, public)
+      true -> put_api_key(user, Base.url_encode64(:crypto.strong_rand_bytes(24)))
+    end
+  end
+
+  @spec put_api_key(User.t(), String.t()) :: :ok
+  defp put_api_key(user, api_key) do
+    {:ok, _user} = Users.update_user_all_fields(user, %{api_key: api_key})
+    :ok
   end
 
   @doc """

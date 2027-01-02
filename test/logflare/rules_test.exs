@@ -82,6 +82,87 @@ defmodule Logflare.RulesTest do
     assert_raise ArgumentError, fn -> String.to_existing_atom(sink) end
   end
 
+  describe "sink lookup" do
+    setup do
+      user = insert(:user)
+      source = insert(:source, user: user)
+
+      [
+        user: user,
+        source: source,
+        sink: insert(:source, user: user),
+        other_sink: insert(:source, user: insert(:user)),
+        system_sink: insert(:source, user: user, system_source: true)
+      ]
+    end
+
+    test "create_rule/1 only accepts a regular source of the same user", ctx do
+      attrs = %{source_id: ctx.source.id, lql_string: "a:testing"}
+
+      for sink <- [ctx.other_sink, ctx.system_sink] do
+        assert {:error, %Ecto.Changeset{errors: [sink: {"does not exist", _}]}} =
+                 Rules.create_rule(Map.put(attrs, :sink, Atom.to_string(sink.token)))
+      end
+
+      assert [] = Rules.list_rules(ctx.source)
+
+      assert {:ok, %Rule{}} =
+               Rules.create_rule(Map.put(attrs, :sink, Atom.to_string(ctx.sink.token)))
+    end
+
+    test "create_rule/1 needs a source for a sink", ctx do
+      assert {:error, %Ecto.Changeset{errors: [sink: {"does not exist", _}]}} =
+               Rules.create_rule(%{
+                 lql_string: "a:testing",
+                 sink: Atom.to_string(ctx.sink.token)
+               })
+    end
+
+    test "create_rule/2 only accepts a regular source of the same user", ctx do
+      insert(:source_schema, source: ctx.source)
+      params = %{"lql_string" => "testing"}
+
+      for sink <- [ctx.other_sink, ctx.system_sink] do
+        assert {:error, %Ecto.Changeset{errors: [sink: {"does not exist", _}]}} =
+                 params
+                 |> Map.put("sink", Atom.to_string(sink.token))
+                 |> Rules.create_rule(ctx.source)
+      end
+
+      assert {:ok, %Rule{}} =
+               params
+               |> Map.put("sink", Atom.to_string(ctx.sink.token))
+               |> Rules.create_rule(ctx.source)
+    end
+
+    test "update_rule/2 checks a new sink and a new source", ctx do
+      rule = insert(:rule, source: ctx.source, sink: ctx.sink.token)
+
+      for attrs <- [
+            %{sink: Atom.to_string(ctx.other_sink.token)},
+            %{sink: Atom.to_string(ctx.system_sink.token)},
+            %{source_id: ctx.other_sink.id}
+          ] do
+        assert {:error, %Ecto.Changeset{errors: [sink: {"does not exist", _}]}} =
+                 Rules.update_rule(rule, attrs)
+      end
+
+      assert {:ok, %Rule{lql_string: "a:changed"}} =
+               Rules.update_rule(rule, %{lql_string: "a:changed"})
+    end
+
+    test "fetch_rule_by/1 returns rules on the user's sources", ctx do
+      rule = insert(:rule, source: ctx.source, sink: ctx.sink.token)
+      rule_id = rule.id
+
+      assert {:ok, %Rule{id: ^rule_id}} =
+               Rules.fetch_rule_by(token: rule.token, user_id: ctx.user.id)
+
+      assert {:error, :not_found} =
+               Rules.fetch_rule_by(token: rule.token, user_id: ctx.other_sink.user_id)
+    end
+  end
+
   test "create_rule/1 rejects a sink that is not a UUID" do
     user = insert(:user)
     source = insert(:source, user: user)

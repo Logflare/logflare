@@ -6,7 +6,7 @@
         "name" => @backend.name,
         "type" => @backend.type,
         "description" => @backend.description,
-        "config" => if(@backend.config, do: Logflare.Utils.stringify_keys(@backend.config), else: nil),
+        "config" => form_config(@backend),
         "default_ingest?" => @backend.default_ingest?
       },
       else: %{}
@@ -51,6 +51,10 @@
     {text_input(f, :description, class: "form-control")}
   </div>
 
+  <small :if={@backend} class="form-text text-muted">
+    Stored secrets show as <code>REDACTED</code>. Leave them unchanged to keep them, and enter them again when you change where the backend sends data.
+  </small>
+
   <.inputs_for :let={f_config} field={f[:config]}>
     <div class="form-group mt-2">
       <%= case @form_type do %>
@@ -64,7 +68,7 @@
           <.header_inputs form={f_config} />
           <small class="form-text text-muted">
             Headers sent with each request. For a bearer token, set the key to <code>authorization</code>
-            and the value to <code>Bearer &lt;token&gt;</code>. Stored values show as <code>REDACTED</code>; leave them unchanged to keep them. You can rename a key without retyping its value. Clear a key to remove the header.
+            and the value to <code>Bearer &lt;token&gt;</code>. Stored values show as <code>REDACTED</code>; leave them unchanged to keep them. Enter them again when you change the URL. You can rename a key without retyping its value. Clear a key to remove the header.
           </small>
           <div class="form-group">
             {label(f_config, :format, "Payload format")}
@@ -205,7 +209,7 @@
                 {label(f_config, :endpoint, "Elasticsearch OTLP Endpoint")}
                 {text_input(f_config, :endpoint,
                   class: "form-control",
-                  value: "https://abc.ingest.us-central1.gcp.elastic.cloud:443/supabase/v1/logs"
+                  value: input_value(f_config, :endpoint) || "https://abc.ingest.us-central1.gcp.elastic.cloud:443/supabase/v1/logs"
                 )}
                 <small class="form-text text-muted">
                   Elastic managed OTLP endpoint for Supabase log ingestion (ends with /supabase/v1/logs)
@@ -266,12 +270,7 @@
             </small>
           </div>
 
-          <div class="form-group">
-            {label(f_config, :header1_key, "Header 1 Key")}
-            {text_input(f_config, :header1_key, class: "form-control")}
-            {label(f_config, :header1_value, "Header 1 Value")}
-            {text_input(f_config, :header1_value, class: "form-control")}
-          </div>
+          <.header_inputs form={f_config} />
         <% "clickhouse" -> %>
           <h5 class="header-margin">Connection</h5>
           <div class="form-group">
@@ -476,14 +475,14 @@
           </div>
           <div class="form-group">
             {label(f_config, :storage_region, "Storage Region")}
-            {text_input(f_config, :storage_region, class: "form-control", value: "us-west-2")}
+            {text_input(f_config, :storage_region, class: "form-control", value: input_value(f_config, :storage_region) || "us-west-2")}
             <small class="form-text text-muted">
               The region where the S3 bucket is located, for example: <code>us-west-2</code>
             </small>
           </div>
           <div class="form-group">
             {label(f_config, :batch_timeout, "Batch Timeout")}
-            {text_input(f_config, :batch_timeout, class: "form-control", type: "number", value: 5_000)}
+            {text_input(f_config, :batch_timeout, class: "form-control", type: "number", value: input_value(f_config, :batch_timeout) || 5_000)}
             <small class="form-text text-muted">
               The batch timeout in milliseconds.
             </small>
@@ -505,7 +504,7 @@
           </div>
           <div class="form-group">
             {label(f_config, :domain, "Axiom Domain")}
-            {text_input(f_config, :domain, class: "form-control", value: "api.axiom.co")}
+            {text_input(f_config, :domain, class: "form-control", value: input_value(f_config, :domain) || "api.axiom.co")}
             <small class="form-text text-muted">
               The regionalized Axiom domain, defaults to the domain for the US region
             </small>
@@ -513,7 +512,7 @@
         <% "otlp" -> %>
           <div class="form-group">
             {label(f_config, :endpoint, "Endpoint")}
-            {text_input(f_config, :endpoint, class: "form-control", value: "https://otlp-endpoint.com/v1/logs")}
+            {text_input(f_config, :endpoint, class: "form-control", value: input_value(f_config, :endpoint) || "https://otlp-endpoint.com/v1/logs")}
             <small class="form-text text-muted">
               Address of the OTLP Endpoint
             </small>

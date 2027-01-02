@@ -82,27 +82,27 @@ defmodule Logflare.Backends.Adaptor.SentryAdaptor do
       {:ok, %Tesla.Env{status: 200}} ->
         :ok
 
-      {:ok, %Tesla.Env{status: status, body: resp_body}} when status in 400..499 ->
+      {:ok, %Tesla.Env{status: status}} when status in 400..499 ->
         Logger.warning(
-          "Unexpected response when testing Sentry backend connection: #{status} #{inspect(resp_body)}",
+          "Unexpected response when testing Sentry backend connection: #{status}",
           backend_id: backend.id,
           user_id: backend.user_id
         )
 
         {:error, :http_client_error}
 
-      {:ok, %Tesla.Env{status: status, body: resp_body}} when status in 500..599 ->
+      {:ok, %Tesla.Env{status: status}} when status in 500..599 ->
         Logger.warning(
-          "Server error when testing Sentry backend connection: #{status} #{inspect(resp_body)}",
+          "Server error when testing Sentry backend connection: #{status}",
           backend_id: backend.id,
           user_id: backend.user_id
         )
 
         {:error, :http_server_error}
 
-      {:ok, %Tesla.Env{status: status, body: resp_body}} ->
+      {:ok, %Tesla.Env{status: status}} ->
         Logger.warning(
-          "Unknown http error #{status} when testing Sentry backend connection: #{inspect(resp_body)}",
+          "Unknown http error #{status} when testing Sentry backend connection",
           backend_id: backend.id,
           user_id: backend.user_id
         )
@@ -110,7 +110,8 @@ defmodule Logflare.Backends.Adaptor.SentryAdaptor do
         {:error, :http_unknown_error}
 
       {:error, reason} ->
-        Logger.warning("Request error when testing Sentry backend connection: #{inspect(reason)}",
+        Logger.warning(
+          "Request error when testing Sentry backend connection: #{HttpBased.Client.describe_error(reason)}",
           backend_id: backend.id,
           user_id: backend.user_id
         )

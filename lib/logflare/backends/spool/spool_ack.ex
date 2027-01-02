@@ -20,6 +20,9 @@ defmodule Logflare.Backends.Spool.SpoolAck do
   several groups read the same objects, disable `delete_on_ack` on all of them,
   or the first to ack removes the object for the rest.
 
+  A failed segment abandons its entire handle. Neither later completions
+  nor the stale sweep may acknowledge a known failure.
+
   Some terminal outcomes (e.g. a pointer whose generation was rotated out
   before a retry could resolve it) are intentionally never acked here —
   the message redelivers instead, giving it a fresh attempt from the
@@ -27,7 +30,7 @@ defmodule Logflare.Backends.Spool.SpoolAck do
   periodic sweep (`sweep_stale/1`) reclaims any row older than
   `@stale_after_ms`. Set `SPOOL_ACK_STALE=true` (or
   `config :logflare, #{inspect(__MODULE__)}, ack_stale: true`) to also ack
-  those rows instead of just discarding them — off by default.
+  those rows instead of just discarding them — on by default.
   """
 
   use GenServer
@@ -110,6 +113,18 @@ defmodule Logflare.Backends.Spool.SpoolAck do
     ArgumentError ->
       emit_missing_handle_telemetry(:ack)
       :ok
+  end
+
+  @doc """
+  Forgets a failed delivery without acknowledging it or deleting the object.
+  The queue's visibility timeout controls redelivery.
+  """
+  @spec abandon(term()) :: :ok
+  def abandon(nil), do: :ok
+
+  def abandon(handle) do
+    :ets.delete(@table, handle)
+    :ok
   end
 
   @doc "Returns what is tracked for `handle`, or `:error` once it is acked, nacked or swept."

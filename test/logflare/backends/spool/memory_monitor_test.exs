@@ -4,6 +4,7 @@ defmodule Logflare.Backends.Spool.MemoryMonitorTest do
   alias Logflare.Backends
   alias Logflare.Backends.IngestEventQueue
   alias Logflare.Backends.Spool.MemoryMonitor
+  alias Logflare.Sources
   alias Logflare.TestUtils
 
   setup do
@@ -243,6 +244,22 @@ defmodule Logflare.Backends.Spool.MemoryMonitorTest do
       force_refresh(pid)
 
       assert MemoryMonitor.consumer_throttled?() == true
+    end
+  end
+
+  describe "database unavailable during backlog refresh" do
+    setup :set_mimic_global
+
+    test "an unavailable source does not crash the refresh cycle" do
+      stub(Sources.Cache, :get_by_id, fn _id -> {:error, :database_unavailable} end)
+
+      pid = start_supervised!(MemoryMonitor)
+      MemoryMonitor.register_source(999_999_998)
+      TestUtils.send_and_wait_for_handling(pid, :refresh)
+
+      assert Process.alive?(pid)
+      assert GenServer.whereis(MemoryMonitor) == pid
+      refute MemoryMonitor.consumer_throttled?()
     end
   end
 end

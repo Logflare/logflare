@@ -7,7 +7,9 @@ defmodule LogflareWeb.AccessTokensLive do
   alias Logflare.Auth
   alias Logflare.Endpoints
   alias Logflare.RecordUsages
+  alias Logflare.SingleTenant
   alias Logflare.Sources
+  alias Logflare.TeamUsers.TeamUser
   alias Logflare.User
   alias LogflareWeb.AccessTokensLive.Form
   alias LogflareWeb.Utils
@@ -65,6 +67,9 @@ defmodule LogflareWeb.AccessTokensLive do
         <:col :let={token} label="Created on">
           <.formatted_timestamp :if={token.inserted_at} value={token.inserted_at} timezone={@user_timezone} format={@timestamp_format} class="tw-text-sm" />
           <span :if={is_nil(token.inserted_at)} class="tw-text-sm tw-italic">Unknown</span>
+        </:col>
+        <:col :let={token} label="Created by">
+          <span :if={token.created_by_team_user} class="tw-text-sm">{token.created_by_team_user.name || token.created_by_team_user.email}</span>
         </:col>
         <:col :let={token} label="Last authenticated">
           <.formatted_timestamp :if={token.usage} value={token.usage.last_used_at} timezone={@user_timezone} format={@timestamp_format} class="tw-text-sm" />
@@ -185,8 +190,8 @@ defmodule LogflareWeb.AccessTokensLive do
       |> assign(:created_token, nil)
       |> assign(:sources, sources)
       |> assign(:endpoints, endpoints)
-      |> assign(scopes_ingest_sources: %{})
-      |> assign(scopes_query_endpoints: %{})
+      |> assign(scopes_ingest_sources: Map.new(sources, &{to_string(&1.id), &1}))
+      |> assign(scopes_query_endpoints: Map.new(endpoints, &{to_string(&1.id), &1}))
       |> assign(create_token_form: Form.new() |> Form.change())
       |> do_refresh()
 
@@ -218,7 +223,7 @@ defmodule LogflareWeb.AccessTokensLive do
       form = Ecto.Changeset.apply_changes(changeset)
       attrs = %{description: form.description, scopes: form |> Form.to_scopes() |> Enum.join(" ")}
 
-      case Auth.create_access_token(user, attrs) do
+      case Auth.create_access_token(user, attrs, created_by_team_user_id: team_user_id(socket)) do
         {:ok, token} ->
           socket =
             socket
@@ -271,6 +276,9 @@ defmodule LogflareWeb.AccessTokensLive do
     {:noreply, socket}
   end
 
+  defp team_user_id(%{assigns: %{team_user: %TeamUser{id: id}}}), do: id
+  defp team_user_id(_socket), do: nil
+
   defp form_params(%{
          "access_token" =>
            %{
@@ -287,22 +295,6 @@ defmodule LogflareWeb.AccessTokensLive do
   defp do_refresh(%{assigns: %{user: user}} = socket) do
     tokens = user |> Auth.list_valid_access_tokens() |> Enum.sort_by(& &1.inserted_at, :desc)
 
-    scopes_ingest_sources =
-      for token <- tokens,
-          str_id <- parse_ingest_scope_source_id(token.scopes),
-          source = Sources.get(str_id),
-          into: socket.assigns.scopes_ingest_sources do
-        {str_id, source}
-      end
-
-    scopes_query_endpoints =
-      for token <- tokens,
-          str_id <- parse_query_scope_endpoint_id(token.scopes),
-          endpoint = Endpoints.get_endpoint_query(str_id),
-          into: socket.assigns.scopes_query_endpoints do
-        {str_id, endpoint}
-      end
-
     tokens =
       case RecordUsages.get(User, user.id) do
         %{last_used_at: %DateTime{}} = usage ->
@@ -311,10 +303,11 @@ defmodule LogflareWeb.AccessTokensLive do
               %{
                 id: :legacy,
                 description: "Legacy Account API key",
-                scopes: "ingest query",
+                scopes: account_key_scopes(),
                 inserted_at: nil,
                 token: user.api_key,
-                usage: usage
+                usage: usage,
+                created_by_team_user: nil
               }
             ]
 
@@ -324,22 +317,12 @@ defmodule LogflareWeb.AccessTokensLive do
 
     socket
     |> assign(access_tokens: tokens)
-    |> assign(scopes_ingest_sources: scopes_ingest_sources)
-    |> assign(scopes_query_endpoints: scopes_query_endpoints)
     |> assign(created_token: nil)
   end
 
-  # get list of string ids from scopes string
-  defp parse_ingest_scope_source_id(scopes) do
-    Regex.scan(~r/ingest:source:([0-9]+)/, scopes, capture: :all_but_first)
-    |> List.flatten()
-  end
-
-  # get list of string ids from scopes string
-  defp parse_query_scope_endpoint_id(scopes) do
-    Regex.scan(~r/query:endpoint:([0-9]+)/, scopes, capture: :all_but_first)
-    |> List.flatten()
-  end
+  @spec account_key_scopes() :: String.t()
+  defp account_key_scopes,
+    do: if(SingleTenant.single_tenant?(), do: "ingest query", else: "ingest")
 
   @spec scope_labels(map(), String.t() | nil) :: [String.t()]
   defp scope_labels(assigns, scopes) do
@@ -362,6 +345,10 @@ defmodule LogflareWeb.AccessTokensLive do
   end
 
   defp get_ingest_label(_assigns, "ingest"), do: "ingest (all)"
+
+  # `collection` is another name for a source.
+  defp get_ingest_label(assigns, "ingest:collection:" <> str_id),
+    do: get_ingest_label(assigns, "ingest:source:" <> str_id)
 
   defp get_ingest_label(%{scopes_ingest_sources: source_map}, "ingest:source:" <> str_id) do
     if source = Map.get(source_map, str_id) do

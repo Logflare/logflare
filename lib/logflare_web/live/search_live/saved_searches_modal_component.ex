@@ -10,7 +10,7 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
   alias Logflare.SavedSearches
   alias Logflare.Sources
   alias Logflare.Sources.Source
-  alias Logflare.User
+  alias Logflare.Teams.TeamContext
   alias Phoenix.LiveView.AsyncResult
   alias Phoenix.LiveView.JS
 
@@ -144,11 +144,16 @@ defmodule LogflareWeb.SearchLive.SavedSearchesModalComponent do
   defp fetch_saved_search(_saved_search_id), do: nil
 
   @spec accessible_source_id(map(), integer()) :: integer() | nil
-  defp accessible_source_id(%{user: %User{admin: true}}, source_id), do: source_id
-
   defp accessible_source_id(assigns, source_id) do
+    accessible_source_id(assigns, source_id, TeamContext.acting_admin?(assigns))
+  end
+
+  @spec accessible_source_id(map(), integer(), boolean()) :: integer() | nil
+  defp accessible_source_id(_assigns, source_id, true), do: source_id
+
+  defp accessible_source_id(assigns, source_id, false) do
     with %Source{id: id} <-
-           Sources.get_by_user_access(assigns[:team_user] || assigns.user, source_id),
+           Sources.get_by_user_access(TeamContext.effective_user(assigns), source_id),
          do: id
   end
 

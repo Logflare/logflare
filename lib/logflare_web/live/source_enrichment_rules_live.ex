@@ -44,8 +44,7 @@ defmodule LogflareWeb.SourceEnrichmentRulesLive do
             values with commas. <code>exists</code>, <code>not_exists</code>, <code>is_empty</code>
             and <code>not_empty</code>
             take no value. Add <code>/i</code>
-            to a predicate to ignore case, as in <code>not_in/i</code>. <code>@severity_text</code>
-            is the event's severity as ClickHouse derives it.
+            to a predicate to ignore case, as in <code>not_in/i</code>. <code>@severity_text</code> is the event's severity as ClickHouse derives it.
           </small>
         </div>
         <div class="form-group">

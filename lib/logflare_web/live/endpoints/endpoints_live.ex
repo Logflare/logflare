@@ -5,6 +5,7 @@ defmodule LogflareWeb.EndpointsLive do
   use Phoenix.Component
 
   import Ecto.Query, only: [from: 2]
+  import Logflare.Utils.Guards, only: [is_db_id: 1]
 
   require Logger
 
@@ -104,6 +105,15 @@ defmodule LogflareWeb.EndpointsLive do
         formatted
       end)
 
+    {socket, params} =
+      case authorize_backend_id(socket.assigns.team_user || socket.assigns.user, params) do
+        :ok ->
+          {socket, params}
+
+        {:error, :backend_not_found} ->
+          {put_flash(socket, :error, "Backend not found"), Map.delete(params, "backend_id")}
+      end
+
     assign(socket, :endpoint_changeset, Endpoints.change_query(%EndpointQuery{}, params))
   end
 
@@ -165,6 +175,8 @@ defmodule LogflareWeb.EndpointsLive do
 
     with :ok <- ManagedBy.check_unmanaged(show_endpoint),
          :ok <- authorize_backend_id(origin, params),
+         # The endpoint later runs as its own account, so that account needs access too.
+         :ok <- authorize_backend_id(user, params),
          {:ok, endpoint} <- upsert_query(show_endpoint, user, origin, params) do
       verb = if show_endpoint, do: "updated", else: "created"
 
@@ -461,6 +473,7 @@ defmodule LogflareWeb.EndpointsLive do
              Ecto.Changeset.get_field(socket.assigns.endpoint_changeset, :filesystem_cache_policy),
            redact_pii: redact_pii,
            backend_id: backend_id,
+           actor: socket.assigns.team_user || user,
            reservation: reservation
          ) do
       {:ok, result} ->
@@ -590,9 +603,12 @@ defmodule LogflareWeb.EndpointsLive do
         :ok
 
       backend_id ->
-        if Backends.get_backend_by_user_access(user, backend_id),
-          do: :ok,
-          else: {:error, :backend_not_found}
+        with {:ok, id} when is_db_id(id) <- Ecto.Type.cast(:id, backend_id),
+             %Backend{} <- Backends.get_backend_by_user_access(user, id) do
+          :ok
+        else
+          _not_found -> {:error, :backend_not_found}
+        end
     end
   end
 

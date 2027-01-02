@@ -29,6 +29,22 @@ defmodule LogflareWeb.DashboardLiveTest do
       assert html =~ source.name
     end
 
+    test "shows the ingest API key to the owner", %{conn: conn, user: user, team: team} do
+      {:ok, view, html} = live_with_redirect(conn, ~p"/dashboard")
+
+      assert has_element?(view, "#api-key")
+      assert html =~ user.api_key
+
+      team_user = insert(:team_user, team: team, email: "member@example.com")
+
+      {:ok, view, html} =
+        build_conn() |> login_user(user, team_user) |> live_with_redirect(~p"/dashboard")
+
+      refute has_element?(view, "#api-key")
+      refute html =~ user.api_key
+      assert has_element?(view, "a", "access tokens")
+    end
+
     test "renders source description value", %{conn: conn, user: user} do
       description = "Production API logs"
       source = insert(:source, user: user, description: description)
@@ -118,6 +134,29 @@ defmodule LogflareWeb.DashboardLiveTest do
       Logflare.TestUtils.wait_for_render(view, "#saved-search-#{other_search.id}")
 
       refute view |> has_element?("#saved-search-#{first_search.id}")
+    end
+
+    test "a team member of an admin-owned team cannot list another user's saved searches", %{
+      conn: conn
+    } do
+      admin = insert(:user, admin: true)
+      team = insert(:team, user: admin)
+      team_source = insert(:source, user: admin)
+      member = insert(:team_user, team: team)
+      foreign_search = insert(:saved_search, source: insert(:source, user: insert(:user)))
+
+      {:ok, view, _html} =
+        conn
+        |> login_user(admin, member)
+        |> live_with_redirect(~p"/dashboard?t=#{team.id}")
+
+      view
+      |> element("#source-#{team_source.token} a[phx-click='show_live_modal']")
+      |> render_click(%{"source-id" => to_string(foreign_search.source_id)})
+
+      Logflare.TestUtils.wait_for_render(view, "#saved-searches-empty")
+
+      refute view |> has_element?("#saved-search-#{foreign_search.id}")
     end
 
     test "ignores a saved searches modal request with an id the modal does not use", %{

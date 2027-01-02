@@ -142,6 +142,13 @@ defmodule LogflareGrpc.Interceptors.VerifyApiResourceAccessTest do
                request_with_headers(headers, port)
     end
 
+    test "returns unauthorized errors for a system source", %{user: user, port: port} do
+      source = insert(:source, user: user, system_source: true, system_source_type: :metrics)
+      headers = [{"x-api-key", user.api_key}, {"x-source", source.token}]
+
+      assert {:error, %GRPC.RPCError{status: 7}} = request_with_headers(headers, port)
+    end
+
     test "returns unauthorized errors if source ID does not exist", %{
       user: user,
       port: port
