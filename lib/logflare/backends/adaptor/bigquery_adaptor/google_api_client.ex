@@ -48,29 +48,33 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient do
   end
 
   def append_rows({:arrow, arrow_rows}, context, table) do
+    requests = build_append_requests(arrow_rows, context, table)
+    try_call(requests)
+  end
+
+  def append_rows_no_retry({:arrow, arrow_rows}, context, table) do
+    requests = build_append_requests(arrow_rows, context, table)
+    send_recv(requests)
+  end
+
+  defp build_append_requests(arrow_rows, context, table) do
     project = context[:project_id]
     dataset = context[:dataset_id]
 
-    requests =
-      Enum.map(arrow_rows, fn rows_batch ->
-        %AppendRowsRequest{
-          write_stream:
-            "projects/#{project}/datasets/#{dataset}/tables/#{table}/streams/_default",
-          rows: {:arrow_rows, rows_batch},
-          default_missing_value_interpretation: :NULL_VALUE
-        }
-      end)
-
-    try_call(requests)
+    Enum.map(arrow_rows, fn rows_batch ->
+      %AppendRowsRequest{
+        write_stream: "projects/#{project}/datasets/#{dataset}/tables/#{table}/streams/_default",
+        rows: {:arrow_rows, rows_batch},
+        default_missing_value_interpretation: :NULL_VALUE
+      }
+    end)
   end
 
   defp try_call(requests, retry_attempt \\ 0) do
     OpenTelemetry.Tracer.with_span "ingest.call_attempt", %{
       attributes: %{retry_attempt: retry_attempt}
     } do
-      with {:ok, channel} <- GrpcPool.get_channel(connetion_pool_name()),
-           {:ok, stream} <- send_requests(requests, channel),
-           {:ok, responses} <- GRPC.Stub.recv(stream),
+      with {:ok, responses} <- send_recv(requests),
            [] <- handle_responses(requests, responses) do
         :ok
       else
@@ -91,6 +95,13 @@ defmodule Logflare.Backends.Adaptor.BigQueryAdaptor.GoogleApiClient do
 
       err ->
         err
+    end
+  end
+
+  defp send_recv(requests) do
+    with {:ok, channel} <- GrpcPool.get_channel(connetion_pool_name()),
+         {:ok, stream} <- send_requests(requests, channel) do
+      GRPC.Stub.recv(stream)
     end
   end
 
