@@ -28,9 +28,10 @@
       <p :if={backend.description} class="tw-pb-0 tw-mb-0 tw-text-sm text-muted">
         {backend.description}
       </p>
-      <div class="tw-flex tw-gap-2 tw-mt-1">
-        <span class="badge badge-pill badge-secondary tw-leading-normal">{backend.type}</span>
-        <span :if={backend.default_ingest?} class="badge badge-pill badge-info tw-leading-normal">default ingest</span>
+      <div class="tw-flex tw-items-center tw-gap-2 tw-mt-1">
+        <span class="badge badge-pill badge-secondary">{backend.type}</span>
+        <span :if={backend.default_ingest?} class="badge badge-pill badge-info">default ingest</span>
+        <.backend_toggle backend={backend} id_suffix={"-#{backend.id}"} />
         <span>drain rules: {Enum.count(backend.rules)}</span>
         <span :for={{k, v} when is_binary(v) <- backend.metadata || %{}} :if={backend.metadata}>{k}: {v}</span>
       </div>
